@@ -18,9 +18,9 @@
 > historical slice notes. No application or test changes are proposed.
 
 ## Goal
-A user can see all cohort data points with a measured ADA value of the IDC dataset in a table, page through them and
-filter them by active substance, indication category and route of administration. This makes
-visible that one active substance has many different ADA rates, depending on the clinical context.
+A user can view the IDC dataset's measured cohorts (as defined in "Terms") in a table, page
+through them and filter by active substance, indication category and route of administration.
+This shows how ADA rates for the same active substance vary with clinical context.
 
 ## Non-goals
 - No charts and no aggregation across cohorts (that is spec 002 and 003).
@@ -37,8 +37,9 @@ visible that one active substance has many different ADA rates, depending on the
 - **IDC**: Immunogenicity Database Collaborative, the source of the dataset (see DATA.md).
 
 ### Data
-The basis is `data/idc/clinical_trials.csv` from the pinned IDC dataset
-(see [DATA.md](../../DATA.md)). Loading is done by `scripts/fetch_data.py`.
+The basis is `data/idc/clinical_trials.csv` from IDC DS V1 (`1.0.0`), at the commit pinned in
+[DATA.md — Source](../../DATA.md#source). The loader script for the raw dataset,
+[`scripts/fetch_data.py`](../../scripts/fetch_data.py), verifies the pinned SHA-256 for this file.
 
 Columns used, written exactly as in the dataset:
 
@@ -60,6 +61,8 @@ Properties of the data that matter for the implementation:
   rows (for example `CT0752_A1_001`). For each measured CSV row, the loader keeps a separate
   cohort with its source `row_id`. It does not reject, merge or renumber repeated IDs. The
   table and API include and count each matching row separately, in file order.
+- A blank or whitespace-only row identifier is loaded as missing (`None`). A missing
+  identifier does not by itself exclude an otherwise valid measured row.
 - The CSV file contains line breaks inside fields. It must not be read line by line,
   only via a CSV parser.
 - Counts are mostly whole numbers, sometimes with a `.0` suffix (`25.0`). In the pinned
@@ -90,7 +93,8 @@ Properties of the data that matter for the implementation:
 
 ### Terms
 A **cohort with a measured value** is a row with a value in
-`Number of Patients analyzed for ADA`. Only these rows appear in the table and the API.
+`Number of Patients analyzed for ADA`. An otherwise valid row with an analyzed count is
+included even if its ADA rate is missing. Only measured rows appear in the table and the API.
 
 ### Data access contract
 - `ida.data.filter_cohorts(cohorts, inn=None, indication=None, route=None) -> list[Cohort]`
@@ -187,11 +191,13 @@ Validation applies to **measured rows only**; rows without a value in
 - `Number of ADA+ patients`: a number >= 0. A whole value loads as `int` (`25.0` -> `25`), a
   non-whole value as `float` (`62.7` -> `62.7`).
 - `Frequency of ADA+ patients`: a finite number between 0 and 100 inclusive, loaded as `float`.
-- The loader checks each nonblank cell as an exact decimal before conversion. A float result
-  must be finite; a positive value that would convert to `0.0` is rejected. Counts have no
-  separate per-column upper bound. The loader does not compare the counts with each other or
-  recompute the rate. It applies no additional truncation, rounding or imputation beyond the
-  stated numeric representation. HTML display formatting is separate.
+- The loader validates each nonblank numeric cell as an exact `Decimal` before conversion.
+  Where conversion to `float` is used, the result must be finite; a positive `Decimal` that
+  converts to `0.0` is rejected. Counts have no separate per-column upper bound. Each field
+  preserves its source value within the stated numeric representation: the loader does not
+  validate consistency across fields, correct counts based on other fields or recompute the
+  rate. It applies no additional truncation, rounding or imputation. HTML display formatting
+  is separate.
 - A value that fails these rules (for example `abc`, `2.5` patients analyzed, a negative count,
   `nan`, `inf` or a rate of `101`) raises `DataFormatError` (a `ValueError`) whose message
   names the row identifier and the column.
@@ -317,6 +323,12 @@ Validation applies to **measured rows only**; rows without a value in
 | `tests/test_data.py` | tests for AC1 to AC8b | 1, 2 |
 | `tests/test_web.py` | tests for AC9 to AC16b, AC22 to AC24 | 3, 4 |
 | `tests/test_api.py` | tests for AC17 to AC19, AC25 | 5 |
+
+Existing regression coverage also includes [numeric syntax and float underflow](../../tests/test_data.py)
+(`test_underscore_numeric_syntax_is_rejected`, `test_positive_value_that_underflows_to_zero_is_rejected`),
+and [documentation routes and sanitized load-failure logs](../../tests/test_web.py)
+(`test_interactive_api_documentation_is_disabled`, `test_openapi_schema_is_still_served`,
+and the logging tests for a missing file, a missing column and a malformed cell).
 
 Templates are found relative to `src/ida/` (the package directory), not the working
 directory. No new dependency is expected: FastAPI, Jinja2, pandas and httpx (TestClient)
