@@ -14,11 +14,12 @@ depending on the clinical context.
 ## Stack
 - Python >= 3.11, dependencies via `uv`
 - FastAPI + Jinja2 own the server-rendered cohort table and HTTP contract in spec 001.
-- Workstream B (draft spec 003) keeps FastAPI/Jinja and uses plain CSS, local fonts
-  and a small dependency-free JavaScript theme toggle. No Svelte, Vite, Node build
-  or npm in B. The planned dashboard workstream C owns Svelte and ECharts; this
-  is not an implementation authorization. A draft does not change spec 001's
-  server-rendered contract. See the [workstream roadmap](README.md#roadmap).
+- Workstream B (draft spec 003) keeps FastAPI/Jinja, plain CSS, local fonts and
+  CSS-only system themes. No JavaScript, Svelte, Vite, Node build or npm in B.
+  Workstream C owns the manual theme switch, Svelte and ECharts. Spec 002
+  integrates its `app.py` work after B's single `/assets` mount merges.
+  Drafts do not authorize implementation or change the frozen 001 contract. See
+  the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
 

@@ -23,13 +23,13 @@ acceptance criteria are machine-checkable.
 | Workstream | Scope |
 |---|---|
 | Baseline — [Spec 001](specs/001-cohort-table/spec.md) | Existing filtered cohort table and v1 JSON API; preserve their public contract. |
-| A — Spec 002 | Separate draft for a read-only Data API v2. No frontend dependency for B. |
-| B — [Spec 003](specs/003-frontend-foundation/spec.md) | Apply the approved design to the existing FastAPI/Jinja shell and cohort pages: CSS tokens, local fonts and a small theme switch. No frontend build tooling. |
-| C — Dashboard overview (future spec) | Own the dashboard, KPI tiles, cards, chart frames, dashboard fixtures, Svelte, ECharts, any associated frontend build tooling and the dashboard JavaScript/load-time budget. Use the approved dashboard image only as a design reference. |
+| A — Spec 002 | Separate draft for a read-only Data API v2. Its `app.py` integration follows B's static mount. B does not consume v2. |
+| B — [Spec 003](specs/003-frontend-foundation/spec.md) | Apply the approved design to existing FastAPI/Jinja shell and cohort pages: CSS tokens, local fonts and CSS-only system themes. No JavaScript or frontend build tooling. |
+| C — Dashboard overview (future spec) | Own the dashboard, manual theme switch, KPI tiles, cards, chart frames, dashboard fixtures, Svelte, ECharts, any associated frontend build tooling and the dashboard JavaScript/load-time budget. The approved dashboard image is a design reference only. |
 
-B may proceed independently of A. If A also changes `app.py`, its route work must
-integrate after B's single static-asset mount change merges. Therapeutic detail
-pages and cross-therapeutic comparisons are not committed in this roadmap.
+B owns the single `app.py` static-asset mount and merges it first; A integrates
+its `app.py` work afterwards. Therapeutic detail pages and cross-therapeutic
+comparisons are not committed in this roadmap.
 
 Out of scope: own ADA prediction models, sequence or structure calculations,
 user accounts, write access to the data.
