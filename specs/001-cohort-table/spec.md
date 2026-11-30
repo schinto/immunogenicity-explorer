@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | **Frozen** |
+| Status | Draft |
 | Risk | low |
-| Frozen on | 2026-11-26 |
+| Frozen on | — |
 
 > Revision 2 (2026-11-24) resolved the first Goldfish design review: data access contract, test
 > seam, filter rules, malformed data, markup contract, navigation, escaping, slice plan.
@@ -13,6 +13,9 @@
 > cache behaviour after a failed load, the 503 page and AGENTS.md, rate formatting, the 422
 > mechanism, validation scope and the AC10 split. AC1, AC3 and AC4 are unchanged; numbers keep
 > their meaning, new criteria get new numbers.
+> Revision 4 documents the behavior already in `b5dd9d5`: repeated source row identifiers,
+> test data isolation, numeric loading, and the API documentation routes. It also updates
+> historical slice notes. No application or test changes are proposed.
 
 ## Goal
 A user can see all cohort data points with a measured ADA value of the IDC dataset in a table, page through them and
@@ -41,7 +44,7 @@ Columns used, written exactly as in the dataset:
 
 | Column | Meaning |
 |---|---|
-| `IDC Row identifier` | unique row ID, for example `CT0001_A1_002` |
+| `IDC Row identifier` | source row identifier, not a unique key; for example `CT0001_A1_002` |
 | `Trial ID` | trial ID, for example `CT0001` |
 | `Molecule Assessed for ADA INN Name` | active substance name (INN) |
 | `Disease Indication Category` | indication category, 13 fixed values |
@@ -53,6 +56,10 @@ Columns used, written exactly as in the dataset:
 Properties of the data that matter for the implementation:
 - The full dataset has **3334 rows**, of which **3281** have a value in
   `Number of Patients analyzed for ADA`.
+- In the pinned data, 11 identifiers occur twice in the CSV; 8 occur twice among measured
+  rows (for example `CT0752_A1_001`). For each measured CSV row, the loader keeps a separate
+  cohort with its source `row_id`. It does not reject, merge or renumber repeated IDs. The
+  table and API include and count each matching row separately, in file order.
 - The CSV file contains line breaks inside fields. It must not be read line by line,
   only via a CSV parser.
 - Counts are mostly whole numbers, sometimes with a `.0` suffix (`25.0`). In the pinned
@@ -68,8 +75,9 @@ Properties of the data that matter for the implementation:
   is why the route filter matches exactly (see "Filter rules").
 
 ### Existing code
-- `src/ida/models.py`: dataclass `Cohort` with the fields of AC2 (slice 1).
-- `src/ida/data.py`: `load_cohorts(path)` and `MissingColumnError` (slice 1).
+- `src/ida/models.py`: dataclass `Cohort` with the fields of AC2.
+- `src/ida/data.py`: `load_cohorts(path)`, `MissingColumnError`, `DataFormatError`, filtering
+  and pagination.
 - `src/ida/app.py`: FastAPI application with the endpoint `/health`.
 - `tests/conftest.py` provides the fixtures `cohorts_csv` and `therapeutics_csv`.
 - `tests/fixtures/clinical_trials.sample.csv` has **33 rows**, of which **30** have a value
@@ -110,11 +118,13 @@ A **cohort with a measured value** is a row with a value in
   an invalid page to `paginate`; its `ValueError` is a guard for direct callers only.
   When the page is invalid **and** the data is unavailable, either 422 or 503 is acceptable;
   no test combines the two.
-- Tests never load data through `IDA_DATA_DIR`. Web and API tests replace the dependency with
-  `app.dependency_overrides[get_cohorts]`, returning either the fixture cohorts
-  (`load_cohorts(cohorts_csv)`) or synthetic `Cohort` objects built in the test.
-  `tests/conftest.py` sets `IDA_DATA_DIR` to a non-existent directory for every test (autouse),
-  so a test that forgets the override fails with 503 instead of silently reading `data/idc/`.
+- Web and API tests that supply cohorts directly use `app.dependency_overrides[get_cohorts]`,
+  returning fixture cohorts (`load_cohorts(cohorts_csv)`) or synthetic `Cohort` objects.
+  By default, the autouse fixture in `tests/conftest.py` points `IDA_DATA_DIR` at a nonexistent
+  path under the test's temporary directory and clears the cache before and after the test.
+  Loader, cache and failure-path tests may exercise the real dependency with `IDA_DATA_DIR`
+  pointed at a test-controlled temporary path (AC22 and AC22b), never at `data/idc/` or any
+  other real dataset location. The fixture isolates data paths; it does not disable networking.
 
 ### Filter rules
 | Query parameter | Field | Rule |
@@ -154,23 +164,41 @@ A **cohort with a measured value** is a row with a value in
   without their clinical context. This page serves research only and makes no medical or
   regulatory statement.`
 - Every HTML page, including the 503 page of `/`, carries footer and context notice
-  (AGENTS.md: "on every page"). JSON responses (`/api/cohorts`, `/health`, 422 validation
-  errors, the 503 of `/api/cohorts`) are not pages and carry neither.
+  (AGENTS.md: "on every page"). JSON responses (`/api/cohorts`, `/health`, `/openapi.json`,
+  422 validation errors, the 503 of `/api/cohorts`) are not pages and carry neither.
+
+### API documentation routes
+- `GET /openapi.json` remains enabled and returns the OpenAPI schema as JSON (200), including
+  `/api/cohorts`.
+- The interactive HTML docs and Swagger OAuth redirect are disabled. `GET /docs`, `/docs/`,
+  `/redoc`, `/redoc/` and `/docs/oauth2-redirect` return 404 with no redirect.
 
 ### Malformed data
 Validation applies to **measured rows only**; rows without a value in
 `Number of Patients analyzed for ADA` are skipped before any validation.
+- Leading and trailing whitespace is stripped. Blank or whitespace-only ADA+ count or rate
+  cells are missing (`None` when loaded), not zero or a format error. A blank or whitespace-only
+  analyzed count excludes the row as above.
+- Nonblank numeric cells use decimal notation: optional leading sign, digits with an optional
+  decimal point (at least one digit), and an optional `e` or `E` exponent with an optional sign
+  and at least one digit. For example, `25`, `25.0`, `.5`, `25.` and `2.5e1` match the syntax;
+  underscores, grouping separators, embedded spaces, `nan` and `inf` do not.
 - `Number of Patients analyzed for ADA`: a whole number >= 0; `25` and `25.0` load as `25`.
 - `Number of ADA+ patients`: a number >= 0. A whole value loads as `int` (`25.0` -> `25`), a
-  non-whole value as `float` unchanged (`62.7` -> `62.7`).
+  non-whole value as `float` (`62.7` -> `62.7`).
 - `Frequency of ADA+ patients`: a finite number between 0 and 100 inclusive, loaded as `float`.
-- Anything else (for example `abc`, `2.5` patients analyzed, `-1`, `nan`, `inf`, `101`) raises
-  `DataFormatError` (a `ValueError`) whose message names the row identifier and the column.
-  Nothing is truncated, rounded or guessed.
+- The loader checks each nonblank cell as an exact decimal before conversion. A float result
+  must be finite; a positive value that would convert to `0.0` is rejected. Counts have no
+  separate per-column upper bound. The loader does not compare the counts with each other or
+  recompute the rate. It applies no additional truncation, rounding or imputation beyond the
+  stated numeric representation. HTML display formatting is separate.
+- A value that fails these rules (for example `abc`, `2.5` patients analyzed, a negative count,
+  `nan`, `inf` or a rate of `101`) raises `DataFormatError` (a `ValueError`) whose message
+  names the row identifier and the column.
 
 ## Acceptance criteria
 
-**Loading the data** (AC1, AC3, AC4 implemented in slice 1; AC2 amended in revision 3)
+**Loading the data**
 
 - **AC1** Given the fixture CSV. When the loading function is called. Then it returns
   exactly 30 cohorts, i.e. only rows with a value in `Number of Patients analyzed for ADA`.
@@ -242,9 +270,10 @@ Validation applies to **measured rows only**; rows without a value in
   dependency override and a fresh cache. When `GET /` is called. Then the status is 503, the
   HTML contains `Data not available`, the footer and the context notice. `GET /api/cohorts`
   answers 503 with JSON `{"detail": "Data not available"}`, and `GET /health` returns 200.
-- **AC22b** Given the situation of AC22. When the fixture data is then written to
-  `<IDA_DATA_DIR>/clinical_trials.csv` and `GET /` is called again without a restart. Then the
-  status is 200 and `#total` reads `30 results` (a failed load is not cached).
+- **AC22b** Given the situation of AC22 with `IDA_DATA_DIR` pointing at a test-controlled
+  temporary path. When the fixture data is written to `<IDA_DATA_DIR>/clinical_trials.csv`
+  and `GET /` is called again without a restart. Then the status is 200 and `#total` reads
+  `30 results` (a failed load is not cached).
 - **AC23** Given 120 synthetic cohorts whose `inn_name` contains `adalimumab`. When
   `GET /?inn=adalimumab` and `GET /?inn=adalimumab&page=2` are called. Then the `Next` link of
   page 1 points to page 2 and keeps `inn=adalimumab`, and page 2 has a `Previous` link to
@@ -272,8 +301,8 @@ Validation applies to **measured rows only**; rows without a value in
 - **AC20** Given the project. When `./check.sh` is run. Then it ends with exit code 0 and the
   last line `CHECK OK`.
 - **AC21** Given the test suite. When it runs without network access. Then it is green. No
-  test loads data from the network and none reads `data/idc/`; the autouse fixture from the
-  data access contract enforces this for the web and API tests.
+  test loads data from the network and none reads `data/idc/`. The autouse fixture isolates
+  the default data path and cache; running without network access is a separate condition.
 
 ## File plan
 
@@ -294,18 +323,21 @@ directory. No new dependency is expected: FastAPI, Jinja2, pandas and httpx (Tes
 must already be in `pyproject.toml`; if one is missing, block the card and ask.
 
 ## Breakdown
-Slices run one after another; each starts after the previous one is merged.
+Historical breakdown of the five merged slices; no new implementation slice is planned.
 
-1. Done: `models.py` and `data.py` loading, AC1 to AC4 (its number handling is replaced in
-   slice 2, see "Risks").
+1. `models.py` and `data.py`: initial loading (AC1 to AC4). Slice 2 superseded its number
+   handling.
 2. `models.py`, `data.py`: number rules (AC2 as amended, AC4b to AC4d), filters and pages
    (AC5 to AC8b).
 3. `app.py`, templates, conftest: `get_cohorts` with cache and reset, `GET /` (always page 1 in
    this slice) with table, total, empty notice, footer and context notice, 503 handling.
-   AC9, AC10, AC15, AC15b, AC16, AC16b, AC22, AC22b.
+   AC9, AC10, AC15, AC15b, AC16, AC16b, the HTML and health checks of AC22, and AC22b.
 4. `app.py`, `index.html`: filter form, `page` parameter and links, escaping. AC10b, AC11 to
    AC14, AC23, AC24.
-5. `app.py`: JSON interface. AC17 to AC19, AC25.
+5. `app.py`: JSON interface. AC17 to AC19, the JSON 503 check of AC22, and AC25.
+
+After slice 5, PR #11 disabled the interactive documentation routes and retained the JSON
+schema (see "API documentation routes").
 
 AC20 and AC21 apply to every slice.
 
@@ -324,8 +356,6 @@ AC20 and AC21 apply to every slice.
   no accounts and no personal data; untrusted input is limited to three filter strings and the
   page number (escaped, validated). Very long query strings are not limited by the app; the
   reverse proxy's request size limit applies. Accepted residual risk.
-- Slice 1 code truncates non-whole counts (`int(float(...))`). Slice 2 replaces this with the
-  number rules above; until then the 7 affected rows load with wrong ADA+ counts.
 
 ## Acceptance
 The holdout scenarios live **outside this repo** on the host under
