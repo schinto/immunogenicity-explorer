@@ -23,6 +23,31 @@ Form: Given / When / Then.
 - **AC1** Given … When … Then …
 - **AC2** …
 
+### Required baseline for UI specs
+
+Desktop and phone are equally supported. For every new or changed user-facing flow,
+include explicit Given / When / Then criteria covering desktop and a **390 CSS px**
+portrait viewport. Layout may differ; actions, content, and outcomes must not.
+
+- **Reflow:** At 390 CSS px, affected views and their expanded, loading, empty, and
+  error states fit the viewport without horizontal scrolling or clipping required
+  content. This also applies to data tables: use a vertical presentation if needed.
+- **Navigation:** At 390 CSS px, all destinations offered on desktop are reachable
+  by touch. Verify the active destination and, where applicable, direct links,
+  reload, and browser Back/Forward with URL-backed state.
+- **Touch:** Complete the same in-scope tasks on a touch-enabled 390 CSS px viewport
+  and on desktop. No action or essential information may depend on hover or drag
+  alone. Retain keyboard operation and visible focus.
+- **Targets:** At 390 CSS px, every visible interactive control has an actual tap
+  area at least **44 × 44 CSS px**, including icon buttons and expanded navigation
+  items. Measure the operable area, not just the icon or its visual container.
+- **Evidence:** Run the scenarios in both light and dark themes where supported.
+  Track desktop and phone evidence separately. Automated touch emulation and
+  screenshots do not substitute for an iOS Safari and Android Chrome smoke check.
+
+Translate these rules into named criteria for the routes and controls in scope;
+link every criterion to a public test and record real-device checks separately.
+
 ## File plan
 Which files are created or changed, with one sentence of purpose per file.
 
