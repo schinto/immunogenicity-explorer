@@ -14,9 +14,11 @@ depending on the clinical context.
 ## Stack
 - Python >= 3.11, dependencies via `uv`
 - FastAPI + Jinja2 own the server-rendered cohort table and HTTP contract in spec 001.
-- Svelte + TypeScript + Vite are the approved frontend enhancement stack for work
-  governed by frozen spec 003. A draft does not authorize implementation or change
-  spec 001's server-rendered contract.
+- Workstream B (draft spec 003) keeps FastAPI/Jinja and uses plain CSS, local fonts
+  and a small dependency-free JavaScript theme toggle. No Svelte, Vite, Node build
+  or npm in B. The planned dashboard workstream C owns Svelte and ECharts; this
+  is not an implementation authorization. A draft does not change spec 001's
+  server-rendered contract. See the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
 
