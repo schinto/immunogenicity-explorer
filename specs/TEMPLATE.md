@@ -29,6 +29,9 @@ Desktop and phone are equally supported. For every new or changed user-facing fl
 include explicit Given / When / Then criteria covering desktop and a **390 CSS px**
 portrait viewport. Layout may differ; actions, content, and outcomes must not.
 
+- **Viewport:** Each in-scope HTML page, including error pages, declares a mobile
+  viewport with `width=device-width` and `initial-scale=1`, without restricting
+  zoom. Verify the actual 390 CSS px layout viewport in the phone scenarios.
 - **Reflow:** At 390 CSS px, affected views and their expanded, loading, empty, and
   error states fit the viewport without horizontal scrolling or clipping required
   content. This also applies to data tables: use a vertical presentation if needed.
@@ -42,8 +45,10 @@ portrait viewport. Layout may differ; actions, content, and outcomes must not.
   area at least **44 × 44 CSS px**, including icon buttons and expanded navigation
   items. Measure the operable area, not just the icon or its visual container.
 - **Evidence:** Run the scenarios in both light and dark themes where supported.
-  Track desktop and phone evidence separately. Automated touch emulation and
-  screenshots do not substitute for an iOS Safari and Android Chrome smoke check.
+  Both automated phone projects must pass at 390 CSS px: WebKit with an iPhone
+  profile and Chromium with an Android profile. Report desktop and emulated
+  phone evidence separately. The owner's brief real-device smoke check is a
+  separate post-deploy follow-up, not a pre-deploy acceptance gate.
 
 Translate these rules into named criteria for the routes and controls in scope;
 link every criterion to a public test and record real-device checks separately.

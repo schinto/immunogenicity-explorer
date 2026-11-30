@@ -13,7 +13,10 @@ depending on the clinical context.
 
 ## Stack
 - Python >= 3.11, dependencies via `uv`
-- FastAPI + Jinja2 (server-side rendered HTML, no frontend framework)
+- FastAPI + Jinja2 own the server-rendered cohort table and HTTP contract in spec 001.
+- Svelte + TypeScript + Vite are the approved frontend enhancement stack for work
+  governed by frozen spec 003. A draft does not authorize implementation or change
+  spec 001's server-rendered contract.
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
 
@@ -36,9 +39,13 @@ uv run uvicorn ida.app:app --reload   # start locally
    assertion to get green. If a test fails for a good reason, the code is wrong, not
    the test.
 5. **Test first, then code.** Every acceptance criterion gets at least one test.
-6. **No background processes, no `sleep`.** Servers in tests only via the TestClient.
+6. **No ad hoc background processes or fixed sleeps.** Python HTTP tests use
+   TestClient. Browser tests authorized by a frozen UI spec use a runner-managed
+   test application with readiness and teardown; loopback access is allowed for
+   those browser tests, external network access is not.
 7. **At most 3 attempts** for the same command. Then change approach or block.
-8. **No network access in tests.** Tests use the fixtures under `tests/fixtures/`.
+8. **No external network access in tests.** Python tests use `tests/fixtures/`;
+   browser tests use test-controlled fixtures and the local application only.
 9. **No new dependencies** unless named in the spec or after asking.
 10. **Only implement what is in the spec.** No extra features, no restructuring
     outside the scope.
