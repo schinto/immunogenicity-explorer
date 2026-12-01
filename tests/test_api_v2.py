@@ -749,6 +749,38 @@ def test_gzip_and_identity_are_equivalent_with_representation_etags(
     assert explicit_wins.headers["content-encoding"] == "gzip"
 
 
+@pytest.mark.parametrize("path", ["/api/v2/cohorts", "/api/v2/meta"])
+def test_split_accept_encoding_field_lines_are_combined(
+    monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path, path: str
+) -> None:
+    """AC7: an explicit refusal in a later `Accept-Encoding` line is honored.
+
+    HTTP permits the header to be split across repeated field lines. The
+    negotiation must combine them in order, so a separately delivered
+    `gzip;q=0` outranks an earlier positive wildcard instead of being ignored.
+    """
+    _prepare(monkeypatch, v2_data_dir)
+
+    def get(*fields: str):
+        return client.get(path, headers=[("Accept-Encoding", field) for field in fields])
+
+    # Split refusal: wildcard first, explicit gzip refusal second.
+    refused = get("*;q=1", "gzip;q=0")
+    assert refused.status_code == 200
+    assert "content-encoding" not in refused.headers
+    assert refused.json() == get("identity").json()
+
+    # Order does not matter: explicit refusal first, wildcard second.
+    refused_reversed = get("gzip;q=0", "*;q=1")
+    assert "content-encoding" not in refused_reversed.headers
+    assert refused_reversed.json() == refused.json()
+
+    # Positive control: split fields that accept gzip still select gzip.
+    accepted = get("identity;q=1", "gzip;q=1")
+    assert accepted.status_code == 200
+    assert accepted.headers["content-encoding"] == "gzip"
+
+
 def test_gzip_bytes_are_deterministic_and_meta_revalidates_across_encodes(
     monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path
 ) -> None:
@@ -1236,12 +1268,24 @@ def test_a_missing_required_input_returns_the_fixed_503(
     assert str(v2_data_dir) not in response.text
 
 
-def test_a_digest_mismatch_returns_the_fixed_503(
+def test_a_digest_mismatch_returns_the_fixed_503_and_recovers_after_restore(
     monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path
 ) -> None:
-    """AC7: bytes changed after pinning are the fixed 503 on both routes."""
+    """AC7: bytes changed after pinning are the fixed 503; restoring recovers.
+
+    The tampered file stays structurally valid (one cell changes), so a router
+    that skipped digest verification and only relied on CSV parsing would
+    answer 200. The expected digest is never repinned: restoring the original
+    bytes alone must bring both routes back.
+    """
     _prepare(monkeypatch, v2_data_dir)
-    _rewrite(v2_data_dir, "clinical_trials.csv", b"tampered after pinning\n")
+    original = (v2_data_dir / "clinical_trials.csv").read_bytes()
+    tampered = original.replace(b"33.333333333333", b"44.444444444444", 1)
+    assert tampered != original
+    _rewrite(v2_data_dir, "clinical_trials.csv", tampered)
+    # The tampered bytes are still a structurally valid CSV with one changed cell.
+    parsed = list(csv.DictReader(io.StringIO(tampered.decode("utf-8"))))
+    assert parsed and parsed[0]["Frequency of ADA+ patients"] == "44.444444444444"
 
     for path in ("/api/v2/cohorts", "/api/v2/meta"):
         response = client.get(path)
@@ -1249,6 +1293,16 @@ def test_a_digest_mismatch_returns_the_fixed_503(
         assert response.json() == {"detail": "Data not available"}
         assert "clinical_trials.csv" not in response.text
         assert str(v2_data_dir) not in response.text
+
+    # Restore the original bytes; the manifest is untouched, so no repinning.
+    _rewrite(v2_data_dir, "clinical_trials.csv", original)
+    recovered = client.get("/api/v2/cohorts")
+    assert recovered.status_code == 200
+    etag = recovered.headers["etag"]
+    meta = client.get("/api/v2/meta")
+    assert meta.status_code == 200
+    assert meta.json()["counts"]["source_rows"] == len(_fixture_rows())
+    assert client.get("/api/v2/cohorts", headers={"If-None-Match": etag}).status_code == 304
 
 
 @pytest.mark.parametrize(

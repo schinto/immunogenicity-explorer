@@ -109,6 +109,16 @@ def _unavailable() -> JSONResponse:
     return JSONResponse({"detail": UNAVAILABLE_DETAIL}, status_code=503)
 
 
+def _accept_encoding(request: Request) -> str:
+    """Combine every `Accept-Encoding` field line, in order.
+
+    HTTP allows the header to be split across repeated field lines. Reading
+    only the first (`Headers.get`) would silently drop a later explicit
+    `gzip;q=0`, so all values are joined before negotiation.
+    """
+    return ", ".join(request.headers.getlist("accept-encoding"))
+
+
 def _accepts_gzip(accept_encoding: str) -> bool:
     """True when the client accepts gzip with a positive quality value.
 
@@ -204,7 +214,7 @@ def cohorts_v2(request: Request) -> Response:
     except DataSnapshotError as error:
         logger.error("v2 snapshot unavailable: %s", type(error).__name__)
         return _unavailable()
-    gzip_encoded = _accepts_gzip(request.headers.get("accept-encoding", ""))
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
     etag, body = _cohorts_representation(gzip_encoded)
     return _respond(request, gzip_encoded, etag, body)
 
@@ -229,7 +239,7 @@ def meta_v2(request: Request) -> Response:
     except DataSnapshotError as error:
         logger.error("v2 snapshot unavailable: %s", type(error).__name__)
         return _unavailable()
-    gzip_encoded = _accepts_gzip(request.headers.get("accept-encoding", ""))
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
     payload = encode_json(metadata_payload(snapshot))
     body = _gzip(payload) if gzip_encoded else payload
     return _respond(request, gzip_encoded, _etag(body), body)
