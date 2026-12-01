@@ -6,19 +6,30 @@ response events from before navigation through `load` and
 distinct requested URLs separately for documents, CSS, fonts and scripts and
 records each URL with its resource type and response status. It fails on any
 automatic CSS/font URL outside the manifest, any script, any third-party
-request and any failed or redirected CSS/font request. External requests are
-aborted at the browser boundary before any egress and recorded as failures.
+request and any failed or redirected CSS/font request.
+
+Every browser context of this suite carries one exact-origin guard: a request
+outside the approved scheme/host/port is aborted before egress, and an approved
+request that answers with a redirect is aborted instead of being forwarded to
+the redirect target. Two loopback-only servers prove both behaviours: a request
+to an unapproved loopback origin never reaches it, and a redirect from the
+approved origin never reaches the second loopback origin.
 
 The direct asset bodies are measured separately, with `Accept-Encoding:
 identity`, because a browser request inventory reports URLs, not byte sizes.
-The production-image byte budgets are also asserted inside the built image by
-`test_installed_assets.py`.
+Those identity requests refuse redirects (`max_redirects=0`) instead of
+following them. The production-image byte budgets are also asserted inside the
+built image by `test_installed_assets.py`.
 """
 
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from conftest import (
@@ -27,7 +38,9 @@ from conftest import (
     MANIFEST_CSS,
     MANIFEST_FONTS,
     STATE_PATHS,
+    LoopbackGuard,
     goto,
+    is_exact_loopback,
     page_for,
     unavailable_page,
     wait_for_state,
@@ -40,27 +53,92 @@ FONT_BUDGET = 409_600
 SCHEMES = ("light", "dark")
 
 
-def collect(page: Any, url: str, origin: str) -> dict[str, Any]:
+class _ProbeHandler(BaseHTTPRequestHandler):
+    """Serve `/target` and `/redirect` for the loopback-only guard probes."""
+
+    hits: list[str] = []
+    redirect_to: str | None = None
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API name
+        self.hits.append(self.path)
+        if self.path == "/redirect" and self.redirect_to:
+            self.send_response(302)
+            self.send_header("Location", self.redirect_to)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/target":
+            body = b"target"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        """Keep the test output free of request logs."""
+
+
+class ProbeServer:
+    """A loopback HTTP origin with its own request log."""
+
+    def __init__(self, redirect_to: str | None = None) -> None:
+        handler = type(
+            "_Handler",
+            (_ProbeHandler,),
+            {"hits": [], "redirect_to": redirect_to},
+        )
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd.daemon_threads = True
+        self.handler = handler
+        self.origin = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def hits(self) -> list[str]:
+        """Return every path this origin served."""
+        return self.handler.hits
+
+    def start(self) -> None:
+        """Start serving on the loopback thread."""
+        self._thread.start()
+
+    def close(self) -> None:
+        """Stop serving and release the port."""
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self._thread.join(timeout=10)
+
+
+@pytest.fixture
+def loopback_probe() -> Iterator[tuple[ProbeServer, ProbeServer]]:
+    """Return a redirecting loopback origin and the second origin it targets."""
+    sink = ProbeServer()
+    redirector = ProbeServer(redirect_to=f"{sink.origin}/target")
+    for server in (sink, redirector):
+        server.start()
+    try:
+        yield redirector, sink
+    finally:
+        for server in (redirector, sink):
+            server.close()
+
+
+def collect(page: Any, url: str, guard: LoopbackGuard) -> dict[str, Any]:
     """Navigate once and return every request, response, failure and blocked URL.
 
-    The context route guard rejects anything that is not the loopback origin
-    before it can leave the browser, and records it so the test fails instead of
-    silently passing on a third-party request.
+    The context already carries the exact-origin guard, which aborts anything
+    outside the approved origin and refuses to forward a redirect before it can
+    reach another origin.
     """
     requests: list[Any] = []
     responses: list[Any] = []
     failed: list[Any] = []
-    blocked: list[dict[str, str]] = []
-
-    def guard(route: Any) -> None:
-        request = route.request
-        if not request.url.startswith(origin):
-            blocked.append({"url": request.url, "type": request.resource_type})
-            route.abort()
-            return
-        route.continue_()
-
-    page.context.route("**/*", guard)
+    guard.reset()
     page.on("request", lambda request: requests.append(request))
     page.on("response", lambda response: responses.append(response))
     page.on("requestfailed", lambda request: failed.append(request))
@@ -72,7 +150,7 @@ def collect(page: Any, url: str, origin: str) -> dict[str, Any]:
         "requests": requests,
         "responses": responses,
         "failed": failed,
-        "blocked": blocked,
+        "blocked": list(guard.blocked),
     }
 
 
@@ -119,10 +197,8 @@ def assert_offline_inventory(
 
     assert record["blocked"] == [], f"{label} attempted an external request: {record['blocked']}"
     assert record["failed"] == [], f"{label} had failed requests: {record['failed']}"
-    external = sorted(url for url in all_urls if not url.startswith(origin))
-    assert all(url.startswith(origin) for url in all_urls), (
-        f"{label} made a third-party request: {external}"
-    )
+    external = sorted(url for url in all_urls if not is_exact_loopback(url, origin))
+    assert external == [], f"{label} made a third-party request: {external}"
     assert "script" not in by_type, f"{label} requested a script: {by_type.get('script')}"
     assert by_type.get("document") == [f"{origin}{STATE_PATHS.get(state, '/')}"], (
         f"{label} document requests: {by_type.get('document')}"
@@ -176,10 +252,28 @@ def assert_offline_inventory(
     return report
 
 
+def identity_body(page: Any, url: str) -> bytes:
+    """Return the identity-encoded body of `url` and refuse to follow a redirect."""
+    try:
+        response = page.request.get(url, headers={"accept-encoding": "identity"}, max_redirects=0)
+    except Exception as error:  # Playwright raises when max_redirects is exceeded
+        raise AssertionError(f"{url} required a redirect or failed: {error}") from error
+    assert response.status == 200, f"{url} returned {response.status} (redirect refused)"
+    assert response.headers.get("content-encoding") in (None, "identity")
+    body = response.body()
+    assert body, f"{url} is empty"
+    return body
+
+
 @pytest.mark.parametrize("scheme", SCHEMES)
 @pytest.mark.parametrize("state", [*STATE_PATHS, "503"])
 def test_ac9_fresh_context_requests_only_the_manifest(
-    open_page: Any, browser: Any, live_server: str, scheme: str, state: str
+    open_page: Any,
+    browser: Any,
+    live_server: str,
+    loopback_guard: LoopbackGuard,
+    scheme: str,
+    state: str,
 ) -> None:
     """A fresh context in either scheme fetches the document, CSS and manifest fonts only."""
     if state == "503":
@@ -188,7 +282,7 @@ def test_ac9_fresh_context_requests_only_the_manifest(
     else:
         page = page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT)
         document_status = 200
-    events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", live_server)
+    events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", loopback_guard)
     wait_for_state(page)
 
     record = inventory(events)
@@ -201,7 +295,11 @@ def test_ac9_fresh_context_requests_only_the_manifest(
 
 @pytest.mark.parametrize("scheme", SCHEMES)
 def test_ac9_the_three_manifest_faces_cover_the_states(
-    open_page: Any, browser: Any, live_server: str, scheme: str
+    open_page: Any,
+    browser: Any,
+    live_server: str,
+    loopback_guard: LoopbackGuard,
+    scheme: str,
 ) -> None:
     """Across the states every manifest font face is requested, and no other is."""
     observed: set[str] = set()
@@ -211,7 +309,7 @@ def test_ac9_the_three_manifest_faces_cover_the_states(
             if state == "503"
             else page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT)
         )
-        events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", live_server)
+        events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", loopback_guard)
         wait_for_state(page)
         record = inventory(events)
         assert_offline_inventory(record, live_server, state, scheme, 503 if state == "503" else 200)
@@ -223,6 +321,87 @@ def test_ac9_the_three_manifest_faces_cover_the_states(
     )
 
 
+def test_ac9_browser_context_rejects_an_unapproved_origin_before_egress(
+    open_page: Any,
+    browser: Any,
+    live_server: str,
+    loopback_guard: LoopbackGuard,
+    loopback_probe: tuple[ProbeServer, ProbeServer],
+) -> None:
+    """A browser context never sends a request to an unapproved loopback origin."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    redirector, _sink = loopback_probe
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    loopback_guard.reset()
+    with pytest.raises(PlaywrightError):
+        page.goto(f"{redirector.origin}/target", wait_until="load")
+    assert redirector.hits == [], "the unapproved loopback origin received a request"
+    assert loopback_guard.blocked == [
+        {"url": f"{redirector.origin}/target", "type": "document", "reason": "origin"}
+    ]
+
+
+def test_ac9_exact_origin_rejects_a_prefix_spoof_before_egress(
+    open_page: Any,
+    browser: Any,
+    live_server: str,
+    loopback_guard: LoopbackGuard,
+    loopback_probe: tuple[ProbeServer, ProbeServer],
+) -> None:
+    """A userinfo URL that starts with the origin string must not reach the other origin."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    redirector, _sink = loopback_probe
+    spoof = f"{live_server}@{urlsplit(redirector.origin).netloc}/target"
+    assert spoof.startswith(live_server)
+    assert not is_exact_loopback(spoof, live_server)
+
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    loopback_guard.reset()
+    with pytest.raises(PlaywrightError):
+        page.goto(spoof, wait_until="load")
+    assert redirector.hits == [], "the prefix-spoofed origin received a request"
+    assert loopback_guard.blocked == [{"url": spoof, "type": "document", "reason": "origin"}]
+
+
+def test_ac9_guard_refuses_a_redirect_to_a_second_origin_before_egress(
+    browser: Any, loopback_probe: tuple[ProbeServer, ProbeServer]
+) -> None:
+    """An approved loopback redirect must never be forwarded to the second origin."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    redirector, sink = loopback_probe
+    context = browser.new_context()
+    guard = LoopbackGuard(redirector.origin)
+    guard.install(context)
+    page = context.new_page()
+    try:
+        with pytest.raises(PlaywrightError):
+            page.goto(f"{redirector.origin}/redirect", wait_until="load")
+    finally:
+        context.close()
+
+    assert redirector.hits == ["/redirect"]
+    assert sink.hits == [], "the redirect target received the forwarded request"
+    assert guard.blocked == [
+        {"url": f"{redirector.origin}/redirect", "type": "document", "reason": "redirect"}
+    ]
+
+
+def test_ac9_direct_identity_requests_refuse_redirects(
+    open_page: Any,
+    browser: Any,
+    loopback_probe: tuple[ProbeServer, ProbeServer],
+) -> None:
+    """The direct identity body helper never follows a redirect to a second origin."""
+    redirector, sink = loopback_probe
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    with pytest.raises(AssertionError):
+        identity_body(page, f"{redirector.origin}/redirect")
+    assert sink.hits == [], "the identity request followed the redirect"
+
+
 def test_ac9_direct_asset_bytes_meet_the_budgets(
     open_page: Any, browser: Any, live_server: str
 ) -> None:
@@ -230,11 +409,7 @@ def test_ac9_direct_asset_bytes_meet_the_budgets(
     page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
     sizes: dict[str, int] = {}
     for path in MANIFEST:
-        response = page.request.get(f"{live_server}{path}", headers={"accept-encoding": "identity"})
-        assert response.status == 200
-        assert response.headers.get("content-encoding") in (None, "identity")
-        body = response.body()
-        assert body, f"{path} is empty"
+        body = identity_body(page, f"{live_server}{path}")
         sizes[path] = len(body)
 
     css = sizes[MANIFEST_CSS]

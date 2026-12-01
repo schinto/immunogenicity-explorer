@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import uvicorn
@@ -175,17 +176,128 @@ def live_server() -> Iterator[str]:
         app.dependency_overrides.pop(get_cohorts, None)
 
 
+def is_exact_loopback(url: str, origin: str) -> bool:
+    """Return whether `url` has exactly the scheme, host and port of `origin`.
+
+    A plain string prefix is not enough: `http://127.0.0.1:<port>@other-host`
+    also starts with the origin string but addresses another origin, because
+    the part before `@` is user information.
+    """
+    approved = urlsplit(origin)
+    try:
+        candidate = urlsplit(url)
+        port = candidate.port
+    except ValueError:
+        return False
+    return (
+        candidate.scheme == approved.scheme
+        and candidate.hostname == approved.hostname
+        and port == approved.port
+        and candidate.username is None
+        and candidate.password is None
+    )
+
+
+def _route_is_closing(error: Exception) -> bool:
+    """Return whether a route failed only because its page or context closed."""
+    message = str(error).lower()
+    return any(
+        token in message
+        for token in (
+            "disposed",
+            "target closed",
+            "route is already handled",
+            "browser has been closed",
+        )
+    )
+
+
+def _abort_route(route: Any) -> None:
+    """Abort a route, tolerating a page that closed while the handler ran."""
+    try:
+        route.abort("blockedbyclient")
+    except Exception as error:
+        if not _route_is_closing(error):
+            raise
+
+
+class LoopbackGuard:
+    """Block every request outside one exact loopback origin before egress.
+
+    Approved requests are fetched with redirect following disabled and only a
+    non-redirect response is fulfilled. A routing handler that merely called
+    `route.continue_()` would let the browser follow a loopback redirect to a
+    second origin without invoking the handler again, so the redirect would
+    already have left the browser before the inventory noticed it.
+    """
+
+    def __init__(self, origin: str) -> None:
+        self.origin = origin
+        self.blocked: list[dict[str, str]] = []
+
+    def reset(self) -> None:
+        """Forget earlier blocked requests before one test probes the guard."""
+        self.blocked.clear()
+
+    def install(self, context: Any) -> None:
+        """Guard every request of `context`."""
+        context.route("**/*", self.handle)
+
+    def handle(self, route: Any) -> None:
+        """Abort unapproved origins and redirects; fulfil approved responses."""
+        request = route.request
+        if not is_exact_loopback(request.url, self.origin):
+            self.blocked.append(
+                {"url": request.url, "type": request.resource_type, "reason": "origin"}
+            )
+            _abort_route(route)
+            return
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception as error:  # the guard must fail closed on a broken fetch
+            if _route_is_closing(error):
+                return
+            self.blocked.append(
+                {"url": request.url, "type": request.resource_type, "reason": f"error: {error}"}
+            )
+            _abort_route(route)
+            return
+        if 300 <= response.status < 400 or response.headers.get("location"):
+            self.blocked.append(
+                {"url": request.url, "type": request.resource_type, "reason": "redirect"}
+            )
+            _abort_route(route)
+            return
+        try:
+            route.fulfill(response=response)
+        except Exception as error:
+            # A context may close while a late font request is still in flight;
+            # that is teardown noise, not an unguarded request.
+            if not _route_is_closing(error):
+                self.blocked.append(
+                    {"url": request.url, "type": request.resource_type, "reason": f"error: {error}"}
+                )
+
+
 @pytest.fixture
-def open_page() -> Iterator[Any]:
+def loopback_guard(live_server: str) -> LoopbackGuard:
+    """Return the exact-origin, redirect-refusing guard of the test contexts."""
+    return LoopbackGuard(live_server)
+
+
+@pytest.fixture
+def open_page(live_server: str, loopback_guard: LoopbackGuard) -> Iterator[Any]:
     """Return a factory that opens pages and closes their contexts afterwards.
 
     Tests pass the engine fixture, the viewport, a colour scheme and, for the
     503 page, the unavailable header, so every profile is explicit per test.
+    Every context is guarded to the exact loopback origin before any request.
     """
     contexts: list[Any] = []
 
     def factory(engine: Any, **context_kwargs: Any) -> Any:
         context = engine.new_context(**context_kwargs)
+        loopback_guard.install(context)
         contexts.append(context)
         return context.new_page()
 
@@ -254,11 +366,14 @@ def profile_report(page: Any, engine: str, browser_version: str, scheme: str) ->
 
 
 @pytest.fixture
-def phone_page(playwright_session: Any, browser: object) -> Iterator[object]:
+def phone_page(
+    playwright_session: Any, browser: object, loopback_guard: LoopbackGuard
+) -> Iterator[object]:
     """Return a named `Pixel 7` Chromium 390 x 844 page in the light scheme."""
     context = browser.new_context(  # type: ignore[attr-defined]
         **phone_context(playwright_session, "chromium", "light")
     )
+    loopback_guard.install(context)
     page = context.new_page()
     try:
         yield page
@@ -267,11 +382,14 @@ def phone_page(playwright_session: Any, browser: object) -> Iterator[object]:
 
 
 @pytest.fixture
-def phone_page_dark(playwright_session: Any, browser: object) -> Iterator[object]:
+def phone_page_dark(
+    playwright_session: Any, browser: object, loopback_guard: LoopbackGuard
+) -> Iterator[object]:
     """Return a named `Pixel 7` Chromium 390 x 844 page in the dark scheme."""
     context = browser.new_context(  # type: ignore[attr-defined]
         **phone_context(playwright_session, "chromium", "dark")
     )
+    loopback_guard.install(context)
     page = context.new_page()
     try:
         yield page
@@ -799,11 +917,13 @@ CONTROL_BOUNDARY_PROBES = (
 
 
 def control_boundaries(page: Any) -> list[dict[str, Any]]:
-    """Return each unfocused control's boundary colour and the colour behind it.
+    """Return every unfocused control's boundary (or null) and the colour behind it.
 
     A control needs a visible boundary: its border when it has one, otherwise
     its own fill against the surrounding surface. The adjacent colour is the
-    nearest opaque ancestor background, never the control's own fill.
+    nearest opaque ancestor background, never the control's own fill. Every
+    visible control is sampled, including one without any boundary, so a
+    missing boundary fails the assertion instead of silently disappearing.
     """
     return page.evaluate(
         """(selectors) => {
@@ -843,7 +963,6 @@ def control_boundaries(page: Any) -> list[dict[str, Any]]:
                         boundary = fill;
                         kind = 'fill';
                     }
-                    if (!boundary) continue;
                     samples.push({
                         selector,
                         boundary,
@@ -859,8 +978,10 @@ def control_boundaries(page: Any) -> list[dict[str, Any]]:
 
 
 def assert_control_boundaries(samples: list[dict[str, Any]]) -> None:
-    """Assert every unfocused control boundary reaches 3:1 against its surroundings."""
+    """Assert every unfocused control has a boundary that reaches 3:1 around it."""
     assert samples, "no control boundary was measured"
+    missing = [sample["selector"] for sample in samples if sample["boundary"] is None]
+    assert missing == [], "controls without a measured boundary: " + ", ".join(missing)
     failures = []
     for sample in samples:
         ratio = contrast_ratio(sample["boundary"], sample["background"])

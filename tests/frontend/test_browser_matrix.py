@@ -66,15 +66,51 @@ DOI_TEXT = "10.3389/fimmu.2026.1816949"
 
 DESKTOP_STATES = list(STATE_PATHS)
 
-PHONE_CONTROLS = (
-    "#primary-navigation a",
-    "#inn",
-    "#indication",
-    "#route",
-    "#filters button",
-    "#pagination a",
-    ".doi-link",
+NAV = "#primary-navigation a"
+FILTER_FIELDS = ("#inn", "#indication", "#route")
+SUBMIT = "#filters button"
+NEXT = '#pagination a[rel="next"]'
+PREVIOUS = '#pagination a[rel="prev"]'
+RESET = "#reset-filters"
+DOI = ".doi-link"
+
+#: Every enabled 390 px control of one state, measured together for AC5.
+PHONE_STATE_CONTROLS = {
+    "default": (NAV, *FILTER_FIELDS, SUBMIT, NEXT, DOI),
+    "filtered": (NAV, *FILTER_FIELDS, SUBMIT, NEXT, DOI),
+    "paginated": (NAV, *FILTER_FIELDS, SUBMIT, PREVIOUS, DOI),
+    "empty-page-1": (NAV, *FILTER_FIELDS, SUBMIT, RESET, DOI),
+    "empty-later-page": (NAV, *FILTER_FIELDS, SUBMIT, RESET, PREVIOUS, DOI),
+    "503": (NAV, DOI),
+}
+
+#: One edge-activation case per control and state that needs direct evidence.
+EDGE_CASES = (
+    ("default", NAV, "navigation"),
+    ("filtered", NAV, "navigation"),
+    ("503", NAV, "navigation-503"),
+    ("default", "#inn", "focus"),
+    ("default", "#indication", "focus"),
+    ("default", "#route", "focus"),
+    ("default", SUBMIT, "submit"),
+    ("filtered", NEXT, "next"),
+    ("paginated", PREVIOUS, "previous"),
+    ("empty-page-1", RESET, "reset"),
+    ("empty-later-page", RESET, "reset"),
+    ("empty-later-page", PREVIOUS, "previous-later"),
+    ("default", DOI, "doi"),
+    ("503", DOI, "doi"),
 )
+
+
+def _edge_case_id(case: tuple[str, str, str]) -> str:
+    """Return a readable parametrize id for one edge-activation case."""
+    state, selector, mode = case
+    cleaned = selector.strip("#.").replace('"', "").replace("[", "").replace("]", "")
+    return f"{state}-{cleaned}-{mode}"
+
+
+EDGE_CASE_IDS = [_edge_case_id(case) for case in EDGE_CASES]
 
 #: The scheme each named phone profile runs its full state list in.
 PHONE_SCHEMES = {"chromium": "light", "webkit": "dark"}
@@ -401,6 +437,34 @@ def test_ac6_320_probe_shell_geometry_and_contrast(
     assert_control_names(accessible_names(page), state)
 
 
+def test_ac6_boundary_probe_rejects_a_missing_control_boundary(
+    open_page: Any, browser: Any, live_server: str
+) -> None:
+    """A control without border or fill fails even while the other controls pass."""
+    page = page_for(browser, open_page, "light", viewport={"width": 320, "height": 900})
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    assert_control_boundaries(control_boundaries(page))
+
+    # Remove only Indication's border and fill. Every other control keeps a
+    # qualifying boundary, so silently dropping the missing one must fail.
+    page.add_style_tag(
+        content=(
+            "#indication { border-color: transparent !important;"
+            " background-color: transparent !important; }"
+        )
+    )
+    mutated = control_boundaries(page)
+    others = [
+        sample
+        for sample in mutated
+        if sample["selector"] != "#indication" and sample["boundary"] is not None
+    ]
+    assert others, "expected the other controls to keep their boundary"
+    with pytest.raises(AssertionError, match="#indication"):
+        assert_control_boundaries(mutated)
+
+
 FOCUS_STATES = ("default", "paginated", "empty-page-1", "empty-later-page", "503")
 
 FOCUS_CONTROLS = {
@@ -673,145 +737,127 @@ def assert_boxes_do_not_overlap(boxes: dict[str, dict[str, float]]) -> None:
             assert not overlap, f"{first} overlaps {second}"
 
 
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ac5_phone_hit_areas_and_actions(
-    request: Any, open_page: Any, live_server: str, engine: str
-) -> None:
-    """Every enabled 390 px control reaches 44 x 44 and activates from its edge."""
-    engine_browser = engine_fixture(request, engine)
-    playwright = request.getfixturevalue("playwright_session")
-
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=deliberately")
-    wait_for_state(page)
-    assert_boxes_do_not_overlap(measure_controls(page, PHONE_CONTROLS))
-    page.context.close()
-
-    # Navigation link at its edge: it always targets the bare cohort root.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=deliberately")
-    wait_for_state(page)
-    page.locator("#primary-navigation a").tap(position={"x": 3, "y": 3})
-    page.wait_for_url(url_pattern("/"))
-    wait_for_state(page)
-    assert page.locator("#cohorts tbody tr").count() == 50
-    page.context.close()
-
-    # Each filter input takes focus from a corner tap.
-    for field in ("inn", "route"):
-        page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-        goto(page, f"{live_server}/")
-        wait_for_state(page)
-        page.locator(f"#{field}").tap(position={"x": 3, "y": 3})
+def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
+    """Tap one control at its 3 x 3 corner and assert the observable result."""
+    corner = {"x": 3, "y": 3}
+    if mode == "focus":
+        page.locator(selector).first.tap(position=corner)
+        field = selector.lstrip("#")
         assert (
             page.evaluate("() => document.activeElement && document.activeElement.id") == field
-        ), f"#{field} did not take focus from its edge"
-        page.context.close()
+        ), f"{selector} did not take focus from its corner"
+        return
+    if mode == "submit":
+        page.fill("#inn", "deliberately")
+        with page.expect_navigation(wait_until="load"):
+            page.locator(selector).first.tap(position=corner)
+        wait_for_state(page)
+        assert query_params(page) == {"inn": "deliberately", "indication": "", "route": ""}
+        assert page.locator("#cohorts tbody tr").count() == 50
+        return
+    if mode == "next":
+        with page.expect_navigation(wait_until="load"):
+            page.locator(selector).first.tap(position=corner)
+        page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2$"))
+        wait_for_state(page)
+        assert page.locator("#cohorts tbody tr").count() == 10
+        return
+    if mode in {"previous", "previous-later"}:
+        with page.expect_navigation(wait_until="load"):
+            page.locator(selector).first.tap(position=corner)
+        expected_page = "1" if mode == "previous" else "4"
+        page.wait_for_url(re.compile(rf"[?&]page={expected_page}$"))
+        wait_for_state(page)
+        expected_rows = 50 if mode == "previous" else 0
+        assert page.locator("#cohorts tbody tr").count() == expected_rows
+        if mode == "previous-later":
+            assert page.locator("#empty").is_visible()
+            assert page.locator(RESET).is_visible()
+        return
+    if mode == "reset":
+        with page.expect_navigation(wait_until="load"):
+            page.locator(selector).first.tap(position=corner)
+        page.wait_for_url(url_pattern("/"))
+        wait_for_state(page)
+        assert page.locator("#cohorts tbody tr").count() == 50
+        return
+    if mode == "doi":
+        page.route(
+            "https://doi.org/**",
+            lambda route: route.fulfill(
+                status=200, content_type="text/html", body="<title>DOI</title>"
+            ),
+        )
+        page.locator(selector).first.tap(position=corner)
+        page.wait_for_url(f"https://doi.org/{DOI_TEXT}")
+        return
 
-    # Submit activates from its edge and carries the typed filter.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/")
-    wait_for_state(page)
-    page.fill("#inn", "deliberately")
+    # Navigation link: a new document must load the bare cohort root. A marker
+    # set on the old document must be gone, which proves a navigation and not
+    # only a re-render of the same 503 page.
+    page.evaluate("() => { window.__edgeProbe = 'before'; }")
     with page.expect_navigation(wait_until="load"):
-        page.locator("#filters button").tap(position={"x": 3, "y": 3})
-    wait_for_state(page)
-    assert query_params(page) == {"inn": "deliberately", "indication": "", "route": ""}
-    assert page.locator("#cohorts tbody tr").count() == 50
-    page.context.close()
-
-    # Paging link activates from its edge.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=deliberately")
-    wait_for_state(page)
-    page.locator('#pagination a[rel="next"]').tap(position={"x": 3, "y": 3})
-    page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2"))
-    wait_for_state(page)
-    assert page.locator("#cohorts tbody tr").count() == 10
-    page.context.close()
-
-    # Linked attribution: fulfil the destination locally so the test stays
-    # offline, then verify the tap followed the visible DOI target.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    page.route(
-        "https://doi.org/**",
-        lambda route: route.fulfill(
-            status=200, content_type="text/html", body="<title>DOI</title>"
-        ),
+        page.locator(selector).first.tap(position=corner)
+    page.wait_for_url(url_pattern("/"))
+    assert page.evaluate("() => window.__edgeProbe") is None, (
+        "the navigation link did not load a new document"
     )
-    goto(page, f"{live_server}/?inn=deliberately")
-    wait_for_state(page)
-    page.locator(".doi-link").tap(position={"x": 3, "y": 3})
-    page.wait_for_url("https://doi.org/10.3389/fimmu.2026.1816949")
-    page.context.close()
+    if mode == "navigation-503":
+        assert page_is_503(page)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ac5_phone_empty_state_controls(
-    request: Any, open_page: Any, live_server: str, engine: str
+@pytest.mark.parametrize("state", [*STATE_PATHS, "503"])
+def test_ac5_phone_hit_areas_per_state(
+    request: Any, open_page: Any, live_server: str, engine: str, state: str
 ) -> None:
-    """Both empty states expose full-size Previous/Reset targets that activate."""
+    """All controls of one 390 px state reach 44 x 44 together and do not overlap."""
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
-
-    # Empty page one: only Reset is present.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=doesnotexist")
-    wait_for_state(page)
-    assert_boxes_do_not_overlap(measure_controls(page, ("#reset-filters",)))
-    page.locator("#reset-filters").tap(position={"x": 3, "y": 3})
-    page.wait_for_url(url_pattern("/"))
-    page.context.close()
-
-    # Later empty page: Reset and Previous, both full size and non-overlapping.
-    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=deliberately&page=5")
-    wait_for_state(page)
-    assert_boxes_do_not_overlap(
-        measure_controls(page, ("#reset-filters", '#pagination a[rel="prev"]'))
+    page = phone_page_for(
+        engine_browser,
+        playwright,
+        open_page,
+        engine,
+        PHONE_SCHEMES[engine],
+        unavailable=state == "503",
     )
-    page.locator('#pagination a[rel="prev"]').tap(position={"x": 3, "y": 3})
-    page.wait_for_url(re.compile(r"/\?inn=deliberately&page=4"))
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
     wait_for_state(page)
-    assert page.locator("#cohorts tbody tr").count() == 0
-    assert page.locator("#reset-filters").is_visible()
-    page.context.close()
+    boxes = measure_controls(page, PHONE_STATE_CONTROLS[state])
+    assert_boxes_do_not_overlap(boxes)
+    measured = " ".join(
+        f"{selector}={box['width']:.0f}x{box['height']:.0f}" for selector, box in boxes.items()
+    )
+    print(f"AC5 hit areas engine={engine} state={state} {measured}")
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ac5_phone_503_controls(
-    request: Any, open_page: Any, live_server: str, engine: str
+@pytest.mark.parametrize(("state", "selector", "mode"), EDGE_CASES, ids=EDGE_CASE_IDS)
+def test_ac5_phone_edge_activation(  # noqa: PLR0913
+    request: Any,
+    open_page: Any,
+    live_server: str,
+    engine: str,
+    state: str,
+    selector: str,
+    mode: str,
 ) -> None:
-    """The HTML 503 page keeps full-size navigation and attribution targets that activate."""
+    """Every control activates from its 3 x 3 corner with an observable result."""
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(
-        engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine], unavailable=True
+        engine_browser,
+        playwright,
+        open_page,
+        engine,
+        PHONE_SCHEMES[engine],
+        unavailable=state == "503",
     )
-    goto(page, f"{live_server}/")
+    path = "/?inn=deliberately" if state == "503" else STATE_PATHS[state]
+    goto(page, f"{live_server}{path}")
     wait_for_state(page)
-    assert page_is_503(page)
-    assert_boxes_do_not_overlap(measure_controls(page, ("#primary-navigation a", ".doi-link")))
-    page.locator("#primary-navigation a").tap(position={"x": 3, "y": 3})
-    page.wait_for_url(url_pattern("/"))
-    wait_for_state(page)
-    assert page_is_503(page)
-    page.context.close()
-
-    page = phone_page_for(
-        engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine], unavailable=True
-    )
-    page.route(
-        "https://doi.org/**",
-        lambda route: route.fulfill(
-            status=200, content_type="text/html", body="<title>DOI</title>"
-        ),
-    )
-    goto(page, f"{live_server}/")
-    wait_for_state(page)
-    page.locator(".doi-link").tap(position={"x": 3, "y": 3})
-    page.wait_for_url("https://doi.org/10.3389/fimmu.2026.1816949")
-    page.context.close()
+    assert_edge_activation(page, selector, mode)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
