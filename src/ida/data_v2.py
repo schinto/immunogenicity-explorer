@@ -134,7 +134,7 @@ _TITER_RESULT = re.compile(r"(?:[<>≤≥]\s*)?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
 #: Two-sided 95% standard-normal quantile fixed by the spec, kept exact.
 _WILSON_Z = Decimal("1.959963984540054")
 
-#: Enough precision that the six-place Wilson bounds never inherit context rounding.
+#: Baseline Wilson precision; the actual precision grows with the count size.
 _WILSON_PRECISION = 60
 
 #: Strict discrepancy boundary in percentage points, compared exactly.
@@ -416,8 +416,13 @@ def _parse_source_percent(raw: str) -> Decimal | None:
 
 
 def _decimal_from_scaled(scaled: int, places: int) -> Decimal:
-    """Render `scaled / 10**places` as an exact plain decimal numeral."""
-    return Decimal(format(Decimal(scaled).scaleb(-places), "f"))
+    """Render `scaled / 10**places` exactly, independent of the ambient context.
+
+    Decimal construction from a string is exact: unlike arithmetic or
+    `scaleb()`, it never applies the ambient precision, so terminating values
+    with more than the default 28 significant digits are preserved.
+    """
+    return Decimal(f"{scaled}E-{places}")
 
 
 def _fraction_to_decimal(value: Fraction) -> Decimal:
@@ -456,16 +461,21 @@ def _six_places(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
 
 
-def _wilson_percent(x: int, n: int) -> tuple[Decimal, Decimal] | None:
-    """Two-sided 95% Wilson score interval in percent, or None if unusable.
+def _decimal_digit_count(value: int) -> int:
+    """Approximate the decimal digit count without a process-wide string limit."""
+    if value <= 0:
+        return 1
+    return (value.bit_length() * 30103) // 100000 + 1
+
+
+def _wilson_interval(x: int, n: int, precision: int) -> tuple[Decimal, Decimal]:
+    """Two-sided 95% Wilson score interval in percent at a given precision.
 
     The interval is computed from bounded ratios in `Decimal`, so arbitrarily
     large valid ASCII counts never overflow a float conversion.
     """
-    if n <= 0 or x < 0 or x > n:
-        return None
     with localcontext() as context:
-        context.prec = _WILSON_PRECISION
+        context.prec = precision
         z = _WILSON_Z
         denominator_count = Decimal(n)
         proportion = Decimal(x) / denominator_count
@@ -478,7 +488,31 @@ def _wilson_percent(x: int, n: int) -> tuple[Decimal, Decimal] | None:
         margin = z * variance.sqrt() / denominator
         lower = max(Decimal(0), 100 * (center - margin))
         upper = min(Decimal(100), 100 * (center + margin))
-        return (_six_places(lower), _six_places(upper))
+        return lower, upper
+
+
+def _wilson_percent(x: int, n: int) -> tuple[Decimal, Decimal] | None:
+    """Two-sided 95% Wilson score interval in percent, or None if unusable.
+
+    Precision tracks the input size so the interval width survives far below one
+    percentage point even for very large counts, and the six-place rounding is
+    only accepted once two successive precisions agree. This resolves a bound
+    that straddles a rounding midpoint instead of collapsing both endpoints.
+    """
+    if n <= 0 or x < 0 or x > n:
+        return None
+    precision = max(_WILSON_PRECISION, _decimal_digit_count(n) + 80)
+    rounded: tuple[Decimal, Decimal] | None = None
+    for _ in range(5):
+        lower, upper = _wilson_interval(x, n, precision)
+        with localcontext() as context:
+            context.prec = precision
+            candidate = (_six_places(lower), _six_places(upper))
+        if candidate == rounded:
+            return candidate
+        rounded = candidate
+        precision *= 2
+    return rounded
 
 
 def _ada_counts(

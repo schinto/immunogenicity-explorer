@@ -948,6 +948,22 @@ def test_large_denominator_keeps_the_exact_terminating_rate(tmp_path: Path) -> N
     assert derived["ada_discrepancy_flag"] is False
 
 
+def test_terminating_values_beyond_context_precision_stay_exact(tmp_path: Path) -> None:
+    """AC4: terminating values with more than 28 significant digits are not rounded."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": "1" + "0" * 31,
+            "Number of ADA+ patients": "123456789012345678901234567891",
+            "Frequency of ADA+ patients": "1",
+        },
+    )
+
+    assert format(derived["ada_rate_percent"], "f") == "1.23456789012345678901234567891"
+    assert format(derived["ada_discrepancy_pp"], "f") == "0.23456789012345678901234567891"
+    assert derived["ada_discrepancy_flag"] is False
+
+
 def test_discrepancy_flag_uses_the_exact_rate_not_the_rounded_rate(tmp_path: Path) -> None:
     """AC4: a difference just above 0.5 pp stays flagged even though the rate displays as 50."""
     derived = _derived(
@@ -1135,6 +1151,31 @@ def test_wilson_bounds_match_independent_references(
     assert [str(bound) for bound in bounds] == expected
     for bound in bounds:
         assert str(bound).partition(".")[2].__len__() == 6
+
+
+def test_wilson_bounds_round_six_places_across_a_midpoint(tmp_path: Path) -> None:
+    """AC4: large counts whose interval straddles a rounding midpoint keep the width.
+
+    The true bounds sit immediately below and above 50.0000005, so a six-place
+    half-even rounding yields distinct endpoints; a context with too little
+    precision collapses both onto the midpoint and loses the width.
+    """
+    denominator = "1" + "0" * 150
+    n = 10**150
+    numerator = str(n * 100000001 // 200000000)
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+        },
+    )
+
+    assert derived["ada_n"] == n
+    assert derived["ada_x"] == int(numerator)
+    bounds = derived["wilson95"]
+    assert isinstance(bounds, list)
+    assert [format(bound, "f") for bound in bounds] == ["50.000000", "50.000001"]
 
 
 def test_wilson_bounds_are_null_without_a_valid_pair(tmp_path: Path) -> None:
@@ -1589,7 +1630,12 @@ def test_compute_counts_derives_ac6_inputs_from_one_snapshot(tmp_path: Path) -> 
 
 
 def test_discrepancy_bands_use_exact_rational_boundaries(tmp_path: Path) -> None:
-    """AC4: 0.5 and 2 pp boundaries are exact; a rounded rate would move two rows."""
+    """AC4: 0.5 and 2 pp boundaries are exact; a rounded rate would move rows.
+
+    The last row is nonterminating and displays as exactly ``2.000000000000``
+    while its exact difference is above 2 pp, so a band computed from the
+    displayed discrepancy would count it in the lower band.
+    """
     clinical = [
         _count_row("CT0001_A1_001", "2", "1", source="48"),  # exactly 2 pp
         _count_row(
@@ -1599,6 +1645,9 @@ def test_discrepancy_bands_use_exact_rational_boundaries(tmp_path: Path) -> None
         _count_row(
             "CT0004_A1_001", "1000000000000001", "500000000000001", source="49.5"
         ),  # 0.50000000000005 pp
+        _count_row(
+            "CT0005_A1_001", "1000000000000001", "500000000000001", source="48"
+        ),  # 2.00000000000005 pp, displayed as 2.000000000000
     ]
     _write_dataset(tmp_path, clinical=clinical)
 
@@ -1607,9 +1656,11 @@ def test_discrepancy_bands_use_exact_rational_boundaries(tmp_path: Path) -> None
     assert format(rows[1].derived["ada_discrepancy_pp"], "f") == "2.0000000000001"
     assert format(rows[2].derived["ada_discrepancy_pp"], "f") == "0.5"
     assert format(rows[3].derived["ada_discrepancy_pp"], "f") == "0.500000000000"
+    assert format(rows[4].derived["ada_discrepancy_pp"], "f") == "2.000000000000"
+    assert Fraction(100 * 500000000000001, 1000000000000001) - 48 > 2
 
     counts = compute_counts(_load(tmp_path))
     assert counts["source_discrepancies_exposed"] == {
         "over_0_5_through_2_pp": 2,
-        "over_2_pp": 1,
+        "over_2_pp": 2,
     }
