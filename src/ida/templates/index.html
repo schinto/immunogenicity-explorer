@@ -2,14 +2,21 @@
 {% block content %}
 <h1>Cohort table</h1>
 <form id="filters" class="filter-form" method="get" action="/">
+<div class="filter-field">
 <label for="inn">Active substance</label>
 <input type="text" id="inn" name="inn" value="{{ filters.inn }}">
+</div>
+<div class="filter-field">
 <label for="indication">Indication category</label>
 <input type="text" id="indication" name="indication" value="{{ filters.indication }}">
+</div>
+<div class="filter-field">
 <label for="route">Route</label>
 <input type="text" id="route" name="route" value="{{ filters.route }}">
+</div>
 <button type="submit">Filter</button>
 </form>
+<p id="context-notice">{{ context_notice_text }}</p>
 <p id="total">{{ page.total }} results</p>
 {% if not page.items %}<p id="empty">No results</p>{% endif %}
 <table id="cohorts">

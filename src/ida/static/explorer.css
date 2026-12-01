@@ -134,6 +134,26 @@ body {
 
 /* Shell: one local stylesheet, system theme, no script and no theme control. */
 
+.skip-link {
+  position: absolute;
+  top: -96px;
+  left: 8px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  top: 8px;
+}
+
 #site-header {
   background: var(--shell);
   color: var(--shell-text);
@@ -215,15 +235,23 @@ input:focus-visible {
   margin: 0 0 20px;
 }
 
+.filter-field {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
 #filters label {
   display: block;
-  margin-bottom: 4px;
   color: var(--text-secondary);
   font-size: 13px;
 }
 
 #filters input {
   display: block;
+  width: 100%;
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--outline);
@@ -284,9 +312,11 @@ input:focus-visible {
 }
 
 #context-notice {
-  max-width: 1280px;
-  margin: 24px auto 0;
-  padding: 16px 32px;
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  background: var(--surface);
   color: var(--text-secondary);
   font-size: 13px;
 }
@@ -313,7 +343,6 @@ input:focus-visible {
 
 @media (max-width: 600px) {
   .shell-inner,
-  #context-notice,
   #footer p {
     padding-inline: 16px;
   }

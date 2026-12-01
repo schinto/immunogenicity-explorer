@@ -10,6 +10,7 @@ later slices; these tests stay on the server-rendered HTML and the stylesheet.
 
 from __future__ import annotations
 
+import csv
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -43,6 +44,51 @@ client = TestClient(app)
 def root_client(cohorts_csv: Path) -> Iterator[TestClient]:
     """Serve the controlled 001 fixture excerpt through the root route."""
     cohorts = load_cohorts(cohorts_csv)
+    app.dependency_overrides[get_cohorts] = lambda: cohorts
+    try:
+        yield client
+    finally:
+        app.dependency_overrides.pop(get_cohorts, None)
+
+
+@pytest.fixture
+def populated_client(tmp_path: Path) -> Iterator[TestClient]:
+    """Serve a controlled CSV with 60 measured rows, enough for a full second page.
+
+    The field of interest in the second page differs from the first page, so the
+    test can prove which rows were rendered. The file is written inside the
+    test's temporary directory; the shared fixtures stay untouched.
+    """
+    header = [
+        "IDC Row identifier",
+        "Trial ID",
+        "Molecule Assessed for ADA INN Name",
+        "Disease Indication Category",
+        "Therapeutic Route of Administration",
+        "Number of Patients analyzed for ADA",
+        "Number of ADA+ patients",
+        "Frequency of ADA+ patients",
+    ]
+    path = tmp_path / "second-page.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        for number in range(1, 61):
+            writer.writerow(
+                [
+                    f"CT{number:04d}_A1_001",
+                    f"CT{number:04d}",
+                    "Testmab",
+                    "Inflammation and autoimmunity",
+                    "Subcutaneous",
+                    "100",
+                    "5",
+                    "5.0",
+                ]
+            )
+
+    cohorts = load_cohorts(path)
+    assert len(cohorts) == 60
     app.dependency_overrides[get_cohorts] = lambda: cohorts
     try:
         yield client
@@ -156,6 +202,26 @@ def css_media_block(css: str, prelude: str) -> str:
     raise AssertionError(f"the rule {prelude!r} has no closing brace")
 
 
+def css_rule(css: str, selector: str) -> str:
+    """Return the declarations of the single top-level rule for `selector`.
+
+    The selector must start its own line, so `#site-header` never matches
+    `#site-header :focus-visible`. Exactly one rule must exist; a missing rule
+    is a failure, not an empty result.
+    """
+    pattern = rf"(?m)^{re.escape(selector)}\s*\{{([^}}]*)\}}"
+    matches = re.findall(pattern, css)
+    assert len(matches) == 1, f"expected exactly one rule for {selector!r}, got {len(matches)}"
+    return matches[0]
+
+
+def main_inner(html: str) -> str:
+    """Return the inner HTML of the single main landmark."""
+    matches = re.findall(r"<main\b[^>]*>(.*?)</main>", without_comments(html), re.S)
+    assert len(matches) == 1, "the page must have exactly one main landmark"
+    return matches[0]
+
+
 @pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
 def test_ac8_root_pages_declare_one_unrestricted_viewport(
     root_client: TestClient, path: str
@@ -237,6 +303,155 @@ def test_ac1_unavailable_page_carries_notice_attribution_and_linked_doi() -> Non
 
     assert response.status_code == 503
     assert_notice_and_attribution(response.text)
+
+
+def test_ac1_notice_sits_between_the_filters_and_the_results(root_client: TestClient) -> None:
+    """A populated root page shows the notice before any cohort row."""
+    response = root_client.get("/")
+
+    assert response.status_code == 200
+    html = without_comments(response.text)
+    assert html.count('id="context-notice"') == 1
+    form_end = html.index("</form>")
+    notice = html.index('<p id="context-notice">')
+    total = html.index('id="total"')
+    table = html.index('<table id="cohorts">')
+    assert form_end < notice < total < table, "the notice must precede the results"
+
+
+def test_ac1_unavailable_page_places_the_notice_inside_main() -> None:
+    """The 503 page keeps exactly one notice, inside the main landmark."""
+    response = client.get("/")
+
+    assert response.status_code == 503
+    html = without_comments(response.text)
+    assert html.count('id="context-notice"') == 1
+    assert 'id="context-notice"' in main_inner(html)
+    assert html.index('<p id="context-notice">') < html.index("<footer")
+
+
+def test_ac3_each_filter_label_is_grouped_with_its_control(root_client: TestClient) -> None:
+    """Each visible label and its input are one layout unit with an explicit link."""
+    html = root_client.get("/").text
+
+    form = re.search(r'<form id="filters".*?</form>', html, re.S)
+    assert form is not None, "the filter form is missing"
+    groups = re.findall(r'<div class="filter-field">(.*?)</div>', form.group(0), re.S)
+    assert len(groups) == 3, "each of the three filters is its own group"
+    linked_ids = set()
+    for group in groups:
+        label = re.search(r'<label for="([^"]+)">(.*?)</label>', group, re.S)
+        assert label is not None, "the group has no label"
+        control = re.search(r"<input\b([^>]*)>", group)
+        assert control is not None, "the group has no input"
+        assert tag_attributes(control.group(1)).get("id") == label.group(1)
+        assert group.index("<label") < group.index("<input"), "the label sits above its control"
+        linked_ids.add(label.group(1))
+    assert linked_ids == {"inn", "indication", "route"}
+    assert "<button" not in "".join(groups), "the submit action is not a filter field"
+
+
+def test_ac3_filter_fields_stack_their_labels_above_the_controls() -> None:
+    """The stylesheet lays each label/control pair out vertically as one unit."""
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    field = css_rule(css, ".filter-field")
+    assert "display: flex" in field
+    assert "flex-direction: column" in field
+    assert "display: block" in css_rule(css, "#filters label")
+
+
+def test_ac3_populated_second_page_keeps_navigation_and_notice(
+    populated_client: TestClient,
+) -> None:
+    """A populated later page renders its rows, its Previous link and the notice."""
+    response = populated_client.get("/?page=2")
+
+    assert response.status_code == 200
+    html = without_comments(response.text)
+    assert "60 results" in html
+    body = re.search(r"<tbody>(.*?)</tbody>", html, re.S)
+    assert body is not None
+    trial_ids = re.findall(r"<tr>\s*<td>(CT\d+)</td>", body.group(1))
+    assert len(trial_ids) == 10, "the second page of 60 rows holds 10 measured rows"
+    assert trial_ids[0] == "CT0051"
+
+    form_end = html.index("</form>")
+    notice = html.index('<p id="context-notice">')
+    table = html.index('<table id="cohorts">')
+    assert form_end < notice < table
+
+    links = navigation_links(response.text)
+    assert [link["text"] for link in links] == ["Cohorts"]
+    assert links[0]["href"] == "/"
+    assert links[0].get("aria-current") == "page"
+
+    pagination = re.search(r'<nav id="pagination">(.*?)</nav>', html, re.S)
+    assert pagination is not None
+    assert 'rel="prev"' in pagination.group(1)
+    assert "?page=1" in pagination.group(1)
+    assert 'rel="next"' not in pagination.group(1)
+
+
+def test_ac6_shell_offers_a_skip_link_to_main(root_client: TestClient) -> None:
+    """Root and 503 start the page with a keyboard skip link to the main landmark."""
+    for html in (root_client.get("/").text, client.get("/").text):
+        page = without_comments(html)
+        assert page.count('id="skip-link"') == 1
+        first_link = re.search(r"<a\b([^>]*)>(.*?)</a>", page, re.S)
+        assert first_link is not None, "the page has no anchor"
+        assert "skip-link" in first_link.group(1), "the skip link is the first anchor"
+        attributes = tag_attributes(first_link.group(1))
+        assert attributes["href"] == "#main"
+        assert first_link.group(2).strip(), "the skip link needs an accessible name"
+        assert [tag_attributes(raw) for raw in opening_tags(page, "main")][0]["id"] == "main"
+        assert "skip-link" not in primary_navigation(page)
+
+
+def test_ac6_skip_link_is_hidden_until_it_receives_focus() -> None:
+    """The skip link is off-screen by default and becomes visible when focused."""
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    rule = css_rule(css, ".skip-link")
+    assert "position: absolute" in rule
+    assert "display: none" not in rule
+    assert "visibility: hidden" not in rule
+    focus = css_rule(css, ".skip-link:focus")
+    assert "top:" in focus
+
+
+def test_ac8_applied_shell_states_use_the_theme_tokens() -> None:
+    """The applied shell is styled from the design tokens in both schemes.
+
+    A stylesheet that only defines the token variables (the pre-shell baseline)
+    has no rule for the shell, the notice or the footer and fails here.
+    """
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    body = css_rule(css, "body")
+    assert "background: var(--canvas)" in body
+    assert "color: var(--text)" in body
+
+    header = css_rule(css, "#site-header")
+    assert "background: var(--shell)" in header
+    assert "color: var(--shell-text)" in header
+
+    notice = css_rule(css, "#context-notice")
+    assert "var(--text-secondary)" in notice
+
+    footer = css_rule(css, "#footer")
+    assert "background: var(--surface-secondary)" in footer
+    assert "var(--divider)" in footer
+
+    field = css_rule(css, "#filters input")
+    assert "background: var(--surface)" in field
+    assert "var(--outline)" in field
+
+    dark = css_media_block(css, "@media (prefers-color-scheme: dark)")
+    assert "--shell: #0c1721" in dark
+    assert "--shell-active: #203850" in dark
+    assert "--surface-secondary: #1d3143" in dark
+    assert css.count("#0c1721") == 1, "the dark shell value only lives in the dark scheme"
 
 
 @pytest.mark.parametrize("unavailable", [False, True], ids=["root", "unavailable"])
