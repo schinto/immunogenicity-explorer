@@ -162,6 +162,70 @@ def read_verified_bytes(path: str | Path, expected_sha256: str, *, file_name: st
     return payload
 
 
+#: Digits converted per step, below CPython's int-string conversion limit.
+_DIGITS_PER_CHUNK = 4000
+
+
+def _parse_row_sequence(digits: str) -> int:
+    """Convert any-length ASCII digits without the process-wide int-string limit."""
+    digits = digits.lstrip("0") or "0"
+    value = 0
+    for start in range(0, len(digits), _DIGITS_PER_CHUNK):
+        chunk = digits[start : start + _DIGITS_PER_CHUNK]
+        value = value * 10 ** len(chunk) + int(chunk)
+    return value
+
+
+def _validate_csv_quoting(text: str, *, file_name: str) -> None:
+    """Require RFC 4180 framing: quotes only delimit whole quoted cells.
+
+    `csv.reader(strict=True)` reports unterminated quotes but silently accepts a
+    bare quote inside an unquoted cell. Walk the text once, tracking whether a
+    cell starts with a quote, so every `"` is either a cell delimiter, an
+    escaped `""` or part of nothing at all.
+    """
+    index = 0
+    length = len(text)
+    at_field_start = True
+    while index < length:
+        char = text[index]
+        if at_field_start and char == '"':
+            index += 1
+            while True:
+                if index >= length:
+                    raise SourceStructureError(file_name, "invalid CSV quoting")
+                char = text[index]
+                if char == '"':
+                    if index + 1 < length and text[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            if index < length:
+                char = text[index]
+                if char == ",":
+                    index += 1
+                    continue
+                if char in "\r\n":
+                    index += 2 if char == "\r" and text[index + 1 : index + 2] == "\n" else 1
+                    continue
+                raise SourceStructureError(file_name, "invalid CSV quoting")
+            continue
+        at_field_start = False
+        if char == '"':
+            raise SourceStructureError(file_name, "invalid CSV quoting")
+        if char == ",":
+            index += 1
+            at_field_start = True
+            continue
+        if char in "\r\n":
+            index += 2 if char == "\r" and text[index + 1 : index + 2] == "\n" else 1
+            at_field_start = True
+            continue
+        index += 1
+
+
 def _parse_strict_csv(
     payload: bytes, *, file_name: str, required_fields: Sequence[str]
 ) -> list[list[str]]:
@@ -175,6 +239,8 @@ def _parse_strict_csv(
         text = payload.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise SourceStructureError(file_name, "invalid UTF-8") from error
+
+    _validate_csv_quoting(text, file_name=file_name)
 
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     try:
@@ -246,7 +312,7 @@ def _identity(clinical: dict[str, str]) -> tuple[list[str] | None, int | None, s
     match = _ROW_IDENTIFIER.fullmatch(row_identifier)
     if match is None:
         return None, None, "malformed_id"
-    row_sequence = int(match.group(3))
+    row_sequence = _parse_row_sequence(match.group(3))
     if match.group(1) != trial_id:
         return None, row_sequence, "trial_mismatch"
     if not ada_target.strip():

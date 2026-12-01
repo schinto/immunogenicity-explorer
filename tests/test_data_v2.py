@@ -218,6 +218,31 @@ def test_snapshot_projects_allowlisted_fields_in_source_order(tmp_path: Path) ->
     assert snapshot.rows[0].therapeutic["Species"] == "  Human  "
 
 
+def test_projection_drops_source_columns_outside_the_allowlist(tmp_path: Path) -> None:
+    """AC2: extra source columns are dropped, not passed through to the projection."""
+    _write_dataset(tmp_path)
+    clinical_fields = [*CLINICAL_FIELDS, "Clinical Sentinel"]
+    _write_records(
+        tmp_path / "clinical_trials.csv",
+        clinical_fields,
+        [{**_clinical(), "Clinical Sentinel": "CLINICAL-SENTINEL"}],
+    )
+    therapeutic_fields = [*THERAPEUTIC_FIELDS, "Therapeutic Sentinel"]
+    _write_records(
+        tmp_path / "therapeutics.csv",
+        therapeutic_fields,
+        [{**_therapeutic(), "Therapeutic Sentinel": "THERAPEUTIC-SENTINEL"}],
+    )
+
+    row = _load(tmp_path).rows[0]
+
+    assert list(row.clinical) == CLINICAL_FIELDS
+    assert "CLINICAL-SENTINEL" not in row.clinical.values()
+    assert row.therapeutic is not None
+    assert list(row.therapeutic) == THERAPEUTIC_FIELDS
+    assert "THERAPEUTIC-SENTINEL" not in row.therapeutic.values()
+
+
 def test_derived_object_exposes_identity_and_exposure_keys(tmp_path: Path) -> None:
     """AC2/AC3: slice 1 derives exactly the identity and exposure fields."""
     _write_dataset(tmp_path)
@@ -303,6 +328,29 @@ def test_identity_uses_the_parsed_arm_and_preserves_ada_target_text(tmp_path: Pa
     assert derived["cohort_key"] == ["CT0001", "A3", "  Anti-Testmab Antibodies  "]
     assert derived["row_sequence"] == 4
     assert derived["identity_issue"] is None
+
+
+def test_long_digit_row_sequence_does_not_abort_the_projection(tmp_path: Path) -> None:
+    """AC3: an arbitrary-length digit sequence parses as an integer, rows retained."""
+    leading_zero = "0" * 4999 + "7"
+    long_value = "1" + "0" * 4999
+    clinical = [
+        _clinical(**{"IDC Row identifier": f"CT0001_A1_{leading_zero}"}),
+        _clinical(**{"IDC Row identifier": f"CT0001_A2_{long_value}"}),
+        _clinical(**{"IDC Row identifier": "CT0001_A1_001"}),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert len(rows) == 3
+    assert [row.derived["row_sequence"] for row in rows] == [7, 10**4999, 1]
+    assert [row.derived["identity_issue"] for row in rows] == [None, None, None]
+    assert [row.derived["cohort_key"] for row in rows] == [
+        ["CT0001", "A1", "Anti-Testmab Antibodies"],
+        ["CT0001", "A2", "Anti-Testmab Antibodies"],
+        ["CT0001", "A1", "Anti-Testmab Antibodies"],
+    ]
 
 
 @pytest.mark.parametrize(
@@ -445,14 +493,16 @@ def test_digest_mismatch_is_a_verification_failure(tmp_path: Path) -> None:
         load_snapshot(tmp_path, expected_digests=digests)
 
 
-def test_missing_required_input_is_a_verification_failure(tmp_path: Path) -> None:
-    """AC7: each of the four runtime inputs is required."""
+@pytest.mark.parametrize("missing", V2_RUNTIME_FILES)
+def test_missing_required_input_is_a_verification_failure(tmp_path: Path, missing: str) -> None:
+    """AC7: each of the four runtime inputs is independently required."""
     _write_dataset(tmp_path)
     digests = _expected_digests(tmp_path)
-    (tmp_path / "controlled_language.csv").unlink()
+    (tmp_path / missing).unlink()
 
-    with pytest.raises(SourceVerificationError):
+    with pytest.raises(SourceVerificationError) as excinfo:
         load_snapshot(tmp_path, expected_digests=digests)
+    assert excinfo.value.file_name == missing
 
 
 def test_unreadable_input_is_a_verification_failure(tmp_path: Path) -> None:
@@ -547,6 +597,30 @@ def test_invalid_csv_quoting_is_a_structural_failure(tmp_path: Path) -> None:
 
     with pytest.raises(SourceStructureError):
         _load(tmp_path)
+
+
+def test_bare_quote_in_an_unquoted_cell_is_a_structural_failure(tmp_path: Path) -> None:
+    """AC7: a bare double quote inside an unquoted cell is invalid CSV framing."""
+    _write_dataset(tmp_path)
+    record = [_clinical()[field] for field in CLINICAL_FIELDS]
+    record[CLINICAL_FIELDS.index("Molecule Assessed for ADA INN Name")] = 'hel"lo'
+    payload = _csv_bytes(CLINICAL_FIELDS, []) + (",".join(record) + "\n").encode("utf-8")
+    (tmp_path / "clinical_trials.csv").write_bytes(payload)
+
+    with pytest.raises(SourceStructureError):
+        _load(tmp_path)
+
+
+def test_quoted_cell_with_escaped_quotes_is_accepted(tmp_path: Path) -> None:
+    """AC7: RFC 4180 escaped quotes inside a quoted cell stay valid."""
+    _write_dataset(
+        tmp_path,
+        clinical=[_clinical(**{"Molecule Assessed for ADA INN Name": 'hel"lo'})],
+    )
+
+    row = _load(tmp_path).rows[0]
+
+    assert row.clinical["Molecule Assessed for ADA INN Name"] == 'hel"lo'
 
 
 def test_missing_metadata_header_is_a_structural_failure(tmp_path: Path) -> None:
