@@ -110,10 +110,18 @@ def _unavailable() -> JSONResponse:
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
-    """True when the client accepts gzip with a positive quality value."""
+    """True when the client accepts gzip with a positive quality value.
+
+    An explicit `gzip` coding always outranks the `*` wildcard, so
+    `gzip;q=0, *;q=1` is an explicit refusal. The wildcard only decides when
+    gzip itself is not named.
+    """
+    explicit: float | None = None
+    wildcard: float | None = None
     for token in accept_encoding.split(","):
         coding, _, parameters = token.partition(";")
-        if coding.strip().lower() not in {"gzip", "*"}:
+        coding = coding.strip().lower()
+        if coding not in {"gzip", "*"}:
             continue
         quality = 1.0
         for parameter in parameters.split(";"):
@@ -123,9 +131,22 @@ def _accepts_gzip(accept_encoding: str) -> bool:
                     quality = float(value.strip())
                 except ValueError:
                     quality = 0.0
-        if quality > 0:
-            return True
-    return False
+        if coding == "gzip":
+            explicit = quality
+        else:
+            wildcard = quality
+    quality = explicit if explicit is not None else wildcard
+    return quality is not None and quality > 0
+
+
+def _gzip(payload: bytes) -> bytes:
+    """Deterministic gzip bytes with a zero header timestamp.
+
+    `gzip.compress()` writes the current time into the header on some supported
+    Python versions, which would make strong ETags change between requests for
+    uncached representations; `mtime=0` fixes the header.
+    """
+    return gzip.compress(payload, compresslevel=_GZIP_LEVEL, mtime=0)
 
 
 def _if_none_match_matches(header: str, etag: str) -> bool:
@@ -147,7 +168,7 @@ def _cohorts_representation(gzip_encoded: bool) -> tuple[str, bytes]:
     cached = _cohorts_representations.get(gzip_encoded)
     if cached is None:
         payload = encode_json(snapshot_payload(_snapshot()))
-        body = gzip.compress(payload, compresslevel=_GZIP_LEVEL) if gzip_encoded else payload
+        body = _gzip(payload) if gzip_encoded else payload
         cached = (_etag(body), body)
         _cohorts_representations[gzip_encoded] = cached
     return cached
@@ -210,5 +231,5 @@ def meta_v2(request: Request) -> Response:
         return _unavailable()
     gzip_encoded = _accepts_gzip(request.headers.get("accept-encoding", ""))
     payload = encode_json(metadata_payload(snapshot))
-    body = gzip.compress(payload, compresslevel=_GZIP_LEVEL) if gzip_encoded else payload
+    body = _gzip(payload) if gzip_encoded else payload
     return _respond(request, gzip_encoded, _etag(body), body)
