@@ -537,28 +537,31 @@ def shell_report(page: Any) -> dict[str, Any]:
 
 
 def table_associations(page: Any) -> dict[str, Any]:
-    """Return the seven DOM header ids and the resolved per-cell header labels."""
+    """Return the seven DOM header ids and the resolved header labels of every row."""
     return page.evaluate(
         """() => {
             const headers = [...document.querySelectorAll('#cohorts thead th')]
                 .map((header) => ({id: header.id, text: header.textContent.trim()}));
             const rows = [...document.querySelectorAll('#cohorts tbody tr')];
-            const cells = rows.length
-                ? [...rows[0].querySelectorAll('td')].map((cell) => {
-                    const header = document.getElementById(cell.getAttribute('headers'));
-                    return header ? header.textContent.trim() : null;
-                })
-                : [];
-            return {headers, cells, rows: rows.length};
+            const resolved = (row) => [...row.querySelectorAll('td')].map((cell) => {
+                const header = document.getElementById(cell.getAttribute('headers'));
+                return header ? header.textContent.trim() : null;
+            });
+            return {
+                headers,
+                cells: rows.length ? resolved(rows[0]) : [],
+                rowCells: rows.map(resolved),
+                rows: rows.length,
+            };
         }"""
     )
 
 
-def visible_labels(page: Any) -> list[dict[str, Any]]:
-    """Return each first-row cell's computed decorative `::before` label."""
+def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
+    """Return each rendered row's computed decorative `::before` cell labels."""
     return page.evaluate(
-        """() => [...document.querySelectorAll('#cohorts tbody tr:first-child td')]
-            .map((cell) => {
+        """() => [...document.querySelectorAll('#cohorts tbody tr')].map((row) =>
+            [...row.querySelectorAll('td')].map((cell) => {
                 const content = getComputedStyle(cell, '::before').content;
                 const separator = content.indexOf(' / ');
                 const visible = separator === -1 ? content : content.slice(0, separator);
@@ -568,7 +571,7 @@ def visible_labels(page: Any) -> list[dict[str, Any]]:
                     visible: unquote(visible),
                     alternative: alternative === null ? null : unquote(alternative),
                 };
-            })"""
+            }))"""
     )
 
 
@@ -601,12 +604,10 @@ def aria_names(snapshot: str) -> list[dict[str, str]]:
     return nodes
 
 
-def row_cell_geometry(page: Any) -> list[dict[str, Any]]:
-    """Return each first-row cell's rectangle, its row bounds and its scroll overflow."""
+def row_cell_geometry(page: Any) -> list[list[dict[str, Any]]]:
+    """Return every rendered row's cell rectangles, row bounds and scroll overflow."""
     return page.evaluate(
-        """() => {
-            const row = document.querySelector('#cohorts tbody tr');
-            if (!row) return [];
+        """() => [...document.querySelectorAll('#cohorts tbody tr')].map((row) => {
             const rowRect = row.getBoundingClientRect();
             return [...row.querySelectorAll('td')].map((cell) => {
                 const rect = cell.getBoundingClientRect();
@@ -619,23 +620,29 @@ def row_cell_geometry(page: Any) -> list[dict[str, Any]]:
                     scrollHeight: cell.scrollHeight, clientHeight: cell.clientHeight,
                 };
             });
-        }"""
+        })"""
     )
 
 
-def assert_cells_inside_row_without_overlap(geometry: list[dict[str, Any]]) -> None:
-    """Assert seven cells stay inside their row and no two cells overlap."""
-    assert len(geometry) == 7, f"expected seven cells, found {len(geometry)}"
+def assert_cells_inside_row_without_overlap(
+    geometry: list[dict[str, Any]], label: str = "row"
+) -> None:
+    """Assert the seven cells of one row stay inside it and no two cells overlap."""
+    assert len(geometry) == 7, f"{label}: expected seven cells, found {len(geometry)}"
     for index, cell in enumerate(geometry):
-        assert cell["left"] >= cell["rowLeft"] - 0.5, f"cell {index + 1} leaves its row"
-        assert cell["right"] <= cell["rowRight"] + 0.5, f"cell {index + 1} leaves its row"
-        assert cell["top"] >= cell["rowTop"] - 0.5, f"cell {index + 1} leaves its row"
-        assert cell["bottom"] <= cell["rowBottom"] + 0.5, f"cell {index + 1} leaves its row"
+        assert cell["left"] >= cell["rowLeft"] - 0.5, f"{label}: cell {index + 1} leaves its row"
+        assert cell["right"] <= cell["rowRight"] + 0.5, f"{label}: cell {index + 1} leaves its row"
+        assert cell["top"] >= cell["rowTop"] - 0.5, f"{label}: cell {index + 1} leaves its row"
+        assert cell["bottom"] <= cell["rowBottom"] + 0.5, (
+            f"{label}: cell {index + 1} leaves its row"
+        )
         assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (
-            f"cell {index + 1} clips {cell['scrollWidth']} px into {cell['clientWidth']} px"
+            f"{label}: cell {index + 1} clips "
+            f"{cell['scrollWidth']} px into {cell['clientWidth']} px"
         )
         assert cell["scrollHeight"] <= cell["clientHeight"] + 1, (
-            f"cell {index + 1} clips {cell['scrollHeight']} px into {cell['clientHeight']} px"
+            f"{label}: cell {index + 1} clips "
+            f"{cell['scrollHeight']} px into {cell['clientHeight']} px"
         )
     for first in range(len(geometry)):
         for second in range(first + 1, len(geometry)):
@@ -646,7 +653,7 @@ def assert_cells_inside_row_without_overlap(geometry: list[dict[str, Any]]) -> N
                 and a["top"] < b["bottom"] - 0.5
                 and b["top"] < a["bottom"] - 0.5
             )
-            assert not overlap, f"cells {first + 1} and {second + 1} overlap: {a} {b}"
+            assert not overlap, f"{label}: cells {first + 1} and {second + 1} overlap: {a} {b}"
 
 
 def focus_outline(page: Any, selector: str) -> dict[str, Any]:

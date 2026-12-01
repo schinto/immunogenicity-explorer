@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from conftest import (
@@ -222,26 +223,40 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
             f"{engine} cell accessible name {node['name']!r} lacks {value!r}"
         )
 
-    # DOM fallback: the explicit `headers` attribute resolves to the field label.
+    # DOM fallback: the explicit `headers` attribute resolves to the field label
+    # on every rendered row, not only the first one.
     associations = table_associations(page)
     assert [header["text"] for header in associations["headers"]] == list(FIELD_LABELS)
-    assert associations["cells"] == list(FIELD_LABELS), (
-        f"{engine} resolved headers: {associations['cells']}"
-    )
+    assert associations["rows"] == expected_rows(state)
+    for row_index, row_cells in enumerate(associations["rowCells"], start=1):
+        assert row_cells == list(FIELD_LABELS), (
+            f"{engine} row {row_index} resolved headers: {row_cells}"
+        )
 
     labels = visible_labels(page)
-    assert tuple(label["visible"] for label in labels) == FIELD_LABELS
-    if engine == "chromium":
-        # Chromium resolves the empty text alternative; the CSS label is
-        # decorative and must not repeat in the accessible name.
-        for label in labels:
-            assert label["alternative"] == "", label
+    assert len(labels) == associations["rows"], (
+        f"{engine} label rows: expected {associations['rows']}, found {len(labels)}"
+    )
+    for row_index, row_labels in enumerate(labels, start=1):
+        assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
+            f"{engine} row {row_index} visible labels: {row_labels}"
+        )
+        if engine == "chromium":
+            # Chromium resolves the empty text alternative; the CSS label is
+            # decorative and must not repeat in the accessible name.
+            for label in row_labels:
+                assert label["alternative"] == "", (row_index, label)
 
-    assert_cells_inside_row_without_overlap(row_cell_geometry(page))
+    geometry = row_cell_geometry(page)
+    assert len(geometry) == associations["rows"], (
+        f"{engine} geometry rows: expected {associations['rows']}, found {len(geometry)}"
+    )
+    for row_index, row_geometry in enumerate(geometry, start=1):
+        assert_cells_inside_row_without_overlap(row_geometry, f"{engine}/{state} row {row_index}")
     print(
         f"TABLE EVIDENCE engine={engine} state={state} "
         f"headers={[node['name'] for node in headers]} "
-        f"cells={[node['name'] for node in cells]} "
+        f"cells={[node['name'] for node in cells]} rows={associations['rows']} "
         "association=dom-headers-attribute"
     )
 
@@ -392,10 +407,20 @@ def test_ac6_360_probe_geometry_and_contrast(
         assert len(associations["headers"]) == 7
         assert [header["text"] for header in associations["headers"]] == list(FIELD_LABELS)
         if associations["rows"]:
-            assert associations["cells"] == list(FIELD_LABELS)
+            for row_index, row_cells in enumerate(associations["rowCells"], start=1):
+                assert row_cells == list(FIELD_LABELS), (
+                    f"360/{scheme}/{state} row {row_index} resolved headers: {row_cells}"
+                )
             labels = visible_labels(page)
-            assert tuple(label["visible"] for label in labels) == FIELD_LABELS
-            assert_cells_inside_row_without_overlap(row_cell_geometry(page))
+            for row_index, row_labels in enumerate(labels, start=1):
+                assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
+                    f"360/{scheme}/{state} row {row_index} labels: {row_labels}"
+                )
+            geometry = row_cell_geometry(page)
+            for row_index, row_geometry in enumerate(geometry, start=1):
+                assert_cells_inside_row_without_overlap(
+                    row_geometry, f"360/{scheme}/{state} row {row_index}"
+                )
 
     samples = colour_audit(page)
     if state != "503":
@@ -465,10 +490,26 @@ def test_ac6_boundary_probe_rejects_a_missing_control_boundary(
         assert_control_boundaries(mutated)
 
 
-FOCUS_STATES = ("default", "paginated", "empty-page-1", "empty-later-page", "503")
+FOCUS_STATES = (
+    "default",
+    "filtered",
+    "paginated",
+    "empty-page-1",
+    "empty-later-page",
+    "503",
+)
 
 FOCUS_CONTROLS = {
     "default": (
+        "#primary-navigation a",
+        "#inn",
+        "#indication",
+        "#route",
+        "#filters button",
+        '#pagination a[rel="next"]',
+        ".doi-link",
+    ),
+    "filtered": (
         "#primary-navigation a",
         "#inn",
         "#indication",
@@ -486,10 +527,21 @@ FOCUS_CONTROLS = {
         '#pagination a[rel="prev"]',
         ".doi-link",
     ),
-    "empty-page-1": ("#primary-navigation a", "#inn", "#reset-filters", ".doi-link"),
+    "empty-page-1": (
+        "#primary-navigation a",
+        "#inn",
+        "#indication",
+        "#route",
+        "#filters button",
+        "#reset-filters",
+        ".doi-link",
+    ),
     "empty-later-page": (
         "#primary-navigation a",
         "#inn",
+        "#indication",
+        "#route",
+        "#filters button",
         "#reset-filters",
         '#pagination a[rel="prev"]',
         ".doi-link",
@@ -692,7 +744,13 @@ def test_ac3_ac4_phone_interactions(
     with page.expect_navigation(wait_until="load"):
         previous.tap(position={"x": 3, "y": 3})
     wait_for_state(page)
-    assert query_params(page)["page"] == "1"
+    assert urlsplit(page.url).path == "/"
+    assert query_params(page) == {
+        "inn": "deliberately",
+        "indication": LONG_INDICATION,
+        "route": LONG_ROUTE,
+        "page": "1",
+    }
     assert page.locator("#cohorts tbody tr").count() == 50
 
     page.go_back(wait_until="load")
@@ -706,6 +764,7 @@ def test_ac3_ac4_phone_interactions(
     wait_for_state(page)
     page.locator("#reset-filters").tap(position={"x": 3, "y": 3})
     page.wait_for_url(url_pattern("/"))
+    assert query_params(page) == {}
     assert page.locator("#cohorts tbody tr").count() == 50
 
 
@@ -737,6 +796,19 @@ def assert_boxes_do_not_overlap(boxes: dict[str, dict[str, float]]) -> None:
             assert not overlap, f"{first} overlaps {second}"
 
 
+def assert_previous_navigation(page: Any, expected_query: dict[str, str]) -> None:
+    """Assert a Previous tap reached the cohort root with the full expected query.
+
+    Asserting only a `page=` suffix lets a link that silently drops the active
+    filters pass. This checks the path and the complete query after the tap, so
+    a dropped `inn` (or any other changed parameter) fails the test.
+    """
+    assert urlsplit(page.url).path == "/", f"Previous left the root path: {page.url}"
+    assert query_params(page) == expected_query, (
+        f"Previous dropped or changed the URL state: {page.url}"
+    )
+
+
 def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
     """Tap one control at its 3 x 3 corner and assert the observable result."""
     corner = {"x": 3, "y": 3}
@@ -765,9 +837,9 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
     if mode in {"previous", "previous-later"}:
         with page.expect_navigation(wait_until="load"):
             page.locator(selector).first.tap(position=corner)
-        expected_page = "1" if mode == "previous" else "4"
-        page.wait_for_url(re.compile(rf"[?&]page={expected_page}$"))
         wait_for_state(page)
+        expected_page = "1" if mode == "previous" else "4"
+        assert_previous_navigation(page, {"inn": "deliberately", "page": expected_page})
         expected_rows = 50 if mode == "previous" else 0
         assert page.locator("#cohorts tbody tr").count() == expected_rows
         if mode == "previous-later":
@@ -799,6 +871,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
     with page.expect_navigation(wait_until="load"):
         page.locator(selector).first.tap(position=corner)
     page.wait_for_url(url_pattern("/"))
+    assert query_params(page) == {}, f"the navigation link changed the URL state: {page.url}"
     assert page.evaluate("() => window.__edgeProbe") is None, (
         "the navigation link did not load a new document"
     )
@@ -806,12 +879,11 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
         assert page_is_503(page)
 
 
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-@pytest.mark.parametrize("state", [*STATE_PATHS, "503"])
+@pytest.mark.parametrize(("engine", "scheme", "state"), PROFILE_CASES)
 def test_ac5_phone_hit_areas_per_state(
-    request: Any, open_page: Any, live_server: str, engine: str, state: str
+    request: Any, open_page: Any, live_server: str, engine: str, scheme: str, state: str
 ) -> None:
-    """All controls of one 390 px state reach 44 x 44 together and do not overlap."""
+    """All controls of one assigned 390 px state/scheme reach 44 x 44 and do not overlap."""
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(
@@ -819,7 +891,7 @@ def test_ac5_phone_hit_areas_per_state(
         playwright,
         open_page,
         engine,
-        PHONE_SCHEMES[engine],
+        scheme,
         unavailable=state == "503",
     )
     goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
@@ -829,16 +901,46 @@ def test_ac5_phone_hit_areas_per_state(
     measured = " ".join(
         f"{selector}={box['width']:.0f}x{box['height']:.0f}" for selector, box in boxes.items()
     )
-    print(f"AC5 hit areas engine={engine} state={state} {measured}")
+    print(f"AC5 hit areas engine={engine} scheme={scheme} state={state} {measured}")
 
 
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-@pytest.mark.parametrize(("state", "selector", "mode"), EDGE_CASES, ids=EDGE_CASE_IDS)
+#: The alternate scheme each profile renders its default and 503 state in.
+ALT_SCHEMES = {"chromium": "dark", "webkit": "light"}
+
+
+def _edge_matrix() -> list[tuple[str, str, str, str, str]]:
+    """Return every assigned profile/scheme/state edge action.
+
+    Each profile runs its full edge list in its primary scheme; the alternate
+    default and 503 states get the same distinct edge actions, because those
+    states are part of the assigned profile matrix too.
+    """
+    matrix = []
+    for engine, primary in PHONE_SCHEMES.items():
+        for state, selector, mode in EDGE_CASES:
+            matrix.append((engine, primary, state, selector, mode))
+        for state, selector, mode in EDGE_CASES:
+            if state in {"default", "503"}:
+                matrix.append((engine, ALT_SCHEMES[engine], state, selector, mode))
+    return matrix
+
+
+EDGE_MATRIX = _edge_matrix()
+EDGE_MATRIX_IDS = [
+    f"{engine}-{scheme}-{_edge_case_id((state, selector, mode))}"
+    for engine, scheme, state, selector, mode in EDGE_MATRIX
+]
+
+
+@pytest.mark.parametrize(
+    ("engine", "scheme", "state", "selector", "mode"), EDGE_MATRIX, ids=EDGE_MATRIX_IDS
+)
 def test_ac5_phone_edge_activation(  # noqa: PLR0913
     request: Any,
     open_page: Any,
     live_server: str,
     engine: str,
+    scheme: str,
     state: str,
     selector: str,
     mode: str,
@@ -851,13 +953,89 @@ def test_ac5_phone_edge_activation(  # noqa: PLR0913
         playwright,
         open_page,
         engine,
-        PHONE_SCHEMES[engine],
+        scheme,
         unavailable=state == "503",
     )
     path = "/?inn=deliberately" if state == "503" else STATE_PATHS[state]
     goto(page, f"{live_server}{path}")
     wait_for_state(page)
     assert_edge_activation(page, selector, mode)
+
+
+def test_ac4_previous_dropped_filter_negative_control(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """A Previous link that silently drops the active INN must fail the post-tap assertion."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
+    goto(page, f"{live_server}/?inn=deliberately&page=5")
+    wait_for_state(page)
+
+    # The unmodified link carries the full expected state.
+    href = page.locator(PREVIOUS).get_attribute("href")
+    assert href is not None and "inn=deliberately" in href and "page=4" in href
+
+    # Break only the link's filter retention, exactly as the review probe did.
+    page.locator(PREVIOUS).evaluate("(link) => link.setAttribute('href', '/?page=4')")
+    with page.expect_navigation(wait_until="load"):
+        page.locator(PREVIOUS).first.tap(position={"x": 3, "y": 3})
+    wait_for_state(page)
+    assert query_params(page) == {"page": "4"}
+    with pytest.raises(AssertionError, match="URL state"):
+        assert_previous_navigation(page, {"inn": "deliberately", "page": "4"})
+
+
+def test_ac5_hit_area_probe_rejects_a_narrow_dark_503_target(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """A 24 px tall dark 503 DOI target must fail AC5 while the other controls pass."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(
+        engine_browser, playwright, open_page, "chromium", "dark", unavailable=True
+    )
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    measure_controls(page, PHONE_STATE_CONTROLS["503"])
+
+    page.add_style_tag(content=".doi-link { min-height: 0 !important; height: 24px !important; }")
+    mutated = page.locator(DOI).first.bounding_box()
+    assert mutated is not None and mutated["height"] < 44, mutated
+    for selector in PHONE_STATE_CONTROLS["503"]:
+        if selector == DOI:
+            continue
+        box = page.locator(selector).first.bounding_box()
+        assert box is not None and box["width"] >= 44 and box["height"] >= 44, (
+            f"{selector} was mutated too: {box}"
+        )
+    with pytest.raises(AssertionError, match=re.escape(DOI)):
+        measure_controls(page, PHONE_STATE_CONTROLS["503"])
+
+
+def test_ac2_row_geometry_probe_rejects_a_second_row_overlap(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """A Route cell that overlaps within row 2 must fail, while row 1 still passes."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+
+    geometry = row_cell_geometry(page)
+    assert len(geometry) >= 2, f"expected multiple rows, found {len(geometry)}"
+    assert_cells_inside_row_without_overlap(geometry[0], "row 1")
+
+    page.add_style_tag(
+        content=(
+            "#cohorts tbody tr:nth-child(even) td:nth-child(4) { transform: translateY(-12px); }"
+        )
+    )
+    mutated = row_cell_geometry(page)
+    assert_cells_inside_row_without_overlap(mutated[0], "row 1")
+    with pytest.raises(AssertionError, match="row 2"):
+        assert_cells_inside_row_without_overlap(mutated[1], "row 2")
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
