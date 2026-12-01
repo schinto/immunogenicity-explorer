@@ -364,7 +364,26 @@ def test_ac2_ac8_phone_profile_matrix(
     goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
     wait_for_state(page)
 
-    assert page.evaluate("() => navigator.maxTouchPoints") >= 1
+    # WebKitGTK reports `navigator.maxTouchPoints == 0` even when Playwright's
+    # touch emulation is active, so assert the delivered touch surface instead:
+    # the page must receive the touchstart of a synthesized tap.
+    touch = page.evaluate(
+        """() => {
+            window.__touchProbe = 0;
+            window.addEventListener(
+                'touchstart',
+                () => { window.__touchProbe += 1; },
+                {once: true, passive: true},
+            );
+            return {
+                maxTouchPoints: navigator.maxTouchPoints,
+                touchstartEvent: 'ontouchstart' in window,
+            };
+        }"""
+    )
+    assert touch["touchstartEvent"] or touch["maxTouchPoints"] >= 1, touch
+    page.touchscreen.tap(1, 1)
+    assert page.evaluate("() => window.__touchProbe") == 1, "the phone profile received no touch"
     assert_common_state(page, state, 390)
     report = layout(page)
     assert report["bodyBackground"] == (DARK_CANVAS if scheme == "dark" else LIGHT_CANVAS)
