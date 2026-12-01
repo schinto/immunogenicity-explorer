@@ -186,6 +186,68 @@ def label_probe(page: Any) -> list[dict[str, Any]]:
     )
 
 
+def native_accessibility_nodes(page: Any) -> list[dict[str, Any]]:
+    """Return the Chromium engine accessibility tree for the page.
+
+    `Accessibility.getFullAXTree` is the browser's own accessibility data, not
+    Playwright's injected, DOM-derived `aria_snapshot`. It shows the roles and
+    names assistive technology receives after the table/row/cell `display`
+    changes and after the alternated CSS label text is resolved.
+
+    Chromium does not expose the per-cell `headers` relation as a node
+    property in this tree, so the seven header pointers are asserted on the DOM
+    separately and are not claimed as native relation evidence.
+    """
+    session = page.context.new_cdp_session(page)  # type: ignore[attr-defined]
+    try:
+        session.send("Accessibility.enable")
+        return session.send("Accessibility.getFullAXTree")["nodes"]
+    finally:
+        session.detach()
+
+
+def role_of(node: dict[str, Any]) -> str | None:
+    """Return the accessibility role value of a CDP accessibility node."""
+    return (node.get("role") or {}).get("value")
+
+
+def name_of(node: dict[str, Any]) -> str:
+    """Return the accessible name value of a CDP accessibility node."""
+    return (node.get("name") or {}).get("value") or ""
+
+
+def descendants(
+    nodes_by_id: dict[int, dict[str, Any]], node: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Return all exposed descendants of an accessibility node."""
+    found: list[dict[str, Any]] = []
+    stack = list(node.get("childIds") or [])
+    while stack:
+        child = nodes_by_id.get(stack.pop())
+        if child is None:
+            continue
+        if not child.get("ignored", False):
+            found.append(child)
+        stack.extend(child.get("childIds") or [])
+    return found
+
+
+def table_accessibility(
+    page: Any,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Return the single exposed `table` node, its descendants and the index."""
+    nodes = native_accessibility_nodes(page)
+    nodes_by_id = {
+        node["nodeId"]: node
+        for node in nodes
+        # Keep ignored intermediates so the traversal can still reach children.
+    }
+    tables = [node for node in nodes if not node.get("ignored", False) and role_of(node) == "table"]
+    assert len(tables) == 1, f"expected exactly one exposed table, got {len(tables)}"
+    table = tables[0]
+    return table, descendants(nodes_by_id, table), nodes_by_id
+
+
 def boxes_overlap(first: dict[str, float], second: dict[str, float]) -> bool:
     """Return whether two rectangles intersect by more than half a CSS px."""
     return (
@@ -310,34 +372,48 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     )
     assert tuple(resolved) == FIELD_LABELS
 
-    snapshot = phone_page.locator("#cohorts").aria_snapshot()  # type: ignore[attr-defined]
-    assert re.search(r"^\s*-\s*table\b", snapshot), snapshot
-    assert snapshot.count("columnheader") == 7, snapshot
-    for label in FIELD_LABELS:
-        assert f'columnheader "{label}"' in snapshot
-    assert 'cell "Trial ID CT0000"' not in snapshot, "the repeated label duplicates the name"
+    snapshot_table, table_nodes, nodes_by_id = table_accessibility(phone_page)
+    assert role_of(snapshot_table) == "table"
 
-    # Engine accessibility evidence: the exposed row contains exactly the seven
-    # cells, each named by its value only. The `headers` associations above are
-    # DOM evidence; Playwright's accessible snapshot does not expose relations,
-    # so the two kinds of evidence are asserted separately.
+    # Native accessibility evidence (Chromium engine tree): the seven exposed
+    # column headers and the body rows are descendants of the single table, and
+    # each exposed cell is named by its value only. The CDP node list is not in
+    # document order, so names are compared as a multiset; the document order
+    # itself is asserted through the DOM `headers` associations above.
+    columnheaders = [node for node in table_nodes if role_of(node) == "columnheader"]
+    header_names = [name_of(node) for node in columnheaders]
+    assert len(header_names) == 7, header_names
+    assert sorted(header_names) == sorted(FIELD_LABELS), header_names
+
+    rows = [node for node in table_nodes if role_of(node) == "row"]
+    assert rows, "the exposed table has no row"
+    row_cells: list[list[dict[str, Any]]] = []
+    for row in rows:
+        cells = [
+            node for node in descendants(nodes_by_id, row) if role_of(node) in {"cell", "gridcell"}
+        ]
+        if cells:
+            assert len(cells) == 7, [name_of(node) for node in cells]
+            row_cells.append(cells)
+    assert row_cells, "no exposed row contains the seven cells"
+
     values = phone_page.evaluate(  # type: ignore[attr-defined]
         """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
             .map((cell) => cell.textContent.trim())"""
     )
     assert len(values) == 7
-    row_snapshot = phone_page.locator("#cohorts tbody tr").first.aria_snapshot()  # type: ignore[attr-defined]
-    assert re.search(r"^\s*-\s*row\b", row_snapshot), row_snapshot
-    cell_names = re.findall(r'cell "([^"]*)"', row_snapshot)
-    assert len(cell_names) == 7, row_snapshot
-    assert cell_names[0] == "CT0000", row_snapshot
-    assert cell_names == values, (
+    first_row = [cells for cells in row_cells if any(name_of(node) == values[0] for node in cells)]
+    assert len(first_row) == 1, f"the first cohort row is not exposed exactly once: {values[0]}"
+    body_cells = first_row[0]
+    assert sorted(name_of(node) for node in body_cells) == sorted(values), (
         "each exposed cell name must be its value only, without the repeated CSS label"
     )
+    assert values[0] == "CT0000"
     for label in FIELD_LABELS:
-        assert not any(name.startswith(f"{label} ") and name != label for name in cell_names), (
-            f"the label {label!r} leaked into an accessible cell name: {cell_names}"
-        )
+        assert not any(
+            name.startswith(f"{label} ") and name != label
+            for name in (name_of(node) for node in body_cells)
+        ), f"the label {label!r} leaked into an accessible cell name"
 
 
 @pytest.mark.parametrize(
@@ -350,7 +426,13 @@ def test_ac2_phone_states_never_scroll_horizontally(
 ) -> None:
     """Filtered, paginated and empty phone states stay inside 390 CSS px."""
     phone_page.goto(f"{live_server}{path}")  # type: ignore[attr-defined]
-    phone_page.wait_for_selector("#pagination")  # type: ignore[attr-defined]
+    # An empty successful page keeps an empty `<nav id="pagination">` with no
+    # links, so it has no visible box; wait for attachment, not visibility.
+    phone_page.wait_for_selector("#pagination", state="attached")  # type: ignore[attr-defined]
+    if path == EMPTY_PAGE_ONE:
+        phone_page.wait_for_selector("#empty")  # type: ignore[attr-defined]
+        assert phone_page.locator("#pagination a").count() == 0  # type: ignore[attr-defined]
+        assert phone_page.locator("#cohorts tbody tr").count() == 0  # type: ignore[attr-defined]
 
     report = layout_report(phone_page)
     assert report["viewport"] == 390
@@ -420,8 +502,13 @@ def test_ac4_later_empty_previous_keeps_the_filters_and_decrements(
     href = previous.get_attribute("href")
     assert href is not None and "inn=deliberately" in href and "page=4" in href
 
+    previous_box = previous.bounding_box()
+    assert previous_box is not None, "Previous is not rendered"
+    assert previous_box["width"] >= 44 and previous_box["height"] >= 44, (
+        f"Previous on a later empty page is {previous_box}"
+    )
     before = {
-        "previous": previous.bounding_box(),
+        "previous": previous_box,
         "reset": phone_page.locator("#reset-filters").bounding_box(),  # type: ignore[attr-defined]
     }
     assert all(box is not None for box in before.values()), before
@@ -568,5 +655,11 @@ def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_serv
     assert style["position"] == "absolute" and style["overflow"] == "hidden", (
         "the heading row must be clipped by its own box, not removed"
     )
-    snapshot = phone_page_dark.locator("#cohorts").aria_snapshot()  # type: ignore[attr-defined]
-    assert snapshot.count("columnheader") == 7, snapshot
+    table, table_nodes, _ = table_accessibility(phone_page_dark)
+    assert role_of(table) == "table"
+    columnheaders = [node for node in table_nodes if role_of(node) == "columnheader"]
+    header_names = [name_of(node) for node in columnheaders]
+    assert len(header_names) == 7, header_names
+    assert sorted(header_names) == sorted(FIELD_LABELS), (
+        "the clipped heading row must stay exposed as seven column headers"
+    )
