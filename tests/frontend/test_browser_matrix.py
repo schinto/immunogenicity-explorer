@@ -31,9 +31,11 @@ from conftest import (
     STATE_PATHS,
     accessible_names,
     aria_names,
+    aria_node,
     assert_cells_inside_row_without_overlap,
     assert_control_boundaries,
     assert_no_horizontal_scroll,
+    assert_rendered_labels,
     assert_text_contrast,
     assert_viewport_metadata,
     colour_audit,
@@ -94,6 +96,7 @@ EDGE_CASES = (
     ("default", "#indication", "focus"),
     ("default", "#route", "focus"),
     ("default", SUBMIT, "submit"),
+    ("default", NEXT, "next-default"),
     ("filtered", NEXT, "next"),
     ("paginated", PREVIOUS, "previous"),
     ("empty-page-1", RESET, "reset"),
@@ -237,6 +240,7 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
     assert len(labels) == associations["rows"], (
         f"{engine} label rows: expected {associations['rows']}, found {len(labels)}"
     )
+    assert_rendered_labels(labels, f"{engine}/{state}")
     for row_index, row_labels in enumerate(labels, start=1):
         assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
             f"{engine} row {row_index} visible labels: {row_labels}"
@@ -412,6 +416,7 @@ def test_ac6_360_probe_geometry_and_contrast(
                     f"360/{scheme}/{state} row {row_index} resolved headers: {row_cells}"
                 )
             labels = visible_labels(page)
+            assert_rendered_labels(labels, f"360/{scheme}/{state}")
             for row_index, row_labels in enumerate(labels, start=1):
                 assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
                     f"360/{scheme}/{state} row {row_index} labels: {row_labels}"
@@ -605,6 +610,98 @@ def _parse_rgb(value: str) -> dict[str, float]:
         "g": float(numbers[1]),
         "b": float(numbers[2]),
     }
+
+
+def _skip_link_reveal(page: Any) -> dict[str, Any]:
+    """Return the focused skip link's revealed bounds and the painted shell behind it.
+
+    The link floats over the header, so its 3 px offset outline sits on the
+    header's `--shell` paint, not on the body canvas that `focus_outline`'s
+    ancestor walk would report. Sampling `elementsFromPoint` just outside the
+    outline reads the actually painted background instead of a token.
+    """
+    return page.locator("#skip-link").evaluate(
+        """(element) => {
+            const rect = element.getBoundingClientRect();
+            const style = getComputedStyle(element);
+            const parse = (value) => {
+                const match = value.match(/rgba?\\(([^)]+)\\)/);
+                if (!match) return null;
+                const parts = match[1].split(',').map((part) => parseFloat(part.trim()));
+                return {r: parts[0], g: parts[1], b: parts[2],
+                        a: parts.length > 3 ? parts[3] : 1};
+            };
+            const offset = parseFloat(style.outlineOffset) || 0;
+            const x = rect.left + rect.width / 2;
+            const y = Math.max(0, rect.top - offset - 3);
+            let background = null;
+            for (const node of document.elementsFromPoint(x, y)) {
+                if (node === element || element.contains(node)) continue;
+                const colour = parse(getComputedStyle(node).backgroundColor);
+                if (colour && colour.a >= 0.99) {
+                    background = `rgb(${colour.r}, ${colour.g}, ${colour.b})`;
+                    break;
+                }
+            }
+            return {
+                top: rect.top,
+                left: rect.left,
+                right: rect.right,
+                bottom: rect.bottom,
+                width: rect.width,
+                height: rect.height,
+                viewportWidth: window.innerWidth,
+                viewportHeight: window.innerHeight,
+                background,
+            };
+        }"""
+    )
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [320, 360])
+def test_ac6_skip_link_is_the_first_tab_stop(
+    open_page: Any, browser: Any, live_server: str, scheme: str, width: int
+) -> None:
+    """The skip link is the first Tab stop, revealed, named and outlined at 320/360."""
+    page = page_for(browser, open_page, scheme, viewport={"width": width, "height": 900})
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+
+    # Before focus the link is parked above the viewport, so a revealed box
+    # after Tab proves the focus style moved it into view.
+    before = page.locator("#skip-link").bounding_box()
+    assert before is not None, "the skip link is not rendered"
+    assert before["y"] < 0, f"{width}/{scheme}: skip link was already in view: {before}"
+
+    page.keyboard.press("Tab")
+    focused = page.evaluate("() => document.activeElement && document.activeElement.id")
+    assert focused == "skip-link", f"{width}/{scheme}: first Tab stop was {focused!r}"
+
+    node = aria_node(page, "#skip-link")
+    assert node == {"role": "link", "name": "Skip to main content"}, node
+
+    reveal = _skip_link_reveal(page)
+    assert reveal["width"] > 0 and reveal["height"] >= 44, reveal
+    assert reveal["top"] >= 0 and reveal["left"] >= 0, reveal
+    assert reveal["right"] <= reveal["viewportWidth"] + 0.5, reveal
+    assert reveal["bottom"] <= reveal["viewportHeight"] + 0.5, reveal
+
+    outline = focus_outline(page, "#skip-link")
+    assert outline["focusVisible"] is True, f"{width}/{scheme}: skip link focus is not visible"
+    assert outline["outlineStyle"] != "none", outline
+    assert outline["outlineWidth"] >= 2, outline
+    assert outline["outlineColor"] not in {"rgba(0, 0, 0, 0)", "transparent"}, outline
+    assert reveal["background"] is not None, f"{width}/{scheme}: no painted shell behind link"
+    ratio = contrast_ratio(_parse_rgb(outline["outlineColor"]), _parse_rgb(reveal["background"]))
+    assert ratio + 0.01 >= 3.0, (
+        f"{width}/{scheme}: skip link outline {outline['outlineColor']} on painted shell "
+        f"{reveal['background']} is {ratio:.2f}:1"
+    )
+    print(
+        f"SKIP LINK EVIDENCE {width}/{scheme} bounds={reveal['width']:.0f}x{reveal['height']:.0f} "
+        f"shell={reveal['background']} outline={outline['outlineColor']} ratio={ratio:.2f}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -827,12 +924,27 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
         assert query_params(page) == {"inn": "deliberately", "indication": "", "route": ""}
         assert page.locator("#cohorts tbody tr").count() == 50
         return
-    if mode == "next":
+    if mode in {"next", "next-default"}:
         with page.expect_navigation(wait_until="load"):
             page.locator(selector).first.tap(position=corner)
-        page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2$"))
         wait_for_state(page)
-        assert page.locator("#cohorts tbody tr").count() == 10
+        if mode == "next-default":
+            # A default page carries no filter, so Next must go to `/` with
+            # exactly `page=2` and render the page-2 rows, not page 1.
+            assert urlsplit(page.url).path == "/", f"Next left the root path: {page.url}"
+            assert query_params(page) == {"page": "2"}, (
+                f"default Next invented filter state: {page.url}"
+            )
+            rows = page.locator("#cohorts tbody tr")
+            assert rows.count() == 10, f"default Next rendered {rows.count()} rows"
+            first = rows.first.locator("td").first.inner_text().strip()
+            last = rows.last.locator("td").first.inner_text().strip()
+            assert first == "CT0050", f"default Next rendered {first!r} as first page-2 row"
+            assert last == "CT0059", f"default Next rendered {last!r} as last page-2 row"
+        else:
+            page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2$"))
+            wait_for_state(page)
+            assert page.locator("#cohorts tbody tr").count() == 10
         return
     if mode in {"previous", "previous-later"}:
         with page.expect_navigation(wait_until="load"):
@@ -1036,6 +1148,35 @@ def test_ac2_row_geometry_probe_rejects_a_second_row_overlap(
     assert_cells_inside_row_without_overlap(mutated[0], "row 1")
     with pytest.raises(AssertionError, match="row 2"):
         assert_cells_inside_row_without_overlap(mutated[1], "row 2")
+
+
+def test_ac2_label_probe_rejects_a_hidden_second_row_label(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """A second-row generated label that is not painted must fail while row 1 passes."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+
+    labels = visible_labels(page)
+    assert len(labels) >= 2, f"expected multiple rows, found {len(labels)}"
+    assert_rendered_labels(labels, "before mutation")
+    assert all(cell["rendered"] for cell in labels[0]), labels[0]
+
+    # Hide only the second row's generated labels. `visibility: hidden` keeps
+    # the box and the computed content, so a content-only probe would pass.
+    page.add_style_tag(
+        content="#cohorts tbody tr:nth-child(2) td::before { visibility: hidden !important; }"
+    )
+    mutated = visible_labels(page)
+    assert_rendered_labels(mutated[:1], "row 1")
+    assert all(cell["rendered"] is False for cell in mutated[1]), (
+        f"hidden row 2 labels still measured as rendered: {mutated[1]}"
+    )
+    with pytest.raises(AssertionError, match="row 2"):
+        assert_rendered_labels(mutated, "labels")
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])

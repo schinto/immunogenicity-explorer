@@ -558,11 +558,39 @@ def table_associations(page: Any) -> dict[str, Any]:
 
 
 def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
-    """Return each rendered row's computed decorative `::before` cell labels."""
+    """Return each rendered row's decorative `::before` labels and render state.
+
+    Computed `content` alone does not prove a label is painted: `display: none`
+    or `visibility: hidden` leaves the computed text intact. Every label is
+    therefore probed twice: its computed display/visibility/opacity, and
+    whether removing it actually shrinks the cell box. The second probe forces
+    the cell to its content height first (`align-self: start`), because as a
+    grid item it would otherwise stretch to the tallest cell of its row and
+    hide the difference.
+    """
     return page.evaluate(
-        """() => [...document.querySelectorAll('#cohorts tbody tr')].map((row) =>
-            [...row.querySelectorAll('td')].map((cell) => {
-                const content = getComputedStyle(cell, '::before').content;
+        """() => {
+            const rows = [...document.querySelectorAll('#cohorts tbody tr')];
+            const cells = rows.map((row) => [...row.querySelectorAll('td')]);
+            const all = cells.flat();
+            const style = document.createElement('style');
+            style.textContent = `
+                #cohorts tbody td.label-probe { align-self: start !important; }
+                #cohorts tbody td.label-probe.label-probe-off::before {
+                    content: none !important;
+                    display: none !important;
+                }`;
+            document.head.appendChild(style);
+            for (const cell of all) cell.classList.add('label-probe');
+            const heights = () => cells.map((row) => row.map(
+                (cell) => cell.getBoundingClientRect().height));
+            const base = heights();
+            for (const cell of all) cell.classList.add('label-probe-off');
+            const without = heights();
+            for (const cell of all) cell.classList.remove('label-probe', 'label-probe-off');
+            document.head.removeChild(style);
+
+            const parseContent = (content) => {
                 const separator = content.indexOf(' / ');
                 const visible = separator === -1 ? content : content.slice(0, separator);
                 const alternative = separator === -1 ? null : content.slice(separator + 3);
@@ -571,8 +599,41 @@ def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
                     visible: unquote(visible),
                     alternative: alternative === null ? null : unquote(alternative),
                 };
-            }))"""
+            };
+            return cells.map((row, rowIndex) => row.map((cell, columnIndex) => {
+                const pseudo = getComputedStyle(cell, '::before');
+                const content = parseContent(pseudo.content);
+                const styled = pseudo.content !== 'none' && pseudo.content !== 'normal'
+                    && pseudo.display !== 'none' && pseudo.display !== 'contents'
+                    && pseudo.visibility !== 'hidden' && pseudo.visibility !== 'collapse'
+                    && parseFloat(pseudo.opacity || '1') > 0.01
+                    && parseFloat(pseudo.fontSize) > 0;
+                const heightDelta = base[rowIndex][columnIndex]
+                    - without[rowIndex][columnIndex];
+                return {
+                    ...content,
+                    display: pseudo.display,
+                    visibility: pseudo.visibility,
+                    heightDelta,
+                    rendered: styled && heightDelta > 0.5,
+                };
+            }));
+        }"""
     )
+
+
+def assert_rendered_labels(labels: list[list[dict[str, Any]]], label: str = "labels") -> None:
+    """Assert every cell of every rendered row paints its generated field label."""
+    assert labels, f"{label}: no rendered rows were measured"
+    for row_index, row_labels in enumerate(labels, start=1):
+        assert len(row_labels) == len(FIELD_LABELS), (
+            f"{label} row {row_index}: expected {len(FIELD_LABELS)} cells, found {len(row_labels)}"
+        )
+        for column_index, cell in enumerate(row_labels):
+            assert cell["rendered"], (
+                f"{label} row {row_index} column {column_index + 1} label "
+                f"{cell['visible']!r} is not rendered: {cell}"
+            )
 
 
 def table_header_exposure(page: Any) -> dict[str, Any]:
