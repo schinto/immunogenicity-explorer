@@ -69,9 +69,18 @@ jobs:
 
   check:
     needs: [browser, image]
+    # Run even when an evidence job fails: a skipped required check can satisfy
+    # the ruleset, so `check` must fail explicitly instead of being skipped.
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Require the evidence jobs
+        if: ${{ needs.browser.result != 'success' || needs.image.result != 'success' }}
+        run: |
+          echo "browser=${{ needs.browser.result }} image=${{ needs.image.result }}"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history: the tamper check diffs the pull request against its base.
