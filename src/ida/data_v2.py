@@ -8,8 +8,16 @@ is accepted) and parsed as strict CSV.
 
 The projection keeps every source row in file order, including duplicate,
 invalid and unselected rows. Diagnostics live in the derived object instead of
-removing a row. Selection, count reconciliation, reporting states, metadata and
-HTTP routing belong to later slices of spec 002.
+removing a row. This module also derives the count diagnostics, the per-partition
+selection with exact rational maxima, the Wilson intervals and the reporting and
+impact states of spec 002. Metadata packaging and HTTP routing belong to later
+slices.
+
+Fractional derived values are exact `decimal.Decimal` numerals rounded half-even
+to at most 12 decimal places (or exactly six for Wilson bounds, which keep their
+trailing zeros as JSON number tokens). Selection, discrepancy flags and band
+counts are decided from exact integers and `fractions.Fraction` values before any
+serialization.
 """
 
 from __future__ import annotations
@@ -17,9 +25,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from ida.idc_manifest import DATASET_VERSION, FILES, PINNED_REF, V2_RUNTIME_FILES
@@ -108,6 +119,59 @@ _EXPOSURE_STATES: dict[str, tuple[str, bool]] = {
     "Therapeutic Naive": ("naive", False),
     "Therapeutic Naïve": ("naive", False),
 }
+
+#: ASCII-only full match for patient counts; signs, dots, exponents and Unicode
+#: digits are rejected by construction.
+_ASCII_INTEGER = re.compile(r"[0-9]+")
+
+#: A finite nonnegative decimal percentage literal, exactly as the spec parses it.
+_DECIMAL_PERCENT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+
+#: A reported quantitative titer: a nonnegative number, optionally censored.
+_TITER_RESULT = re.compile(r"(?:[<>≤≥]\s*)?[0-9]+(?:\.[0-9]+)?")
+
+#: Two-sided 95% standard-normal quantile fixed by the spec.
+_WILSON_Z = 1.959963984540054
+
+#: Strict discrepancy boundary in percentage points, compared exactly.
+_HALF_PERCENTAGE_POINT = Fraction(1, 2)
+
+#: Explicit non-result markers, after trimming and case-folding.
+_MISSING_MARKERS = frozenset({"", "not reported", "not tested"})
+
+#: Owner-confirmed (IDC row identifier, impact field, exact original text) triples.
+_IMPACT_EXCEPTIONS = frozenset(
+    {
+        (
+            "CT0684_A1_001",
+            "ADA interpreted to impact PK",
+            "antibodies to infliximab was associated with low serum infliximab "
+            "concentrations over time and undetectable steady-state trough "
+            "concentrations at week 22",
+        ),
+        (
+            "CT0714_A1_001",
+            "ADA interpreted to impact PK",
+            "In ATI-positive patients, infliximab was rapidly eliminated from the "
+            "serum, and had fallen below the limit of quantitation (0.1μg/mL) at the "
+            "time of 8 weeks postinfusion",
+        ),
+        (
+            "CT0717_A1_001",
+            "ADA interpreted to impact Efficacy",
+            "Among patients who achieved PASI 75 at week 10, 39% (20) who were "
+            "positive for antibodies to infliximab maintained this response through "
+            "week 50 compared with 81% (106) and 96% (22) of antibody-negative and "
+            "inconclusive patients, respectively.",
+        ),
+        (
+            "CT0719_A2_001",
+            "ADA interpreted to impact PK",
+            "Trough levels of patients with  anti-infliximab antibodies were "
+            "significantly lower than those without the antibodies",
+        ),
+    }
+)
 
 
 class DataSnapshotError(RuntimeError):
@@ -328,6 +392,252 @@ def _exposure(status: str) -> tuple[str, bool]:
     return _EXPOSURE_STATES.get(status, ("excluded", False))
 
 
+def _parse_ascii_count(raw: str) -> int | None:
+    """Parse a trimmed ASCII digit run, or return None for anything else."""
+    text = raw.strip()
+    if _ASCII_INTEGER.fullmatch(text) is None:
+        return None
+    return _parse_row_sequence(text)
+
+
+def _parse_source_percent(raw: str) -> Decimal | None:
+    """Parse a finite decimal source percentage in [0, 100] exactly."""
+    text = raw.strip()
+    if _DECIMAL_PERCENT.fullmatch(text) is None:
+        return None
+    value = Decimal(text)
+    if value > 100:
+        return None
+    return value
+
+
+def _fraction_to_decimal(value: Fraction) -> Decimal:
+    """Render an exact fraction as a decimal rounded half-even to 12 places."""
+    quotient = Decimal(value.numerator) / Decimal(value.denominator)
+    quantized = quotient.quantize(Decimal("0.000000000001"), rounding=ROUND_HALF_EVEN)
+    return Decimal(format(quantized.normalize(), "f"))
+
+
+def _six_places(value: float) -> Decimal:
+    """Render a Wilson bound with exactly six decimal places, half-even."""
+    return Decimal(value).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
+
+
+def _wilson_percent(x: int, n: int) -> tuple[Decimal, Decimal] | None:
+    """Two-sided 95% Wilson score interval in percent, or None if unusable."""
+    if n <= 0 or x < 0 or x > n:
+        return None
+    z = _WILSON_Z
+    proportion = x / n
+    denominator = 1 + z * z / n
+    center = (proportion + z * z / (2 * n)) / denominator
+    margin = z * math.sqrt(proportion * (1 - proportion) / n + z * z / (4 * n * n)) / denominator
+    lower = max(0.0, 100 * (center - margin))
+    upper = min(100.0, 100 * (center + margin))
+    return (_six_places(lower), _six_places(upper))
+
+
+def _ada_counts(
+    denominator_raw: str, numerator_raw: str
+) -> tuple[bool, int | None, int | None, str | None]:
+    """Derive the ADA denominator/numerator diagnostics.
+
+    Missing denominator -> `missing_n`; malformed or nonpositive denominator ->
+    `invalid_n`; otherwise a missing numerator -> `missing_x` and a malformed or
+    out-of-range numerator -> `invalid_x`. A valid denominator is retained when
+    only the numerator fails.
+    """
+    has_n = bool(denominator_raw.strip())
+    if not has_n:
+        return False, None, None, "missing_n"
+    n = _parse_ascii_count(denominator_raw)
+    if n is None or n <= 0:
+        return True, None, None, "invalid_n"
+    if not numerator_raw.strip():
+        return True, n, None, "missing_x"
+    x = _parse_ascii_count(numerator_raw)
+    if x is None or x > n:
+        return True, n, None, "invalid_x"
+    return True, n, x, None
+
+
+def _assay_reporting(raw: str) -> str:
+    """Classify the assay description: reported, not_reported or not_tested."""
+    text = raw.strip().casefold()
+    if text in {"", "not reported"}:
+        return "not_reported"
+    if text == "not tested":
+        return "not_tested"
+    return "reported"
+
+
+def _nab_reporting(clinical: Mapping[str, str]) -> str:
+    """Classify NAb evidence; a recorded result takes precedence.
+
+    A valid count pair is reported, and a numeric zero numerator over a positive
+    denominator is `zero_positive`. A valid quantitative frequency or an explicit
+    `Yes`/`No` detection is reported but never `zero_positive`. Only then do the
+    explicit `Not tested` and `Not reported` markers apply.
+    """
+    _, _, x, issue = _ada_counts(
+        clinical["Number of patients analyzed for nADA"],
+        clinical["Number of patients with nADAs"],
+    )
+    if issue is None:
+        return "zero_positive" if x == 0 else "reported"
+    if _parse_source_percent(clinical["Frequency nADA+ patients reported"]) is not None:
+        return "reported"
+    detection = clinical["nADAs detected"].strip().casefold()
+    frequency = clinical["Frequency nADA+ patients reported"].strip().casefold()
+    if detection in {"yes", "no"}:
+        return "reported"
+    if "not tested" in (detection, frequency):
+        return "not_tested"
+    return "not_reported"
+
+
+def _has_titer(clinical: Mapping[str, str]) -> bool:
+    """A titer is reported for a numeric or censored result, never a denominator."""
+    return any(
+        _TITER_RESULT.fullmatch(clinical[field].strip()) is not None
+        for field in ("Average ADA titers", "Average nADA's titers")
+    )
+
+
+def _has_free_text(raw: str) -> bool:
+    """Presence of free text, excluding explicit missing and untested markers."""
+    return raw.strip().casefold() not in _MISSING_MARKERS
+
+
+def _impact_state(clinical: Mapping[str, str], field: str) -> str:
+    """Map an impact field to its four-state classification.
+
+    The owner-confirmed exceptions match the row identifier, the named field and
+    the exact original text; everything else is classified from trimmed,
+    case-folded text.
+    """
+    raw = clinical[field]
+    if (clinical["IDC Row identifier"].strip(), field, raw) in _IMPACT_EXCEPTIONS:
+        return "documented"
+    text = raw.strip().casefold()
+    if text in {"", "not reported"}:
+        return "not_reported"
+    if text == "yes":
+        return "documented"
+    if text == "no":
+        return "investigated_without_effect"
+    return "inconclusive"
+
+
+def _routed_derived(clinical: Mapping[str, str], join_issue: str | None) -> dict[str, object]:
+    """Build the row-local derived values before selection is known."""
+    cohort_key, row_sequence, identity_issue = _identity(dict(clinical))
+    exposure, is_exposed = _exposure(clinical["Therapeutic Exposure Status"])
+    has_ada_n, ada_n, ada_x, count_issue = _ada_counts(
+        clinical["Number of Patients analyzed for ADA"],
+        clinical["Number of ADA+ patients"],
+    )
+    source_percent = _parse_source_percent(clinical["Frequency of ADA+ patients"])
+
+    ada_rate: Decimal | None = None
+    discrepancy: Decimal | None = None
+    discrepancy_flag: bool | None = None
+    wilson: list[Decimal] | None = None
+    if count_issue is None:
+        assert isinstance(ada_n, int)
+        assert isinstance(ada_x, int)
+        exact_rate = Fraction(100 * ada_x, ada_n)
+        ada_rate = _fraction_to_decimal(exact_rate)
+        if source_percent is not None:
+            exact_difference = abs(exact_rate - Fraction(source_percent))
+            discrepancy = _fraction_to_decimal(exact_difference)
+            discrepancy_flag = exact_difference > _HALF_PERCENTAGE_POINT
+        bounds = _wilson_percent(ada_x, ada_n)
+        assert bounds is not None
+        wilson = [bounds[0], bounds[1]]
+
+    assay_state = _assay_reporting(clinical["ADA detection assay used"])
+    nab_state = _nab_reporting(clinical)
+    return {
+        "cohort_key": cohort_key,
+        "row_sequence": row_sequence,
+        "identity_issue": identity_issue,
+        "exposure": exposure,
+        "is_exposed": is_exposed,
+        "has_ada_n": has_ada_n,
+        "ada_n": ada_n,
+        "ada_x": ada_x,
+        "ada_rate_percent": ada_rate,
+        "source_ada_percent": source_percent,
+        "ada_discrepancy_pp": discrepancy,
+        "ada_discrepancy_flag": discrepancy_flag,
+        "count_issue": count_issue,
+        "selected_timepoint": False,
+        "wilson95": wilson,
+        "cohort_wilson95": None,
+        "has_assay_description": assay_state == "reported",
+        "has_nab": nab_state in {"reported", "zero_positive"},
+        "has_titer": _has_titer(clinical),
+        "assay_reporting": assay_state,
+        "nab_reporting": nab_state,
+        "therapeutic_join_issue": join_issue,
+        "pk_impact": _impact_state(clinical, "ADA interpreted to impact PK"),
+        "efficacy_impact": _impact_state(clinical, "ADA interpreted to impact Efficacy"),
+    }
+
+
+def _ranks_above(
+    candidate: tuple[dict[str, object], int], current: tuple[dict[str, object], int]
+) -> bool:
+    """True if the candidate wins the count-first selection ordering.
+
+    Highest exact x/n by cross-multiplication, then larger n, then lower parsed
+    row sequence, then earlier source order. Wilson bounds never participate.
+    """
+    candidate_row, candidate_index = candidate
+    current_row, current_index = current
+    candidate_x = candidate_row["ada_x"]
+    candidate_n = candidate_row["ada_n"]
+    current_x = current_row["ada_x"]
+    current_n = current_row["ada_n"]
+    assert isinstance(candidate_x, int)
+    assert isinstance(candidate_n, int)
+    assert isinstance(current_x, int)
+    assert isinstance(current_n, int)
+    left = candidate_x * current_n
+    right = current_x * candidate_n
+    if left != right:
+        return left > right
+    if candidate_n != current_n:
+        return candidate_n > current_n
+    candidate_sequence = candidate_row["row_sequence"]
+    current_sequence = current_row["row_sequence"]
+    assert isinstance(candidate_sequence, int)
+    assert isinstance(current_sequence, int)
+    if candidate_sequence != current_sequence:
+        return candidate_sequence < current_sequence
+    return candidate_index < current_index
+
+
+def _select_timepoints(derived_rows: Sequence[dict[str, object]]) -> None:
+    """Mark one selected row per valid key and exposure partition, in place."""
+    winners: dict[tuple[str, tuple[str, ...]], int] = {}
+    for index, derived in enumerate(derived_rows):
+        if derived["count_issue"] is not None:
+            continue
+        key = derived["cohort_key"]
+        exposure = derived["exposure"]
+        if not isinstance(key, list) or exposure not in {"exposed", "naive"}:
+            continue
+        group = (str(exposure), tuple(key))
+        current = winners.get(group)
+        if current is None or _ranks_above((derived, index), (derived_rows[current], current)):
+            winners[group] = index
+    for index in winners.values():
+        derived_rows[index]["selected_timepoint"] = True
+        derived_rows[index]["cohort_wilson95"] = derived_rows[index]["wilson95"]
+
+
 def _expected_digests(expected: Mapping[str, str] | None) -> dict[str, str]:
     """Select the trusted digests for the four runtime inputs."""
     if expected is None:
@@ -383,23 +693,25 @@ def load_snapshot(
     index = _therapeutic_index(therapeutic_rows)
 
     projected: list[ProjectedRow] = []
-    for source_index, clinical in enumerate(clinical_rows, start=1):
+    derived_rows: list[dict[str, object]] = []
+    therapeutics: list[dict[str, str] | None] = []
+    for clinical in clinical_rows:
         therapeutic, join_issue = _join_therapeutic(clinical, index)
-        cohort_key, row_sequence, identity_issue = _identity(clinical)
-        exposure, is_exposed = _exposure(clinical["Therapeutic Exposure Status"])
+        therapeutics.append(therapeutic)
+        derived_rows.append(_routed_derived(clinical, join_issue))
+
+    _select_timepoints(derived_rows)
+
+    for source_index, (clinical, therapeutic, derived) in enumerate(
+        zip(clinical_rows, therapeutics, derived_rows, strict=True),
+        start=1,
+    ):
         projected.append(
             ProjectedRow(
                 source_index=source_index,
                 clinical=clinical,
                 therapeutic=therapeutic,
-                derived={
-                    "cohort_key": cohort_key,
-                    "row_sequence": row_sequence,
-                    "identity_issue": identity_issue,
-                    "exposure": exposure,
-                    "is_exposed": is_exposed,
-                    "therapeutic_join_issue": join_issue,
-                },
+                derived=derived,
             )
         )
 
@@ -408,3 +720,99 @@ def load_snapshot(
         source_commit=PINNED_REF,
         rows=tuple(projected),
     )
+
+
+def _selected_group_counts(rows: Sequence[ProjectedRow]) -> dict[str, int]:
+    """Aggregate one exposure partition of selected rows for the metadata counts."""
+    trials = {row.clinical["Trial ID"].strip() for row in rows if row.clinical["Trial ID"].strip()}
+    inns = {
+        row.clinical["Molecule Assessed for ADA INN Name"].strip()
+        for row in rows
+        if row.clinical["Molecule Assessed for ADA INN Name"].strip()
+    }
+    return {
+        "cohorts": len(rows),
+        "distinct_trials": len(trials),
+        "distinct_inns": len(inns),
+        "sum_ada_n": sum(
+            row.derived["ada_n"] for row in rows if isinstance(row.derived["ada_n"], int)
+        ),
+        "with_assay_description": sum(bool(row.derived["has_assay_description"]) for row in rows),
+        "with_nab": sum(bool(row.derived["has_nab"]) for row in rows),
+        "with_titer": sum(bool(row.derived["has_titer"]) for row in rows),
+        "with_assay_sensitivity": sum(
+            _has_free_text(row.clinical["ADA assay sensitivity or calculation"]) for row in rows
+        ),
+        "with_pk_impact": sum(row.derived["pk_impact"] != "not_reported" for row in rows),
+        "with_efficacy_impact": sum(
+            row.derived["efficacy_impact"] != "not_reported" for row in rows
+        ),
+        "with_hypersensitivity": sum(
+            _has_free_text(
+                row.clinical[
+                    "Frequency of patients with hypersensitivity or injection site reactions"
+                ]
+            )
+            for row in rows
+        ),
+    }
+
+
+def compute_counts(snapshot: Snapshot) -> dict[str, object]:
+    """Derive the v2 metadata counts from one verified snapshot (AC6 inputs).
+
+    Every value is derived from the same snapshot. Discrepancy bands use exact
+    rational rates and only count exposed rows with a valid pair and a parseable
+    source percentage; unparseable values are never counted as zero.
+    """
+    rows = snapshot.rows
+    by_exposure = {"exposed": 0, "naive": 0, "excluded": 0}
+    exposed_issues = {"missing_n": 0, "invalid_n": 0, "missing_x": 0, "invalid_x": 0}
+    invalid_identity = {"exposed": 0, "naive": 0, "excluded": 0}
+    discrepancies = {"over_0_5_through_2_pp": 0, "over_2_pp": 0}
+
+    for row in rows:
+        derived = row.derived
+        exposure = str(derived["exposure"])
+        by_exposure[exposure] += 1
+        if derived["identity_issue"] is not None:
+            invalid_identity[exposure] += 1
+        if exposure != "exposed":
+            continue
+        count_issue = derived["count_issue"]
+        if count_issue is not None:
+            exposed_issues[str(count_issue)] += 1
+            continue
+        ada_n = derived["ada_n"]
+        ada_x = derived["ada_x"]
+        assert isinstance(ada_n, int)
+        assert isinstance(ada_x, int)
+        source = _parse_source_percent(row.clinical["Frequency of ADA+ patients"])
+        if source is None:
+            continue
+        difference = abs(Fraction(100 * ada_x, ada_n) - Fraction(source))
+        if difference > 2:
+            discrepancies["over_2_pp"] += 1
+        elif difference > _HALF_PERCENTAGE_POINT:
+            discrepancies["over_0_5_through_2_pp"] += 1
+
+    selected_exposed = [
+        row
+        for row in rows
+        if row.derived["selected_timepoint"] and row.derived["exposure"] == "exposed"
+    ]
+    selected_naive = [
+        row
+        for row in rows
+        if row.derived["selected_timepoint"] and row.derived["exposure"] == "naive"
+    ]
+    return {
+        "source_rows": len(rows),
+        "rows_with_ada_n": sum(bool(row.derived["has_ada_n"]) for row in rows),
+        "rows_by_exposure": by_exposure,
+        "exposed_count_issue_rows": exposed_issues,
+        "invalid_identity_rows_by_exposure": invalid_identity,
+        "selected_exposed": _selected_group_counts(selected_exposed),
+        "selected_naive": _selected_group_counts(selected_naive),
+        "source_discrepancies_exposed": discrepancies,
+    }

@@ -14,6 +14,7 @@ import hashlib
 import io
 import sys
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from ida.data_v2 import (
     Snapshot,
     SourceStructureError,
     SourceVerificationError,
+    compute_counts,
     load_snapshot,
 )
 from ida.idc_manifest import PINNED_REF, V2_RUNTIME_FILES
@@ -261,7 +263,7 @@ def test_projection_drops_source_columns_outside_the_allowlist(tmp_path: Path) -
 
 
 def test_derived_object_exposes_identity_and_exposure_keys(tmp_path: Path) -> None:
-    """AC2/AC3: slice 1 derives exactly the identity and exposure fields."""
+    """AC2/AC3/AC4/AC5: every derived key is present with its default state."""
     _write_dataset(tmp_path)
 
     row = _load(tmp_path).rows[0]
@@ -272,7 +274,25 @@ def test_derived_object_exposes_identity_and_exposure_keys(tmp_path: Path) -> No
         "identity_issue",
         "exposure",
         "is_exposed",
+        "has_ada_n",
+        "ada_n",
+        "ada_x",
+        "ada_rate_percent",
+        "source_ada_percent",
+        "ada_discrepancy_pp",
+        "ada_discrepancy_flag",
+        "count_issue",
+        "selected_timepoint",
+        "wilson95",
+        "cohort_wilson95",
+        "has_assay_description",
+        "has_nab",
+        "has_titer",
+        "assay_reporting",
+        "nab_reporting",
         "therapeutic_join_issue",
+        "pk_impact",
+        "efficacy_impact",
     ]
     assert row.derived == {
         "cohort_key": ["CT0001", "A1", "Anti-Testmab Antibodies"],
@@ -280,7 +300,25 @@ def test_derived_object_exposes_identity_and_exposure_keys(tmp_path: Path) -> No
         "identity_issue": None,
         "exposure": "exposed",
         "is_exposed": True,
+        "has_ada_n": False,
+        "ada_n": None,
+        "ada_x": None,
+        "ada_rate_percent": None,
+        "source_ada_percent": None,
+        "ada_discrepancy_pp": None,
+        "ada_discrepancy_flag": None,
+        "count_issue": "missing_n",
+        "selected_timepoint": False,
+        "wilson95": None,
+        "cohort_wilson95": None,
+        "has_assay_description": False,
+        "has_nab": False,
+        "has_titer": False,
+        "assay_reporting": "not_reported",
+        "nab_reporting": "not_reported",
         "therapeutic_join_issue": None,
+        "pk_impact": "not_reported",
+        "efficacy_impact": "not_reported",
     }
 
 
@@ -761,3 +799,692 @@ def test_a_failed_load_is_not_cached_and_a_repaired_source_succeeds(tmp_path: Pa
     snapshot = load_snapshot(tmp_path, expected_digests=digests)
 
     assert len(snapshot.rows) == 1
+
+
+# --- Slice 2: counts, selection, Wilson and reporting (AC4-AC5) --------------
+
+
+def _derived(tmp_path: Path, **overrides: str) -> dict[str, object]:
+    """Load one synthetic row and return its derived object."""
+    _write_dataset(tmp_path, clinical=[_clinical(**overrides)])
+    return _load(tmp_path).rows[0].derived
+
+
+@pytest.mark.parametrize(
+    (
+        "denominator",
+        "numerator",
+        "expected_n",
+        "expected_x",
+        "expected_rate",
+        "expected_issue",
+        "has_n",
+    ),
+    [
+        ("", "5", None, None, None, "missing_n", False),
+        ("   ", "5", None, None, None, "missing_n", False),
+        ("abc", "5", None, None, None, "invalid_n", True),
+        ("12.0", "5", None, None, None, "invalid_n", True),
+        ("-1", "5", None, None, None, "invalid_n", True),
+        ("+5", "5", None, None, None, "invalid_n", True),
+        ("1e3", "5", None, None, None, "invalid_n", True),
+        ("\u0661\u0662", "5", None, None, None, "invalid_n", True),
+        ("0", "5", None, None, None, "invalid_n", True),
+        (" 10 ", "", 10, None, None, "missing_x", True),
+        ("10", "x", 10, None, None, "invalid_x", True),
+        ("10", "3.0", 10, None, None, "invalid_x", True),
+        ("10", "11", 10, None, None, "invalid_x", True),
+        ("10", "-1", 10, None, None, "invalid_x", True),
+        (" 0010 ", " 0003 ", 10, 3, Decimal("30"), None, True),
+        ("000000000000000010", "000000000000000003", 10, 3, Decimal("30"), None, True),
+        ("10", "0", 10, 0, Decimal("0"), None, True),
+        ("10", "10", 10, 10, Decimal("100"), None, True),
+        ("3", "1", 3, 1, Decimal("33.333333333333"), None, True),
+    ],
+)
+def test_ada_count_diagnostics(
+    tmp_path: Path,
+    denominator: str,
+    numerator: str,
+    expected_n: int | None,
+    expected_x: int | None,
+    expected_rate: Decimal | None,
+    expected_issue: str | None,
+    has_n: bool,
+) -> None:
+    """AC4: count problems have exact diagnostics and typed null fields."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+        },
+    )
+
+    assert derived["has_ada_n"] is has_n
+    assert derived["ada_n"] == expected_n
+    assert derived["ada_x"] == expected_x
+    assert derived["ada_rate_percent"] == expected_rate
+    assert derived["count_issue"] == expected_issue
+    if expected_rate is None:
+        assert derived["source_ada_percent"] is None
+        assert derived["ada_discrepancy_pp"] is None
+        assert derived["ada_discrepancy_flag"] is None
+
+
+@pytest.mark.parametrize(
+    ("denominator", "numerator", "source", "expected_source", "expected_pp", "expected_flag"),
+    [
+        ("10", "5", "50", Decimal("50"), Decimal("0"), False),
+        ("10", "5", "49.5", Decimal("49.5"), Decimal("0.5"), False),
+        ("10", "5", " 49.4999 ", Decimal("49.4999"), Decimal("0.5001"), True),
+        ("10", "5", "47.9", Decimal("47.9"), Decimal("2.1"), True),
+        ("10", "5", "0", Decimal("0"), Decimal("50"), True),
+        ("10", "5", "", None, None, None),
+        ("10", "5", "n/a", None, None, None),
+        ("10", "5", "100.5", None, None, None),
+        ("", "5", "50", Decimal("50"), None, None),
+    ],
+)
+def test_ada_source_percentage_and_discrepancy_boundaries(
+    tmp_path: Path,
+    denominator: str,
+    numerator: str,
+    source: str,
+    expected_source: Decimal | None,
+    expected_pp: Decimal | None,
+    expected_flag: bool | None,
+) -> None:
+    """AC4: exact decimal comparison with a strict 0.5 pp boundary."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+            "Frequency of ADA+ patients": source,
+        },
+    )
+
+    assert derived["source_ada_percent"] == expected_source
+    assert derived["ada_discrepancy_pp"] == expected_pp
+    assert derived["ada_discrepancy_flag"] is expected_flag
+
+
+def test_source_percentage_never_fills_missing_counts(tmp_path: Path) -> None:
+    """AC4: a reported source frequency cannot rescue unusable counts."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": "",
+            "Number of ADA+ patients": "5",
+            "Frequency of ADA+ patients": "50",
+        },
+    )
+
+    assert derived["count_issue"] == "missing_n"
+    assert derived["ada_n"] is None
+    assert derived["source_ada_percent"] == Decimal("50")
+    assert derived["ada_discrepancy_pp"] is None
+    assert derived["ada_discrepancy_flag"] is None
+
+
+def _count_row(
+    identifier: str,
+    denominator: str,
+    numerator: str,
+    *,
+    source: str = "",
+    exposure: str = "Therapeutic Exposed",
+    **overrides: str,
+) -> dict[str, str]:
+    return _clinical(
+        **{
+            "Trial ID": identifier.split("_")[0],
+            "IDC Row identifier": identifier,
+            "Therapeutic Exposure Status": exposure,
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+            "Frequency of ADA+ patients": source,
+            **overrides,
+        }
+    )
+
+
+def test_selection_uses_counts_over_misleading_source_percentages(tmp_path: Path) -> None:
+    """AC4: exact x/n ranks first, with larger n and not source percentages."""
+    clinical = [
+        _count_row("CT0001_A1_001", "2", "1", source="50"),
+        _count_row("CT0001_A1_002", "4", "2", source="100"),
+        _count_row("CT0001_A1_003", "10", "1", source="99"),
+        _count_row("CT0001_A1_004", "100", "50", source="1"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+    derived = [row.derived for row in rows]
+
+    assert [item["ada_discrepancy_flag"] for item in derived] == [False, True, True, True]
+    assert [item["wilson95"] is not None for item in derived] == [True, True, True, True]
+    assert [item["selected_timepoint"] for item in derived] == [False, False, False, True]
+    assert [item["cohort_wilson95"] is not None for item in derived] == [
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert derived[3]["cohort_wilson95"] == derived[3]["wilson95"]
+
+
+def test_selection_tie_breaks_on_row_sequence_then_source_index(tmp_path: Path) -> None:
+    """AC4: equal ratios prefer the lower parsed sequence, then source order."""
+    clinical = [
+        _count_row("CT0001_A1_005", "2", "1"),
+        _count_row("CT0001_A1_002", "2", "1"),
+        _count_row("CT0001_A1_002", "2", "1"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["selected_timepoint"] for row in rows] == [False, True, False]
+    assert rows[1].derived["cohort_wilson95"] == rows[1].derived["wilson95"]
+    assert rows[0].derived["cohort_wilson95"] is None
+    assert rows[2].derived["cohort_wilson95"] is None
+
+
+def test_selection_runs_per_exposure_partition(tmp_path: Path) -> None:
+    """AC4: exposed and naive partitions each select their own timepoint."""
+    clinical = [
+        _count_row("CT0001_A1_001", "2", "1"),
+        _count_row("CT0001_A1_002", "4", "3", exposure="Therapeutic Naive"),
+        _count_row("CT0001_A1_003", "10", "10", exposure="Other"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["selected_timepoint"] for row in rows] == [True, True, False]
+    assert rows[2].derived["cohort_wilson95"] is None
+
+
+def test_invalid_counts_and_null_keys_are_never_selected(tmp_path: Path) -> None:
+    """AC4: every count error is excluded from selection, as is a null key."""
+    clinical = [
+        _count_row("CT0001_A1_001", "10", ""),
+        _count_row("CT0001_A1_002", "0", "0"),
+        _count_row("CT0001_A1_003", "10", "11"),
+        _count_row("CT0001_A1_004", "2", "2", **{"Immunogenicity testing": "   "}),
+        _count_row("CT0001_A1_005", "10", "1"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["count_issue"] for row in rows] == [
+        "missing_x",
+        "invalid_n",
+        "invalid_x",
+        None,
+        None,
+    ]
+    assert [row.derived["selected_timepoint"] for row in rows] == [False, False, False, False, True]
+    assert [row.derived["wilson95"] is not None for row in rows] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("denominator", "numerator", "expected"),
+    [
+        ("10", "0", ["0.000000", "27.753280"]),
+        ("10", "10", ["72.246720", "100.000000"]),
+        ("2", "1", ["9.453121", "90.546879"]),
+        ("10", "3", ["10.779127", "60.322185"]),
+        ("1", "1", ["20.654931", "100.000000"]),
+        ("1", "0", ["0.000000", "79.345069"]),
+    ],
+)
+def test_wilson_bounds_match_independent_references(
+    tmp_path: Path, denominator: str, numerator: str, expected: list[str]
+) -> None:
+    """AC4: independent Wilson references, six decimals, endpoint zeros."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+        },
+    )
+
+    bounds = derived["wilson95"]
+    assert isinstance(bounds, list)
+    assert [str(bound) for bound in bounds] == expected
+    for bound in bounds:
+        assert str(bound).partition(".")[2].__len__() == 6
+
+
+def test_wilson_bounds_are_null_without_a_valid_pair(tmp_path: Path) -> None:
+    """AC4: unusable counts never produce an interval."""
+    derived = _derived(
+        tmp_path,
+        **{"Number of Patients analyzed for ADA": "10", "Number of ADA+ patients": "11"},
+    )
+
+    assert derived["wilson95"] is None
+    assert derived["cohort_wilson95"] is None
+
+
+@pytest.mark.parametrize(
+    ("description", "expected_state", "expected_present"),
+    [
+        ("ADA bridging assay", "reported", True),
+        ("  ADA bridging assay  ", "reported", True),
+        ("", "not_reported", False),
+        ("   ", "not_reported", False),
+        ("Not reported", "not_reported", False),
+        ("NOT REPORTED", "not_reported", False),
+        (" Not tested ", "not_tested", False),
+        ("not TESTED", "not_tested", False),
+    ],
+)
+def test_assay_reporting_states(
+    tmp_path: Path, description: str, expected_state: str, expected_present: bool
+) -> None:
+    """AC5: assay description presence and the explicit missing markers."""
+    derived = _derived(tmp_path, **{"ADA detection assay used": description})
+
+    assert derived["assay_reporting"] == expected_state
+    assert derived["has_assay_description"] is expected_present
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_state", "expected_has_nab"),
+    [
+        (
+            {"Number of patients analyzed for nADA": "10", "Number of patients with nADAs": "2"},
+            "reported",
+            True,
+        ),
+        (
+            {"Number of patients analyzed for nADA": "10", "Number of patients with nADAs": "0"},
+            "zero_positive",
+            True,
+        ),
+        (
+            {"Number of patients analyzed for nADA": "0", "Number of patients with nADAs": "0"},
+            "not_reported",
+            False,
+        ),
+        (
+            {"Number of patients analyzed for nADA": "", "Number of patients with nADAs": "3"},
+            "not_reported",
+            False,
+        ),
+        ({"nADAs detected": "Yes"}, "reported", True),
+        ({"nADAs detected": "No"}, "reported", True),
+        ({"nADAs detected": "no"}, "reported", True),
+        ({"Frequency nADA+ patients reported": "12.5"}, "reported", True),
+        ({"Frequency nADA+ patients reported": "0"}, "reported", True),
+        ({"Frequency nADA+ patients reported": "abc"}, "not_reported", False),
+        ({"nADAs detected": "Not tested"}, "not_tested", False),
+        ({"Frequency nADA+ patients reported": " NOT TESTED "}, "not_tested", False),
+        (
+            {"nADAs detected": "No", "Frequency nADA+ patients reported": "Not tested"},
+            "reported",
+            True,
+        ),
+        ({}, "not_reported", False),
+    ],
+)
+def test_nab_reporting_states(
+    tmp_path: Path, overrides: dict[str, str], expected_state: str, expected_has_nab: bool
+) -> None:
+    """AC5: a recorded result wins; detection No is never zero_positive."""
+    derived = _derived(tmp_path, **overrides)
+
+    assert derived["nab_reporting"] == expected_state
+    assert derived["has_nab"] is expected_has_nab
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1000", True),
+        (" 1000 ", True),
+        ("0", True),
+        ("<1000", True),
+        (">1000", True),
+        ("\u22641000", True),
+        ("\u22651000", True),
+        ("< 1000", True),
+        ("12.5", True),
+        ("", False),
+        ("   ", False),
+        ("Not reported", False),
+        ("NOT REPORTED", False),
+        ("ND", False),
+        ("-5", False),
+        ("1e3", False),
+        ("<", False),
+        ("1,000", False),
+        ("Not tested", False),
+    ],
+)
+def test_has_titer_recognizes_numeric_and_censored_results(
+    tmp_path: Path, value: str, expected: bool
+) -> None:
+    """AC5: the owner clarification for reported quantitative titers."""
+    derived = _derived(tmp_path, **{"Average ADA titers": value})
+
+    assert derived["has_titer"] is expected
+
+
+def test_has_titer_uses_either_titer_column_and_ignores_denominators(tmp_path: Path) -> None:
+    """AC5: a NAb titer counts; a titer denominator alone does not."""
+    from_nab = _derived(tmp_path, **{"Average nADA's titers": "44"})
+    assert from_nab["has_titer"] is True
+
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "Number of patients analyzed for ADA titers": "10",
+                    "Number of patients analyzed for nADAs titers": "10",
+                }
+            )
+        ],
+    )
+    denominator_only = _load(tmp_path).rows[0].derived
+
+    assert denominator_only["has_titer"] is False
+
+
+def test_titer_source_text_is_preserved(tmp_path: Path) -> None:
+    """AC5: classification trims, the projection keeps the original text."""
+    _write_dataset(tmp_path, clinical=[_clinical(**{"Average ADA titers": " <1000 "})])
+
+    row = _load(tmp_path).rows[0]
+
+    assert row.derived["has_titer"] is True
+    assert row.clinical["Average ADA titers"] == " <1000 "
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_state"),
+    [
+        ("Yes", "documented"),
+        ("  yes  ", "documented"),
+        ("No", "investigated_without_effect"),
+        ("NO", "investigated_without_effect"),
+        ("", "not_reported"),
+        ("Not reported", "not_reported"),
+        ("NOT REPORTED", "not_reported"),
+        ("Inconclusive", "inconclusive"),
+        ("Unclear narrative result", "inconclusive"),
+    ],
+)
+def test_impact_states_for_pk_and_efficacy(tmp_path: Path, value: str, expected_state: str) -> None:
+    """AC5: the four-state mapping, applied to both impact fields."""
+    pk = _derived(tmp_path, **{"ADA interpreted to impact PK": value})
+    assert pk["pk_impact"] == expected_state
+
+    efficacy = _derived(tmp_path, **{"ADA interpreted to impact Efficacy": value})
+    assert efficacy["efficacy_impact"] == expected_state
+
+
+PINNED_IMPACT_EXCEPTIONS = [
+    (
+        "CT0684_A1_001",
+        "ADA interpreted to impact PK",
+        "antibodies to infliximab was associated with low serum infliximab concentrations "
+        "over time and undetectable steady-state trough concentrations at week 22",
+    ),
+    (
+        "CT0714_A1_001",
+        "ADA interpreted to impact PK",
+        "In ATI-positive patients, infliximab was rapidly eliminated from the serum, and had "
+        "fallen below the limit of quantitation (0.1\u03bcg/mL) at the time of 8 "
+        "weeks postinfusion",
+    ),
+    (
+        "CT0717_A1_001",
+        "ADA interpreted to impact Efficacy",
+        "Among patients who achieved PASI 75 at week 10, 39% (20) who were positive for "
+        "antibodies to infliximab maintained this response through week 50 compared with 81% "
+        "(106) and 96% (22) of antibody-negative and inconclusive patients, respectively.",
+    ),
+    (
+        "CT0719_A2_001",
+        "ADA interpreted to impact PK",
+        "Trough levels of patients with  anti-infliximab antibodies were significantly lower "
+        "than those without the antibodies",
+    ),
+]
+
+
+@pytest.mark.parametrize(("identifier", "field", "text"), PINNED_IMPACT_EXCEPTIONS)
+def test_pinned_impact_exceptions_are_documented(
+    tmp_path: Path, identifier: str, field: str, text: str
+) -> None:
+    """AC5: the four owner-confirmed row/field/text triples map to documented."""
+    trial_id = identifier.split("_")[0]
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "Trial ID": trial_id,
+                    "IDC Row identifier": identifier,
+                    field: text,
+                }
+            )
+        ],
+    )
+
+    derived = _load(tmp_path).rows[0].derived
+
+    state_key = "pk_impact" if field.endswith("PK") else "efficacy_impact"
+    other_key = "efficacy_impact" if state_key == "pk_impact" else "pk_impact"
+    assert derived[state_key] == "documented"
+    assert derived[other_key] == "not_reported"
+
+
+@pytest.mark.parametrize(("identifier", "field", "text"), PINNED_IMPACT_EXCEPTIONS)
+def test_changed_impact_text_is_not_an_exception(
+    tmp_path: Path, identifier: str, field: str, text: str
+) -> None:
+    """AC5: the exception is an exact text match, not a keyword search."""
+    trial_id = identifier.split("_")[0]
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "Trial ID": trial_id,
+                    "IDC Row identifier": identifier,
+                    field: text + " ",
+                }
+            )
+        ],
+    )
+
+    derived = _load(tmp_path).rows[0].derived
+
+    state_key = "pk_impact" if field.endswith("PK") else "efficacy_impact"
+    assert derived[state_key] == "inconclusive"
+
+
+def test_exception_text_in_the_other_impact_field_is_not_documented(tmp_path: Path) -> None:
+    """AC5: the exception is bound to the named source field as well."""
+    identifier, field, text = PINNED_IMPACT_EXCEPTIONS[0]
+    other_field = "ADA interpreted to impact Efficacy"
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "Trial ID": identifier.split("_")[0],
+                    "IDC Row identifier": identifier,
+                    other_field: text,
+                }
+            )
+        ],
+    )
+
+    derived = _load(tmp_path).rows[0].derived
+
+    assert derived["efficacy_impact"] == "inconclusive"
+    assert derived["pk_impact"] == "not_reported"
+
+
+def test_impact_source_text_is_preserved(tmp_path: Path) -> None:
+    """AC5: the raw narrative stays on the clinical projection."""
+    text = PINNED_IMPACT_EXCEPTIONS[0][2]
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "Trial ID": "CT0684",
+                    "IDC Row identifier": "CT0684_A1_001",
+                    "ADA interpreted to impact PK": text,
+                }
+            )
+        ],
+    )
+
+    row = _load(tmp_path).rows[0]
+
+    assert row.clinical["ADA interpreted to impact PK"] == text
+
+
+def test_compute_counts_derives_ac6_inputs_from_one_snapshot(tmp_path: Path) -> None:
+    """AC4/AC5 + AC6 inputs: diagnostics, selections and discrepancy bands."""
+    clinical = [
+        _count_row(
+            "CT0001_A1_001",
+            "10",
+            "2",
+            source="20",
+            **{
+                "Molecule Assessed for ADA INN Name": "Alpha",
+                "ADA detection assay used": "Assay A",
+                "Number of patients analyzed for nADA": "10",
+                "Number of patients with nADAs": "1",
+                "Average ADA titers": "100",
+                "ADA assay sensitivity or calculation": "0.5",
+                "ADA interpreted to impact PK": "Yes",
+                "ADA interpreted to impact Efficacy": "No",
+                "Frequency of patients with hypersensitivity or injection site reactions": "0",
+            },
+        ),
+        _count_row(
+            "CT0001_A1_002",
+            "5",
+            "1",
+            source="1",
+            **{"Molecule Assessed for ADA INN Name": "Alpha"},
+        ),
+        _count_row(
+            "CT0002_A1_001",
+            "20",
+            "10",
+            source="48.5",
+            **{"Molecule Assessed for ADA INN Name": "Beta"},
+        ),
+        _count_row(
+            "CT0001_A1_006",
+            "10",
+            "0",
+            source="0.5",
+            **{"Molecule Assessed for ADA INN Name": "Gamma"},
+        ),
+        _count_row(
+            "CT0001_A1_003",
+            "4",
+            "3",
+            exposure="Therapeutic Naive",
+            **{"Molecule Assessed for ADA INN Name": "Alpha"},
+        ),
+        _count_row(
+            "CT0001_A1_004",
+            "8",
+            "6",
+            exposure="Therapeutic Naive",
+            **{"Molecule Assessed for ADA INN Name": "Alpha"},
+        ),
+        _count_row(
+            "CT0001_A1_005",
+            "10",
+            "10",
+            exposure="Other",
+            **{"Molecule Assessed for ADA INN Name": "Alpha"},
+        ),
+        _count_row("CT0004_A1_001", "ten", "2"),
+        _count_row("CT0005_A1_001", "", "2"),
+        _count_row(
+            "CT0006_A1_001",
+            "1",
+            "1",
+            exposure="Therapeutic Naive",
+            **{"Immunogenicity testing": "   "},
+        ),
+        _count_row("broken", "1", "1", exposure="Other"),
+        _count_row("CT0007_A1_001", "10", ""),
+        _count_row("CT0008_A1_001", "10", "11"),
+        _count_row("CT0001_A1_007", "10", "0", source="n/a"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    snapshot = _load(tmp_path)
+    counts = compute_counts(snapshot)
+
+    assert counts["source_rows"] == 14
+    assert counts["rows_with_ada_n"] == 13
+    assert counts["rows_by_exposure"] == {"exposed": 9, "naive": 3, "excluded": 2}
+    assert counts["exposed_count_issue_rows"] == {
+        "missing_n": 1,
+        "invalid_n": 1,
+        "missing_x": 1,
+        "invalid_x": 1,
+    }
+    assert counts["invalid_identity_rows_by_exposure"] == {
+        "exposed": 0,
+        "naive": 1,
+        "excluded": 1,
+    }
+    assert counts["selected_exposed"] == {
+        "cohorts": 2,
+        "distinct_trials": 2,
+        "distinct_inns": 2,
+        "sum_ada_n": 30,
+        "with_assay_description": 1,
+        "with_nab": 1,
+        "with_titer": 1,
+        "with_assay_sensitivity": 1,
+        "with_pk_impact": 1,
+        "with_efficacy_impact": 1,
+        "with_hypersensitivity": 1,
+    }
+    assert counts["selected_naive"] == {
+        "cohorts": 1,
+        "distinct_trials": 1,
+        "distinct_inns": 1,
+        "sum_ada_n": 8,
+        "with_assay_description": 0,
+        "with_nab": 0,
+        "with_titer": 0,
+        "with_assay_sensitivity": 0,
+        "with_pk_impact": 0,
+        "with_efficacy_impact": 0,
+        "with_hypersensitivity": 0,
+    }
+    assert counts["source_discrepancies_exposed"] == {
+        "over_0_5_through_2_pp": 1,
+        "over_2_pp": 1,
+    }
