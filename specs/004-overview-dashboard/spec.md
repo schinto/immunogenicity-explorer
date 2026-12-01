@@ -7,7 +7,7 @@
 | Risk | medium |
 | Frozen on | — |
 
-Revision 2 adds the approved design reference and the two explicitly authorized presentation rules below. The [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/c335c4d2118ff95a60dfe43158f6f2df6d7408ab/specs/004-overview-dashboard/spec.md) remains the baseline until this revision lands. Merge the visual reference before **Slice 4**, the first frontend slice; it does not gate the server-side slices. No other behavior, scope, budget, dependency, or API change is approved by this revision.
+Revision 2 adds the approved design reference, two presentation rules, source links for cohort tables, panel method notes and the Jinja methods page. The [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/c335c4d2118ff95a60dfe43158f6f2df6d7408ab/specs/004-overview-dashboard/spec.md) remains the baseline until this revision lands. Merge the visual reference before **Slice 4**, the first frontend slice; it does not gate the original server-side slices. No unrelated behavior, scope, budget, or dependency change is approved. Spec 002 and its API stay unchanged.
 
 ## Goal
 
@@ -65,7 +65,7 @@ Consume A's `cohort_key` = `[Trial ID, arm ID parsed from IDC Row identifier, Im
 
 HTTP 200 JSON object: `view_version` (integer `1`), `dataset_version` (string), `query` (canonical parameter object, string values, omit defaults), `state` (`ready` or `empty` according to whether `c1.cohorts` is nonzero), `observations` (array of `Observation` in ascending `source_index`), and `panels` (object with keys `c1` through `c7` below). Object member order is immaterial; ordered arrays are normative. No HTML response members.
 
-`Observation` is `{source_index, cohort_key, inn, x, n, rate_pct, wilson95_pct, source_rate_pct, discrepancy_pp, small}`. `source_index`, `x` and `n` are integers; `cohort_key` is an array of three strings; `inn` is a string or null; `small` is a boolean. `rate_pct` is a JSON number in percent, `wilson95_pct` is `[lower, upper]` in percent, and `source_rate_pct` and `discrepancy_pp` are numbers in percent and percentage points respectively, or both null unless the discrepancy is flagged. Use the latter two for the labeled R4 comparison. `Refs` below is an array of integer `source_index` references, in source order unless overridden. Every reference resolves to an observation in this response; include each referenced observation exactly once. `Share` is `{available: integer, eligible: integer, percent: number or null}`; percent is null exactly when eligible is zero. All numeric render values, classifications and ordering are computed in Python; no rounded wire rate is used as an input to a comparison.
+`Observation` is `{source_index, cohort_key, inn, x, n, rate_pct, wilson95_pct, source_rate_pct, discrepancy_pp, small, source}`. The `source` object follows the [cohort source-link contract](#revision-2-cohort-source-links). `source_index`, `x` and `n` are integers; `cohort_key` is an array of three strings; `inn` is a string or null; `small` is a boolean. `rate_pct` is a JSON number in percent, `wilson95_pct` is `[lower, upper]` in percent, and `source_rate_pct` and `discrepancy_pp` are numbers in percent and percentage points respectively, or both null unless the discrepancy is flagged. Use the latter two for the labeled R4 comparison. `Refs` below is an array of integer `source_index` references, in source order unless overridden. Every reference resolves to an observation in this response; include each referenced observation exactly once. `Share` is `{available: integer, eligible: integer, percent: number or null}`; percent is null exactly when eligible is zero. All numeric render values, classifications and ordering are computed in Python; no rounded wire rate is used as an input to a comparison.
 
 | Panel key | Fields, types and units | Array order |
 |---|---|---|
@@ -157,6 +157,55 @@ Histogram membership is `{0}`, `(0,10)`, `[10,20)`, …, `[80,90)`, `[90,100]`, 
 1. **Trial start year (C5).** Draw a median line point only for a year with at least **10 cohorts** in the current view. For a year with fewer than 10, leave a gap in the line (do not interpolate across it) and show the note `zu wenige Kohorten` in the visual and accessible data equivalent for that year. Keep the cohort-count bar and chronological position; keep `Unknown year` separate from the time axis. The threshold applies to the median-line layer only.
 2. **Source category spelling (C3).** Preserve the exact source spelling, distinct category keys, counts, and filters. If two displayed labels in the same category panel differ only by letter case, show a spelling-variant note identifying the labels. Detect a case-only match without using it to recode, merge, or rename the categories. For the unfiltered pinned snapshot, `Monoclonal antibody` (n = 1,569) and `Monoclonal Antibody` (n = 46) are a verified example, not fixed test totals. Normalization would require a later data rule.
 
+### Revision 2: cohort source links
+
+Use the existing `Trial External Source` and `External Source Identifier` fields from [Spec 002's frozen allowlist](https://github.com/schinto/immunogenicity-explorer/blob/b45ec2063e6b78d7627575787128a4dc3af47171/specs/002-data-api-v2/spec.md#field-allowlist-and-types) without changing 002. Render a `Source` cell or labeled field for each cohort row in both Jinja and Svelte: `Show cohort data`, marked small-cohort tables, C4 example arms and the comparison list, and underlying observation/detail tables. If a C4 list row represents multiple arms, list each contributing arm's source with its SC/IV arm label; do not infer a source from the trial ID or pick an arbitrary arm. Aggregate rows without corresponding cohort observations do not get invented sources.
+
+Python is the single owner of validation and linking. Extend C's `Observation` in `/overview/data` with `source: {type: string or null, identifier: string or null, href: string or null}`. Jinja uses the same Python projection. Preserve the source fields' literal values; an absent or blank field is null, and if the identifier is absent show `Not reported`. Show the source type when present and either a link whose text is the identifier or the escaped identifier as plain text. Svelte uses the server-provided nullable `href`, not a URL reconstructed from raw text.
+
+Match the exact source type and full, unmodified identifier. Use ASCII digits, case-sensitive `NCT`, and no trimming, prefix extraction, URL unwrapping or normalization to make an invalid identifier eligible.
+
+| Exact source type | Full identifier rule | Fixed HTTPS destination |
+|---|---|---|
+| `Clinicaltrials.gov` | `NCT[0-9]{8}` | `https://clinicaltrials.gov/study/<NCT>` |
+| `EU Clinical Trials Register` | `[0-9]{4}-[0-9]{6}-[0-9]{2}` | `https://www.clinicaltrialsregister.eu/ctr-search/search?query=<EudraCT>` (search, not a country-specific detail route) |
+| `Journal Article` | Bare DOI: `10\.[0-9]{4,9}/[-A-Za-z0-9._;()/+:]+`; additionally reject empty, `.` or `..` slash-delimited suffix segments | `https://doi.org/<DOI>` |
+| `FDA Label`, any other source, or any failed match | No link, even if the text matches another source's pattern | Escaped identifier as text only |
+
+The DOI matcher is a conservative linkable subset, not an existence check. Percent-encode a path segment or a query value once; for a DOI encode segment contents and retain its slash separators. Never use source data as the scheme, host or query key. External links open only on explicit activation in a new tab (`target="_blank"`, `rel="noopener noreferrer"`); the link's accessible name or adjacent text identifies the source and new-tab behavior. No resolver, preview, prefetch, preconnect, tracking, remote assets or other external request on page load, filter, expansion or focus.
+
+### Revision 2: panel notes and methods page
+
+Each displayed panel C1–C7 has a keyboard-reachable **Why this view?** disclosure with the following two-sentence copy and cited works. Use native `details` and `summary` in the Jinja path and preserve equivalent accessible disclosure behavior in the enhanced path. Repeated labels are scoped to the associated panel (and the accessible name identifies that panel); use the C3 copy in each of its four context panels. The content is available without hover, JavaScript, or an external fetch. Cite the local methods bibliography from each note. For this copy and the methods page, the only editorial sources are the supplied evidence base (`immunogenicity-evidence-base.md`) and domain brief (`immunogenicity-explorer-spec-c-domain-brief.md`); numbered references identify the publications cited in those inputs, not new claims.
+
+| Panel | Disclosure copy and citations |
+|---|---|
+| C1 — Scope | These tiles summarize the selected exposed observations, not a census of therapeutics or unique patients. The assay and NAb tiles show how often those fields were reported. [1] |
+| C2 — ADA distribution | The distribution uses one selected observation per exposed cohort; ADA frequency is measured at a timepoint, not incidence. Each cohort's x/n and 95% Wilson interval convey the precision of that observation, including when no positives were observed. [1][2][8] |
+| C3 — Context | The facets describe how the reported observations are distributed across their recorded categories. Assay and study-context differences prevent like-for-like comparisons across products. [1][3][4] |
+| C4 — Within trial vs across studies | The two sides distinguish a descriptive across-study distribution from a contrast between matched arms in the same trial. Even within a trial the arms can differ in dose and schedule; the comparison does not imply causation. [1][3][4][5] |
+| C5 — Trial start year | Calendar-year differences can reflect changes in assay methods and should not be read as clinical trends. In the golimumab re-test example, reported positivity was 4.1% with one assay and 31.7% with the newer drug-tolerant assay; it is a measurement example, not a clinical inference. [6][7] |
+| C6 — Data gaps | A field that was not reported, an explicitly untested observation, and a tested observation with zero positives are different states. Reporting gaps constrain what can be compared or interpreted, including assessments of exposure or efficacy. [1][9] |
+| C7 — Linked filters | Filters narrow the descriptive view without changing the selected observation for a cohort. The filtered view is exploratory; multiple comparisons are not adjusted. [1][2] |
+
+Add server-rendered `GET /about/methods`, with **Methods** in primary navigation on the shared shell (including Overview and Cohorts), using `aria-current="page"` only on the active destination. It returns a standalone Jinja HTML page, works on direct load and with scripts disabled, and does not require a dataset fetch to explain the method. Reuse the scope notice and attribution; do not load the dashboard enhancement there. The page includes the following sections, with citations to the local bibliography:
+
+- **IDC selection rule.** Keep one eligible observation per cohort and exposure partition, selected by the highest count-derived x/n, then larger n, smaller row sequence and earlier source order. The reporting horizon is not a measurement day, and changing a filter does not choose another observation. Attribute the original maximum convention to IDC and distinguish this app's count-based implementation and tie-breaks. [1][2]
+- **How to read x/n.** x is the count positive for ADA, n the count analyzed, and 100 × x/n is the observed percentage. Explain the 95% Wilson score interval as interval uncertainty for the observed proportion, not a claim about clinical risk or a binomial interval for a difference. [1][8]
+- **Terms.** `ADA frequency at a timepoint` denotes an observed proportion rather than longitudinal incidence. Exposed and therapeutic-naive partitions remain separate; the `cohort key` is trial ID, parsed arm ID, and `Immunogenicity testing` (ADA target). [1][2]
+- **Design tiers and limits.** Define all three tiers exactly as above. Explain assay heterogeneity, possible dose and schedule differences, and gaps in reporting; a blank does not mean zero. Filtered results are exploratory, the dataset is not exhaustive, and the page gives no causal, regulatory or medical advice. [1][3][4][5][7][9]
+- **References.** Use stable local anchors `ref-1` through `ref-9` for the following list. External bibliography links are user-activated only and follow the same new-tab and no-fetch policy as cohort source links.
+
+1. [Agnihotri et al. (2026), Immunogenicity Database Collaborative dataset paper](https://doi.org/10.3389/fimmu.2026.1816949).
+2. [IDC paper, Data Sheet 1 (dataset design and maximum-frequency convention)](https://public-pages-files-2025.frontiersin.org/articles/1816949/file/Data_Sheet_1.pdf/1816949_data-sheet_1/1).
+3. [FDA (2019), Immunogenicity Testing of Therapeutic Protein Products](https://www.fda.gov/media/119788/download).
+4. [EMA (2017), Guideline on immunogenicity assessment of therapeutic proteins](https://www.ema.europa.eu/en/documents/scientific-guideline/guideline-immunogenicity-assessment-therapeutic-proteins-revision-1_en.pdf).
+5. [FDA draft labeling guidance (source of the comparison caveat)](https://www.fda.gov/media/155871/download).
+6. [Leu et al. (2019), golimumab assay re-test](https://doi.org/10.1093/rheumatology/key309).
+7. [Song et al. (2016), review of therapeutic antibody immunogenicity](https://pmc.ncbi.nlm.nih.gov/articles/PMC4906211/).
+8. [Brown, Cai and DasGupta (2001), Interval Estimation for a Binomial Proportion](https://projecteuclid.org/euclid.ss/1009213286).
+9. [Wang et al. (2016), review of reported immunogenicity and pharmacokinetic information](https://doi.org/10.1208/s12248-015-9857-y).
+
 ### Approved visual reference: `spec-004-r2`
 
 The owner approved all five views for desktop (1440 × 900 CSS px) and phone (390 × 844 CSS px), light and dark, from host request `20261201T101552-render-immunogenicity-explorer-spec-004-r2`, completed `2026-12-01T10:16:24+00:00`. The PNGs are byte-identical to the host artifacts; `gaps` and `states` are also byte-identical to their approved r1 originals. Verify the full set with the [SHA-256 manifest](renders/spec-004-r2/SHA256SUMS) from its directory (`sha256sum -c SHA256SUMS`).
@@ -169,7 +218,7 @@ The owner approved all five views for desktop (1440 × 900 CSS px) and phone (39
 | Data gaps | [PNG](renders/spec-004-r2/gaps__desktop-light.png) | [PNG](renders/spec-004-r2/gaps__desktop-dark.png) | [PNG](renders/spec-004-r2/gaps__phone-light.png) | [PNG](renders/spec-004-r2/gaps__phone-dark.png) |
 | States | [PNG](renders/spec-004-r2/states__desktop-light.png) | [PNG](renders/spec-004-r2/states__desktop-dark.png) | [PNG](renders/spec-004-r2/states__phone-light.png) | [PNG](renders/spec-004-r2/states__phone-dark.png) |
 
-Use the reference for composition, responsive density, labels and visual hierarchy within the existing contract. Inherit B's approved local fonts and token roles (petrol for ADA measurements, blue for counts and categories, error colors only for error states). The images predate the two presentation rules immediately above; the spec text governs where they differ. The static state sheet, example excerpts, preview labels and mockup-only code are not production assets or routes. This is visual approval, not runtime, accessibility, or device acceptance.
+Use the reference for composition, responsive density, labels and visual hierarchy within the existing contract. Inherit B's approved local fonts and token roles (petrol for ADA measurements, blue for counts and categories, error colors only for error states). The images predate the revision 2 text rules, including source links and methods notes; the spec text governs where they differ. The static state sheet, example excerpts, preview labels and mockup-only code are not production assets or routes. This is visual approval, not runtime, accessibility, or device acceptance.
 
 ## Acceptance criteria
 
@@ -195,6 +244,8 @@ Use controlled public fixtures with multiple timepoints (including ties in horiz
 - **AC17 — Data-only contract (`overview_payload`).** Given exposed and naive fixtures with null cohort keys, equal-rate arms and date prefixes `1999`, `2026`, `1899`, blank and non-year text, when requesting both C routes with the same filters, then null keys appear only in C6 diagnostics, tied arms sort by arm ID, and C5 and its filter use the same year keys including `~missing`. Assert C1–C7 payload fields, types, units, null cases and array ordering, plus no HTML-fragment member. Verify equivalent Svelte and Jinja tables, and source strings that look like markup remain text.
 
 - **AC18 — Revision 2 presentation (`overview_presentation`).** Given consecutive years with 10, 9 and 10 eligible cohorts in the current view, when both overview paths render C5, then keep all three count bars, leave the middle median point and connecting segments absent, and expose `zu wenige Kohorten` for the middle year. Given source categories with distinct labels differing only by case, when both appear in a C3 panel, then retain both labels and counts and identify the spelling variant without coalescing their keys or filters. A category alone or a non-case spelling difference does not trigger that note.
+- **AC19 — Source link contract (`overview_source_links`).** Given NCT `NCT00611208`, EudraCT `2004-001236-23`, and a controlled DOI `10.1002/example(A)+B` with the matching source types, when reading the API projection and each named cohort table on native and enhanced paths, then the destination is respectively `https://clinicaltrials.gov/study/NCT00611208`, `https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23`, or `https://doi.org/10.1002/example%28A%29%2BB`, with the original identifier visible and the specified target/rel. Test wrong digit counts, lowercase or whitespace-padded NCT, malformed EudraCT, missing DOI suffix, URL-wrapped identifiers, dot segments, HTML-like raw text, mismatched source types, FDA Label, unknown and missing values. Then only plain escaped text or the missing label is displayed for nonlinkable entries, with `href: null`; each contributing arm in a grouped C4 row retains its own source. Stub outbound navigation on click; do not depend on live registries.
+- **AC20 — Methods and local-only loading (`overview_methods`).** Given JS off and on, when tabbing to and activating each C1–C7 `Why this view?` disclosure with Enter or Space, then the relevant note and working local citation anchors can be read without hover. Follow `Methods` from Overview and Cohorts, then load and reload `/about/methods` directly: all four explanation sections and the cited bibliography are present in Jinja HTML, the current navigation item is identified, and the route works without JS or loaded cohort data. Across native and enhanced Overview (default and filtered) and Methods, collect browser requests from fresh navigation through overview readiness (through document `load` and `document.fonts.ready` on Methods) and during disclosure expand/focus; then all automatic HTTP requests are same-origin. Verify absence of remote assets and connection/speculation hints as well as absence of outgoing requests. No source/bibliography URL is contacted before explicit activation.
 
 ## File plan
 
@@ -203,6 +254,7 @@ Proposed implementation paths only; the spec PR changes none of them.
 | File or area | Purpose |
 |---|---|
 | `src/ida/overview.py`, `src/ida/templates/overview.html` (proposed) | Create the overview route, consumer and server-rendered accessible fallback. |
+| `src/ida/templates/methods.html` (proposed) | Jinja methods and local bibliography anchors; reuse shared shell and attribution. |
 | `src/ida/app.py`, `src/ida/templates/base.html` | Ordered integration with the existing app and shared navigation, preserving A/B ownership and 001 behavior. |
 | `AGENTS.md` (separate guidance PR before build) | Permit the pinned dashboard-only Svelte/ECharts/Vite/TypeScript stack while retaining FastAPI/Jinja for server views and fallback; outside the spec revision and freeze PRs. |
 | `frontend/overview/`, `src/ida/static/`, `Dockerfile` (proposed) | Local dashboard enhancement, lockfile, manifest and production packaging. |
@@ -214,7 +266,7 @@ Proposed implementation paths only; the spec PR changes none of them.
 2. Add distribution, context and year views and accessible underlying observations (R4–R6, R9–R10, R12).
 3. Add the minimal SC/IV card with explicit matching, counts and limits (R4, R10, R12).
 4. First frontend slice: confirm the approved revision 2 design reference has merged. Build and package the pinned stack and required chart modules, then measure and report the production JS bundle. If it exceeds 350 KiB, stop for the owner's decision (AC15).
-5. Add linked filters and route state, verify system-theme and phone parity, and check delivery, data contract and recovery (R5, R11, AC13–AC17).
+5. Add linked filters and route state, verify system-theme and phone parity, and check delivery, data contract and recovery (R5, R11, AC13–AC17). Verify native/enhanced parity of the revision 2 presentation, source links and notes; add the Jinja methods page and navigation (AC18–AC20).
 
 ## Risks and open points
 
