@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.routing import Mount
+from starlette.staticfiles import StaticFiles
 
 from ida.app import app
 
@@ -81,14 +83,39 @@ def test_ac1_nested_missing_asset_is_a_json_404() -> None:
     assert response.json() == {"detail": "Not Found"}
 
 
-def test_assets_directory_has_no_html_index_fallback() -> None:
-    """The mount has the directory HTML fallback disabled, so `/assets/` is a 404."""
+def assets_mount() -> StaticFiles:
+    """Return the single `/assets` mount registered by the application."""
+    mounts = [route for route in app.routes if getattr(route, "path", None) == "/assets"]
+
+    assert len(mounts) == 1, "app.py must register exactly one /assets mount"
+    assert isinstance(mounts[0], Mount)
+    mounted = mounts[0].app
+    assert isinstance(mounted, StaticFiles)
+    return mounted
+
+
+def test_assets_directory_has_no_html_index_fallback(tmp_path, monkeypatch) -> None:
+    """The real mount keeps the HTML fallback off, so `/assets/` is a JSON 404."""
+    mount = assets_mount()
+
+    assert isinstance(mount, StaticFiles)
+    assert mount.html is False, "the /assets mount must be built with html=False"
+
+    # Give this very mount a directory that does contain an index: with the
+    # HTML fallback on, `/assets/` would serve that page instead of a 404.
+    (tmp_path / "index.html").write_text(
+        "<!doctype html><html><body>asset index</body></html>", encoding="utf-8"
+    )
+    monkeypatch.setattr(mount, "directory", tmp_path)
+    monkeypatch.setattr(mount, "all_directories", [str(tmp_path)])
+
     response = client.get("/assets/")
 
     assert response.status_code == 404
     assert media_type(response) == "application/json"
     assert response.json() == {"detail": "Not Found"}
     assert "location" not in response.headers
+    assert b"asset index" not in response.content
 
 
 def test_manifest_stylesheet_is_a_nonempty_css_response() -> None:

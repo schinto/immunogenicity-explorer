@@ -42,17 +42,44 @@ FONT_BUDGET = 409_600
 client = TestClient(app, follow_redirects=False)
 
 
+def installed_init() -> Path:
+    """Return `ida/__init__.py` as the distribution record places it."""
+    distribution = metadata.distribution(DISTRIBUTION)
+    return Path(str(distribution.locate_file("ida/__init__.py"))).resolve()
+
+
 def installed_static_dir() -> Path:
-    """Return `ida/static/` of the imported package."""
-    return Path(ida.__file__).resolve().parent / "static"
+    """Return `ida/static/` of the installed distribution, never a checkout."""
+    return installed_init().parent / "static"
+
+
+def fetch(path: str):
+    """Fetch one asset with identity encoding and assert the body is unencoded."""
+    response = client.get(path, headers={"accept-encoding": "identity"})
+
+    # A gzip/br body would hide the real asset size and change the bytes; the
+    # budgets of AC9 are measured on the unencoded response body only.
+    encoding = response.headers.get("content-encoding")
+    assert encoding is None or encoding.strip().lower() == "identity", (
+        f"{path} was served with content-encoding {encoding!r}, not identity"
+    )
+    return response
 
 
 def test_the_imported_package_is_the_installed_distribution() -> None:
-    """The six files are recorded in the installed distribution, not a source tree."""
+    """`ida` resolves into the installed distribution, not a shadowing `src/` tree."""
     recorded = {str(path) for path in metadata.files(DISTRIBUTION) or []}
 
     for name in [*MANIFEST, *NOTICES]:
         assert f"ida/static/{name}" in recorded, f"{name} is missing from the installed wheel"
+
+    imported = Path(ida.__file__).resolve()
+    assert imported == installed_init(), (
+        f"the imported package ({imported}) is not the installed distribution "
+        f"({installed_init()}); a checkout is shadowing the wheel"
+    )
+    assert installed_static_dir().is_dir(), "the installed distribution has no ida/static/"
+    assert Path(imported).parent / "static" == installed_static_dir()
 
 
 @pytest.mark.parametrize("name", [*MANIFEST, *NOTICES])
@@ -68,7 +95,7 @@ def test_every_required_asset_is_present_and_nonempty_in_the_image(name: str) ->
 def test_the_mount_serves_the_installed_bytes(name: str) -> None:
     """AC7: served bodies are byte-identical to the installed files, with the right type."""
     installed = (installed_static_dir() / name).read_bytes()
-    response = client.get(f"/assets/{name}", headers={"accept-encoding": "identity"})
+    response = fetch(f"/assets/{name}")
 
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0].strip().lower() == MANIFEST[name]
@@ -76,13 +103,10 @@ def test_the_mount_serves_the_installed_bytes(name: str) -> None:
 
 
 def test_the_installed_bodies_stay_within_the_budgets() -> None:
-    """AC9: measured with identity encoding against the production image."""
-    css = (installed_static_dir() / "explorer.css").stat().st_size
-    fonts = sum(
-        (installed_static_dir() / name).stat().st_size
-        for name in MANIFEST
-        if name.endswith(".woff2")
-    )
+    """AC9: the identity-encoded HTTP bodies of the production image meet the caps."""
+    bodies = {name: fetch(f"/assets/{name}") for name in MANIFEST}
+    css = len(bodies["explorer.css"].content)
+    fonts = sum(len(bodies[name].content) for name in MANIFEST if name.endswith(".woff2"))
 
     assert css <= CSS_BUDGET
     assert fonts <= FONT_BUDGET
