@@ -12,18 +12,26 @@ The offline gate (`UV_OFFLINE=1 ./check.sh`) never collects this directory.
 from __future__ import annotations
 
 import hashlib
+import re
 from importlib import metadata
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 import ida
-from ida.app import app
+from ida.app import DataUnavailableError, app, get_cohorts
+from ida.models import Cohort
 
 pytestmark = pytest.mark.image
 
 DISTRIBUTION = "immunogenicity-explorer"
+
+CONTEXT_NOTICE = (
+    "ADA rates of different therapeutics are not comparable without their clinical context."
+)
+DOI_URL = "https://doi.org/10.3389/fimmu.2026.1816949"
 
 #: Served file and the media type its response must carry.
 MANIFEST: dict[str, str] = {
@@ -136,3 +144,90 @@ def test_a_missing_asset_stays_a_json_404_in_the_image() -> None:
     assert response.headers["content-type"].split(";")[0].strip().lower() == "application/json"
     assert response.json() == {"detail": "Not Found"}
     assert "location" not in response.headers
+
+
+def _unavailable() -> list[object]:
+    """Raise the application's own data-unavailable error for the 503 page."""
+    raise DataUnavailableError("The cohort data is not available.")
+
+
+def _controlled() -> list[Cohort]:
+    """Return one deterministic cohort so the root page does not need the dataset."""
+    return [
+        Cohort(
+            row_id="CI_001",
+            trial_id="CI0001",
+            inn_name="Controlled substance",
+            indication_category="Controlled category",
+            route="Subcutaneous",
+            n_analyzed=120,
+            n_ada_positive=12,
+            ada_frequency_percent=10.0,
+        )
+    ]
+
+
+def fetch_html(path: str, dependency: Any = _controlled) -> Any:
+    """Render an HTML page in the image with a controlled dependency."""
+    app.dependency_overrides[get_cohorts] = dependency
+    try:
+        return client.get(path)
+    finally:
+        app.dependency_overrides.pop(get_cohorts, None)
+
+
+def assert_page_delivers_no_script_or_diagnostic(html: str) -> None:
+    """AC7: no script, theme control or mockup diagnostic in a delivered page."""
+    assert "<script" not in html.lower()
+    assert "Mockup check" not in html
+    assert "auditMockup" not in html
+    assert not re.search(r"""name=["']theme""", html, re.IGNORECASE)
+    assert not re.search(r"""id=["']theme""", html, re.IGNORECASE)
+
+
+def test_the_root_page_uses_only_local_assets_and_keeps_attribution() -> None:
+    """AC7: the served root HTML references the local stylesheet and no script."""
+    response = fetch_html("/")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0].strip().lower() == "text/html"
+    html = response.text
+    assert len(re.findall(r"""<meta name="viewport" """, html)) == 1
+    assert 'content="width=device-width, initial-scale=1"' in html
+    assert '<link rel="stylesheet" href="/assets/explorer.css">' in html
+    assert_page_delivers_no_script_or_diagnostic(html)
+    assert CONTEXT_NOTICE in html
+    assert "Source: Immunogenicity Database Collaborative" in html
+    assert "License: CC BY 4.0" in html
+    assert f'href="{DOI_URL}"' in html
+
+    references = re.findall(r'(?:src|href)="([^"]+)"', html)
+    external = [url for url in references if url.startswith(("http://", "https://"))]
+    # The only external reference is the user-activated DOI link.
+    assert external == [DOI_URL]
+    assert all(url.startswith(("/", "#")) for url in references if url not in external)
+
+
+def test_the_html_503_page_keeps_notice_and_attribution_without_reset() -> None:
+    """AC1/AC7: the installed 503 page is the shell, notice and attribution only."""
+    response = fetch_html("/", _unavailable)
+
+    assert response.status_code == 503
+    html = response.text
+    assert 'id="unavailable"' in html
+    assert CONTEXT_NOTICE in html
+    assert f'href="{DOI_URL}"' in html
+    assert 'id="reset-filters"' not in html
+    assert_page_delivers_no_script_or_diagnostic(html)
+
+
+@pytest.mark.parametrize("path", list(MANIFEST))
+def test_each_manifest_url_is_a_nonempty_asset_not_an_html_fallback(path: str) -> None:
+    """AC7: the four manifest URLs serve their own bytes, never an HTML page."""
+    response = fetch(f"/assets/{path}")
+    body = response.content
+
+    assert response.status_code == 200
+    assert body
+    assert b"<!doctype html" not in body.lower()
+    assert b"<html" not in body.lower()
