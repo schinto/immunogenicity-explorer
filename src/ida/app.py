@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ida import __version__
@@ -58,6 +59,15 @@ app = FastAPI(
 
 #: Successful load result, kept for the lifetime of the process.
 _cohorts_cache: list[Cohort] | None = None
+
+#: One mount for the checked-in package assets, served from the installed
+#: `ida/static/` directory. `html=False` disables the directory HTML fallback, so
+#: a missing asset stays a 404 instead of becoming an index page.
+app.mount(
+    "/assets",
+    StaticFiles(directory=Path(__file__).parent / "static", html=False),
+    name="assets",
+)
 
 
 class DataUnavailableError(RuntimeError):
