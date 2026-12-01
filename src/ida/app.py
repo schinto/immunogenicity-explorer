@@ -9,6 +9,7 @@ module-level cache (see the data access contract of spec 001).
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 from dataclasses import asdict
 from pathlib import Path
@@ -60,6 +61,12 @@ app = FastAPI(
 
 #: Successful load result, kept for the lifetime of the process.
 _cohorts_cache: list[Cohort] | None = None
+
+#: The font container type is not known to every Python the application runs
+#: on (the production image's Python 3.13 reports `application/octet-stream`),
+#: so register it explicitly. Spec 003 AC7 requires the stylesheet's faces to
+#: be served as `font/woff2` from the installed package.
+mimetypes.add_type("font/woff2", ".woff2")
 
 #: One mount for the checked-in package assets, served from the installed
 #: `ida/static/` directory. `html=False` disables the directory HTML fallback, so

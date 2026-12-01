@@ -121,29 +121,39 @@ def _controlled_dependency(request: Request) -> list[Cohort]:
 
 
 @pytest.fixture(scope="session")
-def browser() -> Iterator[object]:
-    """Launch the pinned Chromium once for the whole browser session."""
+def playwright_session() -> Iterator[Any]:
+    """Open one Playwright instance for both engines of the session.
+
+    The sync API keeps its dispatcher loop running for as long as the context
+    manager is open, so a second `sync_playwright()` in the same thread raises
+    "It looks like you are using Playwright Sync API inside the asyncio loop".
+    Chromium and WebKit must therefore share this single instance instead of
+    nesting one context manager inside the other.
+    """
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
-        instance = playwright.chromium.launch()
-        try:
-            yield instance
-        finally:
-            instance.close()
+        yield playwright
 
 
 @pytest.fixture(scope="session")
-def webkit_browser() -> Iterator[object]:
-    """Launch the pinned WebKit once; it serves the `iPhone 13` phone profile."""
-    from playwright.sync_api import sync_playwright
+def browser(playwright_session: Any) -> Iterator[object]:
+    """Launch the pinned Chromium once for the whole browser session."""
+    instance = playwright_session.chromium.launch()
+    try:
+        yield instance
+    finally:
+        instance.close()
 
-    with sync_playwright() as playwright:
-        instance = playwright.webkit.launch()
-        try:
-            yield instance
-        finally:
-            instance.close()
+
+@pytest.fixture(scope="session")
+def webkit_browser(playwright_session: Any) -> Iterator[object]:
+    """Launch the pinned WebKit once; it serves the `iPhone 13` phone profile."""
+    instance = playwright_session.webkit.launch()
+    try:
+        yield instance
+    finally:
+        instance.close()
 
 
 @pytest.fixture(scope="session")
