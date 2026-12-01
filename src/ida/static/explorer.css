@@ -240,6 +240,10 @@ input:focus-visible {
   align-items: flex-end;
   gap: 12px 16px;
   margin: 0 0 20px;
+  padding: 20px 24px;
+  border: 1px solid var(--divider);
+  border-radius: 4px;
+  background: var(--surface);
 }
 
 .filter-field {
@@ -367,6 +371,7 @@ input:focus-visible {
   #filters {
     display: grid;
     grid-template-columns: 1fr 1fr;
+    padding: 16px;
   }
 
   #filters .filter-field:first-child {

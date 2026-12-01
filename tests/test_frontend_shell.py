@@ -38,6 +38,13 @@ DOI_URL = f"https://doi.org/{DOI}"
 #: Footer facts required on every HTML page.
 FOOTER_TEXTS = ("Immunogenicity Database Collaborative", "CC BY 4.0", DOI)
 
+#: The exact neutral placeholders required by spec 003; never accessible names.
+FILTER_PLACEHOLDERS = {
+    "inn": "All substances",
+    "indication": "All categories",
+    "route": "All routes",
+}
+
 client = TestClient(app)
 
 
@@ -223,6 +230,31 @@ def main_inner(html: str) -> str:
     return matches[0]
 
 
+def element_start(html: str, tag: str, element_id: str) -> int:
+    """Return the offset of the opening tag with `id=element_id`.
+
+    Matching by tag and id, rather than by a literal opening tag, tolerates
+    valid accessibility attributes such as `role="table"` or `aria-label`.
+    """
+    pattern = rf"<{tag}\b([^>]*)>"
+    for match in re.finditer(pattern, html, re.S):
+        if tag_attributes(match.group(1)).get("id") == element_id:
+            return match.start()
+    raise AssertionError(f"the page has no <{tag} id={element_id!r}>")
+
+
+def element_inner(html: str, tag: str, element_id: str) -> str:
+    """Return the inner HTML of the single element with `id=element_id`."""
+    pattern = rf"<{tag}\b([^>]*)>(.*?)</{tag}>"
+    matches = [
+        match
+        for match in re.finditer(pattern, html, re.S)
+        if tag_attributes(match.group(1)).get("id") == element_id
+    ]
+    assert len(matches) == 1, f"expected exactly one <{tag} id={element_id!r}>"
+    return matches[0].group(2)
+
+
 def visible_cell_text(cell_html: str) -> str:
     """Return the collapsed visible text of one table cell, dropping any markup."""
     return " ".join(re.sub(r"<[^>]+>", " ", cell_html).split())
@@ -356,7 +388,7 @@ def test_ac1_notice_sits_between_the_filters_and_the_results(root_client: TestCl
     form_end = html.index("</form>")
     notice = html.index('<p id="context-notice">')
     total = html.index('id="total"')
-    table = html.index('<table id="cohorts">')
+    table = element_start(html, "table", "cohorts")
     assert form_end < notice < total < table, "the notice must precede the results"
 
 
@@ -390,6 +422,50 @@ def test_ac3_each_filter_label_is_grouped_with_its_control(root_client: TestClie
         linked_ids.add(label.group(1))
     assert linked_ids == {"inn", "indication", "route"}
     assert "<button" not in "".join(groups), "the submit action is not a filter field"
+
+
+def test_ac4_filter_inputs_render_the_approved_placeholders(root_client: TestClient) -> None:
+    """Every filter input carries the exact neutral placeholder from the spec.
+
+    Placeholders are static even when a filter is applied; the applied value is
+    echoed separately in the `value` attribute.
+    """
+    html = root_client.get("/?inn=adalimumab").text
+
+    inputs = {
+        attributes.get("id"): attributes
+        for attributes in (tag_attributes(raw) for raw in opening_tags(html, "input"))
+    }
+    for element_id, placeholder in FILTER_PLACEHOLDERS.items():
+        assert element_id in inputs, f"the {element_id} filter input is missing"
+        assert inputs[element_id].get("placeholder") == placeholder
+    assert inputs["inn"].get("value") == "adalimumab"
+    assert inputs["indication"].get("value") == ""
+    assert inputs["route"].get("value") == ""
+
+
+def test_ac8_filter_surface_uses_the_approved_bordered_themed_panel() -> None:
+    """The filter fields and submit action sit on the approved themed surface.
+
+    The approved desktop and phone references show a bordered, padded surface
+    around the form; bare layout spacing is not enough.
+    """
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    filters = css_rule(css, "#filters")
+    assert "background: var(--surface)" in filters
+    assert re.search(r"border:\s*1px solid var\(--divider\)", filters), (
+        "the filter surface needs a visible themed border"
+    )
+    radius = re.search(r"border-radius:\s*([^;]+);", filters)
+    assert radius is not None and radius.group(1).strip() == "4px"
+    padding = re.search(r"padding:\s*([^;]+);", filters)
+    assert padding is not None, "the filter surface needs its own padding"
+    assert padding.group(1).strip() not in {"0", "0px"}
+
+    placeholder = css_rule(css, "#filters input::placeholder")
+    assert "color: var(--text-placeholder)" in placeholder
+    assert "font-style: italic" in placeholder
 
 
 def test_ac3_filter_fields_stack_their_labels_above_the_controls() -> None:
@@ -450,7 +526,7 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
 
     form_end = html.index("</form>")
     notice = html.index('<p id="context-notice">')
-    table = html.index('<table id="cohorts">')
+    table = element_start(html, "table", "cohorts")
     assert form_end < notice < table
 
     links = navigation_links(response.text)
@@ -458,11 +534,38 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
     assert links[0]["href"] == "/"
     assert links[0].get("aria-current") == "page"
 
-    pagination = re.search(r'<nav id="pagination">(.*?)</nav>', html, re.S)
-    assert pagination is not None
-    assert 'rel="prev"' in pagination.group(1)
-    assert "?page=1" in pagination.group(1)
-    assert 'rel="next"' not in pagination.group(1)
+    pagination = element_inner(html, "nav", "pagination")
+    assert 'rel="prev"' in pagination
+    assert "?page=1" in pagination
+    assert 'rel="next"' not in pagination
+
+
+def test_ac3_populated_page_parsing_tolerates_table_role_and_pagination_name(
+    populated_client: TestClient,
+) -> None:
+    """The result-order and pagination checks survive valid accessibility attributes.
+
+    A later slice may restate the table role with `role="table"` and give the
+    pagination landmark a distinguishing accessible name; neither may break the
+    notice placement or pagination assertions.
+    """
+    html = without_comments(populated_client.get("/?page=2").text)
+    table_open = re.search(r"<table\b[^>]*>", html)
+    assert table_open is not None
+    hardening = html.replace(table_open.group(0), table_open.group(0)[:-1] + ' role="table">', 1)
+    pagination_open = re.search(r'<nav\b[^>]*\bid="pagination"[^>]*>', hardening)
+    assert pagination_open is not None
+    hardening = hardening.replace(
+        pagination_open.group(0), pagination_open.group(0)[:-1] + ' aria-label="Pagination">', 1
+    )
+    assert 'role="table"' in hardening
+    assert 'aria-label="Pagination"' in hardening
+
+    assert element_start(hardening, "table", "cohorts") > hardening.index('<p id="context-notice">')
+    pagination = element_inner(hardening, "nav", "pagination")
+    assert 'rel="prev"' in pagination
+    assert "?page=1" in pagination
+    assert 'rel="next"' not in pagination
 
 
 def test_ac6_shell_offers_a_skip_link_to_main(root_client: TestClient) -> None:
