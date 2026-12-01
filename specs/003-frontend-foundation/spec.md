@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-01 |
 
 ## Goal
 
