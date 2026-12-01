@@ -154,6 +154,13 @@ body {
   top: 8px;
 }
 
+/* The focused link floats over the shell, so its outline must contrast with
+ * --shell, not with the surface beneath the link. */
+.skip-link:focus-visible {
+  outline: 2px solid var(--shell-indicator);
+  outline-offset: 3px;
+}
+
 #site-header {
   background: var(--shell);
   color: var(--shell-text);
@@ -353,6 +360,21 @@ input:focus-visible {
 
   h1 {
     font-size: 23px;
+  }
+
+  /* Approved phone filter shell: Active substance on its own row,
+   * Indication category and Route share the second row, submit the third. */
+  #filters {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  #filters .filter-field:first-child {
+    grid-column: 1 / -1;
+  }
+
+  #filters button {
+    grid-column: 1 / -1;
   }
 }
 

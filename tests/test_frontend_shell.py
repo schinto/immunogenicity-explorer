@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import re
+import textwrap
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -222,6 +223,46 @@ def main_inner(html: str) -> str:
     return matches[0]
 
 
+def visible_cell_text(cell_html: str) -> str:
+    """Return the collapsed visible text of one table cell, dropping any markup."""
+    return " ".join(re.sub(r"<[^>]+>", " ", cell_html).split())
+
+
+def hex_rgb(value: str) -> tuple[float, float, float]:
+    """Return the sRGB channels of a `#rrggbb` colour as floats in 0..1."""
+    digits = value.lstrip("#")
+    assert len(digits) == 6, value
+    red, green, blue = (int(digits[index : index + 2], 16) / 255 for index in (0, 2, 4))
+    return red, green, blue
+
+
+def relative_luminance(value: str) -> float:
+    """Return the WCAG relative luminance of a `#rrggbb` colour."""
+    channels = [
+        channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+        for channel in hex_rgb(value)
+    ]
+    red, green, blue = channels
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast_ratio(first: str, second: str) -> float:
+    """Return the WCAG contrast ratio between two `#rrggbb` colours."""
+    lighter, darker = sorted((relative_luminance(first), relative_luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def theme_token(css: str, scheme: str, name: str) -> str:
+    """Return the literal `#rrggbb` value of a custom property in one scheme."""
+    if scheme == "light":
+        scope = css_rule(css, ":root")
+    else:
+        scope = css_media_block(css, "@media (prefers-color-scheme: dark)")
+    match = re.search(rf"{re.escape(name)}\s*:\s*(#[0-9a-fA-F]{{6}})", scope)
+    assert match is not None, f"the token {name} is not defined for the {scheme} scheme"
+    return match.group(1)
+
+
 @pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
 def test_ac8_root_pages_declare_one_unrestricted_viewport(
     root_client: TestClient, path: str
@@ -361,6 +402,28 @@ def test_ac3_filter_fields_stack_their_labels_above_the_controls() -> None:
     assert "display: block" in css_rule(css, "#filters label")
 
 
+def test_ac3_phone_filter_layout_gives_indication_and_route_one_row() -> None:
+    """At the phone breakpoint the approved three-row filter layout applies.
+
+    Active substance spans the first row, indication category and route share the
+    second row, and the submit action spans the third. This is a source-level
+    check; the rendered browser matrix belongs to a later slice.
+    """
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    mobile = textwrap.dedent(css_media_block(css, "@media (max-width: 600px)"))
+    filters = css_rule(mobile, "#filters")
+    assert "display: grid" in filters
+    columns = re.search(r"grid-template-columns:\s*([^;]+);", filters)
+    assert columns is not None, "the phone filter grid must declare its columns"
+    assert len(columns.group(1).split()) == 2, "the phone filter grid must have two columns"
+
+    first = css_rule(mobile, "#filters .filter-field:first-child")
+    assert "grid-column: 1 / -1" in first, "Active substance spans the first row"
+    submit = css_rule(mobile, "#filters button")
+    assert "grid-column: 1 / -1" in submit, "the submit action spans the third row"
+
+
 def test_ac3_populated_second_page_keeps_navigation_and_notice(
     populated_client: TestClient,
 ) -> None:
@@ -370,11 +433,20 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
     assert response.status_code == 200
     html = without_comments(response.text)
     assert "60 results" in html
-    body = re.search(r"<tbody>(.*?)</tbody>", html, re.S)
+    body = re.search(r"<tbody\b[^>]*>(.*?)</tbody>", html, re.S)
     assert body is not None
-    trial_ids = re.findall(r"<tr>\s*<td>(CT\d+)</td>", body.group(1))
-    assert len(trial_ids) == 10, "the second page of 60 rows holds 10 measured rows"
-    assert trial_ids[0] == "CT0051"
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", body.group(1), re.S)
+    assert len(rows) == 10, "the second page of 60 rows holds 10 measured rows"
+    trial_ids = []
+    for row in rows:
+        cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
+        assert cells, "every cohort row has cells"
+        identifier = re.search(r"CT\d{4}", visible_cell_text(cells[0]))
+        assert identifier is not None, "the first cell carries the trial identifier"
+        trial_ids.append(identifier.group(0))
+    assert trial_ids == [f"CT{number:04d}" for number in range(51, 61)], (
+        "the second page renders the measured rows in order"
+    )
 
     form_end = html.index("</form>")
     notice = html.index('<p id="context-notice">')
@@ -418,6 +490,34 @@ def test_ac6_skip_link_is_hidden_until_it_receives_focus() -> None:
     assert "visibility: hidden" not in rule
     focus = css_rule(css, ".skip-link:focus")
     assert "top:" in focus
+
+
+def test_ac6_skip_link_focus_outline_contrasts_with_the_header_in_both_themes() -> None:
+    """The focused skip link's outline reaches 3:1 against the header it sits over.
+
+    When focused, the skip link floats over `#site-header`. The generic accent
+    outline only reached 1.82:1 against the light shell, below AC6's 3:1
+    minimum, so the shell indicator token is required in both schemes.
+    """
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    focus = css_rule(css, ".skip-link:focus-visible")
+    outline = re.search(r"outline:\s*2px solid var\((--[a-z-]+)\)", focus)
+    assert outline is not None, "the skip link focus outline must be a shell token"
+    outline_token = outline.group(1)
+
+    header = re.search(r"background:\s*var\((--[a-z-]+)\)", css_rule(css, "#site-header"))
+    assert header is not None
+    header_token = header.group(1)
+
+    for scheme in ("light", "dark"):
+        ratio = contrast_ratio(
+            theme_token(css, scheme, outline_token),
+            theme_token(css, scheme, header_token),
+        )
+        assert ratio >= 3.0, (
+            f"the {scheme} skip link outline contrast is {ratio:.2f}:1, below the 3:1 minimum"
+        )
 
 
 def test_ac8_applied_shell_states_use_the_theme_tokens() -> None:
