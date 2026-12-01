@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ida import __version__
+from ida.api_v2 import router as api_v2_router
 from ida.data import (
     PAGE_SIZE,
     DataFormatError,
@@ -68,6 +69,9 @@ app.mount(
     StaticFiles(directory=Path(__file__).parent / "static", html=False),
     name="assets",
 )
+
+#: Read-only v2 routes; they must not change v1, the HTML pages or `/health`.
+app.include_router(api_v2_router)
 
 
 class DataUnavailableError(RuntimeError):
