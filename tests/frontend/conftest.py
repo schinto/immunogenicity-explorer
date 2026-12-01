@@ -14,6 +14,7 @@ changed for it, and browser contexts opt in through their own headers.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -38,13 +39,10 @@ DESKTOP_VIEWPORT = {"width": 1440, "height": 900}
 #: Phone viewport of both emulated phone profiles.
 PHONE_VIEWPORT = {"width": 390, "height": 844}
 
-#: Emulated phone context options: a real touch surface is required for `.tap()`.
-PHONE_CONTEXT = {
-    "viewport": PHONE_VIEWPORT,
-    "device_scale_factor": 3,
-    "is_mobile": True,
-    "has_touch": True,
-}
+#: The named device descriptors of the pinned matrix (spec 003 profile table).
+PIXEL_7_DEVICE = "Pixel 7"
+IPHONE_13_DEVICE = "iPhone 13"
+PROFILE_DEVICES = {"chromium": PIXEL_7_DEVICE, "webkit": IPHONE_13_DEVICE}
 
 #: Request header that turns the controlled dependency into an unavailable one.
 UNAVAILABLE_HEADER = "x-ida-unavailable"
@@ -198,10 +196,69 @@ def open_page() -> Iterator[Any]:
             context.close()
 
 
+def phone_context(
+    playwright: Any, engine: str, scheme: str = "light", **extra: Any
+) -> dict[str, Any]:
+    """Return the named device descriptor of `engine` at the pinned 390 x 844 viewport.
+
+    The descriptor supplies the engine's real `Pixel 7` or `iPhone 13` user
+    agent, device scale factor and touch support; the viewport is overridden to
+    the 390 x 844 portrait size pinned by spec 003.
+    """
+    options = dict(playwright.devices[PROFILE_DEVICES[engine]])
+    options.pop("default_browser_type", None)
+    options["viewport"] = dict(PHONE_VIEWPORT)
+    options["color_scheme"] = scheme
+    options.update(extra)
+    return options
+
+
+def phone_page_for(
+    engine: Any,
+    playwright: Any,
+    open_page: Any,
+    engine_name: str,
+    scheme: str = "light",
+    unavailable: bool = False,
+    **extra: Any,
+) -> Any:
+    """Open a named-profile phone page in a fresh context of `engine`."""
+    options = phone_context(playwright, engine_name, scheme, **extra)
+    if unavailable:
+        options["extra_http_headers"] = {UNAVAILABLE_HEADER: "1"}
+    return open_page(engine, **options)
+
+
+def profile_report(page: Any, engine: str, browser_version: str, scheme: str) -> dict[str, Any]:
+    """Return and print the actual browser, viewport and scheme of one profile page."""
+    observed = page.evaluate(
+        """() => ({
+            userAgent: navigator.userAgent,
+            width: window.innerWidth,
+            height: window.innerHeight,
+            mediaScheme: window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark' : 'light',
+            cssColorScheme: getComputedStyle(document.documentElement).colorScheme,
+            devicePixelRatio: window.devicePixelRatio,
+        })"""
+    )
+    report = {
+        "engine": engine,
+        "device": PROFILE_DEVICES[engine],
+        "browserVersion": browser_version,
+        "requestedScheme": scheme,
+        **observed,
+    }
+    print("PROFILE " + json.dumps(report, sort_keys=True))
+    return report
+
+
 @pytest.fixture
-def phone_page(browser: object) -> Iterator[object]:
-    """Return a touch-enabled Chromium 390 x 844 phone page, light scheme."""
-    context = browser.new_context(**PHONE_CONTEXT, color_scheme="light")  # type: ignore[attr-defined]
+def phone_page(playwright_session: Any, browser: object) -> Iterator[object]:
+    """Return a named `Pixel 7` Chromium 390 x 844 page in the light scheme."""
+    context = browser.new_context(  # type: ignore[attr-defined]
+        **phone_context(playwright_session, "chromium", "light")
+    )
     page = context.new_page()
     try:
         yield page
@@ -210,9 +267,11 @@ def phone_page(browser: object) -> Iterator[object]:
 
 
 @pytest.fixture
-def phone_page_dark(browser: object) -> Iterator[object]:
-    """Return a touch-enabled Chromium 390 x 844 phone page, dark scheme."""
-    context = browser.new_context(**PHONE_CONTEXT, color_scheme="dark")  # type: ignore[attr-defined]
+def phone_page_dark(playwright_session: Any, browser: object) -> Iterator[object]:
+    """Return a named `Pixel 7` Chromium 390 x 844 page in the dark scheme."""
+    context = browser.new_context(  # type: ignore[attr-defined]
+        **phone_context(playwright_session, "chromium", "dark")
+    )
     page = context.new_page()
     try:
         yield page
@@ -395,6 +454,83 @@ def visible_labels(page: Any) -> list[dict[str, Any]]:
     )
 
 
+def table_header_exposure(page: Any) -> dict[str, Any]:
+    """Return the engine's accessibility snapshot of the header row and first data row.
+
+    `aria_snapshot()` reads the browser's own accessibility tree, so the header
+    and cell roles below are engine evidence, not a DOM re-implementation. The
+    snapshot's `columnheader`/`cell` names are the resolved accessible names.
+    """
+    rows = page.locator("#cohorts tbody tr").count()
+    return {
+        "headers": page.locator("#cohorts thead tr").aria_snapshot(),
+        "row": page.locator("#cohorts tbody tr").first.aria_snapshot() if rows else None,
+        "rows": rows,
+    }
+
+
+def aria_names(snapshot: str) -> list[dict[str, str]]:
+    """Return role/name pairs of the nodes of an ARIA snapshot in document order."""
+    nodes = []
+    for line in snapshot.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("- "):
+            continue
+        node = stripped[2:]
+        match = re.match(r'^(?P<role>[a-z]+)(?: "(?P<name>[^"]*)")?', node)
+        if match:
+            nodes.append({"role": match.group("role"), "name": match.group("name") or ""})
+    return nodes
+
+
+def row_cell_geometry(page: Any) -> list[dict[str, Any]]:
+    """Return each first-row cell's rectangle, its row bounds and its scroll overflow."""
+    return page.evaluate(
+        """() => {
+            const row = document.querySelector('#cohorts tbody tr');
+            if (!row) return [];
+            const rowRect = row.getBoundingClientRect();
+            return [...row.querySelectorAll('td')].map((cell) => {
+                const rect = cell.getBoundingClientRect();
+                return {
+                    left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+                    width: rect.width, height: rect.height,
+                    rowLeft: rowRect.left, rowRight: rowRect.right,
+                    rowTop: rowRect.top, rowBottom: rowRect.bottom,
+                    scrollWidth: cell.scrollWidth, clientWidth: cell.clientWidth,
+                    scrollHeight: cell.scrollHeight, clientHeight: cell.clientHeight,
+                };
+            });
+        }"""
+    )
+
+
+def assert_cells_inside_row_without_overlap(geometry: list[dict[str, Any]]) -> None:
+    """Assert seven cells stay inside their row and no two cells overlap."""
+    assert len(geometry) == 7, f"expected seven cells, found {len(geometry)}"
+    for index, cell in enumerate(geometry):
+        assert cell["left"] >= cell["rowLeft"] - 0.5, f"cell {index + 1} leaves its row"
+        assert cell["right"] <= cell["rowRight"] + 0.5, f"cell {index + 1} leaves its row"
+        assert cell["top"] >= cell["rowTop"] - 0.5, f"cell {index + 1} leaves its row"
+        assert cell["bottom"] <= cell["rowBottom"] + 0.5, f"cell {index + 1} leaves its row"
+        assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (
+            f"cell {index + 1} clips {cell['scrollWidth']} px into {cell['clientWidth']} px"
+        )
+        assert cell["scrollHeight"] <= cell["clientHeight"] + 1, (
+            f"cell {index + 1} clips {cell['scrollHeight']} px into {cell['clientHeight']} px"
+        )
+    for first in range(len(geometry)):
+        for second in range(first + 1, len(geometry)):
+            a, b = geometry[first], geometry[second]
+            overlap = (
+                a["left"] < b["right"] - 0.5
+                and b["left"] < a["right"] - 0.5
+                and a["top"] < b["bottom"] - 0.5
+                and b["top"] < a["bottom"] - 0.5
+            )
+            assert not overlap, f"cells {first + 1} and {second + 1} overlap: {a} {b}"
+
+
 def focus_outline(page: Any, selector: str) -> dict[str, Any]:
     """Return the computed focus outline and the background behind its offset.
 
@@ -480,7 +616,13 @@ TEXT_PROBES = (
 
 
 def colour_audit(page: Any) -> list[dict[str, Any]]:
-    """Return foreground, effective background and type size of visible text."""
+    """Return foreground, effective background and type size of visible text.
+
+    Placeholder samples use the computed `::placeholder` colour. WebKitGTK does
+    not always resolve that pseudo-element, so the spec's computed
+    `--text-placeholder` token is the fallback; the sample records which source
+    produced the colour so the evidence stays explicit.
+    """
     return page.evaluate(
         """(selectors) => {
             const parse = (value) => {
@@ -506,13 +648,37 @@ def colour_audit(page: Any) -> list[dict[str, Any]]:
                     if (rect.width === 0 || rect.height === 0) continue;
                     const tag = element.tagName.toLowerCase();
                     let text = (element.innerText || '').trim();
+                    let colourSource = 'text';
+                    const style = getComputedStyle(element);
+                    let colour = parse(style.color);
                     if (!text && (tag === 'input' || tag === 'textarea')) {
                         text = element.getAttribute('placeholder') || '';
+                        if (text) {
+                            let pseudo = null;
+                            try {
+                                pseudo = getComputedStyle(element, '::placeholder');
+                            } catch (error) {
+                                pseudo = null;
+                            }
+                            const placeholder = pseudo ? parse(pseudo.color) : null;
+                            const sameAsElement = placeholder && colour
+                                && placeholder.r === colour.r && placeholder.g === colour.g
+                                && placeholder.b === colour.b;
+                            if (placeholder && placeholder.a > 0.01 && !sameAsElement) {
+                                colour = placeholder;
+                                colourSource = 'placeholder-pseudo';
+                            } else {
+                                const token = getComputedStyle(document.documentElement)
+                                    .getPropertyValue('--text-placeholder').trim();
+                                const fallback = parse(token);
+                                if (fallback) {
+                                    colour = fallback;
+                                    colourSource = 'placeholder-token';
+                                }
+                            }
+                        }
                     }
-                    if (!text) continue;
-                    const style = getComputedStyle(element);
-                    const colour = parse(style.color);
-                    if (!colour) continue;
+                    if (!text || !colour) continue;
                     samples.push({
                         selector,
                         text: text.slice(0, 40),
@@ -520,6 +686,7 @@ def colour_audit(page: Any) -> list[dict[str, Any]]:
                         background: effective(element),
                         fontSize: parseFloat(style.fontSize),
                         fontWeight: style.fontWeight,
+                        colourSource,
                     });
                 }
             }
@@ -589,32 +756,120 @@ def assert_viewport_metadata(report: dict[str, Any], width: int) -> None:
     )
 
 
-def accessible_names(page: Any) -> dict[str, str]:
-    """Return the user-facing name of every required control."""
+def aria_node(page: Any, selector: str, index: int = 0) -> dict[str, str] | None:
+    """Return the engine's role and accessible name for one element."""
+    locator = page.locator(selector).nth(index)
+    if locator.count() == 0:
+        return None
+    nodes = aria_names(locator.aria_snapshot())
+    return nodes[0] if nodes else None
+
+
+def accessible_names(page: Any) -> dict[str, Any]:
+    """Return the engine-computed role and accessible name of each required control.
+
+    This reads the browser's accessibility tree through `aria_snapshot()`, not
+    ARIA attributes or label text in the DOM, so a name that is visually right
+    but absent from the accessibility tree fails here.
+    """
+    names: dict[str, Any] = {
+        "navigation": aria_node(page, "#primary-navigation a"),
+        "inn": aria_node(page, '#filters input[name="inn"]'),
+        "indication": aria_node(page, '#filters input[name="indication"]'),
+        "route": aria_node(page, '#filters input[name="route"]'),
+        "submit": aria_node(page, "#filters button"),
+        "doi": aria_node(page, ".doi-link"),
+        "reset": aria_node(page, "#reset-filters"),
+        "pagination": [
+            aria_node(page, "#pagination a", index)
+            for index in range(page.locator("#pagination a").count())
+        ],
+    }
+    return names
+
+
+CONTROL_BOUNDARY_PROBES = (
+    "#inn",
+    "#indication",
+    "#route",
+    "#filters button",
+    "#pagination a",
+    "#reset-filters",
+)
+
+
+def control_boundaries(page: Any) -> list[dict[str, Any]]:
+    """Return each unfocused control's boundary colour and the colour behind it.
+
+    A control needs a visible boundary: its border when it has one, otherwise
+    its own fill against the surrounding surface. The adjacent colour is the
+    nearest opaque ancestor background, never the control's own fill.
+    """
     return page.evaluate(
-        """() => {
-            const nameOf = (element) => {
-                if (!element) return null;
-                if (element.id && element.labels && element.labels.length) {
-                    return [...element.labels].map((label) => label.textContent.trim()).join(' ');
+        """(selectors) => {
+            const parse = (value) => {
+                const match = value.match(/rgba?\\(([^)]+)\\)/);
+                if (!match) return null;
+                const parts = match[1].split(',').map((part) => parseFloat(part.trim()));
+                return {r: parts[0], g: parts[1], b: parts[2],
+                        a: parts.length > 3 ? parts[3] : 1};
+            };
+            const adjacent = (element) => {
+                let current = element.parentElement;
+                while (current) {
+                    const colour = parse(getComputedStyle(current).backgroundColor);
+                    if (colour && colour.a >= 0.99) return colour;
+                    current = current.parentElement;
                 }
-                return (element.getAttribute('aria-label')
-                    || element.textContent || '').trim();
+                return {r: 255, g: 255, b: 255, a: 1};
             };
-            const pick = (selector) => nameOf(document.querySelector(selector));
-            return {
-                navigation: pick('#primary-navigation a'),
-                inn: nameOf(document.querySelector('#filters input[name="inn"]')),
-                indication: nameOf(document.querySelector('#filters input[name="indication"]')),
-                route: nameOf(document.querySelector('#filters input[name="route"]')),
-                submit: pick('#filters button'),
-                doi: pick('.doi-link'),
-                pagination: [...document.querySelectorAll('#pagination a')]
-                    .map((link) => link.textContent.trim()),
-                reset: pick('#reset-filters'),
-            };
-        }"""
+            const samples = [];
+            for (const selector of selectors) {
+                for (const element of document.querySelectorAll(selector)) {
+                    const rect = element.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    const style = getComputedStyle(element);
+                    const borderWidth = parseFloat(style.borderTopWidth);
+                    const border = parse(style.borderTopColor);
+                    const fill = parse(style.backgroundColor);
+                    let boundary = null;
+                    let kind = null;
+                    if (borderWidth >= 1 && border && border.a >= 0.99
+                        && (!fill || border.r !== fill.r || border.g !== fill.g
+                            || border.b !== fill.b)) {
+                        boundary = border;
+                        kind = 'border';
+                    } else if (fill && fill.a >= 0.99) {
+                        boundary = fill;
+                        kind = 'fill';
+                    }
+                    if (!boundary) continue;
+                    samples.push({
+                        selector,
+                        boundary,
+                        boundaryKind: kind,
+                        background: adjacent(element),
+                    });
+                }
+            }
+            return samples;
+        }""",
+        list(CONTROL_BOUNDARY_PROBES),
     )
+
+
+def assert_control_boundaries(samples: list[dict[str, Any]]) -> None:
+    """Assert every unfocused control boundary reaches 3:1 against its surroundings."""
+    assert samples, "no control boundary was measured"
+    failures = []
+    for sample in samples:
+        ratio = contrast_ratio(sample["boundary"], sample["background"])
+        if ratio + 0.01 < 3.0:
+            failures.append(
+                f"{sample['selector']} {sample['boundaryKind']} is {ratio:.2f}:1 "
+                f"against {sample['background']}"
+            )
+    assert failures == [], "control boundary contrast failures:\n" + "\n".join(failures)
 
 
 PHONE_PROFILES = {"chromium": "browser", "webkit": "webkit_browser"}

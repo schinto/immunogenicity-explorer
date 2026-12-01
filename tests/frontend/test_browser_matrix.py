@@ -2,9 +2,16 @@
 
 Every scenario uses the controlled loopback application from `conftest.py`.
 The profile matrix is the one pinned by spec 003: Chromium desktop at
-1440 x 900 and the two 390 x 844 touch phone profiles (Chromium `Pixel 7`
-context and WebKit `iPhone 13` context). Phone emulation is not physical-device
+1440 x 900 plus the named `Pixel 7` (Chromium) and `iPhone 13` (WebKit)
+profiles at an explicit 390 x 844 viewport. The Pixel list runs in light and
+the iPhone list in dark, with the extra default/503 state of the other scheme,
+exactly as the spec table assigns them. Phone emulation is not physical-device
 acceptance; the owner's post-deployment smoke test stays separate.
+
+Engine evidence comes from the browser's own accessibility tree and geometry
+(`aria_snapshot`, bounding rectangles, computed styles); the explicit `headers`
+attribute relation is the DOM fallback for engines that do not expose per-cell
+header relations.
 """
 
 from __future__ import annotations
@@ -18,14 +25,19 @@ from conftest import (
     FIELD_LABELS,
     LONG_INDICATION,
     LONG_ROUTE,
-    PHONE_CONTEXT,
+    PHONE_VIEWPORT,
+    PROFILE_DEVICES,
     STATE_PATHS,
     accessible_names,
+    aria_names,
+    assert_cells_inside_row_without_overlap,
+    assert_control_boundaries,
     assert_no_horizontal_scroll,
     assert_text_contrast,
     assert_viewport_metadata,
     colour_audit,
     contrast_ratio,
+    control_boundaries,
     engine_fixture,
     focus_by_keyboard,
     focus_outline,
@@ -33,9 +45,13 @@ from conftest import (
     layout,
     page_for,
     page_is_503,
+    phone_page_for,
+    profile_report,
     query_params,
+    row_cell_geometry,
     shell_report,
     table_associations,
+    table_header_exposure,
     unavailable_page,
     url_pattern,
     visible_labels,
@@ -46,6 +62,7 @@ pytestmark = pytest.mark.browser
 
 LIGHT_CANVAS = "rgb(237, 242, 246)"
 DARK_CANVAS = "rgb(16, 29, 41)"
+DOI_TEXT = "10.3389/fimmu.2026.1816949"
 
 DESKTOP_STATES = list(STATE_PATHS)
 
@@ -58,6 +75,12 @@ PHONE_CONTROLS = (
     "#pagination a",
     ".doi-link",
 )
+
+#: The scheme each named phone profile runs its full state list in.
+PHONE_SCHEMES = {"chromium": "light", "webkit": "dark"}
+
+#: Markers that prove the context really carries the named device descriptor.
+PROFILE_UA_MARKERS = {"chromium": "Pixel 7", "webkit": "iPhone"}
 
 
 def expected_rows(state: str) -> int:
@@ -109,6 +132,82 @@ def assert_common_state(page: Any, state: str, width: int) -> None:
         assert links.first.inner_text().strip() == "Previous"
         href = links.first.get_attribute("href")
         assert href is not None and "inn=deliberately" in href and "page=4" in href
+
+
+def assert_control_names(names: dict[str, Any], state: str) -> None:
+    """Assert the engine-computed roles and names of the controls of one state."""
+    assert names["navigation"] == {"role": "link", "name": "Cohorts"}
+    assert names["doi"] == {"role": "link", "name": DOI_TEXT}
+    if state == "503":
+        assert names["inn"] is None
+        assert names["reset"] is None
+        return
+    assert names["inn"] == {"role": "textbox", "name": "Active substance"}
+    assert names["indication"] == {"role": "textbox", "name": "Indication category"}
+    assert names["route"] == {"role": "textbox", "name": "Route"}
+    assert names["submit"] == {"role": "button", "name": "Filter"}
+    if state.startswith("empty"):
+        assert names["reset"] == {"role": "link", "name": "Reset filters"}
+    else:
+        assert names["reset"] is None
+
+    labels = [node["name"] for node in names["pagination"] if node]
+    if state in {"default", "filtered"}:
+        assert labels == ["Next"]
+    elif state == "paginated":
+        # The controlled data has two pages: page 2 is the last page.
+        assert labels == ["Previous"]
+    elif state == "empty-page-1":
+        assert labels == []
+    elif state == "empty-later-page":
+        assert labels == ["Previous"]
+
+
+def assert_profile_table(page: Any, engine: str, state: str) -> None:
+    """Assert engine-exposed headers/rows, DOM associations and cell geometry."""
+    exposure = table_header_exposure(page)
+    headers = [node for node in aria_names(exposure["headers"]) if node["role"] == "columnheader"]
+    assert [node["role"] for node in headers] == ["columnheader"] * 7, (
+        f"{engine} header roles: {exposure['headers']}"
+    )
+    assert [node["name"] for node in headers] == list(FIELD_LABELS), (
+        f"{engine} header names: {headers}"
+    )
+
+    rows = aria_names(exposure["row"])
+    cells = [node for node in rows if node["role"] == "cell"]
+    assert len(cells) == 7, f"{engine} exposed row cells: {rows}"
+    values = page.evaluate(
+        """() => [...document.querySelectorAll('#cohorts tbody tr:first-child td')]
+            .map((cell) => cell.textContent.trim())"""
+    )
+    for node, value in zip(cells, values, strict=True):
+        assert value and value in node["name"], (
+            f"{engine} cell accessible name {node['name']!r} lacks {value!r}"
+        )
+
+    # DOM fallback: the explicit `headers` attribute resolves to the field label.
+    associations = table_associations(page)
+    assert [header["text"] for header in associations["headers"]] == list(FIELD_LABELS)
+    assert associations["cells"] == list(FIELD_LABELS), (
+        f"{engine} resolved headers: {associations['cells']}"
+    )
+
+    labels = visible_labels(page)
+    assert tuple(label["visible"] for label in labels) == FIELD_LABELS
+    if engine == "chromium":
+        # Chromium resolves the empty text alternative; the CSS label is
+        # decorative and must not repeat in the accessible name.
+        for label in labels:
+            assert label["alternative"] == "", label
+
+    assert_cells_inside_row_without_overlap(row_cell_geometry(page))
+    print(
+        f"TABLE EVIDENCE engine={engine} state={state} "
+        f"headers={[node['name'] for node in headers]} "
+        f"cells={[node['name'] for node in cells]} "
+        "association=dom-headers-attribute"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -260,18 +359,17 @@ def test_ac6_360_probe_geometry_and_contrast(
             assert associations["cells"] == list(FIELD_LABELS)
             labels = visible_labels(page)
             assert tuple(label["visible"] for label in labels) == FIELD_LABELS
+            assert_cells_inside_row_without_overlap(row_cell_geometry(page))
 
-    assert_text_contrast(colour_audit(page))
-    names = accessible_names(page)
-    assert names["navigation"] == "Cohorts"
-    assert names["doi"] == "10.3389/fimmu.2026.1816949"
+    samples = colour_audit(page)
     if state != "503":
-        assert names["inn"] == "Active substance"
-        assert names["indication"] == "Indication category"
-        assert names["route"] == "Route"
-        assert names["submit"] == "Filter"
-    if state.startswith("empty"):
-        assert names["reset"] == "Reset filters"
+        assert [s for s in samples if s["colourSource"].startswith("placeholder")], (
+            f"360/{scheme}/{state} sampled no placeholder text"
+        )
+    assert_text_contrast(samples)
+    if state != "503":
+        assert_control_boundaries(control_boundaries(page))
+    assert_control_names(accessible_names(page), state)
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -291,39 +389,96 @@ def test_ac6_320_probe_shell_geometry_and_contrast(
     assert report["viewport"] == 320
     assert report["document"] <= report["viewport"], f"320/{scheme}/{state} scrolls horizontally"
     assert report["problems"] == [], f"320/{scheme}/{state}: {report['problems']}"
-    assert_text_contrast(colour_audit(page))
+
+    samples = colour_audit(page)
+    if state != "503":
+        assert [s for s in samples if s["colourSource"].startswith("placeholder")], (
+            f"320/{scheme}/{state} sampled no placeholder text"
+        )
+    assert_text_contrast(samples)
+    if state != "503":
+        assert_control_boundaries(control_boundaries(page))
+    assert_control_names(accessible_names(page), state)
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_ac6_visible_focus_and_outline_contrast(
-    open_page: Any, browser: Any, live_server: str, scheme: str
-) -> None:
-    """Keyboard focus is visible and every focus outline reaches 3:1."""
-    page = page_for(browser, open_page, scheme, viewport={"width": 360, "height": 900})
-    goto(page, f"{live_server}/?inn=doesnotexist")
-    wait_for_state(page)
+FOCUS_STATES = ("default", "paginated", "empty-page-1", "empty-later-page", "503")
 
-    controls = (
+FOCUS_CONTROLS = {
+    "default": (
         "#primary-navigation a",
         "#inn",
         "#indication",
         "#route",
         "#filters button",
-        "#reset-filters",
+        '#pagination a[rel="next"]',
         ".doi-link",
-    )
-    for selector in controls:
+    ),
+    "paginated": (
+        "#primary-navigation a",
+        "#inn",
+        "#indication",
+        "#route",
+        "#filters button",
+        '#pagination a[rel="prev"]',
+        ".doi-link",
+    ),
+    "empty-page-1": ("#primary-navigation a", "#inn", "#reset-filters", ".doi-link"),
+    "empty-later-page": (
+        "#primary-navigation a",
+        "#inn",
+        "#reset-filters",
+        '#pagination a[rel="prev"]',
+        ".doi-link",
+    ),
+    "503": ("#primary-navigation a", ".doi-link"),
+}
+
+
+def assert_focus_visible(page: Any, selectors: tuple[str, ...], label: str) -> None:
+    """Assert keyboard focus is visible and each outline reaches 3:1."""
+    for selector in selectors:
         focus_by_keyboard(page, selector)
         outline = focus_outline(page, selector)
-        assert outline["focusVisible"] is True, f"{selector} has no visible keyboard focus"
-        assert outline["outlineStyle"] != "none", f"{selector} has no focus outline"
-        assert outline["outlineWidth"] >= 2, f"{selector} outline is too thin"
+        assert outline["focusVisible"] is True, f"{label} {selector} has no visible keyboard focus"
+        assert outline["outlineStyle"] != "none", f"{label} {selector} has no focus outline"
+        assert outline["outlineWidth"] >= 2, f"{label} {selector} outline is too thin"
         indicator = outline["outlineColor"]
-        assert indicator not in {"rgba(0, 0, 0, 0)", "transparent"}, selector
+        assert indicator not in {"rgba(0, 0, 0, 0)", "transparent"}, f"{label} {selector}"
         ratio = contrast_ratio(_parse_rgb(indicator), _parse_rgb(outline["background"]))
         assert ratio + 0.01 >= 3.0, (
-            f"{selector} focus outline {indicator} on {outline['background']} is {ratio:.2f}:1"
+            f"{label} {selector} focus outline {indicator} on "
+            f"{outline['background']} is {ratio:.2f}:1"
         )
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("state", FOCUS_STATES)
+def test_ac6_360_visible_focus_and_outline_contrast(
+    open_page: Any, browser: Any, live_server: str, scheme: str, state: str
+) -> None:
+    """Keyboard focus is visible at 360 px on every state, including paging controls."""
+    if state == "503":
+        page = unavailable_page(browser, open_page, scheme, viewport={"width": 360, "height": 900})
+    else:
+        page = page_for(browser, open_page, scheme, viewport={"width": 360, "height": 900})
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    wait_for_state(page)
+    assert_focus_visible(page, FOCUS_CONTROLS[state], f"360/{scheme}/{state}")
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("state", FOCUS_STATES)
+def test_ac6_320_visible_focus_and_outline_contrast(
+    open_page: Any, browser: Any, live_server: str, scheme: str, state: str
+) -> None:
+    """Keyboard focus is visible at 320 px on every state, including paging controls."""
+    if state == "503":
+        page = unavailable_page(browser, open_page, scheme, viewport={"width": 320, "height": 900})
+    else:
+        page = page_for(browser, open_page, scheme, viewport={"width": 320, "height": 900})
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    wait_for_state(page)
+    assert_focus_visible(page, FOCUS_CONTROLS[state], f"320/{scheme}/{state}")
 
 
 def _parse_rgb(value: str) -> dict[str, float]:
@@ -337,32 +492,41 @@ def _parse_rgb(value: str) -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# Phone matrix: Chromium `Pixel 7` context and WebKit `iPhone 13` context
+# Phone matrix: named `Pixel 7` (Chromium) and `iPhone 13` (WebKit) profiles
 # ---------------------------------------------------------------------------
 
-PHONE_STATES = [
-    (scheme, state)
-    for scheme, states in (
-        ("dark", [*STATE_PATHS, "503"]),
-        ("light", ["default", "503"]),
-    )
-    for state in states
+#: Spec 003 profile table: Pixel runs the full list in light, iPhone in dark,
+#: and each profile additionally renders its other-scheme default and 503.
+PROFILE_STATES = {
+    "chromium": [("light", state) for state in [*STATE_PATHS, "503"]]
+    + [("dark", "default"), ("dark", "503")],
+    "webkit": [("dark", state) for state in [*STATE_PATHS, "503"]]
+    + [("light", "default"), ("light", "503")],
+}
+PROFILE_CASES = [
+    (engine, scheme, state) for engine, cases in PROFILE_STATES.items() for scheme, state in cases
 ]
 
 
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-@pytest.mark.parametrize(("scheme", "state"), PHONE_STATES)
+@pytest.mark.parametrize(("engine", "scheme", "state"), PROFILE_CASES)
 def test_ac2_ac8_phone_profile_matrix(
     request: Any, open_page: Any, live_server: str, engine: str, scheme: str, state: str
 ) -> None:
-    """Each pinned phone profile renders its assigned state and scheme at 390 px."""
-    browser = engine_fixture(request, engine)
-    if state == "503":
-        page = unavailable_page(browser, open_page, scheme, **PHONE_CONTEXT)
-    else:
-        page = page_for(browser, open_page, scheme, **PHONE_CONTEXT)
+    """Each named phone profile renders its assigned state and scheme at 390 px."""
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(
+        engine_browser, playwright, open_page, engine, scheme, unavailable=state == "503"
+    )
     goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
     wait_for_state(page)
+    label = f"{engine}/{PROFILE_DEVICES[engine]}/{scheme}/{state}"
+
+    report = profile_report(page, engine, engine_browser.version, scheme)
+    assert report["width"] == PHONE_VIEWPORT["width"], report
+    assert report["mediaScheme"] == scheme, report
+    assert scheme in report["cssColorScheme"], report
+    assert PROFILE_UA_MARKERS[engine] in report["userAgent"], report
 
     # WebKitGTK reports `navigator.maxTouchPoints == 0` even when Playwright's
     # touch emulation is active, so assert the delivered touch surface instead:
@@ -384,37 +548,39 @@ def test_ac2_ac8_phone_profile_matrix(
     assert touch["touchstartEvent"] or touch["maxTouchPoints"] >= 1, touch
     page.touchscreen.tap(1, 1)
     assert page.evaluate("() => window.__touchProbe") == 1, "the phone profile received no touch"
+
     assert_common_state(page, state, 390)
-    report = layout(page)
-    assert report["bodyBackground"] == (DARK_CANVAS if scheme == "dark" else LIGHT_CANVAS)
+    background = layout(page)["bodyBackground"]
+    assert background == (DARK_CANVAS if scheme == "dark" else LIGHT_CANVAS)
 
     if state != "503" and expected_rows(state):
-        labels = visible_labels(page)
-        assert tuple(label["visible"] for label in labels) == FIELD_LABELS
-        # Chromium resolves the empty text alternative; the CSS label is
-        # decorative and must not repeat in the accessible name.
-        if engine == "chromium":
-            for label in labels:
-                assert label["alternative"] == "", label
-        geometry = page.evaluate(
-            """() => {
-                const row = document.querySelector('#cohorts tbody tr');
-                const rect = row.getBoundingClientRect();
-                return [...row.querySelectorAll('td')].map((cell) => {
-                    const cellRect = cell.getBoundingClientRect();
-                    return {left: cellRect.left, right: cellRect.right,
-                            top: cellRect.top, bottom: cellRect.bottom,
-                            rowLeft: rect.left, rowRight: rect.right,
-                            rowTop: rect.top, rowBottom: rect.bottom};
-                });
-            }"""
+        assert_profile_table(page, engine, state)
+
+    assert_text_contrast(colour_audit(page))
+    assert_control_names(accessible_names(page), state)
+
+    # Reload, not only the initial render, must keep the profile appearance,
+    # the native colour scheme and the URL-backed state (AC8).
+    page.reload(wait_until="load")
+    wait_for_state(page)
+    reloaded = layout(page)
+    assert reloaded["viewport"] == PHONE_VIEWPORT["width"], label
+    assert reloaded["bodyBackground"] == background, label
+    assert scheme in reloaded["colorScheme"], label
+    assert (
+        page.evaluate(
+            "() => window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'"
         )
-        assert len(geometry) == 7
-        for index, cell in enumerate(geometry):
-            assert cell["left"] >= cell["rowLeft"] - 0.5, f"cell {index + 1} leaves its row"
-            assert cell["right"] <= cell["rowRight"] + 0.5, f"cell {index + 1} leaves its row"
-            assert cell["top"] >= cell["rowTop"] - 0.5, f"cell {index + 1} leaves its row"
-            assert cell["bottom"] <= cell["rowBottom"] + 0.5, f"cell {index + 1} leaves its row"
+        == scheme
+    ), label
+    if state != "503":
+        assert page.locator("#cohorts tbody tr").count() == expected_rows(state), label
+    print(f"RELOAD EVIDENCE {label} width={reloaded['viewport']} scheme={scheme}")
+
+
+# ---------------------------------------------------------------------------
+# AC3/AC4/AC5 phone behaviour on both named profiles
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -422,8 +588,9 @@ def test_ac3_ac4_phone_interactions(
     request: Any, open_page: Any, live_server: str, engine: str
 ) -> None:
     """Filter, paging, direct URL/reload, Back/Forward and touch reset work."""
-    browser = engine_fixture(request, engine)
-    page = page_for(browser, open_page, "light", **PHONE_CONTEXT)
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
     goto(page, f"{live_server}/")
     wait_for_state(page)
 
@@ -456,7 +623,7 @@ def test_ac3_ac4_phone_interactions(
     }
     assert page.locator("#inn").input_value() == "deliberately"
 
-    previous = page.locator("#pagination a").first
+    previous = page.locator('#pagination a[rel="prev"]')
     assert previous.inner_text().strip() == "Previous"
     with page.expect_navigation(wait_until="load"):
         previous.tap(position={"x": 3, "y": 3})
@@ -478,22 +645,21 @@ def test_ac3_ac4_phone_interactions(
     assert page.locator("#cohorts tbody tr").count() == 50
 
 
-@pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ac5_phone_hit_areas_and_actions(
-    request: Any, open_page: Any, live_server: str, engine: str
-) -> None:
-    """Every enabled 390 px control reaches 44 x 44 and activates its action."""
-    browser = engine_fixture(request, engine)
-    page = page_for(browser, open_page, "light", **PHONE_CONTEXT)
-    goto(page, f"{live_server}/?inn=deliberately")
-    wait_for_state(page)
-
+def measure_controls(page: Any, selectors: tuple[str, ...]) -> dict[str, dict[str, float]]:
+    """Assert each selector renders at least 44 x 44 and return its box."""
     boxes = {}
-    for selector in PHONE_CONTROLS:
-        box = page.locator(selector).first.bounding_box()
+    for selector in selectors:
+        locator = page.locator(selector).first
+        assert locator.count() == 1, f"{selector} is not rendered exactly once"
+        box = locator.bounding_box()
         assert box is not None, f"{selector} is not rendered"
         assert box["width"] >= 44 and box["height"] >= 44, f"{selector} is {box}"
         boxes[selector] = box
+    return boxes
+
+
+def assert_boxes_do_not_overlap(boxes: dict[str, dict[str, float]]) -> None:
+    """Assert no two measured control areas intersect."""
     selectors = list(boxes)
     for index, first in enumerate(selectors):
         for second in selectors[index + 1 :]:
@@ -506,25 +672,67 @@ def test_ac5_phone_hit_areas_and_actions(
             )
             assert not overlap, f"{first} overlaps {second}"
 
-    page.locator("#indication").tap(position={"x": 3, "y": 3})
-    assert page.evaluate("() => document.activeElement && document.activeElement.id") == (
-        "indication"
-    )
 
-    page.locator("#pagination a").first.tap(position={"x": 3, "y": 3})
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_ac5_phone_hit_areas_and_actions(
+    request: Any, open_page: Any, live_server: str, engine: str
+) -> None:
+    """Every enabled 390 px control reaches 44 x 44 and activates from its edge."""
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/?inn=deliberately")
+    wait_for_state(page)
+    assert_boxes_do_not_overlap(measure_controls(page, PHONE_CONTROLS))
+    page.context.close()
+
+    # Navigation link at its edge: it always targets the bare cohort root.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/?inn=deliberately")
+    wait_for_state(page)
+    page.locator("#primary-navigation a").tap(position={"x": 3, "y": 3})
+    page.wait_for_url(url_pattern("/"))
+    wait_for_state(page)
+    assert page.locator("#cohorts tbody tr").count() == 50
+    page.context.close()
+
+    # Each filter input takes focus from a corner tap.
+    for field in ("inn", "route"):
+        page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+        goto(page, f"{live_server}/")
+        wait_for_state(page)
+        page.locator(f"#{field}").tap(position={"x": 3, "y": 3})
+        assert (
+            page.evaluate("() => document.activeElement && document.activeElement.id") == field
+        ), f"#{field} did not take focus from its edge"
+        page.context.close()
+
+    # Submit activates from its edge and carries the typed filter.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    page.fill("#inn", "deliberately")
+    with page.expect_navigation(wait_until="load"):
+        page.locator("#filters button").tap(position={"x": 3, "y": 3})
+    wait_for_state(page)
+    assert query_params(page) == {"inn": "deliberately", "indication": "", "route": ""}
+    assert page.locator("#cohorts tbody tr").count() == 50
+    page.context.close()
+
+    # Paging link activates from its edge.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/?inn=deliberately")
+    wait_for_state(page)
+    page.locator('#pagination a[rel="next"]').tap(position={"x": 3, "y": 3})
     page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2"))
     wait_for_state(page)
-
-    goto(page, f"{live_server}/?inn=doesnotexist")
-    wait_for_state(page)
-    reset = page.locator("#reset-filters")
-    box = reset.bounding_box()
-    assert box is not None and box["width"] >= 44 and box["height"] >= 44
-    reset.tap(position={"x": 3, "y": 3})
-    page.wait_for_url(url_pattern("/"))
+    assert page.locator("#cohorts tbody tr").count() == 10
+    page.context.close()
 
     # Linked attribution: fulfil the destination locally so the test stays
     # offline, then verify the tap followed the visible DOI target.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
     page.route(
         "https://doi.org/**",
         lambda route: route.fulfill(
@@ -535,26 +743,75 @@ def test_ac5_phone_hit_areas_and_actions(
     wait_for_state(page)
     page.locator(".doi-link").tap(position={"x": 3, "y": 3})
     page.wait_for_url("https://doi.org/10.3389/fimmu.2026.1816949")
+    page.context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_ac5_phone_empty_state_controls(
     request: Any, open_page: Any, live_server: str, engine: str
 ) -> None:
-    """Both empty states expose full-size Previous/Reset targets where applicable."""
-    browser = engine_fixture(request, engine)
-    for path in ("/?inn=doesnotexist", "/?inn=deliberately&page=5"):
-        page = page_for(browser, open_page, "light", **PHONE_CONTEXT)
-        goto(page, f"{live_server}{path}")
-        wait_for_state(page)
-        selectors = ["#reset-filters"]
-        if "page=5" in path:
-            selectors.append("#pagination a")
-        for selector in selectors:
-            box = page.locator(selector).first.bounding_box()
-            assert box is not None, f"{selector} is not rendered on {path}"
-            assert box["width"] >= 44 and box["height"] >= 44, f"{selector} on {path}: {box}"
-        page.context.close()
+    """Both empty states expose full-size Previous/Reset targets that activate."""
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+
+    # Empty page one: only Reset is present.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/?inn=doesnotexist")
+    wait_for_state(page)
+    assert_boxes_do_not_overlap(measure_controls(page, ("#reset-filters",)))
+    page.locator("#reset-filters").tap(position={"x": 3, "y": 3})
+    page.wait_for_url(url_pattern("/"))
+    page.context.close()
+
+    # Later empty page: Reset and Previous, both full size and non-overlapping.
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
+    goto(page, f"{live_server}/?inn=deliberately&page=5")
+    wait_for_state(page)
+    assert_boxes_do_not_overlap(
+        measure_controls(page, ("#reset-filters", '#pagination a[rel="prev"]'))
+    )
+    page.locator('#pagination a[rel="prev"]').tap(position={"x": 3, "y": 3})
+    page.wait_for_url(re.compile(r"/\?inn=deliberately&page=4"))
+    wait_for_state(page)
+    assert page.locator("#cohorts tbody tr").count() == 0
+    assert page.locator("#reset-filters").is_visible()
+    page.context.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_ac5_phone_503_controls(
+    request: Any, open_page: Any, live_server: str, engine: str
+) -> None:
+    """The HTML 503 page keeps full-size navigation and attribution targets that activate."""
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(
+        engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine], unavailable=True
+    )
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    assert page_is_503(page)
+    assert_boxes_do_not_overlap(measure_controls(page, ("#primary-navigation a", ".doi-link")))
+    page.locator("#primary-navigation a").tap(position={"x": 3, "y": 3})
+    page.wait_for_url(url_pattern("/"))
+    wait_for_state(page)
+    assert page_is_503(page)
+    page.context.close()
+
+    page = phone_page_for(
+        engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine], unavailable=True
+    )
+    page.route(
+        "https://doi.org/**",
+        lambda route: route.fulfill(
+            status=200, content_type="text/html", body="<title>DOI</title>"
+        ),
+    )
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    page.locator(".doi-link").tap(position={"x": 3, "y": 3})
+    page.wait_for_url("https://doi.org/10.3389/fimmu.2026.1816949")
+    page.context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -562,22 +819,25 @@ def test_ac8_phone_theme_changes_in_place(
     request: Any, open_page: Any, live_server: str, engine: str
 ) -> None:
     """The phone page repaints on a scheme change and keeps its table and URL."""
-    browser = engine_fixture(request, engine)
-    page = page_for(browser, open_page, "light", **PHONE_CONTEXT)
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
     goto(page, f"{live_server}/?inn=deliberately")
     wait_for_state(page)
     page.evaluate("() => { window.__themeProbe = 'kept'; }")
     rows = page.locator("#cohorts tbody tr").count()
+    start = PHONE_SCHEMES[engine]
+    other = "dark" if start == "light" else "light"
 
-    page.emulate_media(color_scheme="dark")
-    assert layout(page)["bodyBackground"] == DARK_CANVAS
+    page.emulate_media(color_scheme=other)
+    assert layout(page)["bodyBackground"] == (DARK_CANVAS if other == "dark" else LIGHT_CANVAS)
     assert page.evaluate("() => window.__themeProbe") == "kept"
     assert page.url.endswith("/?inn=deliberately")
     assert page.locator("#cohorts tbody tr").count() == rows
     assert page.locator("#inn").input_value() == "deliberately"
 
-    page.emulate_media(color_scheme="light")
-    assert layout(page)["bodyBackground"] == LIGHT_CANVAS
+    page.emulate_media(color_scheme=start)
+    assert layout(page)["bodyBackground"] == (DARK_CANVAS if start == "dark" else LIGHT_CANVAS)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
@@ -585,8 +845,9 @@ def test_ac4_phone_filter_names_labels_and_placeholders(
     request: Any, open_page: Any, live_server: str, engine: str
 ) -> None:
     """The three filters keep their names, labels and neutral placeholders."""
-    browser = engine_fixture(request, engine)
-    page = page_for(browser, open_page, "light", **PHONE_CONTEXT)
+    engine_browser = engine_fixture(request, engine)
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
     goto(page, f"{live_server}/")
     wait_for_state(page)
 
