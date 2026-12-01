@@ -2,9 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Status | **Frozen** |
+| Status | Draft |
+| Revision | 2 |
 | Risk | medium |
-| Frozen on | 2026-12-01 |
+| Frozen on | — |
+
+Revision 2 adds the approved design reference and the two explicitly authorized presentation rules below. The [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/c335c4d2118ff95a60dfe43158f6f2df6d7408ab/specs/004-overview-dashboard/spec.md) remains the baseline until this revision lands. Merge the visual reference before **Slice 4**, the first frontend slice; it does not gate the server-side slices. No other behavior, scope, budget, dependency, or API change is approved by this revision.
 
 ## Goal
 
@@ -149,6 +152,25 @@ Histogram membership is `{0}`, `(0,10)`, `[10,20)`, …, `[80,90)`, `[90,100]`, 
 
 **Design tiers.** `within-trial contrast` compares eligible arms from one trial (matched side of C4); `within-product` is restricted to a single product without implying a paired trial design (reserved, no new panel in C); `descriptive across products` summarizes observations across products without like-for-like inference (C3 and across-study side of C4). Show the FDA draft caveat on all cross-product panels and both sides of C4. Neither tier nor matching implies causal or clinical inference.
 
+### Revision 2 presentation rules
+
+1. **Trial start year (C5).** Draw a median line point only for a year with at least **10 cohorts** in the current view. For a year with fewer than 10, leave a gap in the line (do not interpolate across it) and show the note `zu wenige Kohorten` in the visual and accessible data equivalent for that year. Keep the cohort-count bar and chronological position; keep `Unknown year` separate from the time axis. The threshold applies to the median-line layer only.
+2. **Source category spelling (C3).** Preserve the exact source spelling, distinct category keys, counts, and filters. If two displayed labels in the same category panel differ only by letter case, show a spelling-variant note identifying the labels. Detect a case-only match without using it to recode, merge, or rename the categories. For the unfiltered pinned snapshot, `Monoclonal antibody` (n = 1,569) and `Monoclonal Antibody` (n = 46) are a verified example, not fixed test totals. Normalization would require a later data rule.
+
+### Approved visual reference: `spec-004-r2`
+
+The owner approved all five views for desktop (1440 × 900 CSS px) and phone (390 × 844 CSS px), light and dark, from host request `20261201T101552-render-immunogenicity-explorer-spec-004-r2`, completed `2026-12-01T10:16:24+00:00`. The PNGs are byte-identical to the host artifacts; `gaps` and `states` are also byte-identical to their approved r1 originals. Verify the full set with the [SHA-256 manifest](renders/spec-004-r2/SHA256SUMS) from its directory (`sha256sum -c SHA256SUMS`).
+
+| View | Desktop light | Desktop dark | Phone light | Phone dark |
+|---|---|---|---|---|
+| Overview | [PNG](renders/spec-004-r2/overview__desktop-light.png) | [PNG](renders/spec-004-r2/overview__desktop-dark.png) | [PNG](renders/spec-004-r2/overview__phone-light.png) | [PNG](renders/spec-004-r2/overview__phone-dark.png) |
+| Filtered | [PNG](renders/spec-004-r2/filtered__desktop-light.png) | [PNG](renders/spec-004-r2/filtered__desktop-dark.png) | [PNG](renders/spec-004-r2/filtered__phone-light.png) | [PNG](renders/spec-004-r2/filtered__phone-dark.png) |
+| Within trial vs across studies | [PNG](renders/spec-004-r2/c4__desktop-light.png) | [PNG](renders/spec-004-r2/c4__desktop-dark.png) | [PNG](renders/spec-004-r2/c4__phone-light.png) | [PNG](renders/spec-004-r2/c4__phone-dark.png) |
+| Data gaps | [PNG](renders/spec-004-r2/gaps__desktop-light.png) | [PNG](renders/spec-004-r2/gaps__desktop-dark.png) | [PNG](renders/spec-004-r2/gaps__phone-light.png) | [PNG](renders/spec-004-r2/gaps__phone-dark.png) |
+| States | [PNG](renders/spec-004-r2/states__desktop-light.png) | [PNG](renders/spec-004-r2/states__desktop-dark.png) | [PNG](renders/spec-004-r2/states__phone-light.png) | [PNG](renders/spec-004-r2/states__phone-dark.png) |
+
+Use the reference for composition, responsive density, labels and visual hierarchy within the existing contract. Inherit B's approved local fonts and token roles (petrol for ADA measurements, blue for counts and categories, error colors only for error states). The images predate the two presentation rules immediately above; the spec text governs where they differ. The static state sheet, example excerpts, preview labels and mockup-only code are not production assets or routes. This is visual approval, not runtime, accessibility, or device acceptance.
+
 ## Acceptance criteria
 
 Use controlled public fixtures with multiple timepoints (including ties in horizon, and identical maxima), exposed and naive observations, missing/invalid counts, multiple targets and arms, zero and all positive, `n < 10`, `n = 10`, and multi-arm SC/IV cases. Check exact observation membership and counts in accessible tables, not pixels alone. The following named scenarios are public test targets, not descriptions of host holdout tests.
@@ -172,6 +194,8 @@ Use controlled public fixtures with multiple timepoints (including ties in horiz
 
 - **AC17 — Data-only contract (`overview_payload`).** Given exposed and naive fixtures with null cohort keys, equal-rate arms and date prefixes `1999`, `2026`, `1899`, blank and non-year text, when requesting both C routes with the same filters, then null keys appear only in C6 diagnostics, tied arms sort by arm ID, and C5 and its filter use the same year keys including `~missing`. Assert C1–C7 payload fields, types, units, null cases and array ordering, plus no HTML-fragment member. Verify equivalent Svelte and Jinja tables, and source strings that look like markup remain text.
 
+- **AC18 — Revision 2 presentation (`overview_presentation`).** Given consecutive years with 10, 9 and 10 eligible cohorts in the current view, when both overview paths render C5, then keep all three count bars, leave the middle median point and connecting segments absent, and expose `zu wenige Kohorten` for the middle year. Given source categories with distinct labels differing only by case, when both appear in a C3 panel, then retain both labels and counts and identify the spelling variant without coalescing their keys or filters. A category alone or a non-case spelling difference does not trigger that note.
+
 ## File plan
 
 Proposed implementation paths only; the spec PR changes none of them.
@@ -189,13 +213,13 @@ Proposed implementation paths only; the spec PR changes none of them.
 1. Confirm the separate frontend guidance PR is merged and use the frozen A/B revisions; add the server-rendered data contract, exposure, gaps and KPI path (R1–R3, R7–R8).
 2. Add distribution, context and year views and accessible underlying observations (R4–R6, R9–R10, R12).
 3. Add the minimal SC/IV card with explicit matching, counts and limits (R4, R10, R12).
-4. First frontend slice: build and package the pinned stack and required chart modules, then measure and report the production JS bundle. If it exceeds 350 KiB, stop for the owner's decision (AC15).
+4. First frontend slice: confirm the approved revision 2 design reference has merged. Build and package the pinned stack and required chart modules, then measure and report the production JS bundle. If it exceeds 350 KiB, stop for the owner's decision (AC15).
 5. Add linked filters and route state, verify system-theme and phone parity, and check delivery, data contract and recovery (R5, R11, AC13–AC17).
 
 ## Risks and open points
 
 - Review the pinned A source reconciliation before building C. The owner withdrew the earlier 15-trial reference. Verify C4 against independently recounted group keys and distinct totals using the frozen inputs and matching rules; no fixed C4 reference number is an acceptance condition.
-- The owner approved the budget thresholds above. Record the representative timing query and the browser-visible readiness assertion in the implementation handoff. Agree a desktop/390 px light/dark visual handoff separately from runtime acceptance. Do not change B's asset contract inside C.
+- The owner approved the budget thresholds above. Record the representative timing query and the browser-visible readiness assertion in the implementation handoff. The approved desktop/390 px light/dark handoff is linked above and remains separate from runtime acceptance. Do not change B's asset contract inside C.
 - Rollout adds C without stored-data migration or v1 changes. On a failed post-deploy health check, Factory host [`sf-accept deploy`](https://github.com/schinto/software-factory/blob/53bb03fd795854da97c9bf494a0197b491b5ef82/host/sf-accept/sf-accept#L810-L840) automatically restarts the previous image version if a distinct previous version exists, health-checks it, and records `rolled_back` only after success (`rollback_failed` if restoration fails; `failed` if no distinct prior version). See [project deployment and health-check notes](../../deploy/README.md#step-2-verify). A later manual device-smoke failure is not that automatic trigger; route it to the operator and verify `/health` after any recovery. No deployment is requested.
 
 ## Acceptance
