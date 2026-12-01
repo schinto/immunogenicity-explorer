@@ -7,6 +7,10 @@
 # green on the current commit (--completion-contract), and the ruleset on main
 # requires it before a pull request can be merged.
 #
+# Spec 003 adds two required evidence jobs. `check` depends on both, so its
+# single required check can only turn green when the pinned browser matrix and
+# the production-image assertions pass; no repository ruleset change is needed.
+#
 # Third-party actions are pinned to full commit SHAs.
 
 name: check
@@ -24,10 +28,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The pinned runner of spec 003: Python Playwright 1.58.0 with Chromium
+      # 145.0.7632.6 (revision 1208) and WebKit 26.0 (2248) preinstalled.
+      - name: Run pinned browser matrix
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" -w /work \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            "mcr.microsoft.com/playwright/python:v1.58.0-noble@sha256:cd8493e380df200a471821e2690b710eab8d793dde3c0946fd0a39a961022914" \
+            bash -lc 'pip install --no-cache-dir . pytest==9.2.0 httpx==0.28.1 playwright==1.58.0 && python -m pytest tests/frontend/ -m browser -q -p no:cacheprovider'
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build production image
+        run: docker build -t immunogenicity-explorer:ci .
+
+      # The tests are mounted read-only and run against the image's installed
+      # package, so the source checkout cannot shadow `ida` or its assets.
+      - name: Run installed-image assertions
+        run: |
+          docker run --rm --user 0 \
+            -v "$PWD:/work:ro" -w /work \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            immunogenicity-explorer:ci \
+            bash -lc 'pip install --no-cache-dir pytest==9.2.0 httpx==0.28.1 && python -m pytest tests/frontend/ -m image -q -p no:cacheprovider'
+
   check:
+    needs: [browser, image]
+    # Run even when an evidence job fails: a skipped required check can satisfy
+    # the ruleset, so `check` must fail explicitly instead of being skipped.
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Require the evidence jobs
+        if: ${{ needs.browser.result != 'success' || needs.image.result != 'success' }}
+        run: |
+          echo "browser=${{ needs.browser.result }} image=${{ needs.image.result }}"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history: the tamper check diffs the pull request against its base.
