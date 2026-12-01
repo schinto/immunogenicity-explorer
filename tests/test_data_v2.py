@@ -16,14 +16,79 @@ from pathlib import Path
 import pytest
 
 from ida.data_v2 import (
-    CLINICAL_FIELDS,
-    THERAPEUTIC_FIELDS,
     Snapshot,
     SourceStructureError,
     SourceVerificationError,
     load_snapshot,
 )
 from ida.idc_manifest import PINNED_REF, V2_RUNTIME_FILES
+
+#: The spec's clinical allowlist, written out independently of the implementation
+#: so a missing or added field fails the projection test.
+CLINICAL_FIELDS = [
+    "Trial ID",
+    "Trial External Source",
+    "External Source Identifier",
+    "Molecule Assessed for ADA INN Name",
+    "Therapeutic Assessed for ADA Trade name",
+    "Therapeutic Assessed for ADA ID",
+    "IDC Row identifier",
+    "Immunogenicity testing",
+    "Manually Audited",
+    "Therapeutic Exposure Status",
+    "Randomized or Not Randomized",
+    "Trial Blinding Type",
+    "Therapeutic Comparator",
+    "Prospective or Retrospective",
+    "Disease Indication Category",
+    "Disease Indication Description",
+    "Therapeutic Route of Administration",
+    "Dosing Description",
+    "Therapeutic Dosing Schedule Description",
+    "Co-administered drugs",
+    "Patient Population",
+    "Trial Start Date",
+    "Trial End Date",
+    "Trial Arm Description",
+    "Trial Arm Timepoint Description",
+    "Immunogenicity Assessment Reported Up To (Days)",
+    "Number of Patients analyzed for ADA",
+    "Number of ADA+ patients",
+    "Frequency of ADA+ patients",
+    "ADA detection assay used",
+    "ADA assay sensitivity or calculation",
+    "nADAs detected",
+    "Number of patients analyzed for nADA",
+    "Number of patients with nADAs",
+    "Frequency nADA+ patients reported",
+    "Number of patients analyzed for ADA titers",
+    "Average ADA titers",
+    "Number of patients analyzed for nADAs titers",
+    "Average nADA's titers",
+    "Frequency of patients with hypersensitivity or injection site reactions",
+    "ADA interpreted to impact PK",
+    "ADA interpreted to impact Efficacy",
+]
+
+#: The spec's joined therapeutic allowlist, independent of the implementation.
+THERAPEUTIC_FIELDS = [
+    "Therapeutic ID",
+    "Protein Modality",
+    "Species",
+    "Antibody Backbone",
+    "Fc Modifications",
+    "Conjugate Modification",
+    "Conjugate Description",
+    "Expression System",
+    "Target(s) (Protein/Molecule)",
+    "Mechanism of Action",
+    "Labelled as Biosimilar?",
+    "Progeny of",
+    "FDA approved",
+    "First FDA approval",
+    "EU approval",
+    "First EU approval",
+]
 
 CONTROLLED_FIELDS = ["Table", "Column Header", "Allowed Value", "Value Order"]
 VARIABLES_FIELDS = ["Table", "Column Header", "Explanation"]
