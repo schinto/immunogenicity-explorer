@@ -159,10 +159,34 @@ def _gzip(payload: bytes) -> bytes:
     return gzip.compress(payload, compresslevel=_GZIP_LEVEL, mtime=0)
 
 
+def _if_none_match_candidates(header: str) -> list[str]:
+    """Split an `If-None-Match` field on commas outside quoted entity tags.
+
+    A quoted entity tag is opaque: `"other,*,tag"` is one validator, and the
+    comma and asterisk inside the quotes are not list syntax.
+    """
+    candidates: list[str] = []
+    current: list[str] = []
+    quoted = False
+    for character in header:
+        if character == '"':
+            quoted = not quoted
+            current.append(character)
+        elif character == "," and not quoted:
+            candidates.append("".join(current).strip())
+            current = []
+        else:
+            current.append(character)
+    candidates.append("".join(current).strip())
+    return [candidate for candidate in candidates if candidate]
+
+
 def _if_none_match_matches(header: str, etag: str) -> bool:
-    """True if an `If-None-Match` header lists this strong ETag."""
-    for candidate in header.split(","):
-        candidate = candidate.strip()
+    """True if an `If-None-Match` header lists this strong ETag.
+
+    `*` only matches as the standalone field value, never inside a quoted tag.
+    """
+    for candidate in _if_none_match_candidates(header):
         if candidate == "*" or candidate == etag or candidate == f"W/{etag}":
             return True
     return False

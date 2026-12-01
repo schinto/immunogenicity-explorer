@@ -874,6 +874,51 @@ def test_split_if_none_match_field_lines_are_combined(
     assert unmatched.json() == first.json()
 
 
+@pytest.mark.parametrize("path", ["/api/v2/cohorts", "/api/v2/meta"])
+def test_quoted_entity_tag_with_comma_and_asterisk_is_not_the_wildcard(
+    monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path, path: str
+) -> None:
+    """AC7: list separators only count outside quoted entity tags.
+
+    A quoted entity tag is opaque: `"other,*,tag"` is one nonmatching validator,
+    not the wildcard plus extra text. Only a standalone `*` field value matches
+    every representation.
+    """
+    _prepare(monkeypatch, v2_data_dir)
+    first = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    def get(field: str):
+        return client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": field})
+
+    # One quoted opaque tag whose text contains a comma and an asterisk.
+    quoted = get('"other,*,tag"')
+    assert quoted.status_code == 200
+    assert quoted.content
+    assert quoted.json() == first.json()
+
+    # A quoted asterisk is still an opaque tag, not the wildcard.
+    quoted_wildcard = get('"*"')
+    assert quoted_wildcard.status_code == 200
+    assert quoted_wildcard.json() == first.json()
+
+    # The quoted tag, then a real list separator, then the current validator.
+    mixed = get(f'"other,*,tag", {etag}')
+    assert mixed.status_code == 304
+    assert mixed.content == b""
+
+    # An actual validator match is an empty 304.
+    actual = get(etag)
+    assert actual.status_code == 304
+    assert actual.content == b""
+
+    # A standalone wildcard still matches every available representation.
+    wildcard = get("*")
+    assert wildcard.status_code == 304
+    assert wildcard.content == b""
+
+
 def _row(
     identifier: str, *, target: str = "Anti-Testmab Antibodies", **overrides: str
 ) -> dict[str, str]:
