@@ -8,9 +8,12 @@ checksum-matched tampered source would.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -180,6 +183,20 @@ def _load(tmp_path: Path) -> Snapshot:
     return load_snapshot(tmp_path, expected_digests=_expected_digests(tmp_path))
 
 
+@contextlib.contextmanager
+def _int_string_limit(limit: int | None) -> Iterator[None]:
+    """Apply a supported CPython int-string conversion limit for one test."""
+    if limit is None:
+        yield
+        return
+    original = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(limit)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(original)
+
+
 def test_snapshot_projects_allowlisted_fields_in_source_order(tmp_path: Path) -> None:
     """AC2: every allowlisted field is projected verbatim, in file order."""
     first = _clinical(
@@ -308,6 +325,55 @@ def test_identity_rules(
     assert derived["identity_issue"] == expected_issue
 
 
+def test_identity_keys_distinguish_targets_and_parsed_arms(tmp_path: Path) -> None:
+    """AC3: repeated arm descriptions never merge rows with distinct keys.
+
+    The arm comes from the row identifier, not the free-text description, and
+    the ADA target joins the key, so rows that only differ by target or parsed
+    arm stay distinct and all of them survive projection.
+    """
+    _write_dataset(
+        tmp_path,
+        clinical=[
+            _clinical(
+                **{
+                    "IDC Row identifier": "CT0001_A1_001",
+                    "Trial Arm Description": "Arm Z free text",
+                    "Immunogenicity testing": "Anti-Alpha Antibodies",
+                }
+            ),
+            _clinical(
+                **{
+                    "IDC Row identifier": "CT0001_A1_002",
+                    "Trial Arm Description": "Arm Z free text",
+                    "Immunogenicity testing": "Anti-Beta Antibodies",
+                }
+            ),
+            _clinical(
+                **{
+                    "IDC Row identifier": "CT0001_A2_003",
+                    "Trial Arm Description": "Arm Z free text",
+                    "Immunogenicity testing": "Anti-Alpha Antibodies",
+                }
+            ),
+        ],
+    )
+
+    rows = _load(tmp_path).rows
+
+    keys = [row.derived["cohort_key"] for row in rows]
+    assert keys == [
+        ["CT0001", "A1", "Anti-Alpha Antibodies"],
+        ["CT0001", "A1", "Anti-Beta Antibodies"],
+        ["CT0001", "A2", "Anti-Alpha Antibodies"],
+    ]
+    assert keys[0] != keys[1]
+    assert keys[0] != keys[2]
+    assert keys[1] != keys[2]
+    assert [row.source_index for row in rows] == [1, 2, 3]
+    assert [row.derived["identity_issue"] for row in rows] == [None, None, None]
+
+
 def test_identity_uses_the_parsed_arm_and_preserves_ada_target_text(tmp_path: Path) -> None:
     """AC3: the arm comes from the row id; the ADA target keeps its source text."""
     _write_dataset(
@@ -330,8 +396,15 @@ def test_identity_uses_the_parsed_arm_and_preserves_ada_target_text(tmp_path: Pa
     assert derived["identity_issue"] is None
 
 
-def test_long_digit_row_sequence_does_not_abort_the_projection(tmp_path: Path) -> None:
-    """AC3: an arbitrary-length digit sequence parses as an integer, rows retained."""
+@pytest.mark.parametrize("int_limit", [None, 640])
+def test_long_digit_row_sequence_does_not_abort_the_projection(
+    tmp_path: Path, int_limit: int | None
+) -> None:
+    """AC3: an arbitrary-length digit sequence parses as an integer, rows retained.
+
+    Runs once at the interpreter default and once at CPython's minimum supported
+    nonzero int-string limit, so the conversion cannot silently depend on it.
+    """
     leading_zero = "0" * 4999 + "7"
     long_value = "1" + "0" * 4999
     clinical = [
@@ -341,7 +414,8 @@ def test_long_digit_row_sequence_does_not_abort_the_projection(tmp_path: Path) -
     ]
     _write_dataset(tmp_path, clinical=clinical)
 
-    rows = _load(tmp_path).rows
+    with _int_string_limit(int_limit):
+        rows = _load(tmp_path).rows
 
     assert len(rows) == 3
     assert [row.derived["row_sequence"] for row in rows] == [7, 10**4999, 1]
@@ -440,19 +514,27 @@ def test_join_ignores_blank_therapeutic_lookup_ids(tmp_path: Path) -> None:
 
 
 def test_join_never_falls_back_to_inn_or_trade_name(tmp_path: Path) -> None:
-    """AC2: only the ADA therapeutic id joins, never a name column."""
+    """AC2: only the ADA therapeutic id joins, never a name column.
+
+    The INN name and trade name both exist as possible therapeutic lookup ids,
+    so a fallback join would find a record; the row's actual ADA id is unmatched
+    and must stay null with an `unmatched` diagnostic.
+    """
     _write_dataset(
         tmp_path,
         clinical=[
             _clinical(
                 **{
-                    "Therapeutic Assessed for ADA ID": "Testmab",
+                    "Therapeutic Assessed for ADA ID": "T404",
                     "Molecule Assessed for ADA INN Name": "Testmab",
                     "Therapeutic Assessed for ADA Trade name": "Testbrand",
                 }
             )
         ],
-        therapeutic=[_therapeutic()],
+        therapeutic=[
+            _therapeutic(**{"Therapeutic ID": "Testmab"}),
+            _therapeutic(**{"Therapeutic ID": "Testbrand"}),
+        ],
     )
 
     row = _load(tmp_path).rows[0]

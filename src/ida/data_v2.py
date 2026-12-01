@@ -162,8 +162,11 @@ def read_verified_bytes(path: str | Path, expected_sha256: str, *, file_name: st
     return payload
 
 
-#: Digits converted per step, below CPython's int-string conversion limit.
-_DIGITS_PER_CHUNK = 4000
+#: Digits converted per `int()` call. Nine digits are far below CPython's minimum
+#: supported nonzero int-string limit (640), so conversion never depends on the
+#: process-wide `sys.set_int_max_str_digits` setting; multi-digit arithmetic in
+#: between is unaffected by that limit.
+_DIGITS_PER_CHUNK = 9
 
 
 def _parse_row_sequence(digits: str) -> int:
