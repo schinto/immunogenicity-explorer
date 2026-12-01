@@ -830,10 +830,12 @@ def _derived(tmp_path: Path, **overrides: str) -> dict[str, object]:
         ("-1", "5", None, None, None, "invalid_n", True),
         ("+5", "5", None, None, None, "invalid_n", True),
         ("1e3", "5", None, None, None, "invalid_n", True),
+        ("1/2", "5", None, None, None, "invalid_n", True),
         ("\u0661\u0662", "5", None, None, None, "invalid_n", True),
         ("0", "5", None, None, None, "invalid_n", True),
         (" 10 ", "", 10, None, None, "missing_x", True),
         ("10", "x", 10, None, None, "invalid_x", True),
+        ("10", "1/2", 10, None, None, "invalid_x", True),
         ("10", "3.0", 10, None, None, "invalid_x", True),
         ("10", "11", 10, None, None, "invalid_x", True),
         ("10", "-1", 10, None, None, "invalid_x", True),
@@ -1193,6 +1195,38 @@ def test_invalid_counts_and_null_keys_are_never_selected(tmp_path: Path) -> None
         True,
         True,
     ]
+
+
+def test_fractional_count_cells_are_rejected_and_never_selected(tmp_path: Path) -> None:
+    """AC4: a literal `1/2` patient-count cell is invalid, not a ratio of 1 and 2.
+
+    Fractional count syntax must be rejected in either cell and must never
+    contribute a ranking ratio, so the valid row wins the selection.
+    """
+    clinical = [
+        _count_row("CT0001_A1_001", "1/2", "5"),
+        _count_row("CT0001_A1_002", "10", "1/2"),
+        _count_row("CT0001_A1_003", "10", "5"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["count_issue"] for row in rows] == [
+        "invalid_n",
+        "invalid_x",
+        None,
+    ]
+    assert rows[0].derived["ada_n"] is None
+    assert rows[0].derived["ada_x"] is None
+    assert rows[0].derived["ada_rate_percent"] is None
+    assert rows[1].derived["ada_n"] == 10
+    assert rows[1].derived["ada_x"] is None
+    assert rows[1].derived["ada_rate_percent"] is None
+    assert [row.derived["selected_timepoint"] for row in rows] == [False, False, True]
+    assert rows[2].derived["cohort_wilson95"] == rows[2].derived["wilson95"]
+    assert rows[0].derived["cohort_wilson95"] is None
+    assert rows[1].derived["cohort_wilson95"] is None
 
 
 @pytest.mark.parametrize(
