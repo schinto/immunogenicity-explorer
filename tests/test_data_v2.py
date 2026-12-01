@@ -21,12 +21,18 @@ from pathlib import Path
 import pytest
 
 from ida.data_v2 import (
+    CLINICAL_CONTEXT_NOTICE,
+    CONTRACT_VERSION,
+    DOI,
+    LICENSE,
     Snapshot,
     SourceStructureError,
     SourceVerificationError,
     _fraction_to_decimal,
     compute_counts,
+    dumps_json,
     load_snapshot,
+    metadata_payload,
 )
 from ida.idc_manifest import PINNED_REF, V2_RUNTIME_FILES
 
@@ -1683,25 +1689,26 @@ def test_compute_counts_derives_ac6_inputs_from_one_snapshot(tmp_path: Path) -> 
         _count_row("CT0007_A1_001", "10", ""),
         _count_row("CT0008_A1_001", "10", "11"),
         _count_row("CT0001_A1_007", "10", "0", source="n/a"),
+        _count_row("CT0009_A1_001", "10", "5", **{"Trial ID": "CT0010"}),
     ]
     _write_dataset(tmp_path, clinical=clinical)
 
     snapshot = _load(tmp_path)
     counts = compute_counts(snapshot)
 
-    assert counts["source_rows"] == 14
-    assert counts["rows_with_ada_n"] == 13
-    assert counts["rows_by_exposure"] == {"exposed": 9, "naive": 3, "excluded": 2}
-    assert counts["exposed_count_issue_rows"] == {
+    assert counts["source_rows"] == 15
+    assert counts["rows_with_ada_n"] == 14
+    assert counts["rows_by_exposure"] == {"exposed": 10, "naive": 3, "excluded": 2}
+    assert counts["exposed_count_issues"] == {
         "missing_n": 1,
         "invalid_n": 1,
         "missing_x": 1,
         "invalid_x": 1,
     }
-    assert counts["invalid_identity_rows_by_exposure"] == {
-        "exposed": 0,
-        "naive": 1,
-        "excluded": 1,
+    assert counts["invalid_identity_by_exposure"] == {
+        "exposed": {"malformed_id": 0, "trial_mismatch": 1, "missing_ada_target": 0},
+        "naive": {"malformed_id": 0, "trial_mismatch": 0, "missing_ada_target": 1},
+        "excluded": {"malformed_id": 1, "trial_mismatch": 0, "missing_ada_target": 0},
     }
     assert counts["selected_exposed"] == {
         "cohorts": 2,
@@ -1770,3 +1777,185 @@ def test_discrepancy_bands_use_exact_rational_boundaries(tmp_path: Path) -> None
         "over_0_5_through_2_pp": 2,
         "over_2_pp": 2,
     }
+
+
+def _write_metadata(
+    tmp_path: Path,
+    *,
+    controlled: list[dict[str, str]],
+    variables: list[dict[str, str]],
+) -> None:
+    """Replace the two metadata inputs with controlled synthetic records."""
+    _write_records(tmp_path / "controlled_language.csv", CONTROLLED_FIELDS, controlled)
+    _write_records(tmp_path / "variables_explained.csv", VARIABLES_FIELDS, variables)
+
+
+def test_metadata_maps_only_the_two_tables_and_allowlisted_headers(tmp_path: Path) -> None:
+    """AC6: exact Table/header mapping, omissions, nulls and value order."""
+    _write_dataset(tmp_path)
+    _write_metadata(
+        tmp_path,
+        controlled=[
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Disease Indication Category",
+                "Allowed Value": "Beta",
+                "Value Order": "2",
+            },
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Disease Indication Category",
+                "Allowed Value": "Alpha",
+                "Value Order": "1",
+            },
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Disease Indication Category",
+                "Allowed Value": "Gamma",
+                "Value Order": "2",
+            },
+            {
+                "Table": "therapeutics",
+                "Column Header": "Species",
+                "Allowed Value": "Human",
+                "Value Order": "1",
+            },
+            {
+                "Table": "sequences",
+                "Column Header": "Species",
+                "Allowed Value": "Mouse",
+                "Value Order": "1",
+            },
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Not A Header",
+                "Allowed Value": "ignored",
+                "Value Order": "1",
+            },
+        ],
+        variables=[
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Trial ID",
+                "Explanation": "Trial identifier.",
+            },
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Disease Indication Category",
+                "Explanation": "Category of disease.",
+            },
+            {
+                "Table": "therapeutics",
+                "Column Header": "Therapeutic ID",
+                "Explanation": "Unique identifier.",
+            },
+            {"Table": "sequences", "Column Header": "Species", "Explanation": "Sequence species."},
+            {"Table": "clinical_trials", "Column Header": "Not A Header", "Explanation": "ignored"},
+        ],
+    )
+
+    snapshot = _load(tmp_path)
+
+    assert set(snapshot.controlled_values) == {"clinical", "therapeutic"}
+    assert list(snapshot.controlled_values["clinical"]) == CLINICAL_FIELDS
+    assert list(snapshot.controlled_values["therapeutic"]) == THERAPEUTIC_FIELDS
+    assert snapshot.controlled_values["clinical"]["Disease Indication Category"] == [
+        "Alpha",
+        "Beta",
+        "Gamma",
+    ]
+    assert snapshot.controlled_values["clinical"]["Trial ID"] is None
+    assert snapshot.controlled_values["therapeutic"]["Species"] == ["Human"]
+    assert snapshot.controlled_values["therapeutic"]["Therapeutic ID"] is None
+
+    assert set(snapshot.column_definitions) == {"clinical", "therapeutic"}
+    assert list(snapshot.column_definitions["clinical"]) == CLINICAL_FIELDS
+    assert list(snapshot.column_definitions["therapeutic"]) == THERAPEUTIC_FIELDS
+    assert snapshot.column_definitions["clinical"]["Trial ID"] == "Trial identifier."
+    assert (
+        snapshot.column_definitions["clinical"]["Disease Indication Category"]
+        == "Category of disease."
+    )
+    assert snapshot.column_definitions["therapeutic"]["Therapeutic ID"] == "Unique identifier."
+    # Another table's definitions and non-allowlisted headers never leak in.
+    assert snapshot.column_definitions["therapeutic"]["Species"] is None
+    assert snapshot.column_definitions["clinical"]["Trial External Source"] is None
+    assert "Not A Header" not in snapshot.column_definitions["clinical"]
+    assert "Mouse" not in dumps_json(snapshot.controlled_values)
+
+
+def test_repeated_definition_is_a_metadata_structural_failure(tmp_path: Path) -> None:
+    """AC6/AC7: a repeated mapped definition fails the whole snapshot."""
+    _write_dataset(tmp_path)
+    _write_metadata(
+        tmp_path,
+        controlled=[
+            {
+                "Table": "clinical_trials",
+                "Column Header": "Trial ID",
+                "Allowed Value": "CT0001",
+                "Value Order": "1",
+            },
+        ],
+        variables=[
+            {"Table": "clinical_trials", "Column Header": "Trial ID", "Explanation": "First."},
+            {"Table": "clinical_trials", "Column Header": "Trial ID", "Explanation": "Second."},
+        ],
+    )
+
+    with pytest.raises(SourceStructureError) as error:
+        _load(tmp_path)
+
+    assert error.value.file_name == "variables_explained.csv"
+    assert error.value.reason == "repeated definition"
+
+
+def test_metadata_payload_carries_provenance_and_same_snapshot_counts(
+    tmp_path: Path,
+) -> None:
+    """AC6: the metadata object is exactly the frozen contract, one snapshot."""
+    _write_dataset(tmp_path)
+    snapshot = _load(tmp_path)
+
+    payload = metadata_payload(snapshot)
+
+    assert list(payload) == [
+        "contract_version",
+        "dataset_version",
+        "source_commit",
+        "license",
+        "doi",
+        "clinical_context_notice",
+        "controlled_values",
+        "column_definitions",
+        "counts",
+    ]
+    assert payload["contract_version"] == CONTRACT_VERSION == 1
+    assert payload["dataset_version"] == "1.0.0"
+    assert payload["source_commit"] == PINNED_REF
+    assert payload["license"] == LICENSE == "CC BY 4.0"
+    assert payload["doi"] == DOI == "10.3389/fimmu.2026.1816949"
+    assert payload["clinical_context_notice"] == CLINICAL_CONTEXT_NOTICE
+    assert payload["counts"] == compute_counts(snapshot)
+    assert payload["controlled_values"] is snapshot.controlled_values
+    assert payload["column_definitions"] is snapshot.column_definitions
+
+
+def test_json_serialization_emits_exact_numbers_and_survives_the_int_limit() -> None:
+    """AC6/AC7 wire: decimals stay exact; large integers never hit `str(int)`."""
+    payload = {
+        "rate": Decimal("33.333333333333"),
+        "bound": Decimal("0.500000"),
+        "exact": Decimal("20"),
+        "none": None,
+        "flag": True,
+        "text": 'Grüße\n"quoted"',
+        "big": 10**700,
+    }
+    expected = (
+        '{"rate":33.333333333333,"bound":0.500000,"exact":20,"none":null,'
+        '"flag":true,"text":"Grüße\\n\\"quoted\\"","big":1' + "0" * 700 + "}"
+    )
+
+    with _int_string_limit(640):
+        assert dumps_json(payload) == expected
