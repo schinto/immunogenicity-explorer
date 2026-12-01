@@ -2,15 +2,25 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Immunogenicity Explorer</title>
+<link rel="stylesheet" href="/assets/explorer.css">
 </head>
 <body>
-<main>
+<header id="site-header">
+<div class="shell-inner">
+<p id="site-name">Immunogenicity Explorer</p>
+<nav id="primary-navigation" aria-label="Primary">
+<a href="/"{% if request.url.path == "/" %} aria-current="page"{% endif %}>Cohorts</a>
+</nav>
+</div>
+</header>
+<main id="main">
 {% block content %}{% if message is defined %}<p id="unavailable">{{ message }}</p>{% endif %}{% endblock %}
 </main>
-<footer id="footer">
-<p>Source: Immunogenicity Database Collaborative. License: CC BY 4.0. DOI: 10.3389/fimmu.2026.1816949</p>
-</footer>
 <p id="context-notice">ADA rates of different therapeutics are not comparable without their clinical context. This page serves research only and makes no medical or regulatory statement.</p>
+<footer id="footer">
+<p>Source: Immunogenicity Database Collaborative. License: CC BY 4.0. DOI: <a class="doi-link" href="https://doi.org/10.3389/fimmu.2026.1816949">10.3389/fimmu.2026.1816949</a></p>
+</footer>
 </body>
 </html>

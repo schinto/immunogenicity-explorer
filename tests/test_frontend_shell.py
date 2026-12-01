@@ -1,0 +1,288 @@
+"""Public HTTP tests for spec 003 slice 2: approved shell and CSS-only themes.
+
+Covers AC1 (shell parts: notice and attribution on root and HTML 503), AC3
+(primary navigation), AC8 (viewport and system theme) and the shell portions of
+AC6/AC7: landmarks, local stylesheet only and no script or theme control.
+
+The cohort table reflow, the phone hit areas and the pinned browser matrix are
+later slices; these tests stay on the server-rendered HTML and the stylesheet.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ida.app import app, get_cohorts
+from ida.data import load_cohorts
+
+#: The one viewport declaration every B-owned page carries.
+VIEWPORT = "width=device-width, initial-scale=1"
+
+#: The context notice exactly as written in the 001 page contract.
+CONTEXT_NOTICE = (
+    "ADA rates of different therapeutics are not comparable without their clinical context. "
+    "This page serves research only and makes no medical or regulatory statement."
+)
+
+#: DOI as required by 001 and spec 003; the visible text links to its resolver.
+DOI = "10.3389/fimmu.2026.1816949"
+DOI_URL = f"https://doi.org/{DOI}"
+
+#: Footer facts required on every HTML page.
+FOOTER_TEXTS = ("Immunogenicity Database Collaborative", "CC BY 4.0", DOI)
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def root_client(cohorts_csv: Path) -> Iterator[TestClient]:
+    """Serve the controlled 001 fixture excerpt through the root route."""
+    cohorts = load_cohorts(cohorts_csv)
+    app.dependency_overrides[get_cohorts] = lambda: cohorts
+    try:
+        yield client
+    finally:
+        app.dependency_overrides.pop(get_cohorts, None)
+
+
+def opening_tags(html: str, tag: str) -> list[str]:
+    """Return the attribute string of every opening `<tag ...>` in the page."""
+    return re.findall(rf"<{tag}\b([^>]*)>", html, re.S)
+
+
+def tag_attributes(tag: str) -> dict[str, str]:
+    """Return the quoted attributes of one opening tag, keyed by name."""
+    return dict(re.findall(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)="([^"]*)"', tag))
+
+
+def without_comments(html: str) -> str:
+    """Drop HTML comments so hidden markup never satisfies an assertion."""
+    return re.sub(r"<!--.*?-->", "", html, flags=re.S)
+
+
+def one_element_with_attr(html: str, tag: str, name: str, value: str) -> dict[str, str]:
+    """Return the attributes of the single element matching `name=value`."""
+    matches = [
+        attributes
+        for attributes in (tag_attributes(raw) for raw in opening_tags(html, tag))
+        if attributes.get(name) == value
+    ]
+    assert len(matches) == 1, f"expected exactly one <{tag} {name}={value!r}>, got {len(matches)}"
+    return matches[0]
+
+
+def primary_navigation(html: str) -> str:
+    """Return the inner HTML of the single `Primary` navigation landmark."""
+    navigation = [
+        match
+        for match in re.finditer(r"<nav\b([^>]*)>(.*?)</nav>", without_comments(html), re.S)
+        if tag_attributes(match.group(1)).get("aria-label") == "Primary"
+    ]
+    assert len(navigation) == 1, "the page must have exactly one Primary navigation"
+    return navigation[0].group(2)
+
+
+def navigation_links(html: str) -> list[dict[str, str]]:
+    """Return the text and attributes of every link inside the Primary navigation."""
+    return [
+        {"text": text.strip(), **tag_attributes(raw)}
+        for raw, text in re.findall(r"<a\b([^>]*)>(.*?)</a>", primary_navigation(html), re.S)
+    ]
+
+
+def footer_text(html: str) -> str:
+    """Return the stripped inner text of the visible page footer."""
+    match = re.search(r'<footer id="footer">(.*?)</footer>', without_comments(html), re.S)
+    assert match is not None, "the page has no footer with id 'footer'"
+    return re.sub(r"<[^>]+>", " ", match.group(1)).strip()
+
+
+def context_notice_text(html: str) -> str:
+    """Return the exact visible context notice text."""
+    match = re.search(r'<p id="context-notice">(.*?)</p>', without_comments(html), re.S)
+    assert match is not None, "the page has no context notice"
+    return match.group(1).strip()
+
+
+def doi_links(html: str) -> list[dict[str, str]]:
+    """Return the text and attributes of every anchor whose text is the DOI."""
+    return [
+        {"text": text.strip(), **tag_attributes(raw)}
+        for raw, text in re.findall(r"<a\b([^>]*)>(.*?)</a>", without_comments(html), re.S)
+        if text.strip() == DOI
+    ]
+
+
+def assert_notice_and_attribution(html: str) -> None:
+    """Assert the exact context notice, footer facts and the linked DOI."""
+    assert context_notice_text(html) == CONTEXT_NOTICE
+    footer = footer_text(html)
+    for text in FOOTER_TEXTS:
+        assert text in footer, f"footer is missing {text!r}"
+    links = doi_links(html)
+    assert len(links) == 1, "the DOI must be visible exactly once as a link"
+    assert links[0]["href"] == DOI_URL
+
+
+def stylesheet(html: str) -> dict[str, str]:
+    """Return the single linked stylesheet, which must be the local manifest URL."""
+    links = [
+        attributes
+        for attributes in (tag_attributes(raw) for raw in opening_tags(html, "link"))
+        if "stylesheet" in attributes.get("rel", "").split()
+    ]
+    assert len(links) == 1, "every page links exactly one stylesheet"
+    assert links[0].get("href") == "/assets/explorer.css"
+    return links[0]
+
+
+def css_media_block(css: str, prelude: str) -> str:
+    """Return the inner text of the block that starts with `prelude {`."""
+    start = css.index(prelude) + len(prelude)
+    opening = css.index("{", start)
+    depth = 0
+    for position in range(opening, len(css)):
+        if css[position] == "{":
+            depth += 1
+        elif css[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[opening + 1 : position]
+    raise AssertionError(f"the rule {prelude!r} has no closing brace")
+
+
+@pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
+def test_ac8_root_pages_declare_one_unrestricted_viewport(
+    root_client: TestClient, path: str
+) -> None:
+    """Exactly one viewport tag, device width, initial scale 1, zoom not limited."""
+    html = root_client.get(path).text
+
+    viewports = [
+        attributes
+        for attributes in (tag_attributes(raw) for raw in opening_tags(html, "meta"))
+        if attributes.get("name", "").lower() == "viewport"
+    ]
+    assert len(viewports) == 1, "every page declares exactly one viewport"
+    assert viewports[0]["content"] == VIEWPORT
+    for restriction in ("maximum-scale", "minimum-scale", "user-scalable"):
+        assert restriction not in viewports[0]["content"].lower()
+
+
+def test_ac8_unavailable_page_declares_one_unrestricted_viewport() -> None:
+    """The HTML 503 page carries the same single viewport declaration."""
+    response = client.get("/")
+
+    assert response.status_code == 503
+    viewports = [
+        attributes
+        for attributes in (tag_attributes(raw) for raw in opening_tags(response.text, "meta"))
+        if attributes.get("name", "").lower() == "viewport"
+    ]
+    assert len(viewports) == 1
+    assert viewports[0]["content"] == VIEWPORT
+
+
+@pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
+def test_ac3_primary_navigation_has_only_cohorts_and_marks_the_root(
+    root_client: TestClient, path: str
+) -> None:
+    """`Primary` holds only `Cohorts` -> `/` and is current on root states."""
+    html = root_client.get(path).text
+
+    links = navigation_links(html)
+    assert [link["text"] for link in links] == ["Cohorts"]
+    assert links[0]["href"] == "/"
+    assert links[0].get("aria-current") == "page"
+
+
+def test_ac3_unavailable_page_keeps_the_primary_landmark_current() -> None:
+    """The 503 page is the root view, so `Cohorts` stays current there too."""
+    response = client.get("/")
+
+    assert response.status_code == 503
+    links = navigation_links(response.text)
+    assert [link["text"] for link in links] == ["Cohorts"]
+    assert links[0]["href"] == "/"
+    assert links[0].get("aria-current") == "page"
+
+
+def test_ac1_root_page_has_shell_landmarks(root_client: TestClient) -> None:
+    """The shell exposes one header, one main and the existing footer."""
+    html = root_client.get("/").text
+
+    assert len(opening_tags(html, "header")) == 1
+    assert len(opening_tags(html, "main")) == 1
+    assert len(re.findall(r'<footer id="footer">', html)) == 1
+
+
+def test_ac1_root_page_carries_notice_attribution_and_linked_doi(
+    root_client: TestClient,
+) -> None:
+    """Root page: exact notice, source, license and a DOI linker."""
+    response = root_client.get("/")
+
+    assert response.status_code == 200
+    assert_notice_and_attribution(response.text)
+
+
+def test_ac1_unavailable_page_carries_notice_attribution_and_linked_doi() -> None:
+    """HTML 503: exact notice, source, license and a DOI linker."""
+    response = client.get("/")
+
+    assert response.status_code == 503
+    assert_notice_and_attribution(response.text)
+
+
+@pytest.mark.parametrize("unavailable", [False, True], ids=["root", "unavailable"])
+def test_ac8_stylesheet_is_local_and_served(root_client: TestClient, unavailable: bool) -> None:
+    """Both HTML states link the single local manifest stylesheet, served as CSS."""
+    response = root_client.get("/") if not unavailable else client.get("/")
+
+    assert stylesheet(response.text).get("href") == "/assets/explorer.css"
+    asset = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"})
+    assert asset.status_code == 200
+    assert asset.headers["content-type"].split(";")[0].strip().lower() == "text/css"
+    assert asset.content
+
+
+def test_ac7_no_script_theme_control_or_external_asset_is_delivered(
+    root_client: TestClient,
+) -> None:
+    """No script, no theme control and no remote asset in either HTML state."""
+    for html in (root_client.get("/").text, client.get("/").text):
+        assert "<script" not in html.lower()
+        assert "javascript:" not in html.lower()
+        for marker in ('id="theme', "data-theme", 'name="theme'):
+            assert marker not in html.lower()
+        assert opening_tags(html, "script") == []
+        for raw in [*opening_tags(html, "link"), *opening_tags(html, "img")]:
+            attributes = tag_attributes(raw)
+            reference = attributes.get("href") or attributes.get("src") or ""
+            assert not reference.startswith(("http://", "https://", "//")), reference
+
+
+def test_ac8_css_follows_the_system_theme_without_script() -> None:
+    """Light tokens are the default; dark tokens live only in the media query."""
+    css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
+
+    assert css.count("prefers-color-scheme: dark") == 1
+    light = css_media_block(css, ":root")
+    assert "color-scheme: light" in light
+    assert "--canvas: #edf2f6" in light
+    assert "--text: #17283a" in light
+
+    dark = css_media_block(css, "@media (prefers-color-scheme: dark)")
+    assert "color-scheme: dark" in dark
+    assert "--canvas: #101d29" in dark
+    assert "--text: #edf5fc" in dark
+    assert "--rate: #8be0ce" in dark
+
+    lowered = css.lower()
+    assert "localstorage" not in lowered
+    assert "javascript:" not in lowered
