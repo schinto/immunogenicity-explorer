@@ -84,8 +84,12 @@ def table_body_rows(html: str) -> list[str]:
 
 
 def row_cells(row: str) -> list[str]:
-    """Return the stripped text of every `<td>` of one table row."""
-    return [cell.strip() for cell in re.findall(r"<td>(.*?)</td>", row, re.S)]
+    """Return the stripped text of every `<td>` of one table row.
+
+    Data cells may carry markup attributes such as the explicit `headers`
+    association required by spec 003; the assertions still read only the text.
+    """
+    return [cell.strip() for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)]
 
 
 def text_of(html: str, element_id: str) -> str:

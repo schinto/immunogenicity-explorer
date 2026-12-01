@@ -572,32 +572,33 @@ input:focus-visible {
     text-align: left;
   }
 
+  /* The visible repeated label is decorative: an empty text alternative keeps
+   * it out of the accessible name that each cell's `headers` already supplies. */
   #cohorts td:nth-child(1)::before {
-    content: "Trial ID";
+    content: "Trial ID" / "";
   }
 
   #cohorts td:nth-child(2)::before {
-    content: "Active substance";
+    content: "Active substance" / "";
   }
 
   #cohorts td:nth-child(3)::before {
-    content: "Indication category";
+    content: "Indication category" / "";
   }
 
   #cohorts td:nth-child(4)::before {
-    content: "Route";
+    content: "Route" / "";
   }
 
   #cohorts td:nth-child(5)::before {
-    content: "Patients analyzed";
+    content: "Patients analyzed" / "";
   }
 
   #cohorts td:nth-child(6)::before {
-    content: "ADA+ patients";
+    content: "ADA+ patients" / "";
   }
 
   #cohorts td:nth-child(7)::before {
-    content: "ADA rate (%)";
+    content: "ADA rate (%)" / "";
   }
 }
-

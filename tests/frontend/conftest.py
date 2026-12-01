@@ -27,6 +27,14 @@ LONG_ROUTE = "Subcutaneous or intravenous administration over several treatment 
 #: Phone viewport of both emulated phone profiles.
 PHONE_VIEWPORT = {"width": 390, "height": 844}
 
+#: Emulated phone context options: a real touch surface is required for `.tap()`.
+PHONE_CONTEXT = {
+    "viewport": PHONE_VIEWPORT,
+    "device_scale_factor": 3,
+    "is_mobile": True,
+    "has_touch": True,
+}
+
 
 def controlled_cohorts() -> list[Cohort]:
     """Return 60 measured cohorts; the first one has missing ADA values.
@@ -99,8 +107,8 @@ def live_server() -> Iterator[str]:
 
 @pytest.fixture
 def phone_page(browser: object) -> Iterator[object]:
-    """Return a page in the 390 x 844 phone profile, light scheme."""
-    context = browser.new_context(viewport=PHONE_VIEWPORT)  # type: ignore[attr-defined]
+    """Return a touch-enabled page in the 390 x 844 phone profile, light scheme."""
+    context = browser.new_context(**PHONE_CONTEXT)  # type: ignore[attr-defined]
     page = context.new_page()
     try:
         yield page
@@ -110,9 +118,9 @@ def phone_page(browser: object) -> Iterator[object]:
 
 @pytest.fixture
 def phone_page_dark(browser: object) -> Iterator[object]:
-    """Return a page in the 390 x 844 phone profile, dark scheme."""
+    """Return a touch-enabled page in the 390 x 844 phone profile, dark scheme."""
     context = browser.new_context(  # type: ignore[attr-defined]
-        viewport=PHONE_VIEWPORT,
+        **PHONE_CONTEXT,
         color_scheme="dark",
     )
     page = context.new_page()

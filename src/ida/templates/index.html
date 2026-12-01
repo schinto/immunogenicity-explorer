@@ -34,13 +34,13 @@
 <tbody>
 {% for cohort in page.items %}
 <tr>
-<td>{{ cohort.trial_id | dash }}</td>
-<td>{{ cohort.inn_name | dash }}</td>
-<td>{{ cohort.indication_category | dash }}</td>
-<td>{{ cohort.route | dash }}</td>
-<td>{{ cohort.n_analyzed | count }}</td>
-<td>{{ cohort.n_ada_positive | count }}</td>
-<td>{{ cohort.ada_frequency_percent | rate }}</td>
+<td headers="col-trial-id">{{ cohort.trial_id | dash }}</td>
+<td headers="col-active-substance">{{ cohort.inn_name | dash }}</td>
+<td headers="col-indication-category">{{ cohort.indication_category | dash }}</td>
+<td headers="col-route">{{ cohort.route | dash }}</td>
+<td headers="col-patients-analyzed">{{ cohort.n_analyzed | count }}</td>
+<td headers="col-ada-positive">{{ cohort.n_ada_positive | count }}</td>
+<td headers="col-ada-rate">{{ cohort.ada_frequency_percent | rate }}</td>
 </tr>
 {% endfor %}
 </tbody>

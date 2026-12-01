@@ -269,19 +269,28 @@ def test_ac2_one_semantic_table_with_the_seven_columns_in_order(
 def test_ac2_every_column_header_has_a_stable_id_and_a_column_scope(
     paged_client: TestClient,
 ) -> None:
-    """The headers are programmatically associated: stable IDs and `scope="col"`.
-
-    The 001 page contract keeps the `<td>` tags attribute-free (the frozen 001
-    suite matches the literal tags), so the association is carried by the
-    header cells themselves: a unique ID per column plus the explicit column
-    scope reveals each header to assistive technology for all seven cells.
-    """
+    """The headers are programmatically associated: stable IDs and `scope="col"`."""
     headers = table_header_cells(paged_client.get("/").text)
 
     identifiers = [header.get("id", "") for header in headers]
     assert all(identifier.startswith("col-") for identifier in identifiers), identifiers
     assert len(set(identifiers)) == 7, "every column header needs its own stable ID"
     assert [header.get("scope") for header in headers] == ["col"] * 7
+
+
+def test_ac2_every_cell_carries_an_explicit_headers_association(
+    paged_client: TestClient,
+) -> None:
+    """Each data cell names its column header through the `headers` attribute."""
+    html = paged_client.get("/").text
+    column_ids = [header["id"] for header in table_header_cells(html)]
+
+    rows = body_rows(html)
+    assert rows, "the controlled data must render at least one cohort row"
+    for row in rows:
+        cell_attributes = [tag_attributes(raw) for raw in re.findall(r"<td\b([^>]*)>", row)]
+        assert len(cell_attributes) == 7, "every cohort row keeps all seven cells"
+        assert [cell.get("headers") for cell in cell_attributes] == column_ids
 
 
 def test_ac2_phone_reflow_stacks_the_rows_without_a_scroll_container() -> None:
@@ -316,7 +325,12 @@ def test_ac2_phone_reflow_stacks_the_rows_without_a_scroll_container() -> None:
 
 
 def test_ac2_the_column_headers_leave_the_phone_view_but_stay_programmatic() -> None:
-    """The visual header row is replaced by repeated labels, not by new markup."""
+    """The visual header row is replaced by repeated labels, not by new markup.
+
+    Each generated label carries an explicit empty text alternative, so the
+    repeated visible text is not added to the accessible name that the
+    `headers` association already provides.
+    """
     css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
     phone = phone_block(css)
 
@@ -326,9 +340,14 @@ def test_ac2_the_column_headers_leave_the_phone_view_but_stay_programmatic() -> 
 
     for index, name in enumerate(COLUMNS, start=1):
         generated = css_rule(phone, f"#cohorts td:nth-child({index})::before")
-        content = re.search(r'content:\s*"([^"]*)"', generated)
-        assert content is not None, f"column {index} has no repeated visible label"
+        content = re.search(r'content:\s*"([^"]*)"\s*/\s*"([^"]*)"', generated)
+        assert content is not None, (
+            f"column {index} needs a repeated visible label with an empty text alternative"
+        )
         assert content.group(1) == name
+        assert content.group(2) == "", (
+            f"the generated label for column {index} must not duplicate the accessible name"
+        )
 
 
 def test_ac2_phone_labels_do_not_add_text_nodes_to_the_cells(
