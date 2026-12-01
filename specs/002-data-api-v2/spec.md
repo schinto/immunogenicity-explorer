@@ -67,11 +67,11 @@ For example `Trial ID = CT0001`, row `CT0001_A1_002`, target `Anti-Efalizumab An
 
 Use integer/rational arithmetic for ratios, maxima and bin boundaries; parse decimal source lexemes exactly and compare discrepancy thresholds as exact rational values before any serialization. Emit non-Wilson fractional JSON values as decimal numerals (round nonterminating results half-even to at most 12 decimal places); serialized approximations never drive selection, flags or band counts. Binary floating point is used only for Wilson bounds; check both bounds against independent references with absolute tolerance 0.000001 percentage points.
 
-### Proposed pinned impact exceptions
+### Confirmed pinned impact exceptions
 
-Match the row identifier, the named source field and exact original text (not a keyword search). Proposed `documented` records a reported association in the source, not a causal or clinical conclusion. Owner confirmation of these four mappings is part of freeze; preserve the original text unchanged.
+Match the row identifier, the named source field and exact original text (not a keyword search). The owner confirmed `documented` for all four entries. This records a reported association in the source, not a causal or clinical conclusion. Preserve the original text unchanged.
 
-| IDC row ID | Impact field | Original text | Proposed state |
+| IDC row ID | Impact field | Original text | Confirmed state |
 |---|---|---|---|
 | `CT0684_A1_001` | PK | `antibodies to infliximab was associated with low serum infliximab concentrations over time and undetectable steady-state trough concentrations at week 22` | `documented` |
 | `CT0714_A1_001` | PK | `In ATI-positive patients, infliximab was rapidly eliminated from the serum, and had fallen below the limit of quantitation (0.1μg/mL) at the time of 8 weeks postinfusion` | `documented` |
@@ -112,7 +112,7 @@ Match the row identifier, the named source field and exact original text (not a 
 
 ## Risks and open points
 
-Before freeze, confirm the proposed impact exception table and review identity/selection diagnostics. The transport mode is decided; the measured production gate is for implementation acceptance. Do not change the public v2 shape in place after freeze. No dashboard-specific aggregates or assay/co-medication taxonomy are added here.
+The four impact exceptions and single-snapshot gzip transport are owner decisions. Review identity/selection diagnostics in the pinned-data reconciliation. The measured production transport gate is for implementation acceptance. Do not change the public v2 shape in place after freeze. No dashboard-specific aggregates or assay/co-medication taxonomy are added here.
 
 ## Acceptance
 
