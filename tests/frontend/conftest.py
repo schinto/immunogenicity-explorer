@@ -622,13 +622,56 @@ def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
     )
 
 
-def assert_rendered_labels(labels: list[list[dict[str, Any]]], label: str = "labels") -> None:
-    """Assert every cell of every rendered row paints its generated field label."""
+def label_paint(page: Any) -> list[bool]:
+    """Return whether each rendered row paints a difference without its generated labels.
+
+    Computed styles and height deltas cannot see a `clip-path` that clips the
+    label to nothing while its box still occupies layout. This probe compares
+    the row's painted pixels before and after hiding the generated `::before`
+    content with `visibility: hidden`, which removes the paint but keeps the
+    layout identical, so only a label that actually reaches the screen counts.
+    """
+    rows = page.locator("#cohorts tbody tr")
+    count = rows.count()
+    if not count:
+        return []
+    with_labels = [rows.nth(index).screenshot(animations="disabled") for index in range(count)]
+    handle = page.add_style_tag(
+        content="#cohorts tbody td::before { visibility: hidden !important; }"
+    )
+    try:
+        without_labels = [
+            rows.nth(index).screenshot(animations="disabled") for index in range(count)
+        ]
+    finally:
+        handle.evaluate("(node) => node.remove()")
+    return [before != after for before, after in zip(with_labels, without_labels, strict=True)]
+
+
+def assert_rendered_labels(
+    labels: list[list[dict[str, Any]]],
+    label: str = "labels",
+    painted: list[bool] | None = None,
+) -> None:
+    """Assert every cell of every rendered row paints its generated field label.
+
+    `painted`, when supplied, is the per-row paint evidence from `label_paint`;
+    a row whose pixels are unchanged without its labels is rejected even when
+    the computed content and layout contribution survive.
+    """
     assert labels, f"{label}: no rendered rows were measured"
+    if painted is not None:
+        assert len(painted) == len(labels), (
+            f"{label}: paint rows {len(painted)} do not match label rows {len(labels)}"
+        )
     for row_index, row_labels in enumerate(labels, start=1):
         assert len(row_labels) == len(FIELD_LABELS), (
             f"{label} row {row_index}: expected {len(FIELD_LABELS)} cells, found {len(row_labels)}"
         )
+        if painted is not None:
+            assert painted[row_index - 1], (
+                f"{label} row {row_index}: generated labels are not painted"
+            )
         for column_index, cell in enumerate(row_labels):
             assert cell["rendered"], (
                 f"{label} row {row_index} column {column_index + 1} label "

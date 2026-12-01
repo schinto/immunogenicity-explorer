@@ -45,6 +45,7 @@ from conftest import (
     focus_by_keyboard,
     focus_outline,
     goto,
+    label_paint,
     layout,
     page_for,
     page_is_503,
@@ -240,7 +241,7 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
     assert len(labels) == associations["rows"], (
         f"{engine} label rows: expected {associations['rows']}, found {len(labels)}"
     )
-    assert_rendered_labels(labels, f"{engine}/{state}")
+    assert_rendered_labels(labels, f"{engine}/{state}", label_paint(page))
     for row_index, row_labels in enumerate(labels, start=1):
         assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
             f"{engine} row {row_index} visible labels: {row_labels}"
@@ -416,7 +417,7 @@ def test_ac6_360_probe_geometry_and_contrast(
                     f"360/{scheme}/{state} row {row_index} resolved headers: {row_cells}"
                 )
             labels = visible_labels(page)
-            assert_rendered_labels(labels, f"360/{scheme}/{state}")
+            assert_rendered_labels(labels, f"360/{scheme}/{state}", label_paint(page))
             for row_index, row_labels in enumerate(labels, start=1):
                 assert tuple(label["visible"] for label in row_labels) == FIELD_LABELS, (
                     f"360/{scheme}/{state} row {row_index} labels: {row_labels}"
@@ -565,11 +566,7 @@ def assert_focus_visible(page: Any, selectors: tuple[str, ...], label: str) -> N
         assert outline["outlineWidth"] >= 2, f"{label} {selector} outline is too thin"
         indicator = outline["outlineColor"]
         assert indicator not in {"rgba(0, 0, 0, 0)", "transparent"}, f"{label} {selector}"
-        ratio = contrast_ratio(_parse_rgb(indicator), _parse_rgb(outline["background"]))
-        assert ratio + 0.01 >= 3.0, (
-            f"{label} {selector} focus outline {indicator} on "
-            f"{outline['background']} is {ratio:.2f}:1"
-        )
+        assert_outline_contrast(outline, outline["background"], f"{label} {selector}")
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -602,14 +599,42 @@ def test_ac6_320_visible_focus_and_outline_contrast(
     assert_focus_visible(page, FOCUS_CONTROLS[state], f"320/{scheme}/{state}")
 
 
-def _parse_rgb(value: str) -> dict[str, float]:
-    """Parse a computed `rgb(...)`/`rgba(...)` colour into channels."""
+def _parse_rgba(value: str) -> dict[str, float]:
+    """Parse a computed `rgb(...)`/`rgba(...)` colour into channels plus alpha."""
     numbers = value[value.index("(") + 1 : value.index(")")].split(",")
     return {
         "r": float(numbers[0]),
         "g": float(numbers[1]),
         "b": float(numbers[2]),
+        "a": float(numbers[3]) if len(numbers) > 3 else 1.0,
     }
+
+
+def _composite_over(colour: dict[str, float], background: dict[str, float]) -> dict[str, float]:
+    """Composite a (possibly translucent) colour over an opaque background."""
+    alpha = colour["a"]
+    return {
+        channel: colour[channel] * alpha + background[channel] * (1.0 - alpha)
+        for channel in ("r", "g", "b")
+    }
+
+
+def assert_outline_contrast(outline: dict[str, Any], background: str, label: str) -> float:
+    """Assert the focus outline reaches 3:1 over the painted background.
+
+    The computed `outline-color` may be translucent; its alpha is composited
+    over the measured adjacent paint before the contrast is calculated, so a
+    near-transparent outline cannot be reported as high contrast.
+    """
+    foreground = _parse_rgba(outline["outlineColor"])
+    adjacent = _parse_rgba(background)
+    painted = _composite_over(foreground, adjacent)
+    ratio = contrast_ratio(painted, adjacent)
+    assert ratio + 0.01 >= 3.0, (
+        f"{label} focus outline {outline['outlineColor']} composited over {background} "
+        f"is {ratio:.2f}:1"
+    )
+    return ratio
 
 
 def _skip_link_reveal(page: Any) -> dict[str, Any]:
@@ -693,15 +718,37 @@ def test_ac6_skip_link_is_the_first_tab_stop(
     assert outline["outlineWidth"] >= 2, outline
     assert outline["outlineColor"] not in {"rgba(0, 0, 0, 0)", "transparent"}, outline
     assert reveal["background"] is not None, f"{width}/{scheme}: no painted shell behind link"
-    ratio = contrast_ratio(_parse_rgb(outline["outlineColor"]), _parse_rgb(reveal["background"]))
-    assert ratio + 0.01 >= 3.0, (
-        f"{width}/{scheme}: skip link outline {outline['outlineColor']} on painted shell "
-        f"{reveal['background']} is {ratio:.2f}:1"
-    )
+    ratio = assert_outline_contrast(outline, reveal["background"], f"{width}/{scheme} skip link")
     print(
         f"SKIP LINK EVIDENCE {width}/{scheme} bounds={reveal['width']:.0f}x{reveal['height']:.0f} "
         f"shell={reveal['background']} outline={outline['outlineColor']} ratio={ratio:.2f}"
     )
+
+
+def test_ac6_low_alpha_focus_outline_negative_control(
+    open_page: Any, browser: Any, live_server: str
+) -> None:
+    """A low-alpha outline that composites to about 1.1:1 must fail the shared check."""
+    page = page_for(browser, open_page, "light", viewport={"width": 320, "height": 900})
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+    page.keyboard.press("Tab")
+    focused = page.evaluate("() => document.activeElement && document.activeElement.id")
+    assert focused == "skip-link", f"first Tab stop was {focused!r}"
+
+    reveal = _skip_link_reveal(page)
+    outline = focus_outline(page, "#skip-link")
+    # Passing control: the real focus outline still reaches 3:1 composited.
+    assert_outline_contrast(outline, reveal["background"], "normal focus")
+
+    page.add_style_tag(
+        content="#skip-link { outline-color: rgba(194, 226, 255, 0.05) !important; }"
+    )
+    mutated = focus_outline(page, "#skip-link")
+    colour = _parse_rgba(mutated["outlineColor"])
+    assert colour["a"] < 0.2, f"the low-alpha style did not apply: {mutated}"
+    with pytest.raises(AssertionError, match="low-alpha outline"):
+        assert_outline_contrast(mutated, reveal["background"], "low-alpha outline")
 
 
 # ---------------------------------------------------------------------------
@@ -1162,7 +1209,7 @@ def test_ac2_label_probe_rejects_a_hidden_second_row_label(
 
     labels = visible_labels(page)
     assert len(labels) >= 2, f"expected multiple rows, found {len(labels)}"
-    assert_rendered_labels(labels, "before mutation")
+    assert_rendered_labels(labels, "before mutation", label_paint(page))
     assert all(cell["rendered"] for cell in labels[0]), labels[0]
 
     # Hide only the second row's generated labels. `visibility: hidden` keeps
@@ -1171,12 +1218,48 @@ def test_ac2_label_probe_rejects_a_hidden_second_row_label(
         content="#cohorts tbody tr:nth-child(2) td::before { visibility: hidden !important; }"
     )
     mutated = visible_labels(page)
-    assert_rendered_labels(mutated[:1], "row 1")
+    assert_rendered_labels(mutated[:1], "row 1", label_paint(page)[:1])
     assert all(cell["rendered"] is False for cell in mutated[1]), (
         f"hidden row 2 labels still measured as rendered: {mutated[1]}"
     )
     with pytest.raises(AssertionError, match="row 2"):
         assert_rendered_labels(mutated, "labels")
+
+
+def test_ac2_label_probe_rejects_a_clipped_second_row_label(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """A fully clipped second-row label must fail while row 1 stays painted."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
+    goto(page, f"{live_server}/")
+    wait_for_state(page)
+
+    labels = visible_labels(page)
+    painted = label_paint(page)
+    assert len(labels) >= 2, f"expected multiple rows, found {len(labels)}"
+    assert_rendered_labels(labels, "before mutation", painted)
+
+    # `clip-path: inset(50%)` fully clips the label but keeps its box and
+    # height contribution, so the computed-content and height-delta probes
+    # still report it as rendered. Only the paint probe sees the clipping.
+    page.add_style_tag(
+        content="#cohorts tbody tr:nth-child(2) td::before { clip-path: inset(50%) !important; }"
+    )
+    clipped_labels = visible_labels(page)
+    clipped_paint = label_paint(page)
+    assert all(cell["rendered"] for cell in clipped_labels[1]), (
+        f"this repaint regression only matters when the layout probe still passes: "
+        f"{clipped_labels[1]}"
+    )
+    assert clipped_paint[0] is True, f"row 1 stopped painting its labels: {clipped_labels[0]}"
+    assert clipped_paint[1] is False, (
+        f"fully clipped row 2 labels still measured as painted: {clipped_labels[1]}"
+    )
+    assert_rendered_labels(clipped_labels[:1], "row 1", clipped_paint[:1])
+    with pytest.raises(AssertionError, match="row 2"):
+        assert_rendered_labels(clipped_labels, "labels", clipped_paint)
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
