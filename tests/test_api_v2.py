@@ -919,6 +919,60 @@ def test_quoted_entity_tag_with_comma_and_asterisk_is_not_the_wildcard(
     assert wildcard.content == b""
 
 
+@pytest.mark.parametrize("path", ["/api/v2/cohorts", "/api/v2/meta"])
+def test_wildcard_is_only_the_standalone_field_value(
+    monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path, path: str
+) -> None:
+    """AC7: a bare `*` inside a list is not the wildcard.
+
+    Only an `If-None-Match` field whose entire combined value is `*` matches
+    every representation. A `*` token next to another entity tag is not a
+    wildcard, so a list of nonmatching validators must return the full 200.
+    """
+    _prepare(monkeypatch, v2_data_dir)
+    first = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    def get(field: str):
+        return client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": field})
+
+    # A bare wildcard mixed with a nonmatching tag is not a wildcard match.
+    listed = get('"other", *')
+    assert listed.status_code == 200
+    assert listed.content
+    assert listed.json() == first.json()
+
+    # Position inside the list does not turn the bare asterisk into the wildcard.
+    listed_first = get('*, "other"')
+    assert listed_first.status_code == 200
+    assert listed_first.content
+    assert listed_first.json() == first.json()
+
+    # Repeated field lines that combine into a list are not standalone either.
+    split = client.get(
+        path,
+        headers=[
+            ("Accept-Encoding", "identity"),
+            ("If-None-Match", '"other"'),
+            ("If-None-Match", "*"),
+        ],
+    )
+    assert split.status_code == 200
+    assert split.content
+    assert split.json() == first.json()
+
+    # The standalone wildcard still matches, alone in one field.
+    standalone = get("*")
+    assert standalone.status_code == 304
+    assert standalone.content == b""
+
+    # A real validator inside a list with an asterisk is still a match.
+    listed_match = get(f"*, {etag}")
+    assert listed_match.status_code == 304
+    assert listed_match.content == b""
+
+
 def _row(
     identifier: str, *, target: str = "Anti-Testmab Antibodies", **overrides: str
 ) -> dict[str, str]:

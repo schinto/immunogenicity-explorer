@@ -184,10 +184,14 @@ def _if_none_match_candidates(header: str) -> list[str]:
 def _if_none_match_matches(header: str, etag: str) -> bool:
     """True if an `If-None-Match` header lists this strong ETag.
 
-    `*` only matches as the standalone field value, never inside a quoted tag.
+    `*` is the wildcard only when it is the entire combined field value; a bare
+    asterisk inside an entity-tag list is not a wildcard, and an asterisk inside
+    a quoted tag is opaque text. Only real entity tags are compared.
     """
+    if header.strip() == "*":
+        return True
     for candidate in _if_none_match_candidates(header):
-        if candidate == "*" or candidate == etag or candidate == f"W/{etag}":
+        if candidate == etag or candidate == f"W/{etag}":
             return True
     return False
 
