@@ -623,19 +623,25 @@ def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
     )
 
 
+PAINT_BAND_HEIGHT = 800
+
+
 def label_paint(page: Any) -> list[list[bool]]:
     """Return the per-field paint evidence of every rendered row's generated labels.
 
     Computed styles and height deltas cannot see a `clip-path` that clips a
     label to nothing while its box still occupies layout, and a per-row Boolean
     cannot see one clipped field next to six painted siblings. This probe
-    therefore compares painted pixels per cell: one full-page screenshot before
-    and one after hiding every generated `::before` label with
-    `visibility: hidden`, which removes the paint but keeps the layout
-    identical. The difference is measured inside each cell's own box, so only
-    a label that actually reaches the screen on that field counts. The pixel
-    comparison runs in the page against an offscreen canvas, so it needs no
-    image library of its own.
+    therefore compares painted pixels per cell: one screenshot before and one
+    after hiding every generated `::before` label with `visibility: hidden`,
+    which removes the paint but keeps the layout identical. The difference is
+    measured inside each cell's own box, so only a label that actually reaches
+    the screen on that field counts.
+
+    The page is captured in row-aligned bands of at most `PAINT_BAND_HEIGHT`
+    CSS px, because a 50-row phone page at a device scale factor of 3 exceeds
+    the engine's maximum screenshot dimension. The pixel comparison runs in the
+    page against an offscreen canvas, so it needs no image library of its own.
     """
     probe = page.evaluate(
         """() => {
@@ -643,80 +649,137 @@ def label_paint(page: Any) -> list[list[bool]]:
             window.scrollTo(0, 0);
             return {
                 width: window.innerWidth,
-                rects: rows.map((row) => [...row.querySelectorAll('td')].map((cell) => {
-                    const rect = cell.getBoundingClientRect();
+                viewportHeight: window.innerHeight,
+                scrollHeight: document.documentElement.scrollHeight,
+                rows: rows.map((row) => {
+                    const cells = [...row.querySelectorAll('td')].map((cell) => {
+                        const rect = cell.getBoundingClientRect();
+                        return {
+                            x: rect.left + window.scrollX,
+                            y: rect.top + window.scrollY,
+                            width: rect.width,
+                            height: rect.height,
+                        };
+                    });
                     return {
-                        x: rect.left + window.scrollX,
-                        y: rect.top + window.scrollY,
-                        width: rect.width,
-                        height: rect.height,
+                        top: Math.min(...cells.map((cell) => cell.y)),
+                        bottom: Math.max(...cells.map((cell) => cell.y + cell.height)),
+                        cells,
                     };
-                })),
+                }),
             };
         }"""
     )
-    if not probe["rects"]:
+    if not probe["rows"]:
         return []
-    before = page.screenshot(full_page=True, animations="disabled")
+    bands: list[dict[str, Any]] = []
+    for row in probe["rows"]:
+        if bands and row["bottom"] - bands[-1]["top"] <= PAINT_BAND_HEIGHT:
+            bands[-1]["bottom"] = max(bands[-1]["bottom"], row["bottom"])
+            bands[-1]["rows"].append(row)
+        else:
+            bands.append({"top": row["top"], "bottom": row["bottom"], "rows": [row]})
+    offsets = []
+    for band in bands:
+        scroll_height = probe["scrollHeight"]
+        viewport_height = probe["viewportHeight"]
+        limit = max(0, scroll_height - viewport_height)
+        offsets.append(max(0, min(band["top"], limit)))
+
+    def shot(offset: float) -> tuple[bytes, dict[str, float]]:
+        page.evaluate("(top) => window.scrollTo(0, top)", offset)
+        return page.screenshot(animations="disabled"), {
+            "x": 0,
+            "y": offset,
+            "width": probe["width"],
+            "height": probe["viewportHeight"],
+        }
+
+    before = [shot(offset) for offset in offsets]
     handle = page.add_style_tag(
         content="#cohorts tbody td::before { visibility: hidden !important; }"
     )
     try:
-        after = page.screenshot(full_page=True, animations="disabled")
+        after = [shot(offset) for offset in offsets]
     finally:
         handle.evaluate("(node) => node.remove()")
-    return page.evaluate(
-        """async (payload) => {
-            const load = (src) => new Promise((resolve, reject) => {
-                const image = new Image();
-                image.onload = () => resolve(image);
-                image.onerror = () => reject(
-                    new Error('paint probe could not decode a screenshot')
-                );
-                image.src = src;
-            });
-            const [withLabels, withoutLabels] = await Promise.all([
-                load(payload.before),
-                load(payload.after),
-            ]);
-            const canvas = document.createElement('canvas');
-            canvas.width = withLabels.width;
-            canvas.height = withLabels.height;
-            const context = canvas.getContext('2d');
-            context.drawImage(withLabels, 0, 0);
-            const first = context.getImageData(0, 0, canvas.width, canvas.height);
-            context.clearRect(0, 0, canvas.width, canvas.height);
-            context.drawImage(withoutLabels, 0, 0);
-            const second = context.getImageData(0, 0, canvas.width, canvas.height);
-            const scale = withLabels.width / payload.width;
-            const painted = (rect) => {
-                const left = Math.max(0, Math.floor(rect.x * scale));
-                const top = Math.max(0, Math.floor(rect.y * scale));
-                const right = Math.min(canvas.width, Math.ceil((rect.x + rect.width) * scale));
-                const bottom = Math.min(canvas.height, Math.ceil((rect.y + rect.height) * scale));
-                let changed = 0;
-                for (let y = top; y < bottom; y += 1) {
-                    for (let x = left; x < right; x += 1) {
-                        const index = (y * canvas.width + x) * 4;
-                        const difference = Math.max(
-                            Math.abs(first.data[index] - second.data[index]),
-                            Math.abs(first.data[index + 1] - second.data[index + 1]),
-                            Math.abs(first.data[index + 2] - second.data[index + 2]),
-                        );
-                        if (difference > 24) changed += 1;
-                    }
+    painted: list[list[bool]] = []
+    for band, (with_labels, viewport), (without_labels, _) in zip(
+        bands, before, after, strict=True
+    ):
+        rects = [
+            [
+                {
+                    "x": cell["x"] - viewport["x"],
+                    "y": cell["y"] - viewport["y"],
+                    "width": cell["width"],
+                    "height": cell["height"],
                 }
-                return changed > 20;
-            };
-            return payload.rects.map((row) => row.map((rect) => painted(rect)));
-        }""",
-        {
-            "before": "data:image/png;base64," + base64.b64encode(before).decode("ascii"),
-            "after": "data:image/png;base64," + base64.b64encode(after).decode("ascii"),
-            "rects": probe["rects"],
-            "width": probe["width"],
-        },
-    )
+                for cell in row["cells"]
+            ]
+            for row in band["rows"]
+        ]
+        painted.extend(
+            page.evaluate(
+                """async (payload) => {
+                    const load = (src) => new Promise((resolve, reject) => {
+                        const image = new Image();
+                        image.onload = () => resolve(image);
+                        image.onerror = () => reject(
+                            new Error('paint probe could not decode a screenshot')
+                        );
+                        image.src = src;
+                    });
+                    const [withLabels, withoutLabels] = await Promise.all([
+                        load(payload.before),
+                        load(payload.after),
+                    ]);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = withLabels.width;
+                    canvas.height = withLabels.height;
+                    const context = canvas.getContext('2d');
+                    context.drawImage(withLabels, 0, 0);
+                    const first = context.getImageData(0, 0, canvas.width, canvas.height);
+                    context.clearRect(0, 0, canvas.width, canvas.height);
+                    context.drawImage(withoutLabels, 0, 0);
+                    const second = context.getImageData(0, 0, canvas.width, canvas.height);
+                    const scale = withLabels.width / payload.width;
+                    const changed = (rect) => {
+                        const left = Math.max(0, Math.floor(rect.x * scale));
+                        const top = Math.max(0, Math.floor(rect.y * scale));
+                        const right = Math.min(
+                            canvas.width, Math.ceil((rect.x + rect.width) * scale)
+                        );
+                        const bottom = Math.min(
+                            canvas.height, Math.ceil((rect.y + rect.height) * scale)
+                        );
+                        let count = 0;
+                        for (let y = top; y < bottom; y += 1) {
+                            for (let x = left; x < right; x += 1) {
+                                const index = (y * canvas.width + x) * 4;
+                                const difference = Math.max(
+                                    Math.abs(first.data[index] - second.data[index]),
+                                    Math.abs(first.data[index + 1] - second.data[index + 1]),
+                                    Math.abs(first.data[index + 2] - second.data[index + 2]),
+                                );
+                                if (difference > 24) count += 1;
+                            }
+                        }
+                        return count > 20;
+                    };
+                    return payload.rects.map((row) => row.map((rect) => changed(rect)));
+                }""",
+                {
+                    "before": "data:image/png;base64,"
+                    + base64.b64encode(with_labels).decode("ascii"),
+                    "after": "data:image/png;base64,"
+                    + base64.b64encode(without_labels).decode("ascii"),
+                    "rects": rects,
+                    "width": viewport["width"],
+                },
+            )
+        )
+    return painted
 
 
 def assert_rendered_labels(
