@@ -964,6 +964,40 @@ def test_terminating_values_beyond_context_precision_stay_exact(tmp_path: Path) 
     assert derived["ada_discrepancy_flag"] is False
 
 
+def test_terminating_rate_beyond_the_integer_string_limit(tmp_path: Path) -> None:
+    """AC4: a valid 4311-digit count keeps its exact rate without str conversion.
+
+    The count parser deliberately bypasses CPython's int-to-string digit limit,
+    so rendering the exact terminating fraction must not reintroduce it by
+    converting the scaled integer to text. The rate and discrepancy are checked
+    as exact rationals against the source counts.
+    """
+    denominator = "1" + "0" * 4310
+    numerator = "1" * 4310
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": numerator,
+            "Frequency of ADA+ patients": "1",
+        },
+    )
+
+    n = 10**4310
+    x = (10**4310 - 1) // 9
+    expected_rate = Fraction(100 * x, n)
+    rate = derived["ada_rate_percent"]
+    discrepancy = derived["ada_discrepancy_pp"]
+    assert isinstance(rate, Decimal)
+    assert isinstance(discrepancy, Decimal)
+    assert derived["ada_n"] == n
+    assert derived["ada_x"] == x
+    assert derived["count_issue"] is None
+    assert Fraction(rate) == expected_rate
+    assert Fraction(discrepancy) == abs(expected_rate - 1)
+    assert derived["ada_discrepancy_flag"] is True
+
+
 def test_discrepancy_flag_uses_the_exact_rate_not_the_rounded_rate(tmp_path: Path) -> None:
     """AC4: a difference just above 0.5 pp stays flagged even though the rate displays as 50."""
     derived = _derived(
@@ -1076,6 +1110,44 @@ def test_selection_ranks_exact_ratios_that_display_the_same(tmp_path: Path) -> N
     assert rows[0].derived["ada_rate_percent"] == rows[1].derived["ada_rate_percent"]
     assert rows[0].derived["ada_rate_percent"] == Decimal("50.000000000000")
     assert [row.derived["selected_timepoint"] for row in rows] == [True, False]
+
+
+def test_selection_tie_breaks_on_numeric_row_sequence(tmp_path: Path) -> None:
+    """AC4: identical 1/2 ratios rank by parsed sequence, not its text width.
+
+    `_10` sorts before `_2` as text, so a lexicographic comparison would select
+    the first row; the numeric sequence must select `_2`. The duplicate `_2`
+    keeps the equal-sequence/source-order control.
+    """
+    clinical = [
+        _count_row("CT0001_A1_10", "2", "1"),
+        _count_row("CT0001_A1_2", "2", "1"),
+        _count_row("CT0001_A1_2", "2", "1"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["row_sequence"] for row in rows] == [10, 2, 2]
+    assert [row.derived["ada_rate_percent"] for row in rows] == [Decimal("50")] * 3
+    assert [row.derived["selected_timepoint"] for row in rows] == [False, True, False]
+
+
+def test_selection_ranks_equivalent_fractions_by_larger_denominator(
+    tmp_path: Path,
+) -> None:
+    """AC4: equal exact ratios (`1/2` and `2/4`) tie, then the larger n wins."""
+    clinical = [
+        _count_row("CT0001_A1_001", "2", "1"),
+        _count_row("CT0001_A1_009", "4", "2"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert [row.derived["ada_rate_percent"] for row in rows] == [Decimal("50")] * 2
+    assert rows[1].derived["ada_n"] == 4
+    assert [row.derived["selected_timepoint"] for row in rows] == [False, True]
 
 
 def test_selection_runs_per_exposure_partition(tmp_path: Path) -> None:

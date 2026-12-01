@@ -418,11 +418,12 @@ def _parse_source_percent(raw: str) -> Decimal | None:
 def _decimal_from_scaled(scaled: int, places: int) -> Decimal:
     """Render `scaled / 10**places` exactly, independent of the ambient context.
 
-    Decimal construction from a string is exact: unlike arithmetic or
-    `scaleb()`, it never applies the ambient precision, so terminating values
-    with more than the default 28 significant digits are preserved.
+    The exponent is replaced on the exact decimal tuple, so neither the ambient
+    precision nor CPython's int-to-string conversion limit applies: the integer
+    is never rendered as text, keeping valid counts beyond the default limit.
     """
-    return Decimal(f"{scaled}E-{places}")
+    sign, digits, exponent = Decimal(scaled).as_tuple()
+    return Decimal((sign, digits, exponent - places))
 
 
 def _fraction_to_decimal(value: Fraction) -> Decimal:
