@@ -14,6 +14,7 @@ import csv
 import re
 import textwrap
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -48,15 +49,28 @@ FILTER_PLACEHOLDERS = {
 client = TestClient(app)
 
 
-@pytest.fixture
-def root_client(cohorts_csv: Path) -> Iterator[TestClient]:
-    """Serve the controlled 001 fixture excerpt through the root route."""
+@contextmanager
+def populated_data(cohorts_csv: Path) -> Iterator[TestClient]:
+    """Serve the controlled 001 fixture excerpt only inside this context.
+
+    The dependency override is process-wide, so it is removed on exit. A test
+    that also needs the absent-data state must therefore request it *after*
+    leaving this context; otherwise that request would inherit the populated
+    data and stop exercising the HTML 503 page.
+    """
     cohorts = load_cohorts(cohorts_csv)
     app.dependency_overrides[get_cohorts] = lambda: cohorts
     try:
         yield client
     finally:
         app.dependency_overrides.pop(get_cohorts, None)
+
+
+@pytest.fixture
+def root_client(cohorts_csv: Path) -> Iterator[TestClient]:
+    """Serve the controlled 001 fixture excerpt through the root route."""
+    with populated_data(cohorts_csv) as controlled:
+        yield controlled
 
 
 @pytest.fixture
@@ -568,9 +582,17 @@ def test_ac3_populated_page_parsing_tolerates_table_role_and_pagination_name(
     assert 'rel="next"' not in pagination
 
 
-def test_ac6_shell_offers_a_skip_link_to_main(root_client: TestClient) -> None:
+def test_ac6_shell_offers_a_skip_link_to_main(cohorts_csv: Path) -> None:
     """Root and 503 start the page with a keyboard skip link to the main landmark."""
-    for html in (root_client.get("/").text, client.get("/").text):
+    with populated_data(cohorts_csv):
+        root = client.get("/")
+        assert root.status_code == 200
+        root_html = root.text
+
+    unavailable = client.get("/")
+    assert unavailable.status_code == 503
+
+    for html in (root_html, unavailable.text):
         page = without_comments(html)
         assert page.count('id="skip-link"') == 1
         first_link = re.search(r"<a\b([^>]*)>(.*?)</a>", page, re.S)
@@ -658,9 +680,15 @@ def test_ac8_applied_shell_states_use_the_theme_tokens() -> None:
 
 
 @pytest.mark.parametrize("unavailable", [False, True], ids=["root", "unavailable"])
-def test_ac8_stylesheet_is_local_and_served(root_client: TestClient, unavailable: bool) -> None:
+def test_ac8_stylesheet_is_local_and_served(cohorts_csv: Path, unavailable: bool) -> None:
     """Both HTML states link the single local manifest stylesheet, served as CSS."""
-    response = root_client.get("/") if not unavailable else client.get("/")
+    if unavailable:
+        response = client.get("/")
+        assert response.status_code == 503
+    else:
+        with populated_data(cohorts_csv):
+            response = client.get("/")
+            assert response.status_code == 200
 
     assert stylesheet(response.text).get("href") == "/assets/explorer.css"
     asset = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"})
@@ -670,10 +698,18 @@ def test_ac8_stylesheet_is_local_and_served(root_client: TestClient, unavailable
 
 
 def test_ac7_no_script_theme_control_or_external_asset_is_delivered(
-    root_client: TestClient,
+    cohorts_csv: Path,
 ) -> None:
     """No script, no theme control and no remote asset in either HTML state."""
-    for html in (root_client.get("/").text, client.get("/").text):
+    with populated_data(cohorts_csv):
+        root = client.get("/")
+        assert root.status_code == 200
+        root_html = root.text
+
+    unavailable = client.get("/")
+    assert unavailable.status_code == 503
+
+    for html in (root_html, unavailable.text):
         assert "<script" not in html.lower()
         assert "javascript:" not in html.lower()
         for marker in ('id="theme', "data-theme", 'name="theme'):
