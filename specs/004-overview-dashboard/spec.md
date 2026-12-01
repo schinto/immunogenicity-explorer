@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 2 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-01 |
 
 Revision 2 adds the approved design reference, two presentation rules, source links for cohort tables, panel method notes and the Jinja methods page. The [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/c335c4d2118ff95a60dfe43158f6f2df6d7408ab/specs/004-overview-dashboard/spec.md) remains the baseline until this revision lands. Merge the visual reference before **Slice 4**, the first frontend slice; it does not gate the original server-side slices. No unrelated behavior, scope, budget, or dependency change is approved. Spec 002 and its API stay unchanged.
 
