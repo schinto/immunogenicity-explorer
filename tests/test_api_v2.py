@@ -835,6 +835,45 @@ def test_matching_validator_returns_an_empty_304(
     assert other_representation.json() == first.json()
 
 
+@pytest.mark.parametrize("path", ["/api/v2/cohorts", "/api/v2/meta"])
+def test_split_if_none_match_field_lines_are_combined(
+    monkeypatch: pytest.MonkeyPatch, v2_data_dir: Path, path: str
+) -> None:
+    """AC7: a validator in a later `If-None-Match` field line still matches.
+
+    `If-None-Match` is a list-valued request field and HTTP permits it to be
+    split across repeated field lines. Reading only the first line would answer
+    200 even though a later line carries the current strong ETag.
+    """
+    _prepare(monkeypatch, v2_data_dir)
+    first = client.get(path, headers={"Accept-Encoding": "identity"})
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+
+    def get(*fields: str):
+        headers = [("Accept-Encoding", "identity")]
+        headers += [("If-None-Match", field) for field in fields]
+        return client.get(path, headers=headers)
+
+    # The matching validator arrives in the second field line only.
+    revalidated = get('"sha256-not-the-current-body"', etag)
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["etag"] == etag
+    assert revalidated.headers["vary"] == "Accept-Encoding"
+
+    # Field-line order does not matter for a match.
+    revalidated_first = get(etag, '"sha256-not-the-current-body"')
+    assert revalidated_first.status_code == 304
+    assert revalidated_first.content == b""
+
+    # Control: two nonmatching field lines must still produce a full 200.
+    unmatched = get('"sha256-not-the-current-body"', '"sha256-not-the-current-body-either"')
+    assert unmatched.status_code == 200
+    assert unmatched.content
+    assert unmatched.json() == first.json()
+
+
 def _row(
     identifier: str, *, target: str = "Anti-Testmab Antibodies", **overrides: str
 ) -> dict[str, str]:

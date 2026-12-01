@@ -187,7 +187,10 @@ def _cohorts_representation(gzip_encoded: bool) -> tuple[str, bytes]:
 def _respond(request: Request, gzip_encoded: bool, etag: str, body: bytes) -> Response:
     """Send a representation, or an empty 304 for a matching validator."""
     headers = {"ETag": etag, "Vary": "Accept-Encoding"}
-    if _if_none_match_matches(request.headers.get("if-none-match", ""), etag):
+    # `If-None-Match` is list-valued and may be split across repeated field
+    # lines; every line must be considered, not only the first one.
+    if_none_match = ", ".join(request.headers.getlist("if-none-match"))
+    if _if_none_match_matches(if_none_match, etag):
         return Response(status_code=304, headers=headers)
     if gzip_encoded:
         headers["Content-Encoding"] = "gzip"
