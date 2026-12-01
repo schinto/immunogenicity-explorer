@@ -15,6 +15,7 @@ import io
 import sys
 from collections.abc import Iterator
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from ida.data_v2 import (
     Snapshot,
     SourceStructureError,
     SourceVerificationError,
+    _fraction_to_decimal,
     compute_counts,
     load_snapshot,
 )
@@ -878,6 +880,7 @@ def test_ada_count_diagnostics(
         ("10", "5", "50", Decimal("50"), Decimal("0"), False),
         ("10", "5", "49.5", Decimal("49.5"), Decimal("0.5"), False),
         ("10", "5", " 49.4999 ", Decimal("49.4999"), Decimal("0.5001"), True),
+        ("10", "5", ".5", Decimal("0.5"), Decimal("49.5"), True),
         ("10", "5", "47.9", Decimal("47.9"), Decimal("2.1"), True),
         ("10", "5", "0", Decimal("0"), Decimal("50"), True),
         ("10", "5", "", None, None, None),
@@ -926,6 +929,53 @@ def test_source_percentage_never_fills_missing_counts(tmp_path: Path) -> None:
     assert derived["source_ada_percent"] == Decimal("50")
     assert derived["ada_discrepancy_pp"] is None
     assert derived["ada_discrepancy_flag"] is None
+
+
+def test_large_denominator_keeps_the_exact_terminating_rate(tmp_path: Path) -> None:
+    """AC4: a terminating value beyond 12 places is emitted exactly, not rounded to 0."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": "1000000000000000",
+            "Number of ADA+ patients": "1",
+            "Frequency of ADA+ patients": "0",
+        },
+    )
+
+    assert format(derived["ada_rate_percent"], "f") == "0.0000000000001"
+    assert derived["ada_rate_percent"] == Decimal("0.0000000000001")
+    assert format(derived["ada_discrepancy_pp"], "f") == "0.0000000000001"
+    assert derived["ada_discrepancy_flag"] is False
+
+
+def test_discrepancy_flag_uses_the_exact_rate_not_the_rounded_rate(tmp_path: Path) -> None:
+    """AC4: a difference just above 0.5 pp stays flagged even though the rate displays as 50."""
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": "1000000000000001",
+            "Number of ADA+ patients": "500000000000001",
+            "Frequency of ADA+ patients": "49.5",
+        },
+    )
+
+    assert format(derived["ada_rate_percent"], "f") == "50.000000000000"
+    assert derived["ada_discrepancy_pp"] == Decimal("0.500000000000")
+    assert derived["ada_discrepancy_flag"] is True
+
+
+def test_fraction_rendering_rounds_the_exact_rational_once() -> None:
+    """AC4: nonterminating fractions round half-even from the rational, no double rounding."""
+    just_above_midpoint = Fraction(3 * 10**33 + 1, 6 * 10**45 + 1)
+    assert just_above_midpoint > Fraction(1, 2 * 10**12)
+    assert format(_fraction_to_decimal(just_above_midpoint), "f") == "0.000000000001"
+
+    below_midpoint = Fraction(3 * 10**33 - 1, 6 * 10**45 + 1)
+    assert format(_fraction_to_decimal(below_midpoint), "f") == "0.000000000000"
+
+    # Terminating values keep every place, including beyond the 12-place bound.
+    assert format(_fraction_to_decimal(Fraction(1, 10**15)), "f") == "0.000000000000001"
+    assert format(_fraction_to_decimal(Fraction(1, 8)), "f") == "0.125"
 
 
 def _count_row(
@@ -990,6 +1040,26 @@ def test_selection_tie_breaks_on_row_sequence_then_source_index(tmp_path: Path) 
     assert rows[1].derived["cohort_wilson95"] == rows[1].derived["wilson95"]
     assert rows[0].derived["cohort_wilson95"] is None
     assert rows[2].derived["cohort_wilson95"] is None
+
+
+def test_selection_ranks_exact_ratios_that_display_the_same(tmp_path: Path) -> None:
+    """AC4: the exact rational decides, even when the displayed rates coincide.
+
+    The first row has the strictly larger exact ratio but the smaller denominator
+    and the higher row sequence, so every rounded-rate tie-break would pick the
+    second row instead.
+    """
+    clinical = [
+        _count_row("CT0001_A1_009", "1000000000000001", "500000000000001"),
+        _count_row("CT0001_A1_001", "1000000000000003", "500000000000002"),
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+
+    assert rows[0].derived["ada_rate_percent"] == rows[1].derived["ada_rate_percent"]
+    assert rows[0].derived["ada_rate_percent"] == Decimal("50.000000000000")
+    assert [row.derived["selected_timepoint"] for row in rows] == [True, False]
 
 
 def test_selection_runs_per_exposure_partition(tmp_path: Path) -> None:
@@ -1078,6 +1148,30 @@ def test_wilson_bounds_are_null_without_a_valid_pair(tmp_path: Path) -> None:
     assert derived["cohort_wilson95"] is None
 
 
+def test_large_valid_counts_do_not_abort_the_wilson_interval(tmp_path: Path) -> None:
+    """AC4: a huge but valid ASCII pair keeps its typed counts and an interval."""
+    denominator = "1" + "0" * 308
+    derived = _derived(
+        tmp_path,
+        **{
+            "Number of Patients analyzed for ADA": denominator,
+            "Number of ADA+ patients": "1",
+        },
+    )
+
+    assert derived["ada_n"] == 10**308
+    assert derived["ada_x"] == 1
+    assert derived["count_issue"] is None
+    bounds = derived["wilson95"]
+    assert isinstance(bounds, list)
+    assert len(bounds) == 2
+    for bound in bounds:
+        assert isinstance(bound, Decimal)
+        assert str(bound).partition(".")[2].__len__() == 6
+    assert bounds[0] == Decimal("0.000000")
+    assert bounds[1] == Decimal("0.000000")
+
+
 @pytest.mark.parametrize(
     ("description", "expected_state", "expected_present"),
     [
@@ -1128,6 +1222,7 @@ def test_assay_reporting_states(
         ({"nADAs detected": "No"}, "reported", True),
         ({"nADAs detected": "no"}, "reported", True),
         ({"Frequency nADA+ patients reported": "12.5"}, "reported", True),
+        ({"Frequency nADA+ patients reported": ".5"}, "reported", True),
         ({"Frequency nADA+ patients reported": "0"}, "reported", True),
         ({"Frequency nADA+ patients reported": "abc"}, "not_reported", False),
         ({"nADAs detected": "Not tested"}, "not_tested", False),
@@ -1162,6 +1257,9 @@ def test_nab_reporting_states(
         ("\u22651000", True),
         ("< 1000", True),
         ("12.5", True),
+        (".5", True),
+        ("<.5", True),
+        ("\u2264.5", True),
         ("", False),
         ("   ", False),
         ("Not reported", False),
@@ -1486,5 +1584,32 @@ def test_compute_counts_derives_ac6_inputs_from_one_snapshot(tmp_path: Path) -> 
     }
     assert counts["source_discrepancies_exposed"] == {
         "over_0_5_through_2_pp": 1,
+        "over_2_pp": 1,
+    }
+
+
+def test_discrepancy_bands_use_exact_rational_boundaries(tmp_path: Path) -> None:
+    """AC4: 0.5 and 2 pp boundaries are exact; a rounded rate would move two rows."""
+    clinical = [
+        _count_row("CT0001_A1_001", "2", "1", source="48"),  # exactly 2 pp
+        _count_row(
+            "CT0002_A1_001", "1000000000000000", "500000000000001", source="48"
+        ),  # 2.0000000000001 pp
+        _count_row("CT0003_A1_001", "2", "1", source="50.5"),  # exactly 0.5 pp
+        _count_row(
+            "CT0004_A1_001", "1000000000000001", "500000000000001", source="49.5"
+        ),  # 0.50000000000005 pp
+    ]
+    _write_dataset(tmp_path, clinical=clinical)
+
+    rows = _load(tmp_path).rows
+    assert format(rows[0].derived["ada_discrepancy_pp"], "f") == "2"
+    assert format(rows[1].derived["ada_discrepancy_pp"], "f") == "2.0000000000001"
+    assert format(rows[2].derived["ada_discrepancy_pp"], "f") == "0.5"
+    assert format(rows[3].derived["ada_discrepancy_pp"], "f") == "0.500000000000"
+
+    counts = compute_counts(_load(tmp_path))
+    assert counts["source_discrepancies_exposed"] == {
+        "over_0_5_through_2_pp": 2,
         "over_2_pp": 1,
     }

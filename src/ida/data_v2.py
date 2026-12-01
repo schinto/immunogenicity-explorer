@@ -25,11 +25,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 
@@ -125,13 +124,18 @@ _EXPOSURE_STATES: dict[str, tuple[str, bool]] = {
 _ASCII_INTEGER = re.compile(r"[0-9]+")
 
 #: A finite nonnegative decimal percentage literal, exactly as the spec parses it.
-_DECIMAL_PERCENT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+#: The spec restricts ASCII-digit syntax to patient counts, so a decimal result may
+#: omit its leading zero (`.5`).
+_DECIMAL_PERCENT = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 
 #: A reported quantitative titer: a nonnegative number, optionally censored.
-_TITER_RESULT = re.compile(r"(?:[<>≤≥]\s*)?[0-9]+(?:\.[0-9]+)?")
+_TITER_RESULT = re.compile(r"(?:[<>≤≥]\s*)?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 
-#: Two-sided 95% standard-normal quantile fixed by the spec.
-_WILSON_Z = 1.959963984540054
+#: Two-sided 95% standard-normal quantile fixed by the spec, kept exact.
+_WILSON_Z = Decimal("1.959963984540054")
+
+#: Enough precision that the six-place Wilson bounds never inherit context rounding.
+_WILSON_PRECISION = 60
 
 #: Strict discrepancy boundary in percentage points, compared exactly.
 _HALF_PERCENTAGE_POINT = Fraction(1, 2)
@@ -411,30 +415,70 @@ def _parse_source_percent(raw: str) -> Decimal | None:
     return value
 
 
+def _decimal_from_scaled(scaled: int, places: int) -> Decimal:
+    """Render `scaled / 10**places` as an exact plain decimal numeral."""
+    return Decimal(format(Decimal(scaled).scaleb(-places), "f"))
+
+
 def _fraction_to_decimal(value: Fraction) -> Decimal:
-    """Render an exact fraction as a decimal rounded half-even to 12 places."""
-    quotient = Decimal(value.numerator) / Decimal(value.denominator)
-    quantized = quotient.quantize(Decimal("0.000000000001"), rounding=ROUND_HALF_EVEN)
-    return Decimal(format(quantized.normalize(), "f"))
+    """Render an exact fraction without double rounding.
+
+    Terminating fractions are emitted exactly, however many decimal places they
+    need. Nonterminating fractions are rounded half-even once, directly from the
+    exact numerator and denominator, to at most 12 decimal places.
+    """
+    numerator, denominator = value.numerator, value.denominator
+    residual = denominator
+    twos = fives = 0
+    while residual % 2 == 0:
+        residual //= 2
+        twos += 1
+    while residual % 5 == 0:
+        residual //= 5
+        fives += 1
+    if residual == 1:
+        places = max(twos, fives)
+        return _decimal_from_scaled(numerator * (10**places // denominator), places)
+
+    places = 12
+    scaled_numerator = numerator * 10**places
+    sign = -1 if scaled_numerator < 0 else 1
+    magnitude = abs(scaled_numerator)
+    quotient, remainder = divmod(magnitude, denominator)
+    twice_remainder = 2 * remainder
+    if twice_remainder > denominator or (twice_remainder == denominator and quotient % 2 == 1):
+        quotient += 1
+    return _decimal_from_scaled(sign * quotient, places)
 
 
-def _six_places(value: float) -> Decimal:
+def _six_places(value: Decimal) -> Decimal:
     """Render a Wilson bound with exactly six decimal places, half-even."""
-    return Decimal(value).quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
+    return value.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
 
 
 def _wilson_percent(x: int, n: int) -> tuple[Decimal, Decimal] | None:
-    """Two-sided 95% Wilson score interval in percent, or None if unusable."""
+    """Two-sided 95% Wilson score interval in percent, or None if unusable.
+
+    The interval is computed from bounded ratios in `Decimal`, so arbitrarily
+    large valid ASCII counts never overflow a float conversion.
+    """
     if n <= 0 or x < 0 or x > n:
         return None
-    z = _WILSON_Z
-    proportion = x / n
-    denominator = 1 + z * z / n
-    center = (proportion + z * z / (2 * n)) / denominator
-    margin = z * math.sqrt(proportion * (1 - proportion) / n + z * z / (4 * n * n)) / denominator
-    lower = max(0.0, 100 * (center - margin))
-    upper = min(100.0, 100 * (center + margin))
-    return (_six_places(lower), _six_places(upper))
+    with localcontext() as context:
+        context.prec = _WILSON_PRECISION
+        z = _WILSON_Z
+        denominator_count = Decimal(n)
+        proportion = Decimal(x) / denominator_count
+        z_squared = z * z
+        denominator = 1 + z_squared / denominator_count
+        center = (proportion + z_squared / (2 * denominator_count)) / denominator
+        variance = proportion * (1 - proportion) / denominator_count + z_squared / (
+            4 * denominator_count * denominator_count
+        )
+        margin = z * variance.sqrt() / denominator
+        lower = max(Decimal(0), 100 * (center - margin))
+        upper = min(Decimal(100), 100 * (center + margin))
+        return (_six_places(lower), _six_places(upper))
 
 
 def _ada_counts(
