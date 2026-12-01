@@ -18,17 +18,17 @@
 </form>
 <p id="context-notice">{{ context_notice_text }}</p>
 <p id="total">{{ page.total }} results</p>
-{% if not page.items %}<p id="empty">No results</p>{% endif %}
+{% if not page.items %}<p id="empty">No results</p><p id="empty-recovery"><a id="reset-filters" class="reset-link" href="/">Reset filters</a></p>{% endif %}
 <table id="cohorts">
 <thead>
 <tr>
-<th>Trial ID</th>
-<th>Active substance</th>
-<th>Indication category</th>
-<th>Route</th>
-<th>Patients analyzed</th>
-<th>ADA+ patients</th>
-<th>ADA rate (%)</th>
+<th id="col-trial-id" scope="col">Trial ID</th>
+<th id="col-active-substance" scope="col">Active substance</th>
+<th id="col-indication-category" scope="col">Indication category</th>
+<th id="col-route" scope="col">Route</th>
+<th id="col-patients-analyzed" scope="col">Patients analyzed</th>
+<th id="col-ada-positive" scope="col">ADA+ patients</th>
+<th id="col-ada-rate" scope="col">ADA rate (%)</th>
 </tr>
 </thead>
 <tbody>
