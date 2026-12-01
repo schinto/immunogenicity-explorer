@@ -1253,12 +1253,53 @@ def test_ac2_label_probe_rejects_a_clipped_second_row_label(
         f"this repaint regression only matters when the layout probe still passes: "
         f"{clipped_labels[1]}"
     )
-    assert clipped_paint[0] is True, f"row 1 stopped painting its labels: {clipped_labels[0]}"
-    assert clipped_paint[1] is False, (
+    assert all(clipped_paint[0]), f"row 1 stopped painting its labels: {clipped_labels[0]}"
+    assert not any(clipped_paint[1]), (
         f"fully clipped row 2 labels still measured as painted: {clipped_labels[1]}"
     )
     assert_rendered_labels(clipped_labels[:1], "row 1", clipped_paint[:1])
     with pytest.raises(AssertionError, match="row 2"):
+        assert_rendered_labels(clipped_labels, "labels", clipped_paint)
+
+
+def test_ac2_label_paint_probe_rejects_a_single_clipped_field(
+    request: Any, open_page: Any, live_server: str
+) -> None:
+    """Clipping exactly one field label must fail that field while six siblings pass."""
+    engine_browser = request.getfixturevalue("browser")
+    playwright = request.getfixturevalue("playwright_session")
+    page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
+    goto(page, f"{live_server}{STATE_PATHS['paginated']}")
+    wait_for_state(page)
+
+    labels = visible_labels(page)
+    painted = label_paint(page)
+    assert len(labels) >= 2, f"expected multiple rows, found {len(labels)}"
+    assert_rendered_labels(labels, "before mutation", painted)
+
+    # Clip only the first field's generated label in row 2. Six painted
+    # siblings in the same row must not mask the missing seventh field.
+    page.add_style_tag(
+        content=(
+            "#cohorts tbody tr:nth-child(2) td:nth-child(1)::before "
+            "{ clip-path: inset(50%) !important; }"
+        )
+    )
+    clipped_labels = visible_labels(page)
+    clipped_paint = label_paint(page)
+    assert all(cell["rendered"] for cell in clipped_labels[1]), (
+        f"this paint regression only matters when the layout probe still passes: "
+        f"{clipped_labels[1]}"
+    )
+    assert all(clipped_paint[0]), f"row 1 stopped painting its labels: {clipped_labels[0]}"
+    assert clipped_paint[1][0] is False, (
+        f"the clipped row 2 field label still measured as painted: {clipped_labels[1][0]}"
+    )
+    assert all(clipped_paint[1][1:]), (
+        f"clipping one field changed its six painted siblings: {clipped_labels[1]}"
+    )
+    assert_rendered_labels(clipped_labels[:1], "row 1", clipped_paint[:1])
+    with pytest.raises(AssertionError, match="row 2 column 1"):
         assert_rendered_labels(clipped_labels, "labels", clipped_paint)
 
 

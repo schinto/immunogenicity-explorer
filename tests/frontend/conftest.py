@@ -14,6 +14,7 @@ changed for it, and browser contexts opt in through their own headers.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
@@ -622,42 +623,113 @@ def visible_labels(page: Any) -> list[list[dict[str, Any]]]:
     )
 
 
-def label_paint(page: Any) -> list[bool]:
-    """Return whether each rendered row paints a difference without its generated labels.
+def label_paint(page: Any) -> list[list[bool]]:
+    """Return the per-field paint evidence of every rendered row's generated labels.
 
-    Computed styles and height deltas cannot see a `clip-path` that clips the
-    label to nothing while its box still occupies layout. This probe compares
-    the row's painted pixels before and after hiding the generated `::before`
-    content with `visibility: hidden`, which removes the paint but keeps the
-    layout identical, so only a label that actually reaches the screen counts.
+    Computed styles and height deltas cannot see a `clip-path` that clips a
+    label to nothing while its box still occupies layout, and a per-row Boolean
+    cannot see one clipped field next to six painted siblings. This probe
+    therefore compares painted pixels per cell: one full-page screenshot before
+    and one after hiding every generated `::before` label with
+    `visibility: hidden`, which removes the paint but keeps the layout
+    identical. The difference is measured inside each cell's own box, so only
+    a label that actually reaches the screen on that field counts. The pixel
+    comparison runs in the page against an offscreen canvas, so it needs no
+    image library of its own.
     """
-    rows = page.locator("#cohorts tbody tr")
-    count = rows.count()
-    if not count:
+    probe = page.evaluate(
+        """() => {
+            const rows = [...document.querySelectorAll('#cohorts tbody tr')];
+            window.scrollTo(0, 0);
+            return {
+                width: window.innerWidth,
+                rects: rows.map((row) => [...row.querySelectorAll('td')].map((cell) => {
+                    const rect = cell.getBoundingClientRect();
+                    return {
+                        x: rect.left + window.scrollX,
+                        y: rect.top + window.scrollY,
+                        width: rect.width,
+                        height: rect.height,
+                    };
+                })),
+            };
+        }"""
+    )
+    if not probe["rects"]:
         return []
-    with_labels = [rows.nth(index).screenshot(animations="disabled") for index in range(count)]
+    before = page.screenshot(full_page=True, animations="disabled")
     handle = page.add_style_tag(
         content="#cohorts tbody td::before { visibility: hidden !important; }"
     )
     try:
-        without_labels = [
-            rows.nth(index).screenshot(animations="disabled") for index in range(count)
-        ]
+        after = page.screenshot(full_page=True, animations="disabled")
     finally:
         handle.evaluate("(node) => node.remove()")
-    return [before != after for before, after in zip(with_labels, without_labels, strict=True)]
+    return page.evaluate(
+        """async (payload) => {
+            const load = (src) => new Promise((resolve, reject) => {
+                const image = new Image();
+                image.onload = () => resolve(image);
+                image.onerror = () => reject(
+                    new Error('paint probe could not decode a screenshot')
+                );
+                image.src = src;
+            });
+            const [withLabels, withoutLabels] = await Promise.all([
+                load(payload.before),
+                load(payload.after),
+            ]);
+            const canvas = document.createElement('canvas');
+            canvas.width = withLabels.width;
+            canvas.height = withLabels.height;
+            const context = canvas.getContext('2d');
+            context.drawImage(withLabels, 0, 0);
+            const first = context.getImageData(0, 0, canvas.width, canvas.height);
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(withoutLabels, 0, 0);
+            const second = context.getImageData(0, 0, canvas.width, canvas.height);
+            const scale = withLabels.width / payload.width;
+            const painted = (rect) => {
+                const left = Math.max(0, Math.floor(rect.x * scale));
+                const top = Math.max(0, Math.floor(rect.y * scale));
+                const right = Math.min(canvas.width, Math.ceil((rect.x + rect.width) * scale));
+                const bottom = Math.min(canvas.height, Math.ceil((rect.y + rect.height) * scale));
+                let changed = 0;
+                for (let y = top; y < bottom; y += 1) {
+                    for (let x = left; x < right; x += 1) {
+                        const index = (y * canvas.width + x) * 4;
+                        const difference = Math.max(
+                            Math.abs(first.data[index] - second.data[index]),
+                            Math.abs(first.data[index + 1] - second.data[index + 1]),
+                            Math.abs(first.data[index + 2] - second.data[index + 2]),
+                        );
+                        if (difference > 24) changed += 1;
+                    }
+                }
+                return changed > 20;
+            };
+            return payload.rects.map((row) => row.map((rect) => painted(rect)));
+        }""",
+        {
+            "before": "data:image/png;base64," + base64.b64encode(before).decode("ascii"),
+            "after": "data:image/png;base64," + base64.b64encode(after).decode("ascii"),
+            "rects": probe["rects"],
+            "width": probe["width"],
+        },
+    )
 
 
 def assert_rendered_labels(
     labels: list[list[dict[str, Any]]],
     label: str = "labels",
-    painted: list[bool] | None = None,
+    painted: list[list[bool]] | None = None,
 ) -> None:
     """Assert every cell of every rendered row paints its generated field label.
 
-    `painted`, when supplied, is the per-row paint evidence from `label_paint`;
-    a row whose pixels are unchanged without its labels is rejected even when
-    the computed content and layout contribution survive.
+    `painted`, when supplied, is the per-field paint evidence from
+    `label_paint`: a field whose pixels are unchanged without its label is
+    rejected even when computed content and layout contribution survive, and a
+    painted sibling cannot mask it.
     """
     assert labels, f"{label}: no rendered rows were measured"
     if painted is not None:
@@ -668,11 +740,18 @@ def assert_rendered_labels(
         assert len(row_labels) == len(FIELD_LABELS), (
             f"{label} row {row_index}: expected {len(FIELD_LABELS)} cells, found {len(row_labels)}"
         )
-        if painted is not None:
-            assert painted[row_index - 1], (
-                f"{label} row {row_index}: generated labels are not painted"
+        row_paint = painted[row_index - 1] if painted is not None else None
+        if row_paint is not None:
+            assert len(row_paint) == len(row_labels), (
+                f"{label} row {row_index}: paint fields {len(row_paint)} "
+                f"do not match label fields {len(row_labels)}"
             )
         for column_index, cell in enumerate(row_labels):
+            if row_paint is not None:
+                assert row_paint[column_index], (
+                    f"{label} row {row_index} column {column_index + 1} label "
+                    f"{cell['visible']!r} is not painted: {cell}"
+                )
             assert cell["rendered"], (
                 f"{label} row {row_index} column {column_index + 1} label "
                 f"{cell['visible']!r} is not rendered: {cell}"
