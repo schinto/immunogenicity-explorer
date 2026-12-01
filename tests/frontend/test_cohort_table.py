@@ -53,11 +53,30 @@ def layout_report(page: Any) -> Any:
     An "offender" is an element whose border box leaves the viewport. An
     "intrinsic overflow" is an element whose own scroll width exceeds its client
     width, i.e. a nested content region that clips or scrolls inside the page.
+
+    The one exception is the deliberately clipped phone heading row: its 1 x 1
+    absolutely positioned `thead` is verified separately for clipping and for
+    accessibility exposure (`test_ac8`), so its descendants are not reported as
+    visible content that overflows. This is a narrow subtree exception, not a
+    blanket exemption for `overflow: hidden`.
     """
     return page.evaluate(  # type: ignore[attr-defined]
         """() => {
             const name = (element) => element.tagName.toLowerCase()
                 + (element.id ? "#" + element.id : "");
+            const clippedHeadingRoot = (() => {
+                const head = document.querySelector("#cohorts thead");
+                if (!head) return null;
+                const rect = head.getBoundingClientRect();
+                const style = getComputedStyle(head);
+                const clipped = rect.width <= 1 && rect.height <= 1
+                    && style.position === "absolute"
+                    && (style.overflow === "hidden" || style.clipPath !== "none");
+                return clipped ? head : null;
+            })();
+            const inClippedHeading = (element) =>
+                clippedHeadingRoot !== null
+                && (element === clippedHeadingRoot || clippedHeadingRoot.contains(element));
             const offenders = [];
             const intrinsic = [];
             for (const element of document.body.querySelectorAll("*")) {
@@ -66,6 +85,7 @@ def layout_report(page: Any) -> Any:
                 if (rect.right > window.innerWidth + 0.5 || rect.left < -0.5) {
                     offenders.push(name(element));
                 }
+                if (inClippedHeading(element)) continue;
                 if (element.clientWidth > 0
                     && element.scrollWidth > element.clientWidth + 1) {
                     intrinsic.push(name(element));
@@ -141,6 +161,41 @@ def tap_near_edge(page: Any, locator: Any) -> None:
     locator.tap(position={"x": 3, "y": 3})  # type: ignore[attr-defined]
 
 
+def label_probe(page: Any) -> list[dict[str, Any]]:
+    """Return the computed `::before` content of the first row split into parts.
+
+    The CSS declares `content: "Trial ID" / ""`; the CSSOM serializes that as
+    `"Trial ID" / ""` on engines that support alternate text. The visible string
+    and the (empty) text alternative are therefore compared separately instead
+    of stripping every quote from the whole computed value.
+    """
+    return page.evaluate(  # type: ignore[attr-defined]
+        """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
+            .map((cell) => {
+                const content = getComputedStyle(cell, "::before").content;
+                const separator = content.indexOf(" / ");
+                const visible = separator === -1 ? content : content.slice(0, separator);
+                const alternative = separator === -1 ? null : content.slice(separator + 3);
+                const unquote = (value) => value.replace(/^"|"$/g, "");
+                return {
+                    content,
+                    visible: unquote(visible),
+                    alternative: alternative === null ? null : unquote(alternative),
+                };
+            })"""  # noqa: E501
+    )
+
+
+def boxes_overlap(first: dict[str, float], second: dict[str, float]) -> bool:
+    """Return whether two rectangles intersect by more than half a CSS px."""
+    return (
+        first["left"] < second["right"] - 0.5
+        and second["left"] < first["right"] - 0.5
+        and first["top"] < second["bottom"] - 0.5
+        and second["top"] < first["bottom"] - 0.5
+    )
+
+
 def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_server: str) -> None:
     """At 390 px the single table stacks its seven labeled fields inside each row."""
     phone_page.goto(f"{live_server}/")  # type: ignore[attr-defined]
@@ -160,16 +215,31 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
     assert geometry["viewportMeta"] == "width=device-width, initial-scale=1"
 
     cells = geometry["cells"]
-    assert len(cells) == 7
     row = geometry["row"]
-    for cell in cells:
+    assert len(cells) == 7
+    for index, cell in enumerate(cells):
+        # Every cell stays inside the cohort row on both axes; a cell may not
+        # escape its row just because it still fits in the viewport.
+        assert cell["left"] >= row["left"] - 0.5, f"cell {index + 1} leaves its row"
+        assert cell["right"] <= row["right"] + 0.5, f"cell {index + 1} leaves its row"
+        assert cell["top"] >= row["top"] - 0.5, f"cell {index + 1} leaves its row"
+        assert cell["bottom"] <= row["bottom"] + 0.5, f"cell {index + 1} leaves its row"
+        assert cell["textRects"], f"cell {index + 1} renders no text"
         for text_rect in cell["textRects"]:
+            assert text_rect["right"] - text_rect["left"] > 0, (
+                f"cell {index + 1} has an empty text rectangle"
+            )
+            assert text_rect["bottom"] - text_rect["top"] > 0, (
+                f"cell {index + 1} has an empty text rectangle"
+            )
             assert text_rect["left"] >= cell["left"] - 0.5, "text leaves its own cell"
             assert text_rect["right"] <= cell["right"] + 0.5, "text leaves its own cell"
+            assert text_rect["top"] >= cell["top"] - 0.5, "text leaves its own cell"
+            assert text_rect["bottom"] <= cell["bottom"] + 0.5, "text leaves its own cell"
             assert text_rect["left"] >= -0.5
             assert text_rect["right"] <= geometry["innerWidth"] + 0.5
         assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (
-            f"cell {cell['index'] + 1} clips its own text"
+            f"cell {index + 1} clips its own text"
         )
 
     # Indication (3) and route (4) each take one full-width line of the row.
@@ -181,35 +251,26 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
         )
     assert cells[3]["top"] >= cells[2]["bottom"] - 0.5, "route does not start a new line"
 
-    labels = phone_page.evaluate(  # type: ignore[attr-defined]
-        """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
-            .map((cell) => getComputedStyle(cell, "::before").content.replace(/"/g, ""))"""
-    )
-    assert tuple(labels) == FIELD_LABELS
+    # The three long controlled values must wrap, not sit on one clipped line.
+    for index in (1, 2, 3):
+        assert len(cells[index]["textRects"]) >= 2, (
+            f"field {index + 1} does not wrap its long value"
+        )
 
-    layout = phone_page.evaluate(  # type: ignore[attr-defined]
-        """() => {
-            const row = document.querySelector("#cohorts tbody tr");
-            const rowRect = row.getBoundingClientRect();
-            const cells = [...row.querySelectorAll("td")].map((cell) => {
-                const rect = cell.getBoundingClientRect();
-                return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
-            });
-            const overlaps = [];
-            for (let i = 0; i < cells.length; i += 1) {
-                for (let j = i + 1; j < cells.length; j += 1) {
-                    const a = cells[i];
-                    const b = cells[j];
-                    if (a.left < b.right - 0.5 && b.left < a.right - 0.5
-                        && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5) {
-                        overlaps.push([i, j]);
-                    }
-                }
-            }
-            return { overlaps };
-        }"""
-    )
-    assert layout["overlaps"] == [], f"phone cells overlap: {layout['overlaps']}"
+    overlaps = [
+        (first, second)
+        for first in range(len(cells))
+        for second in range(first + 1, len(cells))
+        if boxes_overlap(cells[first], cells[second])
+    ]
+    assert overlaps == [], f"phone cells overlap: {overlaps}"
+
+    labels = label_probe(phone_page)
+    assert tuple(label["visible"] for label in labels) == FIELD_LABELS
+    for index, label in enumerate(labels):
+        assert label["alternative"] == "", (
+            f"field {index + 1} repeats its label in the accessible name: {label['content']}"
+        )
 
     first_cell = phone_page.locator("#cohorts tbody tr:first-child td").first  # type: ignore[attr-defined]
     assert first_cell.inner_text().strip() == "CT0000", (
@@ -250,12 +311,33 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     assert tuple(resolved) == FIELD_LABELS
 
     snapshot = phone_page.locator("#cohorts").aria_snapshot()  # type: ignore[attr-defined]
-    assert "table" in snapshot
+    assert re.search(r"^\s*-\s*table\b", snapshot), snapshot
     assert snapshot.count("columnheader") == 7, snapshot
     for label in FIELD_LABELS:
         assert f'columnheader "{label}"' in snapshot
-    assert 'cell "CT0000"' in snapshot, snapshot
     assert 'cell "Trial ID CT0000"' not in snapshot, "the repeated label duplicates the name"
+
+    # Engine accessibility evidence: the exposed row contains exactly the seven
+    # cells, each named by its value only. The `headers` associations above are
+    # DOM evidence; Playwright's accessible snapshot does not expose relations,
+    # so the two kinds of evidence are asserted separately.
+    values = phone_page.evaluate(  # type: ignore[attr-defined]
+        """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
+            .map((cell) => cell.textContent.trim())"""
+    )
+    assert len(values) == 7
+    row_snapshot = phone_page.locator("#cohorts tbody tr").first.aria_snapshot()  # type: ignore[attr-defined]
+    assert re.search(r"^\s*-\s*row\b", row_snapshot), row_snapshot
+    cell_names = re.findall(r'cell "([^"]*)"', row_snapshot)
+    assert len(cell_names) == 7, row_snapshot
+    assert cell_names[0] == "CT0000", row_snapshot
+    assert cell_names == values, (
+        "each exposed cell name must be its value only, without the repeated CSS label"
+    )
+    for label in FIELD_LABELS:
+        assert not any(name.startswith(f"{label} ") and name != label for name in cell_names), (
+            f"the label {label!r} leaked into an accessible cell name: {cell_names}"
+        )
 
 
 @pytest.mark.parametrize(
@@ -324,7 +406,12 @@ def test_ac4_empty_reset_is_touch_operable_at_its_edge(
 def test_ac4_later_empty_previous_keeps_the_filters_and_decrements(
     phone_page: object, live_server: str
 ) -> None:
-    """The one link on a later empty page steps back one page with the filter."""
+    """The one link on a later empty page steps back one page with the filter.
+
+    The controlled fixture has 60 matching cohorts and a page size of 50, so
+    page 4 (after stepping back from page 5) is still empty. The test therefore
+    asserts the exact query and the empty state, not a populated row.
+    """
     phone_page.goto(f"{live_server}{EMPTY_LATER_PAGE}")  # type: ignore[attr-defined]
     links = phone_page.locator("#pagination a")  # type: ignore[attr-defined]
     assert links.count() == 1
@@ -333,9 +420,39 @@ def test_ac4_later_empty_previous_keeps_the_filters_and_decrements(
     href = previous.get_attribute("href")
     assert href is not None and "inn=deliberately" in href and "page=4" in href
 
+    before = {
+        "previous": previous.bounding_box(),
+        "reset": phone_page.locator("#reset-filters").bounding_box(),  # type: ignore[attr-defined]
+    }
+    assert all(box is not None for box in before.values()), before
+    assert_no_overlap(before)  # type: ignore[arg-type]
+
     tap_near_edge(phone_page, previous)
-    phone_page.wait_for_url(re.compile(r"page=4"))  # type: ignore[attr-defined]
+    phone_page.wait_for_url(  # type: ignore[attr-defined]
+        re.compile(r"^http://127\.0\.0\.1:\d+/\?inn=deliberately&page=4$")
+    )
+    assert phone_page.locator("#cohorts tbody tr").count() == 0  # type: ignore[attr-defined]
+    assert phone_page.locator("#empty").is_visible()  # type: ignore[attr-defined]
+    assert phone_page.locator("#reset-filters").is_visible()  # type: ignore[attr-defined]
+
+
+def test_ac4_populated_previous_after_empty_page_arrives_with_rows(
+    phone_page: object, live_server: str
+) -> None:
+    """Stepping back from an empty page 3 lands on populated page 2 with its rows."""
+    phone_page.goto(f"{live_server}/?inn=deliberately&page=3")  # type: ignore[attr-defined]
+    previous = phone_page.locator("#pagination a").first  # type: ignore[attr-defined]
+    assert previous.inner_text().strip() == "Previous"
+    href = previous.get_attribute("href")
+    assert href is not None and "inn=deliberately" in href and "page=2" in href
+
+    tap_near_edge(phone_page, previous)
+    phone_page.wait_for_url(  # type: ignore[attr-defined]
+        re.compile(r"^http://127\.0\.0\.1:\d+/\?inn=deliberately&page=2$")
+    )
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
+    assert phone_page.locator("#cohorts tbody tr").count() == 10  # type: ignore[attr-defined]
+    assert phone_page.locator("#empty").count() == 0  # type: ignore[attr-defined]
 
 
 def control_boxes(page: Any, selectors: tuple[str, ...]) -> dict[str, Any]:
@@ -376,19 +493,17 @@ def test_ac5_phone_controls_reach_forty_four_pixels_without_overlap(
 
 
 @pytest.mark.parametrize(
-    ("selector", "path"),
-    [("#pagination a", "/?inn=deliberately"), ("#reset-filters", EMPTY_PAGE_ONE)],
-    ids=["pagination", "reset"],
+    "path", [EMPTY_PAGE_ONE, EMPTY_LATER_PAGE], ids=["empty-page-1", "empty-later-page"]
 )
-def test_ac5_phone_recovery_controls_reach_forty_four_pixels(
-    phone_page: object, live_server: str, selector: str, path: str
+def test_ac5_phone_reset_reaches_forty_four_pixels(
+    phone_page: object, live_server: str, path: str
 ) -> None:
-    """Next and the reset action are full, edge-activatable tap targets."""
+    """The reset action is a full tap target on both distinct empty states."""
     phone_page.goto(f"{live_server}{path}")  # type: ignore[attr-defined]
-    box = phone_page.locator(selector).first.bounding_box()  # type: ignore[attr-defined]
+    box = phone_page.locator("#reset-filters").bounding_box()  # type: ignore[attr-defined]
 
-    assert box is not None, f"{selector} is not rendered"
-    assert box["width"] >= 44 and box["height"] >= 44, f"{selector} is {box}"
+    assert box is not None, "#reset-filters is not rendered"
+    assert box["width"] >= 44 and box["height"] >= 44, f"#reset-filters is {box}"
 
 
 def test_ac5_filter_input_activates_from_its_edge(phone_page: object, live_server: str) -> None:
@@ -439,11 +554,19 @@ def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_serv
     style = head.evaluate(  # type: ignore[attr-defined]
         """(element) => {
             const computed = getComputedStyle(element);
-            return { display: computed.display, visibility: computed.visibility };
+            return {
+                display: computed.display,
+                visibility: computed.visibility,
+                position: computed.position,
+                overflow: computed.overflow,
+            };
         }"""
     )
     assert style["display"] != "none" and style["visibility"] != "hidden", (
         "clipping must keep the header row in the accessibility tree"
+    )
+    assert style["position"] == "absolute" and style["overflow"] == "hidden", (
+        "the heading row must be clipped by its own box, not removed"
     )
     snapshot = phone_page_dark.locator("#cohorts").aria_snapshot()  # type: ignore[attr-defined]
     assert snapshot.count("columnheader") == 7, snapshot
