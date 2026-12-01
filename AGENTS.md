@@ -18,14 +18,18 @@ depending on the clinical context.
   FastAPI/Jinja, plain CSS, local fonts and CSS-only system themes. No JavaScript,
   Svelte, Vite, Node build or npm in B. Spec 002 integrates its `app.py` work
   after B's single `/assets` mount merges.
-- **Scoped frontend exception:** only the `/overview` enhancement in frozen
-  [Spec 004](specs/004-overview-dashboard/spec.md) may use its pinned Svelte,
-  Apache ECharts, Vite and TypeScript toolchain with Node.js and bundled npm at
-  build time. Serve built assets locally under `/assets/`; no Node runtime or CDN.
+- **Scoped frontend exception:** only the `/overview` enhancement governed by
+  frozen [Spec 004](specs/004-overview-dashboard/spec.md) and the Workstream E
+  enhancement under `/therapeutics` governed by Spec 005 may use the Spec 004
+  pinned Svelte, Apache ECharts, Vite and TypeScript toolchain with Node.js and
+  bundled npm at build time. E's directory remains server-rendered; load the E
+  enhancement only on therapeutic detail pages. Serve built assets locally
+  under `/assets/`; no Node runtime or CDN.
   FastAPI/Jinja remains the server-rendered and accessible fallback, Python owns
   data aggregation, and the page follows the system theme without a manual switch.
-  Do not load the dashboard bundle on `/` or change the frozen 001 contract.
-  This exception does not remove Spec 004's upstream build prerequisites.
+  Do not load either enhancement on `/`, load E assets on `/overview`, or
+  change the frozen 001 contract. This exception does not freeze Spec 005 or
+  remove any upstream build prerequisite for Spec 004 or 005.
   See the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
