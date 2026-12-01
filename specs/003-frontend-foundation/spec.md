@@ -70,6 +70,7 @@ Use controlled data with multiple pages, long values, an empty result and missin
 
 ### Test gate placement
 
+- **Build prerequisite:** merge [the repository guidance update (PR #17)](https://github.com/schinto/immunogenicity-explorer/pull/17), which authorizes loopback-only browser tests under Rules 6 and 8, before starting any Spec 003 implementation slice.
 - Keep `UV_OFFLINE=1 ./check.sh` as the Python format, lint and public HTTP/regression gate after locked dependencies are provisioned. It must not start Docker, install browsers or run `tests/frontend/`; the implementation must keep that directory outside default pytest collection for this gate.
 - Add separate required GitHub Actions jobs for the browser matrix and production-image assertions. The browser job provisions the pinned runner, then runs `python -m pytest tests/frontend/ -m browser` inside it against a runner-managed loopback app and controlled data. The image job builds the production image with the test-controlled app inputs and runs `python -m pytest tests/frontend/ -m image` against its installed package and served assets. Run AC7 and AC9's byte and asset checks against that image; use the pinned Chromium runner for AC9's browser inventory. Provision dependencies before test execution; external requests are not part of either suite. Record the offline gate result and both required CI job results separately in the implementation handoff.
 

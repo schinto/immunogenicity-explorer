@@ -18,18 +18,10 @@ This project also serves as a pilot project for a Software Factory: it is built
 spec-driven by agents. That is why the scope per step is small and the
 acceptance criteria are machine-checkable.
 
-## Roadmap
-
-| Workstream | Scope |
-|---|---|
-| Baseline — [Spec 001](specs/001-cohort-table/spec.md) | Existing filtered cohort table and v1 JSON API; preserve their public contract. |
-| A — Spec 002 | Separate draft for a read-only Data API v2. Its `app.py` integration follows B's static mount. B does not consume v2. |
-| B — [Spec 003](specs/003-frontend-foundation/spec.md) | Apply the approved design to existing FastAPI/Jinja shell and cohort pages: CSS tokens, local fonts and CSS-only system themes. No JavaScript or frontend build tooling. |
-| C — Dashboard overview (future spec) | Own the dashboard, manual theme switch, KPI tiles, cards, chart frames, dashboard fixtures, Svelte, ECharts, any associated frontend build tooling and the dashboard JavaScript/load-time budget. The approved dashboard image is a design reference only. |
-
-B owns the single `app.py` static-asset mount and merges it first; A integrates
-its `app.py` work afterwards. Therapeutic detail pages and cross-therapeutic
-comparisons are not committed in this roadmap.
+Planned specs:
+1. **Cohort table** with filters (active substance, indication, route of administration) – `specs/001-cohort-table/`
+2. **Detail page per therapeutic**: all cohorts with the spread of the ADA rate
+3. **Comparison chart**: ADA rate by indication type and molecule format
 
 Out of scope: own ADA prediction models, sequence or structure calculations,
 user accounts, write access to the data.
