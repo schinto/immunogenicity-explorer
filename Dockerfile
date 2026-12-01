@@ -17,6 +17,45 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir .
 
+# Package gate (spec 003): the installed wheel, not the source tree, must carry
+# the served assets and both OFL notices. Fail the build if any is missing, not
+# a regular file or empty, so a wheel that silently dropped `static/` never ships.
+RUN python - <<'PY'
+import sys
+from importlib import metadata
+from pathlib import Path
+
+import ida
+
+REQUIRED = (
+    "explorer.css",
+    "source-sans-3.woff2",
+    "source-sans-3-italic.woff2",
+    "jetbrains-mono-regular.woff2",
+    "OFL-Source-Sans-3.txt",
+    "OFL-JetBrains-Mono.txt",
+)
+
+package_dir = Path(ida.__file__).resolve().parent
+if package_dir.is_relative_to(Path("/app/src")):
+    sys.exit(f"resolved the source tree, not the installed package: {package_dir}")
+
+recorded = {str(path) for path in metadata.files("immunogenicity-explorer") or ()}
+static_dir = package_dir / "static"
+problems = []
+for name in REQUIRED:
+    path = static_dir / name
+    if f"ida/static/{name}" not in recorded:
+        problems.append(f"{name}: not recorded in the installed distribution")
+    if not path.is_file():
+        problems.append(f"{name}: not a regular file at {path}")
+    elif path.stat().st_size == 0:
+        problems.append(f"{name}: empty at {path}")
+if problems:
+    sys.exit("installed package is missing static assets:\n" + "\n".join(problems))
+print(f"installed package assets OK: {static_dir}")
+PY
+
 # Bake in the dataset (network only at build time, fixed checksums)
 COPY scripts ./scripts
 COPY DATA.md ./
