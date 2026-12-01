@@ -14,14 +14,19 @@ depending on the clinical context.
 ## Stack
 - Python >= 3.11, dependencies via `uv`
 - FastAPI + Jinja2 own the server-rendered cohort table and HTTP contract in spec 001.
-- Workstream B (draft spec 003) keeps FastAPI/Jinja, plain CSS, local fonts and
-  CSS-only system themes. No JavaScript, Svelte, Vite, Node build or npm in B.
-  Workstream C (spec 004) plans the overview dashboard with Svelte and ECharts
-  and follows the system theme only, without a manual theme switch. That frontend
-  stack needs a separate, scoped guidance change before C can build; this roadmap
-  note is not that exception. Spec 002 integrates its `app.py` work after B's
-  single `/assets` mount merges. Drafts do not authorize implementation or change
-  the frozen 001 contract. See the [workstream roadmap](README.md#roadmap).
+- Workstream B ([Spec 003](specs/003-frontend-foundation/spec.md)) keeps
+  FastAPI/Jinja, plain CSS, local fonts and CSS-only system themes. No JavaScript,
+  Svelte, Vite, Node build or npm in B. Spec 002 integrates its `app.py` work
+  after B's single `/assets` mount merges.
+- **Scoped frontend exception:** only the `/overview` enhancement in frozen
+  [Spec 004](specs/004-overview-dashboard/spec.md) may use its pinned Svelte,
+  Apache ECharts, Vite and TypeScript toolchain with Node.js and bundled npm at
+  build time. Serve built assets locally under `/assets/`; no Node runtime or CDN.
+  FastAPI/Jinja remains the server-rendered and accessible fallback, Python owns
+  data aggregation, and the page follows the system theme without a manual switch.
+  Do not load the dashboard bundle on `/` or change the frozen 001 contract.
+  This exception does not remove Spec 004's upstream build prerequisites.
+  See the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
 
