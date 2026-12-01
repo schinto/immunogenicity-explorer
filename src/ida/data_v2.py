@@ -25,6 +25,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -100,7 +101,7 @@ THERAPEUTIC_FIELDS: tuple[str, ...] = (
     "First EU approval",
 )
 
-#: Headers the metadata inputs must carry (their content is packaged later).
+#: Headers the metadata inputs must carry.
 _CONTROLLED_LANGUAGE_FIELDS: tuple[str, ...] = (
     "Table",
     "Column Header",
@@ -108,6 +109,23 @@ _CONTROLLED_LANGUAGE_FIELDS: tuple[str, ...] = (
     "Value Order",
 )
 _VARIABLES_EXPLAINED_FIELDS: tuple[str, ...] = ("Table", "Column Header", "Explanation")
+
+#: Exact source `Table` value -> metadata group. Every other table is omitted.
+_METADATA_GROUPS: dict[str, str] = {
+    "clinical_trials": "clinical",
+    "therapeutics": "therapeutic",
+}
+
+#: Frozen contract version served by both v2 operations.
+CONTRACT_VERSION = 1
+
+#: Provenance shown in the metadata response and the OpenAPI descriptions.
+LICENSE = "CC BY 4.0"
+DOI = "10.3389/fimmu.2026.1816949"
+CLINICAL_CONTEXT_NOTICE = (
+    "ADA rates of different therapeutics are not comparable without their clinical context. "
+    "This page serves research only and makes no medical or regulatory statement."
+)
 
 #: The row identifier must be `(CT[0-9]+)_(A[0-9]+)_([0-9]+)` in full.
 _ROW_IDENTIFIER = re.compile(r"(CT[0-9]+)_(A[0-9]+)_([0-9]+)")
@@ -212,11 +230,13 @@ class ProjectedRow:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """A complete, verified projection of the pinned source rows."""
+    """A complete, verified projection of the pinned source rows and metadata."""
 
     dataset_version: str
     source_commit: str
     rows: tuple[ProjectedRow, ...]
+    controlled_values: dict[str, dict[str, list[str] | None]]
+    column_definitions: dict[str, dict[str, str | None]]
 
 
 def read_verified_bytes(path: str | Path, expected_sha256: str, *, file_name: str) -> bytes:
@@ -341,6 +361,79 @@ def _project_records(records: list[list[str]], fields: Sequence[str]) -> list[di
     header, rows = records[0], records[1:]
     indexes = {field: header.index(field) for field in fields}
     return [{field: row[indexes[field]] for field in fields} for row in rows]
+
+
+def _group_fields(group: str) -> Sequence[str]:
+    """The exact projected headers allowlisted for one metadata group."""
+    return CLINICAL_FIELDS if group == "clinical" else THERAPEUTIC_FIELDS
+
+
+def _value_order(raw: str) -> int | None:
+    """Parse a trimmed nonnegative `Value Order`, or return None."""
+    return _parse_ascii_count(raw)
+
+
+def _build_controlled_values(
+    records: list[list[str]],
+) -> dict[str, dict[str, list[str] | None]]:
+    """Map exact `Table`/header rows to ordered allowed-value arrays.
+
+    Only the `clinical_trials` and `therapeutics` tables and allowlisted headers
+    are mapped. Arrays are ordered by numeric `Value Order`, ties in CSV order;
+    every allowlisted header without a matching entry is an explicit null.
+    """
+    projected = _project_records(records, _CONTROLLED_LANGUAGE_FIELDS)
+    collected: dict[str, dict[str, list[tuple[int, int, str]]]] = {
+        "clinical": {},
+        "therapeutic": {},
+    }
+    for csv_index, record in enumerate(projected):
+        group = _METADATA_GROUPS.get(record["Table"])
+        if group is None or record["Column Header"] not in _group_fields(group):
+            continue
+        order = _value_order(record["Value Order"])
+        collected[group].setdefault(record["Column Header"], []).append(
+            (order if order is not None else 10**18, csv_index, record["Allowed Value"])
+        )
+
+    mapped: dict[str, dict[str, list[str] | None]] = {}
+    for group in ("clinical", "therapeutic"):
+        entries = collected[group]
+        mapped[group] = {
+            header: (
+                [value for _, _, value in sorted(entries[header])] if header in entries else None
+            )
+            for header in _group_fields(group)
+        }
+    return mapped
+
+
+def _build_column_definitions(
+    records: list[list[str]],
+) -> dict[str, dict[str, str | None]]:
+    """Map exact `Table`/header rows to their `Explanation` strings.
+
+    Only mapped tables and allowlisted headers appear; unmatched allowlisted
+    headers are explicit nulls. A repeated definition for the same mapped
+    `(Table, Column Header)` pair is a metadata structural failure.
+    """
+    projected = _project_records(records, _VARIABLES_EXPLAINED_FIELDS)
+    collected: dict[str, dict[str, str]] = {"clinical": {}, "therapeutic": {}}
+    seen: set[tuple[str, str]] = set()
+    for record in projected:
+        group = _METADATA_GROUPS.get(record["Table"])
+        if group is None or record["Column Header"] not in _group_fields(group):
+            continue
+        pair = (group, record["Column Header"])
+        if pair in seen:
+            raise SourceStructureError("variables_explained.csv", "repeated definition")
+        seen.add(pair)
+        collected[group][record["Column Header"]] = record["Explanation"]
+
+    return {
+        group: {header: collected[group].get(header) for header in _group_fields(group)}
+        for group in ("clinical", "therapeutic")
+    }
 
 
 def _therapeutic_index(
@@ -756,16 +849,19 @@ def load_snapshot(
         file_name="therapeutics.csv",
         required_fields=THERAPEUTIC_FIELDS,
     )
-    _parse_strict_csv(
+    controlled_records = _parse_strict_csv(
         payloads["controlled_language.csv"],
         file_name="controlled_language.csv",
         required_fields=_CONTROLLED_LANGUAGE_FIELDS,
     )
-    _parse_strict_csv(
+    variable_records = _parse_strict_csv(
         payloads["variables_explained.csv"],
         file_name="variables_explained.csv",
         required_fields=_VARIABLES_EXPLAINED_FIELDS,
     )
+
+    controlled_values = _build_controlled_values(controlled_records)
+    column_definitions = _build_column_definitions(variable_records)
 
     clinical_rows = _project_records(clinical_records, CLINICAL_FIELDS)
     therapeutic_rows = _project_records(therapeutic_records, THERAPEUTIC_FIELDS)
@@ -798,6 +894,8 @@ def load_snapshot(
         dataset_version=DATASET_VERSION,
         source_commit=PINNED_REF,
         rows=tuple(projected),
+        controlled_values=controlled_values,
+        column_definitions=column_definitions,
     )
 
 
@@ -847,15 +945,19 @@ def compute_counts(snapshot: Snapshot) -> dict[str, object]:
     rows = snapshot.rows
     by_exposure = {"exposed": 0, "naive": 0, "excluded": 0}
     exposed_issues = {"missing_n": 0, "invalid_n": 0, "missing_x": 0, "invalid_x": 0}
-    invalid_identity = {"exposed": 0, "naive": 0, "excluded": 0}
+    identity_keys = ("malformed_id", "trial_mismatch", "missing_ada_target")
+    invalid_identity: dict[str, dict[str, int]] = {
+        partition: dict.fromkeys(identity_keys, 0) for partition in by_exposure
+    }
     discrepancies = {"over_0_5_through_2_pp": 0, "over_2_pp": 0}
 
     for row in rows:
         derived = row.derived
         exposure = str(derived["exposure"])
         by_exposure[exposure] += 1
-        if derived["identity_issue"] is not None:
-            invalid_identity[exposure] += 1
+        identity_issue = derived["identity_issue"]
+        if identity_issue is not None:
+            invalid_identity[exposure][str(identity_issue)] += 1
         if exposure != "exposed":
             continue
         count_issue = derived["count_issue"]
@@ -889,9 +991,105 @@ def compute_counts(snapshot: Snapshot) -> dict[str, object]:
         "source_rows": len(rows),
         "rows_with_ada_n": sum(bool(row.derived["has_ada_n"]) for row in rows),
         "rows_by_exposure": by_exposure,
-        "exposed_count_issue_rows": exposed_issues,
-        "invalid_identity_rows_by_exposure": invalid_identity,
+        "exposed_count_issues": exposed_issues,
+        "invalid_identity_by_exposure": invalid_identity,
         "selected_exposed": _selected_group_counts(selected_exposed),
         "selected_naive": _selected_group_counts(selected_naive),
         "source_discrepancies_exposed": discrepancies,
+    }
+
+
+def _int_text(value: int) -> str:
+    """Render an integer in decimal without the process-wide int-string limit."""
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    magnitude = abs(value)
+    chunks: list[int] = []
+    while magnitude:
+        magnitude, chunk = divmod(magnitude, 10**9)
+        chunks.append(chunk)
+    text = str(chunks[-1])
+    for chunk in reversed(chunks[:-1]):
+        text += f"{chunk:09d}"
+    return sign + text
+
+
+def _json_number(value: Decimal) -> str:
+    """Render a derived decimal as a plain JSON number token.
+
+    Fixed-point form keeps six-place Wilson bounds' trailing zeros and never
+    switches to exponent notation. The value is already rounded exactly; no
+    further precision decision happens here.
+    """
+    return format(value, "f")
+
+
+def dumps_json(value: object) -> str:
+    """Serialize a payload with exact number tokens and insertion order.
+
+    `Decimal` values become plain decimal numerals (no float conversion), while
+    strings use the standard JSON escaping. `json.dumps` cannot emit `Decimal`
+    as a number, so the tree is walked explicitly.
+    """
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, Decimal):
+        return _json_number(value)
+    if isinstance(value, int):
+        return _int_text(value)
+    if isinstance(value, str):
+        return _quote(value)
+    if isinstance(value, Mapping):
+        items = (f"{_quote(str(key))}:{dumps_json(item)}" for key, item in value.items())
+        return "{" + ",".join(items) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(dumps_json(item) for item in value) + "]"
+    raise TypeError(f"Unsupported JSON value type: {type(value).__name__}")
+
+
+def _quote(value: str) -> str:
+    """Quote one JSON string, keeping non-ASCII text literal."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def encode_json(value: object) -> bytes:
+    """Encode a payload as UTF-8 JSON bytes."""
+    return dumps_json(value).encode("utf-8")
+
+
+def snapshot_payload(snapshot: Snapshot) -> dict[str, object]:
+    """Build the complete `GET /api/v2/cohorts` response object."""
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "dataset_version": snapshot.dataset_version,
+        "total_rows": len(snapshot.rows),
+        "items": [
+            {
+                "source_index": row.source_index,
+                "clinical": row.clinical,
+                "therapeutic": row.therapeutic,
+                "derived": row.derived,
+            }
+            for row in snapshot.rows
+        ],
+    }
+
+
+def metadata_payload(snapshot: Snapshot) -> dict[str, object]:
+    """Build the complete `GET /api/v2/meta` response object (AC6)."""
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "dataset_version": snapshot.dataset_version,
+        "source_commit": snapshot.source_commit,
+        "license": LICENSE,
+        "doi": DOI,
+        "clinical_context_notice": CLINICAL_CONTEXT_NOTICE,
+        "controlled_values": snapshot.controlled_values,
+        "column_definitions": snapshot.column_definitions,
+        "counts": compute_counts(snapshot),
     }
