@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 3 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-02 |
 
 Revision 3 replaces the dual dashboard path and single-payload contract of [frozen revision 2](https://github.com/schinto/immunogenicity-explorer/blob/91ca720dbc22cb41d961e97a0c452f04edef8aa3/specs/004-overview-dashboard/spec.md). It retains the approved visual reference, source links, Methods, and scientific scope. Spec 002 and its API stay unchanged. Revision 2 remains frozen on `main` until the new revision lands; this draft does not authorize work. Spec 004 slice 1 stays blocked pending a frozen revision 3 contract and explicit owner release. Rework against that contract and carry forward the applicable slice review findings.
 
