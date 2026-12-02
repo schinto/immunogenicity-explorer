@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Overview</h1>
+{% if invalid_fields is defined %}
+<p id="invalid-filters" role="alert">Invalid overview filters: {{ invalid_fields | join(", ") }}.</p>
+<p id="invalid-recovery"><a id="reset-filters" class="reset-link" href="/overview">Reset</a></p>
+{% elif unavailable is defined and unavailable %}
+<p id="unavailable" role="alert">Overview unavailable</p>
+<p id="unavailable-recovery"><a id="retry" href="{{ retry_url }}">Retry</a></p>
+<p id="context-notice">{{ context_notice_text }}</p>
+{% else %}
+<p id="context-notice">{{ context_notice_text }}</p>
+<p id="selection-rule">{{ rule_label }}</p>
+<form id="filters" class="filter-form" method="get" action="/overview">
+<div class="filter-field">
+<label for="indication">Indication category</label>
+<select id="indication" name="indication">
+{% for value, label in options.indication %}<option value="{{ value }}"{% if filters.get("indication", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="route">Route</label>
+<select id="route" name="route">
+{% for value, label in options.route %}<option value="{{ value }}"{% if filters.get("route", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="modality">Protein modality</label>
+<select id="modality" name="modality">
+{% for value, label in options.modality %}<option value="{{ value }}"{% if filters.get("modality", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="species">Species</label>
+<select id="species" name="species">
+{% for value, label in options.species %}<option value="{{ value }}"{% if filters.get("species", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="randomized">Randomized</label>
+<select id="randomized" name="randomized">
+{% for value, label in options.randomized %}<option value="{{ value }}"{% if filters.get("randomized", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="year">Trial start year</label>
+<select id="year" name="year">
+{% for value, label in options.year %}<option value="{{ value }}"{% if filters.get("year", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="ada_bin">ADA frequency class</label>
+<select id="ada_bin" name="ada_bin">
+{% for value, label in options.ada_bin %}<option value="{{ value }}"{% if filters.get("ada_bin", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="has_assay">Assay description</label>
+<select id="has_assay" name="has_assay">
+{% for value, label in options.has_assay %}<option value="{{ value }}"{% if filters.get("has_assay", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="hide_small">Small cohorts</label>
+<select id="hide_small" name="hide_small">
+{% for value, label in options.hide_small %}<option value="{{ value }}"{% if filters.get("hide_small", "") == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<input type="checkbox" id="baseline" name="baseline" value="1"{% if filters.get("baseline") == "1" %} checked{% endif %}>
+<label for="baseline">Show therapeutic-naive baseline</label>
+</div>
+<button type="submit">Apply filters</button>
+</form>
+<p id="reset"><a id="filter-reset" class="reset-link" href="/overview">Reset</a></p>
+
+{% if overview.state == "empty" %}
+<p id="empty">No matching exposed cohorts</p>
+<p id="empty-recovery"><a id="empty-reset" class="reset-link" href="/overview">Reset</a></p>
+{% endif %}
+
+<section id="c1" aria-labelledby="c1-heading">
+<h2 id="c1-heading">Scope</h2>
+<dl id="c1-kpis">
+<div><dt>Trials</dt><dd id="kpi-trials">{{ overview.panels.c1.trials }}</dd></div>
+<div><dt>Assessed INNs</dt><dd id="kpi-inns">{{ overview.panels.c1.inns }}</dd></div>
+<div><dt>Selected exposed cohorts</dt><dd id="kpi-cohorts">{{ overview.panels.c1.cohorts }}</dd></div>
+<div><dt>Sum of ADA denominators at the chosen rows</dt><dd id="kpi-patients">{{ overview.panels.c1.patients_analyzed }}</dd></div>
+<div><dt>Assay description reported</dt><dd id="kpi-assay">{{ overview.panels.c1.assay_description.available }} of {{ overview.panels.c1.assay_description.eligible }}{% if overview.panels.c1.assay_description.percent is not none %} ({{ overview.panels.c1.assay_description.percent | fixed2 }} %){% else %} (Not available){% endif %}</dd></div>
+<div><dt>NAb data reported</dt><dd id="kpi-nab">{{ overview.panels.c1.nab_data.available }} of {{ overview.panels.c1.nab_data.eligible }}{% if overview.panels.c1.nab_data.percent is not none %} ({{ overview.panels.c1.nab_data.percent | fixed2 }} %){% else %} (Not available){% endif %}</dd></div>
+</dl>
+</section>
+
+<section id="c6" aria-labelledby="c6-heading">
+<h2 id="c6-heading">Data gaps</h2>
+<table id="data-gaps">
+<caption>Reporting completeness over the selected exposed cohorts</caption>
+<thead>
+<tr><th scope="col">Field</th><th scope="col">Available</th><th scope="col">Eligible</th><th scope="col">Share</th><th scope="col">States</th></tr>
+</thead>
+<tbody>
+{% for entry in overview.panels.c6.completeness %}
+<tr>
+<th scope="row">{{ gap_labels[entry.key] }}</th>
+<td>{{ entry.share.available }}</td>
+<td>{{ entry.share.eligible }}</td>
+<td>{% if entry.share.percent is none %}Not available{% else %}{{ entry.share.percent | fixed2 }} %{% endif %}</td>
+<td>{% for state in entry.states %}{{ state_labels[state.key] }} {{ state.cohorts }}{% if not loop.last %}; {% endif %}{% endfor %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<table id="source-diagnostics">
+<caption>Source rows before timepoint selection; buckets may overlap</caption>
+<tbody>
+<tr><th scope="row">Source rows without an ADA denominator</th><td>{{ overview.panels.c6.source_rows.missing_ada_n }}</td></tr>
+<tr><th scope="row">Source rows with excluded exposure status</th><td>{{ overview.panels.c6.source_rows.excluded_exposure }}</td></tr>
+<tr><th scope="row">Source rows without a cohort key</th><td>{{ overview.panels.c6.source_rows.null_cohort_key }}</td></tr>
+<tr><th scope="row">Exposed rows with a discrepancy over 0.5 to 2 pp</th><td>{{ overview.panels.c6.source_rows.discrepancy_over_0_5_through_2_pp }}</td></tr>
+<tr><th scope="row">Exposed rows with a discrepancy over 2 pp</th><td>{{ overview.panels.c6.source_rows.discrepancy_over_2_pp }}</td></tr>
+</tbody>
+</table>
+</section>
+
+{% if overview.observations %}
+<section id="observations-panel" aria-labelledby="observations-heading">
+<h2 id="observations-heading">Selected observations</h2>
+<table id="observations">
+<caption>{{ rule_label }}</caption>
+<thead>
+<tr><th scope="col">Trial</th><th scope="col">Arm</th><th scope="col">ADA target</th><th scope="col">Assessed INN</th><th scope="col">ADA+ patients</th><th scope="col">Patients analyzed</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Small cohort</th><th scope="col">Source</th></tr>
+</thead>
+<tbody>
+{% for observation in overview.observations %}
+<tr>
+<td>{{ observation.cohort_key[0] }}</td>
+<td>{{ observation.cohort_key[1] }}</td>
+<td>{{ observation.cohort_key[2] }}</td>
+<td>{{ observation.inn if observation.inn is not none else "Not reported" }}</td>
+<td>{{ observation.x }}</td>
+<td>{{ observation.n }}</td>
+<td>{{ observation.x }}/{{ observation.n }} ({{ observation.rate_pct | fixed2 }} %, 95 % Wilson {{ observation.wilson95_pct[0] | fixed2 }}–{{ observation.wilson95_pct[1] | fixed2 }} %){% if observation.source_rate_pct is not none %}; Source-reported ADA frequency {{ observation.source_rate_pct | fixed2 }} % (difference {{ observation.discrepancy_pp | fixed2 }} pp){% endif %}</td>
+<td>{% if observation.small %}Small cohort (n &lt; 10){% else %}–{% endif %}</td>
+<td>{% if observation.source.identifier is not none %}{% if observation.source.href is not none %}<a href="{{ observation.source.href }}" target="_blank" rel="noopener noreferrer">{{ observation.source.identifier }} (opens in a new tab)</a>{% else %}{{ observation.source.identifier }}{% endif %}{% if observation.source.type is not none %} – {{ observation.source.type }}{% endif %}{% else %}Not reported{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+{% endif %}
+
+{% if overview.panels.c7.baseline %}
+<section id="baseline" aria-labelledby="baseline-heading">
+<h2 id="baseline-heading">Therapeutic-naive baseline</h2>
+<p>{{ overview.panels.c7.baseline.cohorts }} selected therapeutic-naive cohorts are shown separately and are not part of the exposed values above.</p>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

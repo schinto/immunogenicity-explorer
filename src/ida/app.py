@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ida import __version__
+from ida.api_v2 import _snapshot as _verified_v2_snapshot
 from ida.api_v2 import router as api_v2_router
 from ida.data import (
     PAGE_SIZE,
@@ -31,7 +32,21 @@ from ida.data import (
     load_cohorts,
     paginate,
 )
+from ida.data_v2 import DataSnapshotError, encode_json
 from ida.models import Cohort
+from ida.overview import (
+    ADA_BINS,
+    GAP_LABELS,
+    MISSING,
+    RESET_URL,
+    STATE_LABELS,
+    build_payload,
+    facet_vocabulary,
+    parse_structure,
+    resolve_query,
+)
+from ida.overview import RULE_LABEL as OVERVIEW_RULE_LABEL
+from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +162,14 @@ templates.env.filters["count"] = _format_count
 templates.env.filters["rate"] = _format_rate
 
 
+def _format_fixed2(value: object) -> str:
+    """Render an overview number to two decimal places, or an explicit dash."""
+    return DASH if value is None else format(value, ".2f")
+
+
+templates.env.filters["fixed2"] = _format_fixed2
+
+
 @app.exception_handler(DataUnavailableError)
 def data_unavailable(request: Request, exc: DataUnavailableError) -> Response:
     """Answer 503 for unavailable data.
@@ -230,6 +253,99 @@ def cohorts_json(
         "page_size": result.page_size,
         "items": [asdict(cohort) for cohort in result.items],
     }
+
+
+@app.get("/overview", response_class=HTMLResponse)
+def overview_page(request: Request) -> Response:
+    """Render the native overview; never a partial result when the source fails."""
+    try:
+        raw = parse_structure(request.query_params.multi_items())
+    except OverviewInvalidFiltersError as error:
+        return _overview_invalid(request, error)
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
+        return _overview_unavailable(request)
+    try:
+        filters = resolve_query(raw, snapshot)
+    except OverviewInvalidFiltersError as error:
+        return _overview_invalid(request, error)
+
+    payload = build_payload(snapshot, filters)
+    return templates.TemplateResponse(
+        request,
+        "overview.html",
+        {
+            "overview": payload,
+            "filters": filters.params,
+            "options": _overview_options(facet_vocabulary(snapshot)),
+            "rule_label": OVERVIEW_RULE_LABEL,
+            "gap_labels": GAP_LABELS,
+            "state_labels": STATE_LABELS,
+        },
+    )
+
+
+@app.get("/overview/data")
+def overview_data(request: Request) -> Response:
+    """Serve the data-only overview projection built by the same service."""
+    try:
+        raw = parse_structure(request.query_params.multi_items())
+    except OverviewInvalidFiltersError as error:
+        return JSONResponse({"error": "invalid_filters", "fields": error.fields}, status_code=422)
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
+        return JSONResponse({"error": "overview_unavailable"}, status_code=503)
+    try:
+        filters = resolve_query(raw, snapshot)
+    except OverviewInvalidFiltersError as error:
+        return JSONResponse({"error": "invalid_filters", "fields": error.fields}, status_code=422)
+
+    return Response(
+        content=encode_json(build_payload(snapshot, filters)),
+        media_type="application/json",
+    )
+
+
+def _overview_invalid(request: Request, error: OverviewInvalidFiltersError) -> Response:
+    """The recognized 422, with the offending field names and no raw values."""
+    return templates.TemplateResponse(
+        request,
+        "overview.html",
+        {"invalid_fields": error.fields},
+        status_code=422,
+    )
+
+
+def _overview_unavailable(request: Request) -> Response:
+    """The unavailable state with a same-query Retry link and no internals."""
+    query = request.url.query
+    retry_url = RESET_URL + (f"?{query}" if query else "")
+    return templates.TemplateResponse(
+        request,
+        "overview.html",
+        {"unavailable": True, "retry_url": retry_url},
+        status_code=503,
+    )
+
+
+def _overview_options(vocabulary: dict[str, list[str]]) -> dict[str, list[tuple[str, str]]]:
+    """Labeled native control options built from the unfiltered vocabulary."""
+    options: dict[str, list[tuple[str, str]]] = {}
+    for facet in ("indication", "route", "modality", "species", "randomized", "year"):
+        values = sorted(value for value in vocabulary[facet] if value != MISSING)
+        entries = [("", "All")]
+        entries.extend((value, value) for value in values)
+        if MISSING in vocabulary[facet]:
+            entries.append((MISSING, "Unknown year" if facet == "year" else "Not reported"))
+        options[facet] = entries
+    options["ada_bin"] = [("", "All")] + [(value, value) for value in ADA_BINS]
+    options["has_assay"] = [("", "All"), ("1", "Has description"), ("0", "No description")]
+    options["hide_small"] = [("", "Show all"), ("1", "Hide small cohorts")]
+    return options
 
 
 @app.get("/health")
