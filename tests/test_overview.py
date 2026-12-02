@@ -1000,3 +1000,604 @@ def test_v1_routes_unchanged(monkeypatch: pytest.MonkeyPatch, overview_data_dir:
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert client.get("/openapi.json").status_code == 200
+
+
+# --- Finding 2: exact typed boundaries, Wilson tokens and diagnostics controls ---
+
+
+def _boundary_rows() -> list[dict[str, str]]:
+    """Controlled rows for signed, typed-boundary and diagnostic controls."""
+    return [
+        # 1: typed rate 9.9999999999999667 %, source 12 -> bin 0-10, band > 2 pp
+        # even though two-decimal display would read 10.00 % and 2.00 pp.
+        _clinical(
+            **{
+                "Trial ID": "CT1001",
+                "IDC Row identifier": "CT1001_A1_001",
+                "Immunogenicity testing": "Anti-A Antibodies",
+                "Molecule Assessed for ADA INN Name": "A",
+                "Number of Patients analyzed for ADA": "3000000000000000",
+                "Number of ADA+ patients": "299999999999999",
+                "Frequency of ADA+ patients": "12",
+            }
+        ),
+        # 2: typed difference 0.5000000000001 pp; wire tokens would show the
+        # 10.00 % / 0.50 pp boundary, the typed rule still flags it.
+        _clinical(
+            **{
+                "Trial ID": "CT1002",
+                "IDC Row identifier": "CT1002_A1_001",
+                "Immunogenicity testing": "Anti-B Antibodies",
+                "Molecule Assessed for ADA INN Name": "B",
+                "Number of Patients analyzed for ADA": "3000000000000000",
+                "Number of ADA+ patients": "299999999999999",
+                "Frequency of ADA+ patients": "10.5",
+            }
+        ),
+        # 3: exact 0.5 pp is not flagged and belongs to no band.
+        _clinical(
+            **{
+                "Trial ID": "CT1003",
+                "IDC Row identifier": "CT1003_A1_001",
+                "Immunogenicity testing": "Anti-C Antibodies",
+                "Molecule Assessed for ADA INN Name": "C",
+                "Number of Patients analyzed for ADA": "200",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "1",
+            }
+        ),
+        # 4: just above 0.5 pp -> first band.
+        _clinical(
+            **{
+                "Trial ID": "CT1004",
+                "IDC Row identifier": "CT1004_A1_001",
+                "Immunogenicity testing": "Anti-D Antibodies",
+                "Molecule Assessed for ADA INN Name": "D",
+                "Number of Patients analyzed for ADA": "200",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "1.01",
+            }
+        ),
+        # 5: exactly 2 pp -> first band; 6: just above 2 pp -> second band.
+        _clinical(
+            **{
+                "Trial ID": "CT1005",
+                "IDC Row identifier": "CT1005_A1_001",
+                "Immunogenicity testing": "Anti-E Antibodies",
+                "Molecule Assessed for ADA INN Name": "E",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "12",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT1006",
+                "IDC Row identifier": "CT1006_A1_001",
+                "Immunogenicity testing": "Anti-F Antibodies",
+                "Molecule Assessed for ADA INN Name": "F",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "12.5",
+            }
+        ),
+        # 7/8: the unselected row is flagged and counted; the selected one is not.
+        _clinical(
+            **{
+                "Trial ID": "CT1007",
+                "IDC Row identifier": "CT1007_A1_001",
+                "Immunogenicity testing": "Anti-G Antibodies",
+                "Molecule Assessed for ADA INN Name": "G",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "50",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT1007",
+                "IDC Row identifier": "CT1007_A1_002",
+                "Immunogenicity testing": "Anti-G Antibodies",
+                "Molecule Assessed for ADA INN Name": "G",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "40",
+            }
+        ),
+        # 9/10: missing denominator with a higher source frequency in the same
+        # cohort as an eligible maximum; it never overrides the cohort result.
+        _clinical(
+            **{
+                "Trial ID": "CT1008",
+                "IDC Row identifier": "CT1008_A1_001",
+                "Immunogenicity testing": "Anti-H Antibodies",
+                "Molecule Assessed for ADA INN Name": "H",
+                "Number of Patients analyzed for ADA": "10",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "60",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT1008",
+                "IDC Row identifier": "CT1008_A1_002",
+                "Immunogenicity testing": "Anti-H Antibodies",
+                "Molecule Assessed for ADA INN Name": "H",
+                "Number of Patients analyzed for ADA": "",
+                "Number of ADA+ patients": "2",
+                "Frequency of ADA+ patients": "100",
+            }
+        ),
+        # 11: exposed, flagged and valid, but its row id yields a null key.
+        _clinical(
+            **{
+                "Trial ID": "CT1009",
+                "IDC Row identifier": "not-a-row-id",
+                "Immunogenicity testing": "Anti-I Antibodies",
+                "Molecule Assessed for ADA INN Name": "I",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "20",
+            }
+        ),
+        # 12/13: blank and nonblank unknown exposure are excluded diagnostics.
+        _clinical(
+            **{
+                "Trial ID": "CT1010",
+                "IDC Row identifier": "CT1010_A1_001",
+                "Immunogenicity testing": "Anti-J Antibodies",
+                "Molecule Assessed for ADA INN Name": "J",
+                "Disease Indication Category": "Disease B",
+                "Therapeutic Exposure Status": "",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "50",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT1011",
+                "IDC Row identifier": "CT1011_A1_001",
+                "Immunogenicity testing": "Anti-K Antibodies",
+                "Molecule Assessed for ADA INN Name": "K",
+                "Therapeutic Exposure Status": "Unknown status",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "50",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+        # 14/15: exact Wilson endpoints 0 and 100 %.
+        _clinical(
+            **{
+                "Trial ID": "CT1012",
+                "IDC Row identifier": "CT1012_A1_001",
+                "Immunogenicity testing": "Anti-L Antibodies",
+                "Molecule Assessed for ADA INN Name": "L",
+                "Number of Patients analyzed for ADA": "20",
+                "Number of ADA+ patients": "0",
+                "Frequency of ADA+ patients": "0",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT1013",
+                "IDC Row identifier": "CT1013_A1_001",
+                "Immunogenicity testing": "Anti-M Antibodies",
+                "Molecule Assessed for ADA INN Name": "M",
+                "Number of Patients analyzed for ADA": "20",
+                "Number of ADA+ patients": "20",
+                "Frequency of ADA+ patients": "100",
+            }
+        ),
+    ]
+
+
+def _prepare_rows(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, rows: list[dict[str, str]]
+) -> None:
+    _write_dataset(directory, clinical=rows)
+    _pin_manifest(monkeypatch, directory)
+
+
+def _wire_tokens(text: str, name: str) -> list[str]:
+    match = re.search(rf'"{name}":\[([^\]]*)\]', text)
+    assert match is not None, name
+    return match.group(1).split(",")
+
+
+def test_typed_boundaries_beat_rounded_wire_values(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R4: exact typed x/n and source percentage set bands, not wire rounding."""
+    _prepare_rows(monkeypatch, overview_data_dir, _boundary_rows())
+
+    payload = _data().json()
+    c6 = payload["panels"]["c6"]["source_rows"]
+    assert c6["missing_ada_n"] == 1
+    assert c6["excluded_exposure"] == 2
+    assert c6["null_cohort_key"] == 1
+    assert c6["discrepancy_over_0_5_through_2_pp"] == 3
+    assert c6["discrepancy_over_2_pp"] == 5
+
+    decoded = {row["source_index"]: row for row in _decoded_columns(_observations().json())}
+
+    # 1: exact typed rate is below 10 and the typed difference is above 2 pp,
+    # although the projected wire values already round to 10 and 2.
+    giant = decoded[1]
+    assert giant["rate_pct"] == 10
+    assert giant["source_rate_pct"] == 12
+    assert giant["discrepancy_pp"] == 2
+    # The typed classification still uses 0-10 and the > 2 pp band.
+    assert 1 in _data("/overview/data?ada_bin=0-10").json()["plot_points"]["ref"]
+    assert c6["discrepancy_over_2_pp"] == 5
+
+    # 2: typed 0.5000000000001 pp is flagged although the wire shows 0.5.
+    just_above_half = decoded[2]
+    assert just_above_half["source_rate_pct"] == 10.5
+    assert just_above_half["discrepancy_pp"] == 0.5
+    assert c6["discrepancy_over_0_5_through_2_pp"] == 3
+
+    # Exact boundary and invalid inputs keep both wire fields null.
+    assert decoded[3]["source_rate_pct"] is None
+    assert decoded[3]["discrepancy_pp"] is None
+    assert decoded[4]["discrepancy_pp"] == 0.51
+    assert decoded[5]["discrepancy_pp"] == 2
+    assert decoded[6]["discrepancy_pp"] == 2.5
+
+    # Bin membership comes from the exact typed rate: 0-10 keeps the giant row.
+    zero_ten = _data("/overview/data?ada_bin=0-10").json()
+    assert 1 in zero_ten["plot_points"]["ref"]
+    assert 2 in zero_ten["plot_points"]["ref"]
+    ten_twenty = _data("/overview/data?ada_bin=10-20").json()
+    assert 1 not in ten_twenty["plot_points"]["ref"]
+    assert 5 in ten_twenty["plot_points"]["ref"]
+
+    # View-only filters never change source-row diagnostics.
+    unchanged = _data("/overview/data?ada_bin=10-20").json()["panels"]["c6"]["source_rows"]
+    assert unchanged == c6
+    assert _data("/overview/data?hide_small=1").json()["panels"]["c6"]["source_rows"] == c6
+    assert _data("/overview/data?baseline=1").json()["panels"]["c6"]["source_rows"] == c6
+
+    # A nonmatching context filter removes every cohort and discrepancy
+    # contribution; only the excluded-exposure row in that category remains.
+    other = _data("/overview/data?indication=Disease%20B").json()["panels"]["c6"]["source_rows"]
+    assert other == {
+        "missing_ada_n": 0,
+        "excluded_exposure": 1,
+        "null_cohort_key": 0,
+        "discrepancy_over_0_5_through_2_pp": 0,
+        "discrepancy_over_2_pp": 0,
+    }
+
+    # The null-key row stays out of every cohort result and observation row.
+    observations = _decoded_columns(_observations().json())
+    assert 11 not in {row["source_index"] for row in observations}
+    assert 11 not in payload["plot_points"]["ref"]
+    # The missing-denominator row never overrides its eligible cohort maximum.
+    assert 10 not in {row["source_index"] for row in observations}
+    cohort_rows = [row for row in observations if row["trial_id"] == "CT1008"]
+    assert [row["source_index"] for row in cohort_rows] == [9]
+    assert cohort_rows[0]["rate_pct"] == 10
+    # The unselected but flagged row is counted only in diagnostics.
+    assert 8 not in {row["source_index"] for row in observations}
+
+
+def test_wilson_wire_tokens_match_a_and_endpoints(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R4: six-decimal Wilson wire values copy A; endpoints match the reference."""
+    _prepare_rows(monkeypatch, overview_data_dir, _boundary_rows())
+
+    from ida.data_v2 import load_snapshot
+
+    snapshot = load_snapshot(overview_data_dir)
+    derived = {row.source_index: row.derived for row in snapshot.rows}
+    response = _observations()
+    text = response.text
+    decoded = {row["source_index"]: row for row in _decoded_columns(response.json())}
+
+    for name in ("wilson_lo_pct", "wilson_hi_pct"):
+        tokens = _wire_tokens(text, name)
+        assert len(tokens) == len(decoded)
+        for token in tokens:
+            assert re.fullmatch(r"-?[0-9]+\.[0-9]{6}", token), token
+
+    for index in (1, 2, 5, 14, 15):
+        wilson = derived[index]["wilson95"]
+        assert isinstance(wilson, list)
+        for name, value in (("wilson_lo_pct", wilson[0]), ("wilson_hi_pct", wilson[1])):
+            expected = float(f"{value:.6f}")
+            assert decoded[index][name] == expected
+
+    # Independent numeric Wilson reference at x=0, an interior value and x=n.
+    for index, (x, n) in ((14, (0, 20)), (1, (299999999999999, 3000000000000000)), (15, (20, 20))):
+        lower, upper = _wilson_reference(x, n)
+        assert abs(decoded[index]["wilson_lo_pct"] - lower) <= 1e-6
+        if index != 14:
+            assert abs(decoded[index]["wilson_hi_pct"] - upper) <= 1e-6
+    assert decoded[14]["wilson_lo_pct"] == 0
+    assert decoded[15]["wilson_hi_pct"] == 100
+
+
+# --- Finding 3: lossless observation wire, query independence, validators ---
+
+
+def test_observation_wire_is_lossless_and_complete(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC17/AC22: exact cells, all column lengths, dictionaries and ref coverage."""
+    _prepare(monkeypatch, overview_data_dir)
+
+    from ida.data_v2 import load_snapshot
+
+    snapshot = load_snapshot(overview_data_dir)
+    payload = _observations().json()
+    rows = payload["rows"]
+    assert rows == 13
+    columns = payload["columns"]
+    assert list(columns) == OBSERVATION_COLUMNS
+    for name, cells in columns.items():
+        assert len(cells) == rows, name
+
+    dictionaries = payload["dictionaries"]
+    decoded = _decoded_columns(payload)
+    for name in TEXT_COLUMNS:
+        cells = columns[name]
+        expected = sorted({str(row[name]) for row in decoded if row[name] is not None})
+        # Dictionary holds all and only the distinct non-null strings, sorted.
+        assert dictionaries[name] == expected, name
+        assert set(cells) - {None} == set(range(len(dictionaries[name])))
+        for cell in cells:
+            assert cell is None or 0 <= cell < len(dictionaries[name])
+
+    assert [row["source_index"] for row in decoded] == sorted(
+        row["source_index"] for row in decoded
+    )
+    by_index = {row.source_index: row.derived for row in snapshot.rows}
+    for row in decoded:
+        source = by_index[row["source_index"]]
+        assert row["x"] == source["ada_x"]
+        assert row["n"] == source["ada_n"]
+        assert row["small"] == (source["ada_n"] < 10)
+        assert row["exposure"] == source["exposure"]
+        cohort_key = source["cohort_key"]
+        assert [row["trial_id"], row["arm_id"], row["ada_target"]] == cohort_key
+        assert isinstance(source["ada_x"], int)
+        assert isinstance(source["ada_n"], int)
+        assert row["rate_pct"] == pytest.approx(100 * source["ada_x"] / source["ada_n"], abs=1e-9)
+
+    # First-view references resolve exactly once, in the right partition.
+    first = _data("/overview/data?baseline=1").json()
+    refs = list(first["plot_points"]["ref"]) + list(
+        first["panels"]["c7"]["baseline"]["observations"]
+    )
+    assert sorted(refs) == sorted(set(refs))
+    membership = {row["source_index"]: row["exposure"] for row in decoded}
+    for ref in first["plot_points"]["ref"]:
+        assert membership[ref] == "exposed"
+    for ref in first["panels"]["c7"]["baseline"]["observations"]:
+        assert membership[ref] == "naive"
+    assert set(membership) == set(refs)
+
+
+def test_observation_wire_identical_across_queries(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC22: the detail URL and body do not depend on the summary query."""
+    _prepare(monkeypatch, overview_data_dir)
+
+    from ida.data_v2 import load_snapshot
+
+    base = _observations()
+    version = load_snapshot(overview_data_dir).dataset_version
+    assert base.status_code == 200
+
+    for summary in (
+        "/overview/data",
+        "/overview/data?indication=Disease%20A&baseline=1",
+        "/overview/data?route=Subcutaneous&hide_small=1&scale=log",
+        "/overview/data?indication=Disease%20B",
+    ):
+        first = _data(summary).json()
+        assert first["observations_url"] == f"/overview/observations?dataset_version={version}"
+        detail = _observations(first["observations_url"])
+        assert detail.status_code == 200
+        assert detail.content == base.content
+
+
+def test_observation_validators_both_encodings_and_conditional_errors(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC22: per-representation validators, weak match, and uncached errors."""
+    _prepare(monkeypatch, overview_data_dir)
+
+    def fetch(encoding: str, **headers: str):
+        return client.get(
+            "/overview/observations?dataset_version=1.0.0",
+            headers={"Accept-Encoding": encoding, **headers},
+        )
+
+    representations = {}
+    for encoding, expected in (("identity", None), ("gzip", "gzip")):
+        response = fetch(encoding)
+        assert response.status_code == 200
+        assert response.headers.get("content-encoding") == expected
+        assert response.headers["vary"] == "Accept-Encoding"
+        assert response.headers["cache-control"] == "private, no-cache"
+        representations[encoding] = response
+
+    identity, gzipped = representations["identity"], representations["gzip"]
+    assert identity.headers["etag"] != gzipped.headers["etag"]
+
+    for encoding, response in representations.items():
+        etag = response.headers["etag"]
+        matching = fetch(encoding, **{"If-None-Match": etag})
+        assert matching.status_code == 304
+        assert matching.content == b""
+        assert matching.headers["etag"] == etag
+        assert matching.headers["vary"] == "Accept-Encoding"
+        assert matching.headers.get("content-encoding") == response.headers.get("content-encoding")
+        assert matching.headers["cache-control"] == "private, no-cache"
+
+        # HTTP weak comparison matches a weak form of the same tag.
+        weak = fetch(encoding, **{"If-None-Match": f"W/{etag}"})
+        assert weak.status_code == 304
+
+        assert fetch(encoding, **{"If-None-Match": '"different"'}).status_code == 200
+        assert fetch(encoding, **{"If-None-Match": "*"}).status_code == 304
+
+    # Cross-coding validators never match.
+    assert fetch("gzip", **{"If-None-Match": identity.headers["etag"]}).status_code == 200
+    assert fetch("identity", **{"If-None-Match": gzipped.headers["etag"]}).status_code == 200
+
+    # Errors are not cacheable and never answer 304 to a cached validator.
+    stale = identity.headers["etag"]
+    for path, status in (
+        ("/overview/observations", 422),
+        ("/overview/observations?dataset_version=9.9.9", 409),
+    ):
+        error = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": stale})
+        assert error.status_code == status
+        assert error.headers["cache-control"] == "no-store"
+        assert "etag" not in error.headers
+
+    # Recovery: after the 409, the same cached validator serves the 200 again.
+    recovered = fetch("identity", **{"If-None-Match": stale})
+    assert recovered.status_code == 304
+    assert fetch("identity").content == identity.content
+
+
+def test_conditional_503_then_recovery(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """A conditional request on an unavailable snapshot is an uncached 503."""
+    stale = '"sha256-cached-representation"'
+    for path in (
+        "/overview/observations?dataset_version=1.0.0",
+        "/overview/data",
+    ):
+        error = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": stale})
+        assert error.status_code == 503
+        assert error.json() == {"error": "overview_unavailable"}
+        assert error.headers["cache-control"] == "no-store"
+        assert "etag" not in error.headers
+
+    # Once the verified snapshot is available the stale validator serves 200.
+    _prepare(monkeypatch, overview_data_dir)
+    recovered = client.get(
+        "/overview/observations?dataset_version=1.0.0",
+        headers={"Accept-Encoding": "identity", "If-None-Match": stale},
+    )
+    assert recovered.status_code == 200
+    assert recovered.json()["rows"] == 13
+
+
+# --- Finding 4: restored invalid/default query and source-link rejection fixtures ---
+
+
+@pytest.mark.parametrize(
+    ("query", "fields"),
+    [
+        ("?foo=1", ["foo"]),
+        ("?indication=Disease%20A&indication=Disease%20B", ["indication"]),
+        ("?indication=Nope", ["indication"]),
+        ("?ada_bin=5-10", ["ada_bin"]),
+        ("?baseline=2", ["baseline"]),
+        ("?scale=log2", ["scale"]),
+        ("?has_assay=yes", ["has_assay"]),
+        ("?hide_small=2", ["hide_small"]),
+        ("?zeta=1&ada_bin=x&baseline=2", ["ada_bin", "baseline", "zeta"]),
+        ("?foo=1&foo=2", ["foo"]),
+    ],
+)
+def test_invalid_filters_standalone_on_data_route(
+    monkeypatch: pytest.MonkeyPatch,
+    overview_data_dir: Path,
+    query: str,
+    fields: list[str],
+) -> None:
+    """Each unknown, repeated or invalid value is a 422 with its own name."""
+    _prepare(monkeypatch, overview_data_dir)
+
+    response = _data("/overview/data" + query)
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_filters", "fields": fields}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_empty_form_values_are_omitted(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """Recognized empty values normalize to omission, not invalid values."""
+    _prepare(monkeypatch, overview_data_dir)
+
+    payload = _data("/overview/data?indication=&route=&baseline=&ada_bin=&scale=").json()
+    assert payload["query"] == {}
+    assert payload["panels"]["c7"]["exploratory"] is False
+    assert payload["panels"]["c7"]["chips"] == []
+
+
+def _source_rows() -> list[dict[str, str]]:
+    """Rows that exercise every nonlinkable source control."""
+    identifiers = [
+        ("Clinicaltrials.gov", "NCT00611208"),  # 1 valid
+        ("Clinicaltrials.gov", "nct00611208"),  # 2 lowercase: no link
+        ("Clinicaltrials.gov", " NCT00611208"),  # 3 padded: no link
+        ("Clinicaltrials.gov", "NCT1234567"),  # 4 wrong digit count
+        ("Journal Article", "10.1002/example(A)+B"),  # 5 valid DOI
+        ("Journal Article", "https://doi.org/10.1002/example"),  # 6 URL-wrapped
+        ("Journal Article", "10.1002/"),  # 7 empty suffix
+        ("Journal Article", "10.1002/../x"),  # 8 dot segment
+        ("Journal Article", "10.1002/a/./b"),  # 9 dot segment inside
+        ("FDA Label", "NCT00611208"),  # 10 wrong source type
+        ("Clinicaltrials.gov", "javascript:alert(1)"),  # 11 explicit URL
+        ("Clinicaltrials.gov", "data:text/html,x"),  # 12 explicit URL
+        ("Clinicaltrials.gov", "//evil.example/NCT00611208"),  # 13 protocol-relative
+        ("Clinicaltrials.gov", "https://clinicaltrials.gov/study/NCT00611208"),  # 14 full URL
+        ("EU Clinical Trials Register", "2004-001236-23"),  # 15 valid EudraCT
+        ("Journal Article", "<b>not a doi</b>"),  # 16 markup-like text
+    ]
+    rows = []
+    for index, (source_type, identifier) in enumerate(identifiers, start=1):
+        rows.append(
+            _clinical(
+                **{
+                    "Trial ID": f"CT02{index:02d}",
+                    "IDC Row identifier": f"CT02{index:02d}_A1_001",
+                    "Immunogenicity testing": f"Anti-{index} Antibodies",
+                    "Molecule Assessed for ADA INN Name": f"INN{index}",
+                    "Trial External Source": source_type,
+                    "External Source Identifier": identifier,
+                    "Number of Patients analyzed for ADA": "10",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "10",
+                }
+            )
+        )
+    return rows
+
+
+def test_source_link_rejections_are_literal_text(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC19: only the three fixed destinations link; everything else is text."""
+    _prepare_rows(monkeypatch, overview_data_dir, _source_rows())
+
+    decoded = {row["source_index"]: row for row in _decoded_columns(_observations().json())}
+    assert len(decoded) == 16
+    expected = {
+        1: "https://clinicaltrials.gov/study/NCT00611208",
+        5: "https://doi.org/10.1002/example%28A%29%2BB",
+        15: "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23",
+    }
+    for index, row in decoded.items():
+        assert row["source_href"] == expected.get(index), index
+        assert row["source_identifier"] != ""
+    # Literal text is preserved exactly, never normalized into a link.
+    assert decoded[2]["source_identifier"] == "nct00611208"
+    assert decoded[3]["source_identifier"] == " NCT00611208"
+    assert decoded[6]["source_identifier"] == "https://doi.org/10.1002/example"
+    assert decoded[14]["source_identifier"] == "https://clinicaltrials.gov/study/NCT00611208"
+    assert decoded[16]["source_identifier"] == "<b>not a doi</b>"
+    assert decoded[10]["source_type"] == "FDA Label"
+    assert "<a " not in _observations().text.lower()
