@@ -18,18 +18,22 @@ depending on the clinical context.
   FastAPI/Jinja, plain CSS, local fonts and CSS-only system themes. No JavaScript,
   Svelte, Vite, Node build or npm in B. Spec 002 integrates its `app.py` work
   after B's single `/assets` mount merges.
-- **Scoped frontend exception:** only the `/overview` enhancement governed by
-  frozen [Spec 004](specs/004-overview-dashboard/spec.md) and the Workstream E
-  enhancement under `/therapeutics` governed by Spec 005 may use the Spec 004
-  pinned Svelte, Apache ECharts, Vite and TypeScript toolchain with Node.js and
-  bundled npm at build time. E's directory remains server-rendered; load the E
-  enhancement only on therapeutic detail pages. Serve built assets locally
-  under `/assets/`; no Node runtime or CDN.
-  FastAPI/Jinja remains the server-rendered and accessible fallback, Python owns
-  data aggregation, and the page follows the system theme without a manual switch.
-  Do not load either enhancement on `/`, load E assets on `/overview`, or
-  change the frozen 001 contract. This exception does not freeze Spec 005 or
-  remove any upstream build prerequisite for Spec 004 or 005.
+- **Scoped frontend exception:** only the `/overview` dashboard governed by
+  [Spec 004](specs/004-overview-dashboard/spec.md) and the Workstream E
+  enhancement on therapeutic detail pages under `/therapeutics` may use the
+  Spec 004 pinned Svelte, Apache ECharts, Vite and TypeScript toolchain with
+  Node.js and bundled npm at build time. E's directory stays server-rendered.
+  Serve built assets locally under `/assets/`; no Node runtime or CDN. Python
+  owns data aggregation; dashboards follow the system theme without a switch.
+- **JS-first dashboard rule:** when the governing frozen spec authorizes
+  JS-first delivery, render the dashboard and its accessible tables in Svelte;
+  use Jinja for the shared shell and a short no-JS notice with links to the
+  cohort table at `/` and the pinned data download. Do not build a duplicate
+  Jinja dashboard or require parity tests against one. This rule applies to
+  `/overview` only after Spec 004 revision 3 is frozen. Spec 005 needs its own
+  frozen revision before build; this rule neither revises it nor authorizes work.
+  Do not change `/`, load either dashboard's assets there, or load E assets
+  on `/overview`. Existing freeze and upstream build prerequisites still apply.
   See the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
