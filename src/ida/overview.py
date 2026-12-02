@@ -690,8 +690,10 @@ def build_observation_payload(snapshot: Snapshot) -> dict[str, object]:
     dictionaries: dict[str, list[str]] = {}
     columns: dict[str, list[int | None]] = {}
     for column in OBSERVATION_TEXT_COLUMNS:
-        texts = [value[column] for value in values]
-        dictionary = _ordered(text for text in texts if text is not None)
+        texts = [value[column] if isinstance(value[column], str) else None for value in values]
+        # Observation text dictionaries use ordinary Unicode code-point order.
+        # The `~missing`-last rule belongs only to the facet vocabulary.
+        dictionary = sorted({text for text in texts if text is not None})
         index = {text: position for position, text in enumerate(dictionary)}
         dictionaries[column] = dictionary
         columns[column] = [None if text is None else index[text] for text in texts]

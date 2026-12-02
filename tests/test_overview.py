@@ -16,7 +16,10 @@ import io
 import math
 import re
 from collections.abc import Iterator, Sequence
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -506,6 +509,77 @@ def _wilson_reference(x: int, n: int) -> tuple[float, float]:
     return max(0.0, 100 * (center - margin)), min(100.0, 100 * (center + margin))
 
 
+def _expected_fraction_decimal(value: Fraction) -> Decimal:
+    """Render a fraction exactly, else round once to twelve places."""
+    numerator, denominator = value.numerator, value.denominator
+    residual = denominator
+    twos = fives = 0
+    while residual % 2 == 0:
+        residual //= 2
+        twos += 1
+    while residual % 5 == 0:
+        residual //= 5
+        fives += 1
+    places = max(twos, fives)
+    if residual == 1:
+        scaled = numerator * (10**places // denominator)
+        sign, digits, exponent = Decimal(scaled).as_tuple()
+        return Decimal((sign, digits, exponent - places))
+    places = 12
+    scaled_numerator = numerator * 10**places
+    sign = -1 if scaled_numerator < 0 else 1
+    quotient, remainder = divmod(abs(scaled_numerator), denominator)
+    twice = 2 * remainder
+    if twice > denominator or (twice == denominator and quotient % 2 == 1):
+        quotient += 1
+    sign_digits, digits, exponent = Decimal(sign * quotient).as_tuple()
+    return Decimal((sign_digits, digits, exponent - places))
+
+
+def _expected_source(clinical: dict[str, str]) -> tuple[str | None, str | None, str | None]:
+    """Independent expected source projection from raw clinical text."""
+    source_type = clinical["Trial External Source"]
+    identifier = clinical["External Source Identifier"]
+    type_out = None if not source_type.strip() else source_type
+    identifier_out = None if not identifier.strip() else identifier
+    href = None
+    if type_out is not None and identifier_out is not None:
+        if type_out == "Clinicaltrials.gov" and re.fullmatch(r"NCT[0-9]{8}", identifier_out):
+            href = f"https://clinicaltrials.gov/study/{identifier_out}"
+        elif type_out == "EU Clinical Trials Register" and re.fullmatch(
+            r"[0-9]{4}-[0-9]{6}-[0-9]{2}", identifier_out
+        ):
+            href = "https://www.clinicaltrialsregister.eu/ctr-search/search?query=" + quote(
+                identifier_out, safe=""
+            )
+        elif (
+            type_out == "Journal Article"
+            and re.fullmatch(r"10\.[0-9]{4,9}/[-A-Za-z0-9._;()/+:]+", identifier_out)
+            and all(segment not in {"", ".", ".."} for segment in identifier_out.split("/"))
+        ):
+            href = "https://doi.org/" + "/".join(
+                quote(segment, safe="") for segment in identifier_out.split("/")
+            )
+    return type_out, identifier_out, href
+
+
+def _expected_comparison(x: int, n: int, source_text: str) -> tuple[Decimal | None, Decimal | None]:
+    """Independent expected source rate and discrepancy under the exact rule."""
+    text = source_text.strip()
+    if not text:
+        return None, None
+    try:
+        percent = Decimal(text)
+    except InvalidOperation:
+        return None, None
+    if not percent.is_finite() or percent < 0 or percent > 100:
+        return None, None
+    difference = abs(Fraction(percent) - Fraction(100 * x, n))
+    if difference > Fraction(1, 2):
+        return percent, _expected_fraction_decimal(difference)
+    return None, None
+
+
 def test_shell_is_js_first_notice_without_loading_data(
     monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
 ) -> None:
@@ -838,6 +912,46 @@ def test_observation_snapshot_membership_dictionaries_and_nulls(
     # A blank INN is a null cell, not a dictionary entry.
     assert decoded_rows[12]["inn"] is None
     assert "" not in dictionaries["inn"]
+
+
+def test_observation_dictionaries_use_ordinal_code_point_order(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC17: detail dictionaries sort by code point, with no `~missing` exception."""
+    rows = [
+        _clinical(
+            **{
+                "Trial ID": "CT2001",
+                "IDC Row identifier": "CT2001_A1_001",
+                "Immunogenicity testing": "Anti-Tilde Antibodies",
+                "Molecule Assessed for ADA INN Name": "~missing",
+                "Number of Patients analyzed for ADA": "20",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT2002",
+                "IDC Row identifier": "CT2002_A1_001",
+                "Immunogenicity testing": "Anti-Accent Antibodies",
+                "Molecule Assessed for ADA INN Name": "é",
+                "Number of Patients analyzed for ADA": "20",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+    ]
+    _prepare_rows(monkeypatch, overview_data_dir, rows)
+
+    payload = _observations().json()
+    assert payload["dictionaries"]["inn"] == ["~missing", "é"]
+    decoded = _decoded_columns(payload)
+    assert {row["inn"] for row in decoded} == {"~missing", "é"}
+    # Each dictionary index decodes back to exactly its original text.
+    for index, text in enumerate(payload["dictionaries"]["inn"]):
+        cell = payload["columns"]["inn"].index(index)
+        assert decoded[cell]["inn"] == text
 
 
 def test_observation_lifecycle_errors(
@@ -1309,14 +1423,70 @@ def test_wilson_wire_tokens_match_a_and_endpoints(
             expected = float(f"{value:.6f}")
             assert decoded[index][name] == expected
 
-    # Independent numeric Wilson reference at x=0, an interior value and x=n.
+    # Every six-decimal wire token is copied exactly from A's bounds.
+    order = [row["source_index"] for row in _decoded_columns(response.json())]
+    for name, position in (("wilson_lo_pct", 0), ("wilson_hi_pct", 1)):
+        tokens = _wire_tokens(text, name)
+        assert len(tokens) == len(order)
+        for token, source_index in zip(tokens, order, strict=True):
+            wilson = derived[source_index]["wilson95"]
+            assert token == format(wilson[position], "f"), (source_index, name)
+
+    # Independent numeric Wilson reference at x=0 (both bounds, including the
+    # nontrivial upper bound), an interior value and x=n.
     for index, (x, n) in ((14, (0, 20)), (1, (299999999999999, 3000000000000000)), (15, (20, 20))):
         lower, upper = _wilson_reference(x, n)
         assert abs(decoded[index]["wilson_lo_pct"] - lower) <= 1e-6
-        if index != 14:
-            assert abs(decoded[index]["wilson_hi_pct"] - upper) <= 1e-6
+        assert abs(decoded[index]["wilson_hi_pct"] - upper) <= 1e-6
     assert decoded[14]["wilson_lo_pct"] == 0
     assert decoded[15]["wilson_hi_pct"] == 100
+
+
+def test_blank_and_invalid_source_percentages_do_not_flag(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R4: a selected valid-count row with blank/invalid source percent is unflagged."""
+    rows = [
+        _clinical(
+            **{
+                "Trial ID": "CT3001",
+                "IDC Row identifier": "CT3001_A1_001",
+                "Immunogenicity testing": "Anti-Blank Antibodies",
+                "Molecule Assessed for ADA INN Name": "BlankSource",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "50",
+                "Frequency of ADA+ patients": "",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT3002",
+                "IDC Row identifier": "CT3002_A1_001",
+                "Immunogenicity testing": "Anti-Invalid Antibodies",
+                "Molecule Assessed for ADA INN Name": "InvalidSource",
+                "Number of Patients analyzed for ADA": "100",
+                "Number of ADA+ patients": "50",
+                "Frequency of ADA+ patients": "not-a-percentage",
+            }
+        ),
+    ]
+    _prepare_rows(monkeypatch, overview_data_dir, rows)
+
+    source_rows = _data().json()["panels"]["c6"]["source_rows"]
+    assert source_rows["discrepancy_over_0_5_through_2_pp"] == 0
+    assert source_rows["discrepancy_over_2_pp"] == 0
+
+    detail = _observations()
+    decoded = _decoded_columns(detail.json())
+    # Both rows are selected exposed cohorts with valid typed counts.
+    assert {row["source_index"] for row in decoded} == {1, 2}
+    for row in decoded:
+        assert (row["x"], row["n"]) == (50, 100)
+        assert row["source_rate_pct"] is None
+        assert row["discrepancy_pp"] is None
+    # The comparison is unavailable, not zero, on the wire as well.
+    assert _wire_tokens(detail.text, "source_rate_pct") == ["null", "null"]
+    assert _wire_tokens(detail.text, "discrepancy_pp") == ["null", "null"]
 
 
 # --- Finding 3: lossless observation wire, query independence, validators ---
@@ -1331,7 +1501,8 @@ def test_observation_wire_is_lossless_and_complete(
     from ida.data_v2 import load_snapshot
 
     snapshot = load_snapshot(overview_data_dir)
-    payload = _observations().json()
+    detail = _observations()
+    payload = detail.json()
     rows = payload["rows"]
     assert rows == 13
     columns = payload["columns"]
@@ -1353,18 +1524,73 @@ def test_observation_wire_is_lossless_and_complete(
     assert [row["source_index"] for row in decoded] == sorted(
         row["source_index"] for row in decoded
     )
-    by_index = {row.source_index: row.derived for row in snapshot.rows}
-    for row in decoded:
+    by_index = {row.source_index: row for row in snapshot.rows}
+    wire = {
+        name: _wire_tokens(detail.text, name)
+        for name in (
+            "rate_pct",
+            "wilson_lo_pct",
+            "wilson_hi_pct",
+            "source_rate_pct",
+            "discrepancy_pp",
+        )
+    }
+    for position, row in enumerate(decoded):
         source = by_index[row["source_index"]]
-        assert row["x"] == source["ada_x"]
-        assert row["n"] == source["ada_n"]
-        assert row["small"] == (source["ada_n"] < 10)
-        assert row["exposure"] == source["exposure"]
-        cohort_key = source["cohort_key"]
+        derived = source.derived
+        raw = source.clinical
+        assert row["x"] == derived["ada_x"]
+        assert row["n"] == derived["ada_n"]
+        assert row["small"] == (int(derived["ada_n"]) < 10)
+        # Exposure is recomputed from the raw status text, not the product.
+        expected_exposure = {
+            "Therapeutic Exposed": "exposed",
+            "Therapeutic Naive": "naive",
+            "Therapeutic Naïve": "naive",
+        }[raw["Therapeutic Exposure Status"]]
+        assert row["exposure"] == expected_exposure
+        cohort_key = derived["cohort_key"]
+        assert isinstance(cohort_key, list)
         assert [row["trial_id"], row["arm_id"], row["ada_target"]] == cohort_key
-        assert isinstance(source["ada_x"], int)
-        assert isinstance(source["ada_n"], int)
-        assert row["rate_pct"] == pytest.approx(100 * source["ada_x"] / source["ada_n"], abs=1e-9)
+        # Every text cell is the independently expected raw value.
+        expected_inn = raw["Molecule Assessed for ADA INN Name"].strip() or None
+        assert row["inn"] == expected_inn
+        expected_type, expected_identifier, expected_href = _expected_source(raw)
+        assert (
+            row["source_type"],
+            row["source_identifier"],
+            row["source_href"],
+        ) == (expected_type, expected_identifier, expected_href)
+        assert isinstance(derived["ada_x"], int)
+        assert isinstance(derived["ada_n"], int)
+        # Exact rate token from the count pair.
+        expected_rate = _expected_fraction_decimal(
+            Fraction(100 * int(derived["ada_x"]), int(derived["ada_n"]))
+        )
+        assert Decimal(wire["rate_pct"][position]) == expected_rate
+        assert row["rate_pct"] == float(expected_rate)
+        # Wilson wire values copy A, token for token.
+        wilson_bounds = derived["wilson95"]
+        assert isinstance(wilson_bounds, list) and len(wilson_bounds) == 2
+        for name, bound in (("wilson_lo_pct", 0), ("wilson_hi_pct", 1)):
+            expected_token = format(wilson_bounds[bound], "f")
+            assert wire[name][position] == expected_token
+            assert row[name] == float(expected_token)
+        # Flagged and unflagged comparison cells are independently expected.
+        expected_source_rate, expected_discrepancy = _expected_comparison(
+            int(derived["ada_x"]), int(derived["ada_n"]), raw["Frequency of ADA+ patients"]
+        )
+        for name, expected in (
+            ("source_rate_pct", expected_source_rate),
+            ("discrepancy_pp", expected_discrepancy),
+        ):
+            token = wire[name][position]
+            if expected is None:
+                assert token == "null", (row["source_index"], name)
+                assert row[name] is None
+            else:
+                assert Decimal(token) == expected, (row["source_index"], name)
+                assert row[name] == float(expected)
 
     # First-view references resolve exactly once, in the right partition.
     first = _data("/overview/data?baseline=1").json()
@@ -1451,20 +1677,22 @@ def test_observation_validators_both_encodings_and_conditional_errors(
     assert fetch("identity", **{"If-None-Match": gzipped.headers["etag"]}).status_code == 200
 
     # Errors are not cacheable and never answer 304 to a cached validator.
-    stale = identity.headers["etag"]
-    for path, status in (
-        ("/overview/observations", 422),
-        ("/overview/observations?dataset_version=9.9.9", 409),
-    ):
-        error = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": stale})
-        assert error.status_code == status
-        assert error.headers["cache-control"] == "no-store"
-        assert "etag" not in error.headers
-
-    # Recovery: after the 409, the same cached validator serves the 200 again.
-    recovered = fetch("identity", **{"If-None-Match": stale})
-    assert recovered.status_code == 304
-    assert fetch("identity").content == identity.content
+    # This holds for each negotiated representation's own strong validator.
+    for encoding, response in representations.items():
+        stale = response.headers["etag"]
+        for path, status in (
+            ("/overview/observations", 422),
+            ("/overview/observations?dataset_version=9.9.9", 409),
+        ):
+            error = client.get(path, headers={"Accept-Encoding": encoding, "If-None-Match": stale})
+            assert error.status_code == status, (encoding, path)
+            assert error.headers["cache-control"] == "no-store"
+            assert "etag" not in error.headers
+        # Recovery: after the 409, each cached validator serves its own 304.
+        recovered = fetch(encoding, **{"If-None-Match": stale})
+        assert recovered.status_code == 304, encoding
+        assert recovered.headers.get("content-encoding") == response.headers.get("content-encoding")
+        assert fetch(encoding).content == response.content
 
 
 def test_conditional_503_then_recovery(
@@ -1472,24 +1700,29 @@ def test_conditional_503_then_recovery(
 ) -> None:
     """A conditional request on an unavailable snapshot is an uncached 503."""
     stale = '"sha256-cached-representation"'
-    for path in (
-        "/overview/observations?dataset_version=1.0.0",
-        "/overview/data",
-    ):
-        error = client.get(path, headers={"Accept-Encoding": "identity", "If-None-Match": stale})
-        assert error.status_code == 503
-        assert error.json() == {"error": "overview_unavailable"}
-        assert error.headers["cache-control"] == "no-store"
-        assert "etag" not in error.headers
+    for encoding in ("identity", "gzip"):
+        for path in (
+            "/overview/observations?dataset_version=1.0.0",
+            "/overview/data",
+        ):
+            error = client.get(path, headers={"Accept-Encoding": encoding, "If-None-Match": stale})
+            assert error.status_code == 503, (encoding, path)
+            assert error.json() == {"error": "overview_unavailable"}
+            assert error.headers["cache-control"] == "no-store"
+            assert "etag" not in error.headers
 
     # Once the verified snapshot is available the stale validator serves 200.
     _prepare(monkeypatch, overview_data_dir)
-    recovered = client.get(
-        "/overview/observations?dataset_version=1.0.0",
-        headers={"Accept-Encoding": "identity", "If-None-Match": stale},
-    )
-    assert recovered.status_code == 200
-    assert recovered.json()["rows"] == 13
+    for encoding in ("identity", "gzip"):
+        recovered = client.get(
+            "/overview/observations?dataset_version=1.0.0",
+            headers={"Accept-Encoding": encoding, "If-None-Match": stale},
+        )
+        assert recovered.status_code == 200, encoding
+        body = recovered.content
+        if encoding == "gzip" and body.startswith(b"\x1f\x8b"):
+            body = gzip.decompress(body)
+        assert b'"rows":13' in body.replace(b" ", b"")
 
 
 # --- Finding 4: restored invalid/default query and source-link rejection fixtures ---
