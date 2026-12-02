@@ -1,10 +1,11 @@
-"""Overview dashboard projection (spec 004, slice 1).
+"""Overview dashboard projection (spec 004 revision 3, slice 1).
 
-One Python service builds every filtered result from A's complete, verified
-snapshot. Both `GET /overview` (Jinja) and `GET /overview/data` (JSON) call the
-same functions, so the native and data paths cannot drift. This slice exposes
-C1, C6, the canonical query/chips state and the shared observation projection;
-later slices phase in the remaining panels without changing this computation.
+One Python service builds every filtered result and both delivery stages from
+A's complete, verified snapshot: the first-view summary at `/overview/data`
+(view version 2) and the query-independent, lossless observation projection at
+`/overview/observations`. Slice 1 fills C1, C6 and C7; later slices add the
+remaining panels without changing this computation. The shell at `/overview`
+never loads or aggregates A.
 """
 
 from __future__ import annotations
@@ -18,8 +19,11 @@ from urllib.parse import quote
 
 from ida.data_v2 import ProjectedRow, Snapshot
 
-#: Frozen success-schema version.
-VIEW_VERSION = 1
+#: Frozen first-view schema version.
+VIEW_VERSION = 2
+
+#: Frozen observation-schema version.
+OBSERVATION_VERSION = 1
 
 #: Reset target for every overview recovery link.
 RESET_URL = "/overview"
@@ -84,7 +88,7 @@ DEFAULTS: dict[str, str] = {
 #: The special token for a blank or unavailable category value.
 MISSING = "~missing"
 
-#: Display names for query chips and native controls.
+#: Display names for query chips.
 PARAM_LABELS: dict[str, str] = {
     "indication": "Indication",
     "route": "Route",
@@ -108,15 +112,6 @@ GAP_FIELDS: tuple[str, ...] = (
     "efficacy_impact",
     "hypersensitivity",
 )
-GAP_LABELS: dict[str, str] = {
-    "assay_description": "Assay description",
-    "assay_sensitivity": "Assay sensitivity or calculation",
-    "nab": "NAb data",
-    "titers": "Titers",
-    "pk_impact": "PK impact",
-    "efficacy_impact": "Efficacy impact",
-    "hypersensitivity": "Hypersensitivity or injection site reactions",
-}
 
 #: Ordered state keys per completeness family.
 GAP_STATES: dict[str, tuple[str, ...]] = {
@@ -139,39 +134,56 @@ GAP_STATES: dict[str, tuple[str, ...]] = {
     "hypersensitivity": ("reported", "not_tested", "not_reported"),
 }
 
-#: Human-readable state labels (R7/R8 must stay distinct).
-STATE_LABELS: dict[str, str] = {
-    "reported": "Reported",
-    "zero_positive": "0 positive",
-    "not_tested": "Not tested",
-    "not_reported": "Not reported",
-    "documented": "Documented",
-    "investigated_without_effect": "Investigated without effect",
-    "inconclusive": "Inconclusive",
-}
-
-#: Source-row diagnostic order and display names.
-DIAGNOSTIC_LABELS: tuple[tuple[str, str], ...] = (
-    ("missing_ada_n", "Source rows without an ADA denominator"),
-    ("excluded_exposure", "Source rows with excluded exposure status"),
-    ("null_cohort_key", "Source rows without a cohort key"),
-    ("discrepancy_over_0_5_through_2_pp", "Exposed rows with a discrepancy over 0.5 to 2 pp"),
-    ("discrepancy_over_2_pp", "Exposed rows with a discrepancy over 2 pp"),
+#: Source-row diagnostic order.
+DIAGNOSTIC_KEYS: tuple[str, ...] = (
+    "missing_ada_n",
+    "excluded_exposure",
+    "null_cohort_key",
+    "discrepancy_over_0_5_through_2_pp",
+    "discrepancy_over_2_pp",
 )
 
 #: The frozen IDC selection rule label.
 RULE_LABEL = "Highest reported value per cohort (IDC rule)"
 
-#: The exact source-link matchers of spec 004 revision 2.
+#: The exact source-link matchers of spec 004.
 _NCT = re.compile(r"NCT[0-9]{8}")
 _EUDRACT = re.compile(r"[0-9]{4}-[0-9]{6}-[0-9]{2}")
 _DOI = re.compile(r"10\.[0-9]{4,9}/[-A-Za-z0-9._;()/+:]+")
 _YEAR = re.compile(r"(?:19|20)[0-9]{2}")
 
-#: Exact source types that may produce a link.
 _NCT_SOURCE = "Clinicaltrials.gov"
 _EUDRACT_SOURCE = "EU Clinical Trials Register"
 _DOI_SOURCE = "Journal Article"
+
+_HALF = Fraction(1, 2)
+_TWO = Fraction(2)
+
+#: Text columns carried by the observation response, in wire order.
+OBSERVATION_TEXT_COLUMNS: tuple[str, ...] = (
+    "trial_id",
+    "arm_id",
+    "ada_target",
+    "inn",
+    "source_type",
+    "source_identifier",
+    "source_href",
+    "exposure",
+)
+
+#: Every observation column, in the frozen wire order.
+OBSERVATION_COLUMNS: tuple[str, ...] = (
+    "source_index",
+    "x",
+    "n",
+    *OBSERVATION_TEXT_COLUMNS,
+    "rate_pct",
+    "wilson_lo_pct",
+    "wilson_hi_pct",
+    "source_rate_pct",
+    "discrepancy_pp",
+    "small",
+)
 
 
 class InvalidFiltersError(ValueError):
@@ -180,6 +192,10 @@ class InvalidFiltersError(ValueError):
     def __init__(self, fields: Iterable[str]) -> None:
         self.fields = sorted(set(fields))
         super().__init__("invalid overview filters: " + ", ".join(self.fields))
+
+
+class InvalidObservationRequestError(ValueError):
+    """The observation request does not carry exactly one usable version."""
 
 
 @dataclass(frozen=True)
@@ -201,31 +217,36 @@ class OverviewFilters:
         return any(name != "scale" for name in self.params)
 
 
-def parse_structure(items: Sequence[tuple[str, str]]) -> dict[str, str]:
-    """Validate snapshot-independent query syntax and return nonempty values.
+def _split_query(items: Sequence[tuple[str, str]]) -> tuple[dict[str, str], set[str]]:
+    """Collect first values and every structural defect name.
 
-    Unknown keys, repeated keys and invalid static values are contract errors.
-    Empty values are how a native form leaves a control unselected, so they are
-    normalized to omission. Category values are validated later against the
-    unfiltered snapshot.
+    Unknown keys, repeated keys and nonempty invalid static values are contract
+    errors. Empty values are how a native form leaves a control unselected, so
+    they normalize to omission.
     """
-    seen: dict[str, str] = {}
+    values: dict[str, str] = {}
     fields: set[str] = set()
     for name, value in items:
         if name not in PARAM_ORDER:
             fields.add(name)
             continue
-        if name in seen:
+        if name in values:
             fields.add(name)
             continue
-        seen[name] = value
-    for name, value in seen.items():
+        values[name] = value
+    for name, value in values.items():
         if value and name in STATIC_CHOICES and value not in STATIC_CHOICES[name]:
             fields.add(name)
-    if fields:
-        raise InvalidFiltersError(fields)
+    return {name: value for name, value in values.items() if value}, fields
 
-    return {name: value for name, value in seen.items() if value}
+
+def parse_structure(items: Sequence[tuple[str, str]]) -> tuple[dict[str, str], set[str]]:
+    """Validate snapshot-independent query syntax.
+
+    Returns the nonempty values and the structural defect names, so a caller
+    can combine them with category errors before answering 422.
+    """
+    return _split_query(items)
 
 
 def resolve_query(raw: Mapping[str, str], snapshot: Snapshot) -> OverviewFilters:
@@ -244,6 +265,15 @@ def resolve_query(raw: Mapping[str, str], snapshot: Snapshot) -> OverviewFilters
             continue
         params[name] = value
     return OverviewFilters(params=params)
+
+
+def parse_observation_query(items: Sequence[tuple[str, str]]) -> str:
+    """Require exactly one nonempty `dataset_version` and no other key."""
+    versions = [value for name, value in items if name == "dataset_version"]
+    keys = [name for name, _ in items]
+    if keys != ["dataset_version"] or len(versions) != 1 or not versions[0]:
+        raise InvalidObservationRequestError("invalid observation request")
+    return versions[0]
 
 
 def _facet_source(row: ProjectedRow, facet: str) -> str:
@@ -276,18 +306,21 @@ def trial_year(value: str) -> str:
     return prefix if _YEAR.fullmatch(prefix) else MISSING
 
 
+def _ordered(values: Iterable[str]) -> list[str]:
+    """Code-point order with the `~missing` sentinel last when offered."""
+    unique = set(values)
+    return sorted(unique - {MISSING}) + ([MISSING] if MISSING in unique else [])
+
+
 def facet_vocabulary(snapshot: Snapshot) -> dict[str, list[str]]:
     """The accepted category values offered by the complete unfiltered snapshot."""
     vocabulary: dict[str, list[str]] = {}
     for facet in FACET_PARAMS:
-        values: set[str] = set()
-        for row in snapshot.rows:
-            values.add(_facet_value(row, facet))
-        vocabulary[facet] = sorted(values)
+        vocabulary[facet] = _ordered(_facet_value(row, facet) for row in snapshot.rows)
     return vocabulary
 
 
-def ada_bin(rate_pct: Decimal) -> str:
+def ada_bin(rate_pct: Fraction) -> str:
     """The histogram class of an unrounded count-derived percentage."""
     if rate_pct == 0:
         return "zero"
@@ -310,9 +343,9 @@ def _matches(row: ProjectedRow, filters: OverviewFilters, *, diagnostics: bool =
     if diagnostics:
         return True
     if "ada_bin" in params:
-        rate = row.derived["ada_rate_percent"]
-        assert isinstance(rate, Decimal)
-        if ada_bin(rate) != params["ada_bin"]:
+        exact_rate = _exact_rate(row)
+        assert exact_rate is not None
+        if ada_bin(exact_rate) != params["ada_bin"]:
             return False
     if filters.hide_small:
         n = row.derived["ada_n"]
@@ -333,6 +366,26 @@ def _selected_rows(
         and row.derived["exposure"] == exposure
         and _matches(row, filters, diagnostics=diagnostics)
     ]
+
+
+def _exact_rate(row: ProjectedRow) -> Fraction | None:
+    """The exact count-derived percentage of a row, or None for an unusable pair."""
+    if row.derived["count_issue"] is not None:
+        return None
+    x = row.derived["ada_x"]
+    n = row.derived["ada_n"]
+    assert isinstance(x, int)
+    assert isinstance(n, int)
+    return Fraction(100 * x, n)
+
+
+def _exact_difference(row: ProjectedRow) -> Fraction | None:
+    """The exact absolute source-minus-count difference in percentage points."""
+    exact_rate = _exact_rate(row)
+    source_percent = row.derived["source_ada_percent"]
+    if exact_rate is None or not isinstance(source_percent, Decimal):
+        return None
+    return abs(exact_rate - Fraction(source_percent))
 
 
 def _fraction_to_decimal(value: Fraction) -> Decimal:
@@ -360,6 +413,12 @@ def _fraction_to_decimal(value: Fraction) -> Decimal:
         quotient += 1
     sign_digits, digits, exponent = Decimal(sign * quotient).as_tuple()
     return Decimal((sign_digits, digits, exponent - places))
+
+
+def _rate_decimal(row: ProjectedRow) -> Decimal:
+    exact_rate = _exact_rate(row)
+    assert exact_rate is not None
+    return _fraction_to_decimal(exact_rate)
 
 
 def _share(available: int, eligible: int) -> dict[str, object]:
@@ -400,36 +459,6 @@ def _doi_is_linkable(identifier: str) -> bool:
     if _DOI.fullmatch(identifier) is None:
         return False
     return all(segment not in {"", ".", ".."} for segment in identifier.split("/"))
-
-
-def _observation(row: ProjectedRow) -> dict[str, object]:
-    """Project one selected row onto the frozen `Observation` shape."""
-    derived = row.derived
-    cohort_key = derived["cohort_key"]
-    assert isinstance(cohort_key, list)
-    n = derived["ada_n"]
-    x = derived["ada_x"]
-    rate = derived["ada_rate_percent"]
-    wilson = derived["wilson95"]
-    assert isinstance(n, int)
-    assert isinstance(x, int)
-    assert isinstance(rate, Decimal)
-    assert isinstance(wilson, list)
-    inn = row.clinical["Molecule Assessed for ADA INN Name"].strip()
-    flagged = derived["ada_discrepancy_flag"] is True
-    return {
-        "source_index": row.source_index,
-        "cohort_key": list(cohort_key),
-        "inn": inn or None,
-        "x": x,
-        "n": n,
-        "rate_pct": rate,
-        "wilson95_pct": list(wilson),
-        "source_rate_pct": derived["source_ada_percent"] if flagged else None,
-        "discrepancy_pp": derived["ada_discrepancy_pp"] if flagged else None,
-        "small": n < 10,
-        "source": _source(row.clinical),
-    }
 
 
 def _c1(rows: Sequence[ProjectedRow]) -> dict[str, object]:
@@ -527,16 +556,7 @@ def _c6(
 
 def _source_diagnostics(snapshot: Snapshot, filters: OverviewFilters) -> dict[str, int]:
     """Source-row totals before timepoint selection, excluding view-only filters."""
-    totals = dict.fromkeys(
-        (
-            "missing_ada_n",
-            "excluded_exposure",
-            "null_cohort_key",
-            "discrepancy_over_0_5_through_2_pp",
-            "discrepancy_over_2_pp",
-        ),
-        0,
-    )
+    totals = dict.fromkeys(DIAGNOSTIC_KEYS, 0)
     for row in snapshot.rows:
         if not _matches(row, filters, diagnostics=True):
             continue
@@ -547,13 +567,12 @@ def _source_diagnostics(snapshot: Snapshot, filters: OverviewFilters) -> dict[st
             totals["excluded_exposure"] += 1
         if derived["cohort_key"] is None:
             totals["null_cohort_key"] += 1
-        if derived["exposure"] != "exposed" or derived["count_issue"] is not None:
+        if derived["exposure"] != "exposed":
             continue
-        if derived["ada_discrepancy_flag"] is not True:
+        difference = _exact_difference(row)
+        if difference is None or difference <= _HALF:
             continue
-        difference = derived["ada_discrepancy_pp"]
-        assert isinstance(difference, Decimal)
-        if difference > 2:
+        if difference > _TWO:
             totals["discrepancy_over_2_pp"] += 1
         else:
             totals["discrepancy_over_0_5_through_2_pp"] += 1
@@ -589,23 +608,111 @@ def _c7(filters: OverviewFilters, naive: Sequence[ProjectedRow]) -> dict[str, ob
     }
 
 
+def _observations_url(dataset_version: str) -> str:
+    return f"/overview/observations?dataset_version={quote(dataset_version, safe='')}"
+
+
 def build_payload(snapshot: Snapshot, filters: OverviewFilters) -> dict[str, object]:
-    """Build the complete `/overview/data` success object (slice-1 panels)."""
+    """Build the complete `/overview/data` first-view success object."""
     exposed = _selected_rows(snapshot, filters, "exposed")
     naive = _selected_rows(snapshot, filters, "naive") if filters.baseline else []
-    observations = [
-        _observation(row) for row in sorted([*exposed, *naive], key=lambda row: row.source_index)
-    ]
     c1 = _c1(exposed)
     return {
         "view_version": VIEW_VERSION,
         "dataset_version": snapshot.dataset_version,
+        "observation_version": OBSERVATION_VERSION,
+        "observations_url": _observations_url(snapshot.dataset_version),
         "query": dict(filters.params),
         "state": "ready" if c1["cohorts"] else "empty",
-        "observations": observations,
+        "vocabulary": facet_vocabulary(snapshot),
+        "plot_points": {
+            "ref": [row.source_index for row in exposed],
+            "rate_pct": [_rate_decimal(row) for row in exposed],
+            "small": [
+                bool(isinstance(row.derived["ada_n"], int) and row.derived["ada_n"] < 10)
+                for row in exposed
+            ],
+        },
         "panels": {
             "c1": c1,
             "c6": _c6(exposed, _source_diagnostics(snapshot, filters)),
             "c7": _c7(filters, naive),
         },
+    }
+
+
+def _observation_values(row: ProjectedRow) -> dict[str, object]:
+    """One selected row as typed values, before column dictionaries."""
+    derived = row.derived
+    cohort_key = derived["cohort_key"]
+    assert isinstance(cohort_key, list)
+    n = derived["ada_n"]
+    x = derived["ada_x"]
+    wilson = derived["wilson95"]
+    assert isinstance(n, int)
+    assert isinstance(x, int)
+    assert isinstance(wilson, list) and len(wilson) == 2
+    inn = row.clinical["Molecule Assessed for ADA INN Name"].strip()
+    source = _source(row.clinical)
+    difference = _exact_difference(row)
+    flagged = difference is not None and difference > _HALF
+    return {
+        "source_index": row.source_index,
+        "x": x,
+        "n": n,
+        "trial_id": cohort_key[0],
+        "arm_id": cohort_key[1],
+        "ada_target": cohort_key[2],
+        "inn": inn or None,
+        "source_type": source["type"],
+        "source_identifier": source["identifier"],
+        "source_href": source["href"],
+        "exposure": derived["exposure"],
+        "rate_pct": _rate_decimal(row),
+        "wilson_lo_pct": wilson[0],
+        "wilson_hi_pct": wilson[1],
+        "source_rate_pct": derived["source_ada_percent"] if flagged else None,
+        "discrepancy_pp": _fraction_to_decimal(difference) if flagged else None,
+        "small": n < 10,
+    }
+
+
+def build_observation_payload(snapshot: Snapshot) -> dict[str, object]:
+    """Build the query-independent `/overview/observations` snapshot."""
+    rows = [
+        row
+        for row in snapshot.rows
+        if row.derived["selected_timepoint"] and row.derived["exposure"] in {"exposed", "naive"}
+    ]
+    rows.sort(key=lambda row: row.source_index)
+    values = [_observation_values(row) for row in rows]
+
+    dictionaries: dict[str, list[str]] = {}
+    columns: dict[str, list[int | None]] = {}
+    for column in OBSERVATION_TEXT_COLUMNS:
+        texts = [value[column] for value in values]
+        dictionary = _ordered(text for text in texts if text is not None)
+        index = {text: position for position, text in enumerate(dictionary)}
+        dictionaries[column] = dictionary
+        columns[column] = [None if text is None else index[text] for text in texts]
+
+    for column in (
+        "source_index",
+        "x",
+        "n",
+        "rate_pct",
+        "wilson_lo_pct",
+        "wilson_hi_pct",
+        "source_rate_pct",
+        "discrepancy_pp",
+        "small",
+    ):
+        columns[column] = [value[column] for value in values]
+
+    return {
+        "observation_version": OBSERVATION_VERSION,
+        "dataset_version": snapshot.dataset_version,
+        "rows": len(values),
+        "dictionaries": dictionaries,
+        "columns": {name: columns[name] for name in OBSERVATION_COLUMNS},
     }

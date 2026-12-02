@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ida import __version__
+from ida.api_v2 import _accept_encoding, _accepts_gzip, _etag, _gzip, _if_none_match_matches
 from ida.api_v2 import _snapshot as _verified_v2_snapshot
 from ida.api_v2 import router as api_v2_router
 from ida.data import (
@@ -34,19 +35,15 @@ from ida.data import (
 )
 from ida.data_v2 import DataSnapshotError, encode_json
 from ida.models import Cohort
+from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
 from ida.overview import (
-    ADA_BINS,
-    GAP_LABELS,
-    MISSING,
-    RESET_URL,
-    STATE_LABELS,
+    InvalidObservationRequestError,
+    build_observation_payload,
     build_payload,
-    facet_vocabulary,
+    parse_observation_query,
     parse_structure,
     resolve_query,
 )
-from ida.overview import RULE_LABEL as OVERVIEW_RULE_LABEL
-from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
 
 logger = logging.getLogger(__name__)
 
@@ -255,97 +252,88 @@ def cohorts_json(
     }
 
 
+def _overview_body(request: Request, payload: object) -> Response:
+    """Encode one data route body with identity/gzip negotiation."""
+    encoded = encode_json(payload)
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
+    body = _gzip(encoded) if gzip_encoded else encoded
+    headers = {"Vary": "Accept-Encoding"}
+    if gzip_encoded:
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+def _overview_error(status_code: int, error: str, **extra: object) -> JSONResponse:
+    """A fixed, non-persisted JSON error body; never a partial result."""
+    return JSONResponse(
+        {"error": error, **extra},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/overview", response_class=HTMLResponse)
 def overview_page(request: Request) -> Response:
-    """Render the native overview; never a partial result when the source fails."""
-    try:
-        raw = parse_structure(request.query_params.multi_items())
-    except OverviewInvalidFiltersError as error:
-        return _overview_invalid(request, error)
-    try:
-        snapshot = _verified_v2_snapshot()
-    except DataSnapshotError as error:
-        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
-        return _overview_unavailable(request)
-    try:
-        filters = resolve_query(raw, snapshot)
-    except OverviewInvalidFiltersError as error:
-        return _overview_invalid(request, error)
+    """Serve the JS-first shell and its short no-JS notice.
 
-    payload = build_payload(snapshot, filters)
-    return templates.TemplateResponse(
-        request,
-        "overview.html",
-        {
-            "overview": payload,
-            "filters": filters.params,
-            "options": _overview_options(facet_vocabulary(snapshot)),
-            "rule_label": OVERVIEW_RULE_LABEL,
-            "gap_labels": GAP_LABELS,
-            "state_labels": STATE_LABELS,
-        },
-    )
+    The shell retains the URL but never validates it, loads A, or renders
+    dashboard results, filters, detail tables or source-dependent status.
+    """
+    return templates.TemplateResponse(request, "overview.html", {})
 
 
 @app.get("/overview/data")
 def overview_data(request: Request) -> Response:
-    """Serve the data-only overview projection built by the same service."""
-    try:
-        raw = parse_structure(request.query_params.multi_items())
-    except OverviewInvalidFiltersError as error:
-        return JSONResponse({"error": "invalid_filters", "fields": error.fields}, status_code=422)
+    """Serve the first-view summary built by the overview service."""
+    values, structural = parse_structure(request.query_params.multi_items())
     try:
         snapshot = _verified_v2_snapshot()
     except DataSnapshotError as error:
         logger.error("Overview snapshot unavailable: %s", type(error).__name__)
-        return JSONResponse({"error": "overview_unavailable"}, status_code=503)
+        if structural:
+            return _overview_error(422, "invalid_filters", fields=sorted(structural))
+        return _overview_error(503, "overview_unavailable")
     try:
-        filters = resolve_query(raw, snapshot)
+        filters = resolve_query(values, snapshot)
     except OverviewInvalidFiltersError as error:
-        return JSONResponse({"error": "invalid_filters", "fields": error.fields}, status_code=422)
-
-    return Response(
-        content=encode_json(build_payload(snapshot, filters)),
-        media_type="application/json",
-    )
-
-
-def _overview_invalid(request: Request, error: OverviewInvalidFiltersError) -> Response:
-    """The recognized 422, with the offending field names and no raw values."""
-    return templates.TemplateResponse(
-        request,
-        "overview.html",
-        {"invalid_fields": error.fields},
-        status_code=422,
-    )
+        return _overview_error(
+            422, "invalid_filters", fields=sorted(structural | set(error.fields))
+        )
+    if structural:
+        return _overview_error(422, "invalid_filters", fields=sorted(structural))
+    return _overview_body(request, build_payload(snapshot, filters))
 
 
-def _overview_unavailable(request: Request) -> Response:
-    """The unavailable state with a same-query Retry link and no internals."""
-    query = request.url.query
-    retry_url = RESET_URL + (f"?{query}" if query else "")
-    return templates.TemplateResponse(
-        request,
-        "overview.html",
-        {"unavailable": True, "retry_url": retry_url},
-        status_code=503,
-    )
+@app.get("/overview/observations")
+def overview_observations(request: Request) -> Response:
+    """Serve the query-independent, versioned observation projection."""
+    try:
+        requested_version = parse_observation_query(request.query_params.multi_items())
+    except InvalidObservationRequestError:
+        return _overview_error(422, "invalid_observation_request")
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
+        return _overview_error(503, "overview_unavailable")
+    if requested_version != snapshot.dataset_version:
+        return _overview_error(409, "overview_dataset_updated")
 
-
-def _overview_options(vocabulary: dict[str, list[str]]) -> dict[str, list[tuple[str, str]]]:
-    """Labeled native control options built from the unfiltered vocabulary."""
-    options: dict[str, list[tuple[str, str]]] = {}
-    for facet in ("indication", "route", "modality", "species", "randomized", "year"):
-        values = sorted(value for value in vocabulary[facet] if value != MISSING)
-        entries = [("", "All")]
-        entries.extend((value, value) for value in values)
-        if MISSING in vocabulary[facet]:
-            entries.append((MISSING, "Unknown year" if facet == "year" else "Not reported"))
-        options[facet] = entries
-    options["ada_bin"] = [("", "All")] + [(value, value) for value in ADA_BINS]
-    options["has_assay"] = [("", "All"), ("1", "Has description"), ("0", "No description")]
-    options["hide_small"] = [("", "Show all"), ("1", "Hide small cohorts")]
-    return options
+    encoded = encode_json(build_observation_payload(snapshot))
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
+    body = _gzip(encoded) if gzip_encoded else encoded
+    etag = _etag(body)
+    headers = {
+        "ETag": etag,
+        "Vary": "Accept-Encoding",
+        "Cache-Control": "private, no-cache",
+    }
+    if gzip_encoded:
+        headers["Content-Encoding"] = "gzip"
+    if_none_match = ", ".join(request.headers.getlist("if-none-match"))
+    if _if_none_match_matches(if_none_match, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 @app.get("/health")
