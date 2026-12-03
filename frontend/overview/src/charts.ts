@@ -2,7 +2,8 @@
 // dashboard uses are registered: bar and scatter series, the Cartesian grid,
 // tooltips and the SVG renderer. Named imports from `echarts/core` keep the
 // all-in-one bundle and unused modules out, and every addition must be
-// reviewed against the owner-approved 350 KiB decoded JavaScript cap.
+// reviewed against the owner-approved early 560 KiB decoded JavaScript gate
+// (final 640 KiB) including reachable lazy chunks.
 //
 // The Vite build runs `scripts/registration.mjs` as an output gate: it rejects
 // a build whose emitted modules drop one of these installers or pull in an

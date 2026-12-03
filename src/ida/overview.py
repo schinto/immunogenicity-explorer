@@ -11,6 +11,7 @@ The shell at `/overview` never loads or aggregates A.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -989,11 +990,18 @@ OVERVIEW_URL_PREFIX = "/assets/overview"
 #: The stable manifest entry key of the overview dashboard.
 OVERVIEW_ENTRY_KEY = "src/main.ts"
 
-#: The owner-approved decoded production JavaScript cap, including lazy chunks.
-OVERVIEW_JS_BUDGET = 350 * 1024
+#: The owner-approved early decoded production JavaScript cap, including lazy chunks.
+OVERVIEW_JS_BUDGET = 560 * 1024
+
+#: The owner-approved early build-gzip production JavaScript cap (spec 004 revision 4).
+OVERVIEW_JS_GZIP_BUDGET = 200 * 1024
 
 #: The owner-approved decoded production CSS cap on the overview.
 OVERVIEW_CSS_BUDGET = 48 * 1024
+
+#: Build-time measurement of the installed overview JavaScript, written by the
+#: pinned Node build (`frontend/overview/scripts/bundle-metrics.mjs`).
+OVERVIEW_BUNDLE_METRICS_FILE = "bundle-metrics.json"
 
 
 class OverviewBundleError(RuntimeError):
@@ -1107,8 +1115,97 @@ def overview_bundle(directory: Path | None = None) -> dict[str, Any]:
         "decoded_js_bytes": sum(int(chunk["bytes"]) for chunk in chunks),
         "decoded_css_bytes": sum(int(style["bytes"]) for style in styles),
         "budget_bytes": OVERVIEW_JS_BUDGET,
+        "gzip_budget_bytes": OVERVIEW_JS_GZIP_BUDGET,
         "css_budget_bytes": OVERVIEW_CSS_BUDGET,
     }
+
+
+def _metric_int(record: Mapping[str, Any], field: str) -> int:
+    value = record.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise OverviewBundleError(f"overview metrics field {field} is not a byte count")
+    return value
+
+
+def _metric_text(record: Mapping[str, Any], field: str) -> str:
+    value = record.get(field)
+    if not isinstance(value, str) or not value:
+        raise OverviewBundleError(f"overview metrics field {field} is missing")
+    return value
+
+
+def overview_build_metrics(directory: Path | None = None) -> dict[str, Any]:
+    """Verify the shipped build-time JavaScript metrics against installed bytes.
+
+    The pinned Node build writes ``bundle-metrics.json`` next to the bundle: the
+    entry, every distinct reachable JavaScript URL, each file's decoded and
+    ``node:zlib`` level-6 gzip bytes and SHA-256, the two totals, the frozen
+    caps and the built module inventory. This function re-reads the installed
+    files and rejects metrics that do not describe exactly those bytes, so the
+    recorded gate can only pass on the artifact the image actually ships.
+    """
+    root = directory or OVERVIEW_STATIC_DIR
+    metrics_path = root / OVERVIEW_BUNDLE_METRICS_FILE
+    try:
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise OverviewBundleError(f"cannot read the build metrics: {metrics_path}") from error
+    if not isinstance(metrics, Mapping):
+        raise OverviewBundleError("the overview build metrics are not an object")
+
+    expected_caps = {
+        "decodedJsBytes": OVERVIEW_JS_BUDGET,
+        "gzipJsBytes": OVERVIEW_JS_GZIP_BUDGET,
+        "decodedCssBytes": OVERVIEW_CSS_BUDGET,
+    }
+    if metrics.get("caps") != expected_caps:
+        raise OverviewBundleError(
+            f"the build metrics caps {metrics.get('caps')!r} do not match {expected_caps!r}"
+        )
+
+    for field in ("node", "zlib", "entry_file"):
+        _metric_text(metrics, field)
+
+    files = metrics.get("files")
+    if not isinstance(files, list) or not files:
+        raise OverviewBundleError("the build metrics carry no JavaScript inventory")
+    modules = metrics.get("modules")
+    if not isinstance(modules, list) or not all(isinstance(item, str) for item in modules):
+        raise OverviewBundleError("the build metrics carry no module inventory")
+
+    seen: set[str] = set()
+    decoded = 0
+    gzipped = 0
+    for record in files:
+        if not isinstance(record, Mapping):
+            raise OverviewBundleError("the build metrics have a malformed file record")
+        file = _metric_text(record, "file")
+        url = _metric_text(record, "url")
+        sha256 = _metric_text(record, "sha256")
+        if file in seen:
+            raise OverviewBundleError(f"the build metrics count {file} more than once")
+        seen.add(file)
+        if url != f"{OVERVIEW_URL_PREFIX}/{file}":
+            raise OverviewBundleError(f"the build metrics URL for {file} is not same-origin")
+        path = root / file
+        if not path.is_file():
+            raise OverviewBundleError(f"the metrics name a missing installed file: {file}")
+        data = path.read_bytes()
+        size = _metric_int(record, "bytes")
+        if size != len(data):
+            raise OverviewBundleError(f"the metrics size for {file} does not match installed bytes")
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise OverviewBundleError(f"the metrics hash for {file} does not match installed bytes")
+        decoded += size
+        gzipped += _metric_int(record, "gzipBytes")
+
+    if _metric_int(metrics, "decodedJsBytes") != decoded:
+        raise OverviewBundleError(
+            "the recorded decoded total is not the sum of the installed files"
+        )
+    if _metric_int(metrics, "gzipJsBytes") != gzipped:
+        raise OverviewBundleError("the recorded gzip total is not the sum of the installed files")
+    return dict(metrics)
 
 
 def overview_entry_url(directory: Path | None = None) -> str:

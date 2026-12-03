@@ -8,11 +8,15 @@ manifest-selected entry and every reachable chunk under
 `ida/static/overview/`, and the existing `/assets` mount must serve exactly
 those bytes same-origin with the expected media types and no HTML fallback.
 
-The decoded byte total is recorded here from the installed artifact. The
-owner-approved 350 KiB JavaScript cap (including reachable lazy chunks) and
-48 KiB CSS cap are reported in the implementation handoff; exceeding a cap
-stops progression to the next frontend slice rather than raising the cap or
-dropping required modules.
+Spec 004 revision 4 sets the early production bundle gate at 560 KiB
+(573,440 bytes) decoded JavaScript and 200 KiB (204,800 bytes) gzip
+JavaScript, with the 48 KiB decoded CSS cap unchanged. The decoded total is
+summed from the installed files; the gzip total is measured by the pinned
+build Node's `node:zlib` `gzipSync` at level 6 and shipped next to the bundle
+as `bundle-metrics.json`. These tests verify that the recorded metrics
+describe exactly the installed bytes and that both totals stay within the
+frozen caps; exceeding a cap stops progression to the next frontend slice
+rather than raising the cap or dropping required modules.
 """
 
 from __future__ import annotations
@@ -29,9 +33,13 @@ from fastapi.testclient import TestClient
 import ida
 from ida.app import app
 from ida.overview import (
+    OVERVIEW_BUNDLE_METRICS_FILE,
     OVERVIEW_CSS_BUDGET,
     OVERVIEW_ENTRY_KEY,
     OVERVIEW_JS_BUDGET,
+    OVERVIEW_JS_GZIP_BUDGET,
+    OverviewBundleError,
+    overview_build_metrics,
     overview_bundle,
     overview_entry_url,
     overview_static_dir,
@@ -112,7 +120,8 @@ def test_the_manifest_resolves_the_content_addressed_entry() -> None:
     assert entry_file != "main.js"
     assert any(entry["file"] == entry_file and not entry["lazy"] for entry in bundle["chunks"])
     assert bundle["decoded_js_bytes"] > 0
-    assert bundle["budget_bytes"] == OVERVIEW_JS_BUDGET == 350 * 1024
+    assert bundle["budget_bytes"] == OVERVIEW_JS_BUDGET == 560 * 1024
+    assert bundle["gzip_budget_bytes"] == OVERVIEW_JS_GZIP_BUDGET == 200 * 1024
     assert bundle["css_budget_bytes"] == OVERVIEW_CSS_BUDGET == 48 * 1024
 
 
@@ -261,6 +270,7 @@ def test_the_production_artifact_records_its_decoded_bytes() -> None:
                 "decoded_js_bytes": total,
                 "decoded_css_bytes": bundle["decoded_css_bytes"],
                 "budget_bytes": OVERVIEW_JS_BUDGET,
+                "gzip_budget_bytes": OVERVIEW_JS_GZIP_BUDGET,
                 "css_budget_bytes": OVERVIEW_CSS_BUDGET,
                 "chunks": inventory,
                 "css": [entry["file"] for entry in bundle["css"]],
@@ -273,10 +283,157 @@ def test_the_production_artifact_records_its_decoded_bytes() -> None:
     assert total > 0
 
 
+def test_the_installed_metrics_describe_exactly_the_installed_files() -> None:
+    """AC15: the shipped metrics hash and size every installed reachable JS file."""
+    bundle = overview_bundle()
+    metrics = overview_build_metrics()
+
+    assert (overview_static_dir() / OVERVIEW_BUNDLE_METRICS_FILE).is_file()
+    assert metrics["node"] == "v24.22.3"
+    assert metrics["zlib"]
+    assert metrics["entry_file"] == bundle["entry_file"]
+
+    by_file = {entry["file"]: entry for entry in metrics["files"]}
+    installed_js = {entry["file"] for entry in bundle["chunks"]}
+    assert set(by_file) == installed_js
+    assert len(by_file) == len(metrics["files"])  # each URL counted once
+
+    for file, record in by_file.items():
+        data = (overview_static_dir() / file).read_bytes()
+        assert record["bytes"] == len(data)
+        assert record["sha256"] == hashlib.sha256(data).hexdigest()
+        assert record["gzipBytes"] > 0
+        assert record["url"] == f"/assets/overview/{file}"
+
+    assert metrics["decodedJsBytes"] == sum(entry["bytes"] for entry in metrics["files"])
+    assert metrics["decodedJsBytes"] == bundle["decoded_js_bytes"]
+    assert metrics["gzipJsBytes"] == sum(entry["gzipBytes"] for entry in metrics["files"])
+
+
+def test_the_installed_bundle_passes_both_early_caps() -> None:
+    """AC15: the installed artifact is within 560 KiB decoded and 200 KiB gzip."""
+    metrics = overview_build_metrics()
+    decoded = metrics["decodedJsBytes"]
+    gzipped = metrics["gzipJsBytes"]
+
+    assert metrics["caps"] == {
+        "decodedJsBytes": 560 * 1024,
+        "gzipJsBytes": 200 * 1024,
+        "decodedCssBytes": 48 * 1024,
+    }
+    assert decoded <= OVERVIEW_JS_BUDGET, (
+        f"installed decoded JavaScript is {decoded} bytes, cap is {OVERVIEW_JS_BUDGET}"
+    )
+    assert gzipped <= OVERVIEW_JS_GZIP_BUDGET, (
+        f"installed gzip JavaScript is {gzipped} bytes, cap is {OVERVIEW_JS_GZIP_BUDGET}"
+    )
+    assert metrics["decodedCssBytes"] <= OVERVIEW_CSS_BUDGET
+
+
+def test_the_installed_metrics_record_the_required_chart_modules() -> None:
+    """AC15: the shipped build records the five approved ECharts installers."""
+    metrics = overview_build_metrics()
+    modules = set(metrics["modules"])
+
+    for installer in APPROVED_INSTALLERS:
+        assert installer in modules, f"{installer} is not in the built module inventory"
+        assert installer in metrics["requiredModules"]
+
+
+def _metrics_fixture(tmp_path: Path, **overrides: object) -> dict:
+    """Write one installed dist fixture plus its matching metrics file."""
+    data = b"console.log('overview');"
+    (tmp_path / "entry-abc.js").write_bytes(data)
+    metrics = {
+        "node": "v24.22.3",
+        "zlib": "1.3.1",
+        "entry_file": "entry-abc.js",
+        "files": [
+            {
+                "key": OVERVIEW_ENTRY_KEY,
+                "file": "entry-abc.js",
+                "url": "/assets/overview/entry-abc.js",
+                "lazy": False,
+                "bytes": len(data),
+                "gzipBytes": 42,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        ],
+        "decodedJsBytes": len(data),
+        "gzipJsBytes": 42,
+        "decodedCssBytes": 0,
+        "caps": {
+            "decodedJsBytes": 560 * 1024,
+            "gzipJsBytes": 200 * 1024,
+            "decodedCssBytes": 48 * 1024,
+        },
+        "modules": list(APPROVED_INSTALLERS),
+        "requiredModules": list(APPROVED_INSTALLERS),
+    }
+    metrics.update(overrides)
+    (tmp_path / OVERVIEW_BUNDLE_METRICS_FILE).write_text(json.dumps(metrics), encoding="utf-8")
+    return metrics
+
+
+def test_build_metrics_accepts_a_consistent_installed_artifact(tmp_path: Path) -> None:
+    """AC15: a metrics file that matches the installed bytes is accepted."""
+    _metrics_fixture(tmp_path)
+
+    metrics = overview_build_metrics(tmp_path)
+
+    assert metrics["decodedJsBytes"] == len(b"console.log('overview');")
+    assert metrics["gzipJsBytes"] == 42
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"decodedJsBytes": 7},
+        {"gzipJsBytes": 43},
+        {"caps": {"decodedJsBytes": 640 * 1024}},
+        {"files": []},
+    ],
+)
+def test_build_metrics_rejects_inconsistent_evidence(
+    tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    """AC15: stale totals, moved caps or an empty inventory are not evidence."""
+    _metrics_fixture(tmp_path, **overrides)
+
+    with pytest.raises(OverviewBundleError):
+        overview_build_metrics(tmp_path)
+
+
+def test_build_metrics_rejects_tampered_installed_bytes(tmp_path: Path) -> None:
+    """AC15: a file changed after measurement invalidates the recorded metrics."""
+    _metrics_fixture(tmp_path)
+    (tmp_path / "entry-abc.js").write_bytes(b"different body")
+
+    with pytest.raises(OverviewBundleError):
+        overview_build_metrics(tmp_path)
+
+
+def test_the_image_gate_enforces_both_early_caps_with_node_gzip() -> None:
+    """AC15: the image build measures and gates both caps on the installed files."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    metrics_script = (FRONTEND / "scripts" / "bundle-metrics.mjs").read_text(encoding="utf-8")
+    package = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
+
+    assert "overview_build_metrics" in dockerfile
+    assert "OVERVIEW_JS_BUDGET" in dockerfile
+    assert "OVERVIEW_JS_GZIP_BUDGET" in dockerfile
+    assert "scripts/bundle-metrics.mjs" in package["scripts"]["build"]
+    assert "gzipSync" in metrics_script
+    assert "level: 6" in metrics_script
+    assert "process.versions.zlib" in metrics_script
+    assert "560 * 1024" in metrics_script
+    assert "200 * 1024" in metrics_script
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = REPO_ROOT / "frontend" / "overview"
 
-#: Owner-approved direct pins of spec 004 revision 3.
+#: Owner-approved direct pins of spec 004 revision 4.
 PINS = {
     "svelte": "5.57.3",
     "echarts": "6.1.0",

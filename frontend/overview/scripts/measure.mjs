@@ -11,23 +11,27 @@
 //    so attributed plus unattributed reconstructs the emitted total.
 // 3. Verify the build-output module inventory against the approved ECharts
 //    registration.
-// 4. Compare the actual emitted bytes with the unchanged 350 KiB JavaScript
-//    cap and the 48 KiB CSS cap. This script exits non-zero when a cap is
-//    exceeded or the registration is wrong. It never raises a cap.
+// 4. Compare the actual emitted bytes with the spec 004 revision 4 early caps:
+//    560 KiB decoded JavaScript and 200 KiB build-gzip JavaScript, plus the
+//    48 KiB CSS cap. Gzip is measured with `node:zlib` `gzipSync` at level 6,
+//    separately per file, exactly like the build gate. This script exits
+//    non-zero when a cap is exceeded or the registration is wrong. It never
+//    raises a cap.
 //
 // Usage: npm run measure   (builds `dist` and a sourcemap `dist-measure`).
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
+import { ENTRY_KEY, inventory } from "./inventory.mjs";
 import { registrationProblems } from "./registration.mjs";
 
-const LIMIT_BYTES = 350 * 1024;
+const LIMIT_BYTES = 560 * 1024;
+const GZIP_LIMIT_BYTES = 200 * 1024;
 const CSS_LIMIT_BYTES = 48 * 1024;
-const ENTRY_KEY = "src/main.ts";
-const URL_PREFIX = "/assets/overview";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const viteBin = join(root, "node_modules", "vite", "bin", "vite.js");
@@ -36,82 +40,6 @@ function build(outDir, sourcemap) {
   const args = [viteBin, "build", "--outDir", outDir];
   if (sourcemap) args.push("--sourcemap");
   execFileSync(process.execPath, args, { cwd: root, stdio: "inherit" });
-}
-
-function readManifest(directory) {
-  return JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
-}
-
-function closure(manifest, edges) {
-  const seen = new Set();
-  const stack = [ENTRY_KEY];
-  while (stack.length > 0) {
-    const key = stack.pop();
-    if (seen.has(key)) continue;
-    const record = manifest[key];
-    if (!record) throw new Error(`dangling manifest reference: ${key}`);
-    seen.add(key);
-    for (const next of edges(record)) stack.push(next);
-  }
-  return seen;
-}
-
-function classify(file) {
-  if (file.endsWith(".js") || file.endsWith(".mjs")) return "js";
-  if (file.endsWith(".css")) return "css";
-  return "other";
-}
-
-function inventory(directory) {
-  const manifest = readManifest(directory);
-  const entry = manifest[ENTRY_KEY];
-  if (!entry) throw new Error(`missing entry ${ENTRY_KEY} in the manifest`);
-
-  // Eager closure: static imports only. Full closure: static and dynamic.
-  const eager = closure(manifest, (record) => record.imports ?? []);
-  const reachable = closure(manifest, (record) => [
-    ...(record.imports ?? []),
-    ...(record.dynamicImports ?? []),
-  ]);
-
-  const byFile = new Map();
-  for (const key of [...reachable].sort()) {
-    const record = manifest[key];
-    const keyLazy = !eager.has(key);
-    const add = (file) => {
-      if (!file) return;
-      const kind = classify(file);
-      const existing = byFile.get(file);
-      if (existing) {
-        // Eager wins when a file is reached over both edge kinds.
-        if (!keyLazy) existing.lazy = false;
-        return;
-      }
-      byFile.set(file, {
-        key,
-        file,
-        url: `${URL_PREFIX}/${file}`,
-        kind,
-        bytes: statSync(join(directory, file)).size,
-        lazy: keyLazy,
-      });
-    };
-    add(record.file);
-    for (const file of record.css ?? []) add(file);
-  }
-
-  const items = [...byFile.values()].sort((a, b) => a.file.localeCompare(b.file));
-  const js = items.filter((item) => item.kind === "js");
-  const css = items.filter((item) => item.kind === "css");
-  return {
-    entryKey: ENTRY_KEY,
-    entryFile: entry.file,
-    entryUrl: `${URL_PREFIX}/${entry.file}`,
-    items: js,
-    css,
-    jsBytes: js.reduce((sum, item) => sum + item.bytes, 0),
-    cssBytes: css.reduce((sum, item) => sum + item.bytes, 0),
-  };
 }
 
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -250,16 +178,28 @@ function main() {
     Object.entries(packages).sort((a, b) => b[1] - a[1]),
   );
   const modules = moduleInventory(join(root, "dist-measure"), measured.items);
+  const chunks = shipped.items.map(({ key, file, url, bytes, lazy }) => ({
+    key,
+    file,
+    url,
+    bytes,
+    gzipBytes: gzipSync(readFileSync(join(root, "dist", file)), { level: 6 }).length,
+    lazy,
+  }));
+  const gzipJsBytes = chunks.reduce((sum, item) => sum + item.gzipBytes, 0);
 
   const report = {
     entry: shipped.entryFile,
     entryUrl: shipped.entryUrl,
     limitBytes: LIMIT_BYTES,
+    gzipLimitBytes: GZIP_LIMIT_BYTES,
     cssLimitBytes: CSS_LIMIT_BYTES,
     decodedJsBytes: shipped.jsBytes,
+    gzipJsBytes,
     overBudgetBytes: Math.max(0, shipped.jsBytes - LIMIT_BYTES),
+    gzipOverBudgetBytes: Math.max(0, gzipJsBytes - GZIP_LIMIT_BYTES),
     decodedCssBytes: shipped.cssBytes,
-    chunks: shipped.items.map(({ key, file, url, bytes, lazy }) => ({ key, file, url, bytes, lazy })),
+    chunks,
     css: shipped.css.map(({ file, url, bytes }) => ({ file, url, bytes })),
     attribution: {
       method:
@@ -278,6 +218,9 @@ function main() {
   const problems = [];
   if (shipped.jsBytes > LIMIT_BYTES) {
     problems.push(`decoded JavaScript is ${shipped.jsBytes} bytes, cap is ${LIMIT_BYTES}`);
+  }
+  if (gzipJsBytes > GZIP_LIMIT_BYTES) {
+    problems.push(`gzip JavaScript is ${gzipJsBytes} bytes, cap is ${GZIP_LIMIT_BYTES}`);
   }
   if (shipped.cssBytes > CSS_LIMIT_BYTES) {
     problems.push(`decoded CSS is ${shipped.cssBytes} bytes, cap is ${CSS_LIMIT_BYTES}`);

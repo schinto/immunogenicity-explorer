@@ -96,29 +96,77 @@ if problems:
 print(f"installed package assets OK: {static_dir}")
 PY
 
-# Overview bundle gate (spec 004, AC15): the installed package, not the source
-# tree, must carry the Vite manifest, the manifest-selected entry and every
-# reachable chunk, each a nonempty regular file. The shell must reference that
-# entry rather than a hardcoded name. The decoded JavaScript total is recorded
-# for the handoff; the owner-approved 350 KiB cap is a separate gate decision.
+# Overview bundle gate (spec 004 revision 4, AC15): the installed package, not
+# the source tree, must carry the Vite manifest, the manifest-selected entry and
+# every reachable chunk, each a nonempty regular file. The shell must reference
+# that entry rather than a hardcoded name. The build stage measured each
+# installed JavaScript file with the pinned Node's node:zlib gzipSync level 6
+# and shipped `bundle-metrics.json`; here the installed bytes are re-hashed and
+# the two frozen early caps are enforced: 560 KiB decoded, 200 KiB build-gzip,
+# 48 KiB decoded CSS.
 RUN python - <<'PY'
+import json
+import sys
 from pathlib import Path
 
 import ida
-from ida.overview import overview_bundle
+from ida.overview import (
+    OVERVIEW_CSS_BUDGET,
+    OVERVIEW_JS_BUDGET,
+    OVERVIEW_JS_GZIP_BUDGET,
+    overview_build_metrics,
+    overview_bundle,
+)
 
 bundle = overview_bundle()
+metrics = overview_build_metrics()
 shell = (Path(ida.__file__).parent / "templates" / "overview.html").read_text(encoding="utf-8")
 if "__OVERVIEW_ENTRY_FILE__" in shell:
     raise SystemExit("overview shell still carries the unresolved entry token")
 if f'src="{bundle["entry_url"]}"' not in shell:
     raise SystemExit("overview shell does not reference the manifest-selected entry")
+
+problems = []
+if metrics["decodedJsBytes"] > OVERVIEW_JS_BUDGET:
+    problems.append(
+        f"decoded JavaScript is {metrics['decodedJsBytes']} bytes, cap is {OVERVIEW_JS_BUDGET}"
+    )
+if metrics["gzipJsBytes"] > OVERVIEW_JS_GZIP_BUDGET:
+    problems.append(
+        f"gzip JavaScript is {metrics['gzipJsBytes']} bytes, cap is {OVERVIEW_JS_GZIP_BUDGET}"
+    )
+if metrics["decodedCssBytes"] > OVERVIEW_CSS_BUDGET:
+    problems.append(
+        f"decoded CSS is {metrics['decodedCssBytes']} bytes, cap is {OVERVIEW_CSS_BUDGET}"
+    )
+if problems:
+    sys.exit("overview early bundle gate failed:\n" + "\n".join(problems))
+
 print(
     "installed overview bundle OK: "
-    f"{bundle['decoded_js_bytes']} decoded JS bytes, "
-    f"{bundle['decoded_css_bytes']} decoded CSS bytes, "
-    f"{len(bundle['chunks'])} reachable JS chunks, "
-    f"entry {bundle['entry_url']}"
+    + json.dumps(
+        {
+            "entry": bundle["entry_url"],
+            "node": metrics["node"],
+            "zlib": metrics["zlib"],
+            "decoded_js_bytes": metrics["decodedJsBytes"],
+            "gzip_js_bytes": metrics["gzipJsBytes"],
+            "decoded_css_bytes": metrics["decodedCssBytes"],
+            "caps": metrics["caps"],
+            "files": [
+                {
+                    "file": item["file"],
+                    "bytes": item["bytes"],
+                    "gzipBytes": item["gzipBytes"],
+                    "lazy": item["lazy"],
+                    "sha256": item["sha256"],
+                }
+                for item in metrics["files"]
+            ],
+            "modules": metrics["modules"],
+        },
+        sort_keys=True,
+    )
 )
 PY
 

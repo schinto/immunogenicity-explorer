@@ -73,10 +73,20 @@ export function registrationGate() {
   return {
     name: "overview-registration-gate",
     generateBundle(_options, bundle) {
-      const problems = registrationProblems(collectModuleIds(bundle));
+      const modules = collectModuleIds(bundle);
+      const problems = registrationProblems(modules);
       if (problems.length > 0) {
         throw new Error("overview registration gate failed:\n" + problems.join("\n"));
       }
+      // Record the build-output inventory next to the manifest so the build
+      // metrics and the installed image can verify the approved registration
+      // without a sourcemap or a guessed chunk name.
+      this.emitFile({
+        type: "asset",
+        fileName: "overview-modules.json",
+        source:
+          JSON.stringify({ requiredModules: REQUIRED_INSTALLERS, modules }, null, 2) + "\n",
+      });
     },
   };
 }
