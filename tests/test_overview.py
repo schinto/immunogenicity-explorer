@@ -2753,6 +2753,9 @@ def test_c4_direct_service_conflicts_across_source_rows(
     ]
 
     c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    # Conflicts exclude an arm from matching only: the exact-route across-study
+    # refs still carry the conflicting selected arms (CT3001/A1 and CT3002/A1).
+    assert c4["across_studies"] == {"sc": [1, 4, 7], "iv": [3, 6, 8]}
     assert c4["excluded_conflicting_arms"] == 2
     contrasts = c4["contrasts"]
     assert isinstance(contrasts, list)
@@ -2771,6 +2774,8 @@ def test_c4_direct_service_conflicts_across_source_rows(
         params={"indication": "Disease A"},
     )
     assert filtered["excluded_conflicting_arms"] == 2
+    # Filtering never changes the conflict-independent across-study membership.
+    assert filtered["across_studies"] == {"sc": [1, 4, 7], "iv": [3, 6, 8]}
     filtered_contrasts = filtered["contrasts"]
     assert isinstance(filtered_contrasts, list)
     assert [(entry["trial_id"], entry["inn"]) for entry in filtered_contrasts] == [
@@ -2852,3 +2857,49 @@ def test_c4_distinct_totals_and_lexicographic_order(
     assert c4["matched_inns"] == expected_inns == 3
     assert c4["matched_trials"] != len(contrasts)
     assert c4["matched_inns"] != len(contrasts)
+
+
+def test_c4_direct_service_difference_detects_early_rounding(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC16: the emitted difference is exact, not the gap of two rounded medians.
+
+    SC 1/3 (33.333...333) against IV 2/3 (66.666...667). Subtracting the exact
+    fractions once gives -33.333333333333 pp. Subtracting the already serialized
+    12-place medians would instead give -33.333333333334 pp, so this case fails
+    that specific early-rounding regression.
+    """
+    rows = [
+        _route_row("CT7001", "A1", "Anti-X Antibodies", "Alpha", SC, 1, 3),
+        _route_row("CT7001", "A2", "Anti-X Antibodies", "Alpha", IV, 2, 3),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert len(contrasts) == 1
+    entry = contrasts[0]
+    assert (entry["trial_id"], entry["inn"]) == ("CT7001", "Alpha")
+    assert entry["sc_median_pct"] == Decimal("33.333333333333")
+    assert entry["iv_median_pct"] == Decimal("66.666666666667")
+    assert entry["difference_pp"] == Decimal("-33.333333333333")
+    assert entry["difference_pp"] != Decimal("-33.333333333334")
+
+
+def test_c4_direct_service_all_small_requires_every_arm(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC16: all_small is false when one matched arm has ten patients.
+
+    One SC arm (n = 9, below ten) and one IV arm (n = 10, not small) form the
+    boundary: `all` yields false while an `any` shortcut would wrongly yield
+    true. The existing exact-denominator control (CT2008, all n = 4) is retained.
+    """
+    rows = [
+        _route_row("CT7002", "A1", "Anti-X Antibodies", "Alpha", SC, 1, 9),
+        _route_row("CT7002", "A2", "Anti-X Antibodies", "Alpha", IV, 1, 10),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert len(contrasts) == 1
+    assert contrasts[0]["all_small"] is False

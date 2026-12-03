@@ -662,9 +662,10 @@ def _c4(
     `rows` are the selected exposed rows after filters and provide both the
     across-study sides and the comparison inputs. `conflicting_keys` comes from
     all exposed source rows, so a route or INN disagreement excludes its arm
-    even when the disagreeing row is unselected or hidden by the current
-    filters. A separate non-exact-route arm stays eligible for the across-study
-    sides but never matches, and is not counted as a conflict.
+    from matching even when the disagreeing row is unselected or hidden by the
+    current filters. Both across-study sides require an exact SC or IV route,
+    independent of conflicts, so a non-exact-route arm never appears there and
+    never matches; it is merely ineligible and is not counted as a conflict.
     """
     across_sc = [row for row in rows if _row_route(row) == ROUTE_SC]
     across_iv = [row for row in rows if _row_route(row) == ROUTE_IV]
