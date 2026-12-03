@@ -2,7 +2,8 @@
 
 Slice 1 covers the JS-first shell, the version-2 first-view summary (C1, C6,
 C7), the query-independent observation snapshot, the query/recovery contract
-and the observation lifecycle. Every test writes its own four pinned-input
+and the observation lifecycle. Slice 2 adds the server-owned C2 distribution,
+C3 context and C5 trial-year series. Every test writes its own four pinned-input
 files under `tmp_path` and pins the trusted digest map at the manifest
 boundary, so verification, parsing and selection run without `data/idc/`.
 """
@@ -1874,3 +1875,357 @@ def test_source_link_rejections_are_literal_text(
     assert decoded[16]["source_identifier"] == "<b>not a doi</b>"
     assert decoded[10]["source_type"] == "FDA Label"
     assert "<a " not in _observations().text.lower()
+
+
+# ---------------------------------------------------------------------------
+# Slice 2: C2 distribution, C3 context and C5 trial-year series.
+# ---------------------------------------------------------------------------
+
+
+def _series_clinical(index: int, **overrides: str) -> dict[str, str]:
+    """A default exposed row with unique trial, arm and ADA target per index."""
+    values = {
+        "Trial ID": f"CT{index:04d}",
+        "IDC Row identifier": f"CT{index:04d}_A1_001",
+        "Immunogenicity testing": f"Anti-{index} Antibodies",
+        "Molecule Assessed for ADA INN Name": f"INN{index}",
+    }
+    values.update(overrides)
+    return _clinical(**values)
+
+
+def _ada_row(index: int, x: int, n: int, **overrides: str) -> dict[str, str]:
+    """One selected exposed cohort with an exact x/n and a blank source rate."""
+    return _series_clinical(
+        index,
+        **{
+            "Number of Patients analyzed for ADA": str(n),
+            "Number of ADA+ patients": str(x),
+            "Frequency of ADA+ patients": "",
+            **overrides,
+        },
+    )
+
+
+def _distribution_rows() -> list[dict[str, str]]:
+    """Rates that hit the zero class, below ten, every bound and one hundred."""
+    specs = [
+        (1, 0, 20),  # zero
+        (2, 1, 20),  # 5 -> 0-10
+        (3, 1, 9),  # 11.11 -> 10-20, small
+        (4, 1, 10),  # exact 10 -> 10-20, n = 10 not small
+        (5, 20, 20),  # 100 -> 90-100
+        (6, 0, 4),  # zero, small
+        (7, 9, 10),  # exact 90 -> 90-100
+        (8, 19, 20),  # 95 -> 90-100
+        (9, 2, 10),  # exact 20 -> 20-30
+        (10, 3, 10),  # exact 30 -> 30-40
+        (11, 4, 10),  # exact 40 -> 40-50
+        (12, 5, 10),  # exact 50 -> 50-60
+        (13, 6, 10),  # exact 60 -> 60-70
+        (14, 7, 10),  # exact 70 -> 70-80
+        (15, 8, 10),  # exact 80 -> 80-90
+    ]
+    return [_ada_row(index, x, n) for index, x, n in specs]
+
+
+def test_c2_distribution_bins_scale_and_small(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R5/AC18: exact classes, explicit zero bins, small counts and scale parity."""
+    _prepare_rows(monkeypatch, overview_data_dir, _distribution_rows())
+
+    payload = _data().json()
+    c2 = payload["panels"]["c2"]
+    assert set(payload["panels"]) >= {"c1", "c6", "c7"}
+    assert payload["view_version"] == 2
+    assert payload["observation_version"] == 1
+
+    assert c2["scale"] == "linear"
+    assert c2["zero_positive"] == 2
+    assert [entry["key"] for entry in c2["bins"]] == [
+        "zero",
+        "0-10",
+        "10-20",
+        "20-30",
+        "30-40",
+        "40-50",
+        "50-60",
+        "60-70",
+        "70-80",
+        "80-90",
+        "90-100",
+    ]
+    bins = {entry["key"]: entry for entry in c2["bins"]}
+    assert bins["zero"]["cohorts"] == 2
+    assert bins["zero"]["small_cohorts"] == 1
+    assert bins["zero"]["observations"] == [1, 6]
+    assert bins["0-10"]["cohorts"] == 1
+    assert bins["0-10"]["observations"] == [2]
+    # The exact bound 10 enters the higher class; n = 10 is not small.
+    assert bins["10-20"]["cohorts"] == 2
+    assert bins["10-20"]["small_cohorts"] == 1
+    assert bins["10-20"]["observations"] == [3, 4]
+    assert bins["20-30"]["observations"] == [9]
+    assert bins["30-40"]["observations"] == [10]
+    assert bins["40-50"]["observations"] == [11]
+    assert bins["50-60"]["observations"] == [12]
+    assert bins["60-70"]["observations"] == [13]
+    assert bins["70-80"]["observations"] == [14]
+    assert bins["80-90"]["observations"] == [15]
+    # Exact 90 and exact 100 both enter the last class.
+    assert bins["90-100"]["cohorts"] == 3
+    assert bins["90-100"]["observations"] == [5, 7, 8]
+
+    # Log mode changes only the count axis, never membership or zero visibility.
+    log = _data("/overview/data?scale=log").json()["panels"]["c2"]
+    assert log["scale"] == "log"
+    assert log["zero_positive"] == 2
+    assert log["bins"] == c2["bins"]
+    assert log == {**c2, "scale": "log"}
+    assert (
+        _data("/overview/data?scale=log").json()["plot_points"]["ref"]
+        == payload["plot_points"]["ref"]
+    )
+
+    # Hide small cohorts removes only n < 10; n = 10 stays.
+    hidden = _data("/overview/data?hide_small=1").json()
+    hidden_bins = {entry["key"]: entry for entry in hidden["panels"]["c2"]["bins"]}
+    assert [entry["key"] for entry in hidden["panels"]["c2"]["bins"]] == [
+        entry["key"] for entry in c2["bins"]
+    ]
+    assert hidden_bins["zero"]["observations"] == [1]
+    assert hidden_bins["zero"]["small_cohorts"] == 0
+    assert hidden_bins["10-20"]["observations"] == [4]
+    assert hidden_bins["10-20"]["small_cohorts"] == 0
+    assert 4 in hidden["plot_points"]["ref"]
+    assert 3 not in hidden["plot_points"]["ref"]
+    assert 6 not in hidden["plot_points"]["ref"]
+
+    # A narrowed view keeps every key and reports explicit zero bins.
+    narrowed = _data("/overview/data?ada_bin=zero").json()["panels"]["c2"]
+    assert [entry["key"] for entry in narrowed["bins"]] == [entry["key"] for entry in c2["bins"]]
+    narrowed_bins = {entry["key"]: entry for entry in narrowed["bins"]}
+    assert narrowed_bins["zero"]["cohorts"] == 2
+    for key in ("0-10", "10-20", "20-30", "90-100"):
+        assert narrowed_bins[key]["cohorts"] == 0
+        assert narrowed_bins[key]["small_cohorts"] == 0
+        assert narrowed_bins[key]["observations"] == []
+
+    # A valid empty view still carries every fixed class and facet contract.
+    empty = _data("/overview/data?has_assay=1").json()
+    assert empty["state"] == "empty"
+    empty_c2 = empty["panels"]["c2"]
+    assert empty_c2["zero_positive"] == 0
+    assert [entry["key"] for entry in empty_c2["bins"]] == [entry["key"] for entry in c2["bins"]]
+    assert all(entry["cohorts"] == 0 for entry in empty_c2["bins"])
+    assert all(entry["observations"] == [] for entry in empty_c2["bins"])
+    assert [facet["key"] for facet in empty["panels"]["c3"]["facets"]] == [
+        "indication",
+        "route",
+        "modality",
+        "species",
+    ]
+    assert all(facet["groups"] == [] for facet in empty["panels"]["c3"]["facets"])
+    assert empty["panels"]["c5"]["years"] == []
+
+    # Every bin reference resolves once in the unchanged detail snapshot.
+    decoded = {row["source_index"] for row in _decoded_columns(_observations().json())}
+    referenced = [ref for entry in c2["bins"] for ref in entry["observations"]]
+    assert len(referenced) == len(set(referenced)) == len(payload["plot_points"]["ref"])
+    assert set(referenced) == set(payload["plot_points"]["ref"]) == decoded
+
+
+def _context_rows() -> list[dict[str, str]]:
+    """Case-only categories, a non-case control and explicit missing values."""
+    specs = [
+        (1, "Disease A", "Subcutaneous"),
+        (2, "Disease A", "subcutaneous"),
+        (3, "Disease a", "Subcutaneous"),
+        (4, "Disease B", "Intravenous"),
+        (5, "", ""),
+    ]
+    return [
+        _ada_row(
+            index,
+            1,
+            10,
+            **{
+                "Disease Indication Category": indication,
+                "Therapeutic Route of Administration": route,
+            },
+        )
+        for index, indication, route in specs
+    ]
+
+
+def test_c3_context_groups_and_spelling_variants(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R9/AC18: exact case-distinct groups, missing last and variant notes."""
+    _prepare_rows(monkeypatch, overview_data_dir, _context_rows())
+
+    c3 = _data().json()["panels"]["c3"]
+    assert [facet["key"] for facet in c3["facets"]] == [
+        "indication",
+        "route",
+        "modality",
+        "species",
+    ]
+    facets = {facet["key"]: facet for facet in c3["facets"]}
+
+    indication = facets["indication"]
+    assert [group["value"] for group in indication["groups"]] == [
+        "Disease A",
+        "Disease B",
+        "Disease a",
+        "~missing",
+    ]
+    groups = {group["value"]: group for group in indication["groups"]}
+    assert groups["Disease A"]["label"] == "Disease A"
+    assert groups["Disease A"]["cohorts"] == 2
+    assert groups["Disease A"]["observations"] == [1, 2]
+    assert groups["Disease B"]["cohorts"] == 1
+    assert groups["Disease B"]["observations"] == [4]
+    assert groups["Disease a"]["label"] == "Disease a"
+    assert groups["Disease a"]["cohorts"] == 1
+    assert groups["Disease a"]["observations"] == [3]
+    assert groups["~missing"]["label"] == "Not reported"
+    assert groups["~missing"]["cohorts"] == 1
+    assert groups["~missing"]["observations"] == [5]
+    # Case-only labels are paired; the non-case control is not.
+    assert indication["spelling_variants"] == [["Disease A", "Disease a"]]
+
+    route = facets["route"]
+    assert [group["value"] for group in route["groups"]] == [
+        "Intravenous",
+        "Subcutaneous",
+        "subcutaneous",
+        "~missing",
+    ]
+    route_groups = {group["value"]: group for group in route["groups"]}
+    assert route_groups["Subcutaneous"]["cohorts"] == 2
+    assert route_groups["Subcutaneous"]["observations"] == [1, 3]
+    assert route_groups["subcutaneous"]["cohorts"] == 1
+    assert route_groups["subcutaneous"]["observations"] == [2]
+    assert route["spelling_variants"] == [["Subcutaneous", "subcutaneous"]]
+
+    # A single label, or a difference beyond letter case, never triggers a note.
+    assert facets["modality"]["spelling_variants"] == []
+    assert [group["value"] for group in facets["modality"]["groups"]] == ["Protein"]
+    assert facets["species"]["spelling_variants"] == []
+    assert [group["value"] for group in facets["species"]["groups"]] == ["Human"]
+
+    # Filtering matches case exactly and keeps the surviving group alone.
+    filtered = _data("/overview/data?indication=Disease%20a").json()["panels"]["c3"]
+    filtered_indication = filtered["facets"][0]
+    assert [group["value"] for group in filtered_indication["groups"]] == ["Disease a"]
+    assert filtered_indication["groups"][0]["observations"] == [3]
+    assert filtered_indication["spelling_variants"] == []
+    filtered_route = filtered["facets"][1]
+    assert [group["value"] for group in filtered_route["groups"]] == ["Subcutaneous"]
+    assert filtered_route["spelling_variants"] == []
+
+    # Exact case filtering selects the lower-case variant only.
+    lower = _data("/overview/data?route=subcutaneous").json()["panels"]["c3"]
+    assert [group["value"] for group in lower["facets"][0]["groups"]] == ["Disease A"]
+    assert [group["value"] for group in lower["facets"][1]["groups"]] == ["subcutaneous"]
+    assert lower["facets"][1]["groups"][0]["observations"] == [2]
+
+    decoded = {row["source_index"] for row in _decoded_columns(_observations().json())}
+    referenced = [
+        ref for facet in c3["facets"] for group in facet["groups"] for ref in group["observations"]
+    ]
+    # Each of the four facets covers the same five cohorts exactly once.
+    assert len(referenced) == 4 * 5
+    assert set(referenced) == decoded
+    for facet in c3["facets"]:
+        facet_refs = [ref for group in facet["groups"] for ref in group["observations"]]
+        assert sorted(facet_refs) == [1, 2, 3, 4, 5]
+
+
+def _year_rows() -> list[dict[str, str]]:
+    """Consecutive years with 10, 9 and 10 cohorts, exact medians and missing."""
+    rows: list[dict[str, str]] = []
+    index = 0
+    # 2001: rates 5..50 in steps of five -> median (25 + 30) / 2 = 27.5.
+    for x in range(1, 11):
+        index += 1
+        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2001-06-01"}))
+    # 2002: nine cohorts -> below the median-line threshold.
+    for x in range(1, 10):
+        index += 1
+        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2002-06-01"}))
+    # 2003: rates 10..55 -> median (30 + 35) / 2 = 32.5.
+    for x in range(2, 12):
+        index += 1
+        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2003-06-01"}))
+    # 2004: middle two exact rates are 1/3 each -> median 1/3.
+    for x in (0, 0, 0, 0):
+        index += 1
+        rows.append(_ada_row(index, x, 10, **{"Trial Start Date": "2004-03-01"}))
+    for _ in range(4):
+        index += 1
+        rows.append(_ada_row(index, 1, 3, **{"Trial Start Date": "2004-03-01"}))
+    for _ in range(2):
+        index += 1
+        rows.append(_ada_row(index, 10, 10, **{"Trial Start Date": "2004-03-01"}))
+    # Missing/invalid year prefixes.
+    for date in ("", "18xx", "not a year"):
+        index += 1
+        rows.append(_ada_row(index, 1, 20, **{"Trial Start Date": date}))
+    return rows
+
+
+def test_c5_year_counts_order_and_exact_medians(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R9/AC18: ordered years, exact medians and null below ten or missing."""
+    _prepare_rows(monkeypatch, overview_data_dir, _year_rows())
+
+    c5 = _data().json()["panels"]["c5"]
+    years = c5["years"]
+    assert [entry["year"] for entry in years] == ["2001", "2002", "2003", "2004", "~missing"]
+    by_year = {entry["year"]: entry for entry in years}
+    # Consecutive 10 / 9 / 10 cohorts; the middle year keeps its count bar.
+    assert by_year["2001"]["cohorts"] == 10
+    assert by_year["2002"]["cohorts"] == 9
+    assert by_year["2003"]["cohorts"] == 10
+    assert by_year["2004"]["cohorts"] == 10
+    assert by_year["~missing"]["cohorts"] == 3
+
+    assert by_year["2001"]["observations"] == list(range(1, 11))
+    assert by_year["2002"]["observations"] == list(range(11, 20))
+    assert by_year["2003"]["observations"] == list(range(20, 30))
+    assert by_year["2004"]["observations"] == list(range(30, 40))
+    assert by_year["~missing"]["observations"] == [40, 41, 42]
+
+    assert by_year["2001"]["median_pct"] == 27.5
+    assert by_year["2002"]["median_pct"] is None
+    assert by_year["2003"]["median_pct"] == 32.5
+    # Exact typed rates: the median of two exact 100/3 percentages is 100/3,
+    # not a mean of rounded wire percentages.
+    assert by_year["2004"]["median_pct"] == pytest.approx(100 / 3, abs=1e-9)
+    assert by_year["2004"]["median_pct"] != pytest.approx(33.33, abs=1e-6)
+    assert by_year["~missing"]["median_pct"] is None
+
+    # The same year key drives the filter and the series.
+    filtered = _data("/overview/data?year=2002").json()
+    assert [entry["year"] for entry in filtered["panels"]["c5"]["years"]] == ["2002"]
+    assert filtered["panels"]["c5"]["years"][0]["cohorts"] == 9
+    assert filtered["panels"]["c5"]["years"][0]["median_pct"] is None
+    assert filtered["panels"]["c1"]["cohorts"] == 9
+
+    unknown = _data("/overview/data?year=%7Emissing").json()["panels"]["c5"]["years"]
+    assert [entry["year"] for entry in unknown] == ["~missing"]
+    assert unknown[0]["cohorts"] == 3
+    assert unknown[0]["median_pct"] is None
+
+    known = _data("/overview/data?year=2001").json()["panels"]["c5"]["years"]
+    assert [entry["year"] for entry in known] == ["2001"]
+    assert known[0]["median_pct"] == 27.5
+
+    decoded = {row["source_index"] for row in _decoded_columns(_observations().json())}
+    referenced = [ref for entry in years for ref in entry["observations"]]
+    assert len(referenced) == len(set(referenced)) == 42
+    assert set(referenced) == decoded
