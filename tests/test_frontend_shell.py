@@ -349,9 +349,9 @@ def test_ac3_primary_navigation_has_only_cohorts_and_marks_the_root(
     html = root_client.get(path).text
 
     links = navigation_links(html)
-    assert [link["text"] for link in links] == ["Cohorts"]
-    assert links[0]["href"] == "/"
-    assert links[0].get("aria-current") == "page"
+    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Methods"]
+    assert [link["href"] for link in links] == ["/overview", "/", "/about/methods"]
+    assert [link.get("aria-current") for link in links] == [None, "page", None]
 
 
 def test_ac3_unavailable_page_keeps_the_primary_landmark_current() -> None:
@@ -360,9 +360,9 @@ def test_ac3_unavailable_page_keeps_the_primary_landmark_current() -> None:
 
     assert response.status_code == 503
     links = navigation_links(response.text)
-    assert [link["text"] for link in links] == ["Cohorts"]
-    assert links[0]["href"] == "/"
-    assert links[0].get("aria-current") == "page"
+    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Methods"]
+    assert [link["href"] for link in links] == ["/overview", "/", "/about/methods"]
+    assert [link.get("aria-current") for link in links] == [None, "page", None]
 
 
 def test_ac1_root_page_has_shell_landmarks(root_client: TestClient) -> None:
@@ -544,9 +544,9 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
     assert form_end < notice < table
 
     links = navigation_links(response.text)
-    assert [link["text"] for link in links] == ["Cohorts"]
-    assert links[0]["href"] == "/"
-    assert links[0].get("aria-current") == "page"
+    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Methods"]
+    assert [link["href"] for link in links] == ["/overview", "/", "/about/methods"]
+    assert [link.get("aria-current") for link in links] == [None, "page", None]
 
     pagination = element_inner(html, "nav", "pagination")
     assert 'rel="prev"' in pagination

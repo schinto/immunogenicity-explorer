@@ -2903,3 +2903,134 @@ def test_c4_direct_service_all_small_requires_every_arm(
     assert isinstance(contrasts, list)
     assert len(contrasts) == 1
     assert contrasts[0]["all_small"] is False
+
+
+# ---------------------------------------------------------------------------
+# Slice 5: primary navigation, Methods page and the JS-first shell
+# ---------------------------------------------------------------------------
+
+METHODS_SECTIONS = (
+    "methods-selection",
+    "methods-xn",
+    "methods-terms",
+    "methods-limits",
+)
+
+
+def _navigation(text: str) -> list[dict[str, str | None]]:
+    """Return the three ordered primary-navigation anchors of the shell."""
+    import re
+
+    nav = re.search(r'<nav id="primary-navigation"[^>]*>(.*?)</nav>', text, re.S)
+    assert nav is not None
+    return [
+        {
+            "href": match.group("href"),
+            "text": re.sub(r"<[^>]+>", "", match.group("text")).strip(),
+            "current": match.group("current"),
+        }
+        for match in re.finditer(
+            r'<a href="(?P<href>[^"]+)"(?P<current>[^>]*)>(?P<text>[^<]*)</a>',
+            nav.group(1),
+        )
+    ]
+
+
+def test_methods_page_explains_all_sections_without_data() -> None:
+    """AC20: direct `/about/methods` renders the four sections and bibliography."""
+    response = client.get("/about/methods")
+
+    assert response.status_code == 200
+    html = response.text
+    assert response.headers["content-type"].startswith("text/html")
+    for section in METHODS_SECTIONS:
+        assert f'id="{section}"' in html, section
+    for number in range(1, 10):
+        assert f'id="ref-{number}"' in html
+    for number in [1, 2, 3, 4, 5, 7, 8, 9]:
+        assert f'href="#ref-{number}"' in html
+    # The page is standalone Jinja HTML: no dashboard script, no dashboard data.
+    assert "<script" not in html.lower()
+    assert "/assets/overview/" not in html
+    assert "overview-dashboard" not in html
+    assert "ADA rates of different therapeutics are not comparable" in html
+    assert "Source: Immunogenicity Database Collaborative" in html
+    assert "License: CC BY 4.0" in html
+    assert 'href="https://doi.org/10.3389/fimmu.2026.1816949"' in html
+
+
+def test_methods_external_links_are_user_activated_only() -> None:
+    """AC19/AC20: every bibliography link is a new-tab, no-fetch anchor."""
+    from ida.overview import _doi_is_linkable  # noqa: F401  (documents no resolver)
+
+    html = client.get("/about/methods").text
+    import re
+
+    bibliography = re.search(r'<ol id="bibliography">(.*?)</ol>', html, re.S)
+    assert bibliography is not None
+    links = re.findall(r"<a\b[^>]*>", bibliography.group(1))
+    assert len(links) == 9
+    for anchor in links:
+        assert 'target="_blank"' in anchor
+        assert 'rel="noopener noreferrer"' in anchor
+        assert not anchor.startswith(("<img", "<link"))
+
+
+def test_primary_navigation_tracks_the_active_destination() -> None:
+    """AC13/AC20: Overview, Cohorts and Methods are ordered and exactly one is current."""
+    cases = {
+        "/": ["Cohorts"],
+        "/?inn=adalimumab": ["Cohorts"],
+        "/overview": ["Overview"],
+        "/about/methods": ["Methods"],
+    }
+    for path, current in cases.items():
+        links = _navigation(client.get(path).text)
+        assert [link["text"] for link in links] == ["Overview", "Cohorts", "Methods"], path
+        assert [link["href"] for link in links] == ["/overview", "/", "/about/methods"], path
+        assert [link["text"] for link in links if link["current"]] == current, path
+
+
+def test_overview_shell_carries_only_the_no_js_notice_and_entry() -> None:
+    """AC15/AC20: `/overview` is the shell, one local module entry and the notice."""
+    import re
+
+    response = client.get("/overview")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "overview-dashboard" in html
+    # No server-rendered dashboard results, filters or detail tables.
+    assert "Loading overview" not in html
+    assert "<table" not in html.lower()
+    assert "__OVERVIEW_ENTRY_FILE__" not in html
+    scripts = re.findall(r"<script\b[^>]*>", html)
+    assert len(scripts) == 1
+    assert 'type="module"' in scripts[0]
+    assert 'src="/assets/overview/entry-' in scripts[0]
+    assert "__OVERVIEW_ENTRY_FILE__" not in scripts[0]
+    assert "no-script-notice" in html
+    assert "cohort-table-link" in html
+    assert "dataset-download-link" in html
+    assert "/assets/overview/" in html
+
+
+def test_overview_shell_links_the_manifest_stylesheet() -> None:
+    """AC15: the shell links the manifest CSS and the mount serves it as CSS."""
+    import re
+
+    html = client.get("/overview").text
+
+    stylesheets = [
+        href
+        for href in re.findall(r'<link\b[^>]*rel="stylesheet"[^>]*href="([^"]+)"', html)
+        if href.startswith("/assets/overview/")
+    ]
+    assert len(stylesheets) == 1, stylesheets
+    assert stylesheets[0].endswith(".css")
+    assert "__OVERVIEW_CSS_FILE__" not in html
+
+    response = client.get(stylesheets[0], headers={"accept-encoding": "identity"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0].strip() == "text/css"
+    assert len(response.content) > 0

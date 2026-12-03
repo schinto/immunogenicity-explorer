@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 id="methods-title">Methods</h1>
+<p id="context-notice">{{ context_notice_text }}</p>
+<article id="methods" aria-labelledby="methods-title">
+<p class="methods-intro">This page explains how the overview selects, measures and limits its
+descriptive view of the pinned Immunogenicity Database Collaborative (IDC) dataset. It is
+readable without the dashboard and does not load cohort data.</p>
+
+<section id="methods-selection" aria-labelledby="methods-selection-title">
+<h2 id="methods-selection-title">IDC selection rule</h2>
+<p>One eligible observation is kept per cohort and exposure partition. The cohort key is the
+trial ID, the arm ID parsed from the row identifier and <code>Immunogenicity testing</code>
+(the ADA target). Selection keeps the highest count-derived x/n, then the larger n, then the
+smaller row sequence and finally the earlier source order. The reporting horizon is not a
+measurement day, and changing a filter never chooses another observation.</p>
+<p>The maximum convention is attributed to IDC. This application implements it from exact
+counts and adds the stated tie-breaks; it is not a claim that the source percentage or a
+rounded value selected the row. <a class="methods-cite" href="#ref-1">[1]</a>
+<a class="methods-cite" href="#ref-2">[2]</a></p>
+</section>
+
+<section id="methods-xn" aria-labelledby="methods-xn-title">
+<h2 id="methods-xn-title">How to read x/n</h2>
+<p>x is the number of patients positive for ADA and n is the number analyzed for ADA. The
+observed percentage is 100 &times; x/n, computed from the exact counts. The 95% Wilson score
+interval is interval uncertainty for that observed proportion. It is not a claim about
+clinical risk and it is not a binomial interval for a difference between arms.
+<a class="methods-cite" href="#ref-1">[1]</a>
+<a class="methods-cite" href="#ref-8">[8]</a></p>
+</section>
+
+<section id="methods-terms" aria-labelledby="methods-terms-title">
+<h2 id="methods-terms-title">Terms</h2>
+<dl>
+<dt>ADA frequency at a timepoint</dt>
+<dd>An observed proportion at one assessment, not longitudinal incidence.</dd>
+<dt>Exposed and therapeutic-naive partitions</dt>
+<dd>Only <code>Therapeutic Exposed</code> rows contribute exposed values. The two
+therapeutic-naive spellings form a separate baseline that is never pooled with exposed
+results.</dd>
+<dt>Cohort key</dt>
+<dd>Trial ID, parsed arm ID and <code>Immunogenicity testing</code> (the ADA target).
+<a class="methods-cite" href="#ref-1">[1]</a>
+<a class="methods-cite" href="#ref-2">[2]</a></dd>
+</dl>
+</section>
+
+<section id="methods-limits" aria-labelledby="methods-limits-title">
+<h2 id="methods-limits-title">Design tiers and limits</h2>
+<ul>
+<li><strong>within-trial contrast</strong> compares eligible arms from one trial; this is the
+matched side of the SC/IV comparison.</li>
+<li><strong>within-product</strong> is restricted to a single product without implying a
+paired trial design; it is reserved and has no panel in the overview.</li>
+<li><strong>descriptive across products</strong> summarizes observations across products
+without like-for-like inference.</li>
+</ul>
+<p>Assay methods differ between studies, arms can differ in dose and schedule, and reporting
+gaps are common. A blank does not mean zero. Filtered results are exploratory and multiple
+comparisons are not adjusted. The dataset is not exhaustive, and this page gives no causal,
+regulatory or medical advice.
+<a class="methods-cite" href="#ref-1">[1]</a>
+<a class="methods-cite" href="#ref-3">[3]</a>
+<a class="methods-cite" href="#ref-4">[4]</a>
+<a class="methods-cite" href="#ref-5">[5]</a>
+<a class="methods-cite" href="#ref-7">[7]</a>
+<a class="methods-cite" href="#ref-9">[9]</a></p>
+</section>
+
+<section id="methods-references" aria-labelledby="methods-references-title">
+<h2 id="methods-references-title">References</h2>
+<ol id="bibliography">
+<li id="ref-1"><a href="https://doi.org/10.3389/fimmu.2026.1816949" target="_blank" rel="noopener noreferrer">Agnihotri et al. (2026), Immunogenicity Database Collaborative dataset paper</a>.</li>
+<li id="ref-2"><a href="https://public-pages-files-2025.frontiersin.org/articles/1816949/file/Data_Sheet_1.pdf/1816949_data-sheet_1/1" target="_blank" rel="noopener noreferrer">IDC paper, Data Sheet 1 (dataset design and maximum-frequency convention)</a>.</li>
+<li id="ref-3"><a href="https://www.fda.gov/media/119788/download" target="_blank" rel="noopener noreferrer">FDA (2019), Immunogenicity Testing of Therapeutic Protein Products</a>.</li>
+<li id="ref-4"><a href="https://www.ema.europa.eu/en/documents/scientific-guideline/guideline-immunogenicity-assessment-therapeutic-proteins-revision-1_en.pdf" target="_blank" rel="noopener noreferrer">EMA (2017), Guideline on immunogenicity assessment of therapeutic proteins</a>.</li>
+<li id="ref-5"><a href="https://www.fda.gov/media/155871/download" target="_blank" rel="noopener noreferrer">FDA draft labeling guidance (source of the comparison caveat)</a>.</li>
+<li id="ref-6"><a href="https://doi.org/10.1093/rheumatology/key309" target="_blank" rel="noopener noreferrer">Leu et al. (2019), golimumab assay re-test</a>.</li>
+<li id="ref-7"><a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC4906211/" target="_blank" rel="noopener noreferrer">Song et al. (2016), review of therapeutic antibody immunogenicity</a>.</li>
+<li id="ref-8"><a href="https://projecteuclid.org/euclid.ss/1009213286" target="_blank" rel="noopener noreferrer">Brown, Cai and DasGupta (2001), Interval Estimation for a Binomial Proportion</a>.</li>
+<li id="ref-9"><a href="https://doi.org/10.1208/s12248-015-9857-y" target="_blank" rel="noopener noreferrer">Wang et al. (2016), review of reported immunogenicity and pharmacokinetic information</a>.</li>
+</ol>
+</section>
+</article>
+{% endblock %}

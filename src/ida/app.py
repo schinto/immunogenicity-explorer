@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
@@ -38,8 +39,10 @@ from ida.models import Cohort
 from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
 from ida.overview import (
     InvalidObservationRequestError,
+    OverviewBundleError,
     build_observation_payload,
     build_payload,
+    overview_bundle,
     parse_observation_query,
     parse_structure,
     resolve_query,
@@ -277,9 +280,47 @@ def overview_page(request: Request) -> Response:
     """Serve the JS-first shell and its short no-JS notice.
 
     The shell retains the URL but never validates it, loads A, or renders
-    dashboard results, filters, detail tables or source-dependent status.
+    dashboard results, filters, detail tables or source-dependent status. When
+    the built overview artifact is installed, the template's entry and
+    stylesheet tokens are resolved from the Vite manifest at request time, so
+    the source tree and the production image serve the same manifest-selected,
+    content-addressed files without hardcoding a chunk name. Without a built
+    artifact both tags are dropped and only the no-JS notice remains.
     """
-    return templates.TemplateResponse(request, "overview.html", {})
+    template = templates.get_template("overview.html")
+    html = template.render({"request": request})
+    try:
+        bundle = overview_bundle()
+    except OverviewBundleError:
+        bundle = None
+    entry = None
+    stylesheet = None
+    if bundle is not None:
+        entry = bundle["entry_file"]
+        styles = bundle["css"]
+        if styles:
+            stylesheet = styles[0]["file"]
+    html = _resolve_overview_asset(html, "__OVERVIEW_ENTRY_FILE__", entry, "script")
+    html = _resolve_overview_asset(html, "__OVERVIEW_CSS_FILE__", stylesheet, "link")
+    return HTMLResponse(html)
+
+
+def _resolve_overview_asset(html: str, token: str, value: str | None, tag: str) -> str:
+    """Replace one asset token, or drop the whole tag that carries it."""
+    if value is not None:
+        return html.replace(token, value)
+    return re.sub(rf"(?m)^[ \t]*<{tag}\b[^>]*{re.escape(token)}[^>]*>(?:</{tag}>)?\n", "", html)
+
+
+@app.get("/about/methods", response_class=HTMLResponse)
+def methods_page(request: Request) -> Response:
+    """Serve the standalone, server-rendered methods page.
+
+    It works on direct load and without scripts, carries the shared shell,
+    scope notice and attribution, and never loads the dashboard enhancement or
+    requires cohort data.
+    """
+    return templates.TemplateResponse(request, "methods.html", {})
 
 
 @app.get("/overview/data")

@@ -1,0 +1,11 @@
+{
+  "src/main.ts": {
+    "file": "entry-CeQmXjwP.js",
+    "name": "main",
+    "src": "src/main.ts",
+    "isEntry": true,
+    "css": [
+      "assets/main-DyY_fNxl.css"
+    ]
+  }
+}
