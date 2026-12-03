@@ -11,11 +11,15 @@ The shell at `/overview` never loads or aggregates A.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from ida.data_v2 import ProjectedRow, Snapshot
@@ -975,3 +979,235 @@ def build_observation_payload(snapshot: Snapshot) -> dict[str, object]:
         "dictionaries": dictionaries,
         "columns": {name: columns[name] for name in OBSERVATION_COLUMNS},
     }
+
+
+#: The installed directory of the built overview assets.
+OVERVIEW_STATIC_DIR = Path(__file__).parent / "static" / "overview"
+
+#: The same-origin URL prefix of the built overview assets.
+OVERVIEW_URL_PREFIX = "/assets/overview"
+
+#: The stable manifest entry key of the overview dashboard.
+OVERVIEW_ENTRY_KEY = "src/main.ts"
+
+#: The owner-approved early decoded production JavaScript cap, including lazy chunks.
+OVERVIEW_JS_BUDGET = 560 * 1024
+
+#: The owner-approved early build-gzip production JavaScript cap (spec 004 revision 4).
+OVERVIEW_JS_GZIP_BUDGET = 200 * 1024
+
+#: The owner-approved decoded production CSS cap on the overview.
+OVERVIEW_CSS_BUDGET = 48 * 1024
+
+#: Build-time measurement of the installed overview JavaScript, written by the
+#: pinned Node build (`frontend/overview/scripts/bundle-metrics.mjs`).
+OVERVIEW_BUNDLE_METRICS_FILE = "bundle-metrics.json"
+
+
+class OverviewBundleError(RuntimeError):
+    """The built overview artifact is missing or inconsistent."""
+
+
+def overview_static_dir() -> Path:
+    """The installed `ida/static/overview/` directory of the current package."""
+    return OVERVIEW_STATIC_DIR
+
+
+def read_overview_manifest(directory: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read the Vite build manifest from the installed overview directory."""
+    manifest_path = (directory or OVERVIEW_STATIC_DIR) / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise OverviewBundleError(f"cannot read the overview manifest: {manifest_path}") from error
+    if not isinstance(manifest, dict) or OVERVIEW_ENTRY_KEY not in manifest:
+        raise OverviewBundleError("the overview manifest has no dashboard entry")
+    return manifest
+
+
+def _manifest_closure(
+    manifest: Mapping[str, Mapping[str, Any]], *, include_dynamic: bool
+) -> set[str]:
+    """Manifest keys reachable from the entry over the requested edge kinds."""
+    seen: set[str] = set()
+    stack = [OVERVIEW_ENTRY_KEY]
+    while stack:
+        key = stack.pop()
+        if key in seen:
+            continue
+        record = manifest.get(key)
+        if not isinstance(record, Mapping):
+            raise OverviewBundleError(f"dangling manifest reference: {key}")
+        seen.add(key)
+        for next_key in record.get("imports", []):
+            stack.append(str(next_key))
+        if include_dynamic:
+            for next_key in record.get("dynamicImports", []):
+                stack.append(str(next_key))
+    return seen
+
+
+def _emitted_kind(file: str) -> str | None:
+    """Classify an emitted artifact by extension; other assets are not counted."""
+    if file.endswith((".js", ".mjs")):
+        return "js"
+    if file.endswith(".css"):
+        return "css"
+    return None
+
+
+def overview_bundle(directory: Path | None = None) -> dict[str, Any]:
+    """Resolve the entry and every reachable chunk, including lazy ones.
+
+    The manifest is the single source of truth for emitted files. A static
+    import edge keeps a chunk eager even when a lazy dynamic edge also reaches
+    it (eager wins), and each emitted URL is counted exactly once whichever
+    manifest key references it. JavaScript and CSS are measured separately so
+    referenced CSS never inflates the early JavaScript total.
+    """
+    root = directory or OVERVIEW_STATIC_DIR
+    manifest = read_overview_manifest(root)
+    entry = manifest[OVERVIEW_ENTRY_KEY]
+
+    eager = _manifest_closure(manifest, include_dynamic=False)
+    reachable = _manifest_closure(manifest, include_dynamic=True)
+
+    by_file: dict[str, dict[str, Any]] = {}
+    for key in sorted(reachable):
+        record = manifest[key]
+        key_lazy = key not in eager
+        candidates = [record.get("file"), *record.get("css", [])]
+        for file in candidates:
+            if not isinstance(file, str):
+                continue
+            kind = _emitted_kind(file)
+            if kind is None:
+                continue
+            path = root / file
+            if not path.is_file():
+                raise OverviewBundleError(f"missing emitted chunk: {file}")
+            existing = by_file.get(file)
+            if existing is None:
+                by_file[file] = {
+                    "key": key,
+                    "file": file,
+                    "url": f"{OVERVIEW_URL_PREFIX}/{file}",
+                    "kind": kind,
+                    "bytes": path.stat().st_size,
+                    "lazy": key_lazy,
+                }
+            elif not key_lazy:
+                # Eager wins when one file is reached over both edge kinds.
+                existing["lazy"] = False
+
+    items = [by_file[file] for file in sorted(by_file)]
+    chunks = [item for item in items if item["kind"] == "js"]
+    styles = [item for item in items if item["kind"] == "css"]
+    entry_file = entry.get("file")
+    if not isinstance(entry_file, str):
+        raise OverviewBundleError("the overview entry has no emitted file")
+    return {
+        "entry": OVERVIEW_ENTRY_KEY,
+        "entry_file": entry_file,
+        "entry_url": f"{OVERVIEW_URL_PREFIX}/{entry_file}",
+        "chunks": chunks,
+        "css": styles,
+        "decoded_js_bytes": sum(int(chunk["bytes"]) for chunk in chunks),
+        "decoded_css_bytes": sum(int(style["bytes"]) for style in styles),
+        "budget_bytes": OVERVIEW_JS_BUDGET,
+        "gzip_budget_bytes": OVERVIEW_JS_GZIP_BUDGET,
+        "css_budget_bytes": OVERVIEW_CSS_BUDGET,
+    }
+
+
+def _metric_int(record: Mapping[str, Any], field: str) -> int:
+    value = record.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise OverviewBundleError(f"overview metrics field {field} is not a byte count")
+    return value
+
+
+def _metric_text(record: Mapping[str, Any], field: str) -> str:
+    value = record.get(field)
+    if not isinstance(value, str) or not value:
+        raise OverviewBundleError(f"overview metrics field {field} is missing")
+    return value
+
+
+def overview_build_metrics(directory: Path | None = None) -> dict[str, Any]:
+    """Verify the shipped build-time JavaScript metrics against installed bytes.
+
+    The pinned Node build writes ``bundle-metrics.json`` next to the bundle: the
+    entry, every distinct reachable JavaScript URL, each file's decoded and
+    ``node:zlib`` level-6 gzip bytes and SHA-256, the two totals, the frozen
+    caps and the built module inventory. This function re-reads the installed
+    files and rejects metrics that do not describe exactly those bytes, so the
+    recorded gate can only pass on the artifact the image actually ships.
+    """
+    root = directory or OVERVIEW_STATIC_DIR
+    metrics_path = root / OVERVIEW_BUNDLE_METRICS_FILE
+    try:
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise OverviewBundleError(f"cannot read the build metrics: {metrics_path}") from error
+    if not isinstance(metrics, Mapping):
+        raise OverviewBundleError("the overview build metrics are not an object")
+
+    expected_caps = {
+        "decodedJsBytes": OVERVIEW_JS_BUDGET,
+        "gzipJsBytes": OVERVIEW_JS_GZIP_BUDGET,
+        "decodedCssBytes": OVERVIEW_CSS_BUDGET,
+    }
+    if metrics.get("caps") != expected_caps:
+        raise OverviewBundleError(
+            f"the build metrics caps {metrics.get('caps')!r} do not match {expected_caps!r}"
+        )
+
+    for field in ("node", "zlib", "entry_file"):
+        _metric_text(metrics, field)
+
+    files = metrics.get("files")
+    if not isinstance(files, list) or not files:
+        raise OverviewBundleError("the build metrics carry no JavaScript inventory")
+    modules = metrics.get("modules")
+    if not isinstance(modules, list) or not all(isinstance(item, str) for item in modules):
+        raise OverviewBundleError("the build metrics carry no module inventory")
+
+    seen: set[str] = set()
+    decoded = 0
+    gzipped = 0
+    for record in files:
+        if not isinstance(record, Mapping):
+            raise OverviewBundleError("the build metrics have a malformed file record")
+        file = _metric_text(record, "file")
+        url = _metric_text(record, "url")
+        sha256 = _metric_text(record, "sha256")
+        if file in seen:
+            raise OverviewBundleError(f"the build metrics count {file} more than once")
+        seen.add(file)
+        if url != f"{OVERVIEW_URL_PREFIX}/{file}":
+            raise OverviewBundleError(f"the build metrics URL for {file} is not same-origin")
+        path = root / file
+        if not path.is_file():
+            raise OverviewBundleError(f"the metrics name a missing installed file: {file}")
+        data = path.read_bytes()
+        size = _metric_int(record, "bytes")
+        if size != len(data):
+            raise OverviewBundleError(f"the metrics size for {file} does not match installed bytes")
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise OverviewBundleError(f"the metrics hash for {file} does not match installed bytes")
+        decoded += size
+        gzipped += _metric_int(record, "gzipBytes")
+
+    if _metric_int(metrics, "decodedJsBytes") != decoded:
+        raise OverviewBundleError(
+            "the recorded decoded total is not the sum of the installed files"
+        )
+    if _metric_int(metrics, "gzipJsBytes") != gzipped:
+        raise OverviewBundleError("the recorded gzip total is not the sum of the installed files")
+    return dict(metrics)
+
+
+def overview_entry_url(directory: Path | None = None) -> str:
+    """The same-origin URL of the manifest-selected overview entry."""
+    return str(overview_bundle(directory)["entry_url"])

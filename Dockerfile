@@ -3,6 +3,30 @@
 # The dataset is baked in at build time and verified via SHA-256
 # (scripts/fetch_data.py). The image is therefore immutable and needs no network
 # at runtime. Data license: CC BY 4.0, see DATA.md.
+
+# Pinned overview frontend toolchain (spec 004). Node.js 24.22.3 with its
+# bundled npm 11.19.1 builds the local Svelte/ECharts bundle; `npm ci` installs
+# exactly the committed package-lock.json. This stage is discarded, so the
+# shipped image carries no Node runtime or dev server.
+FROM node:24.22.3-bookworm-slim@sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1 AS overview-build
+
+WORKDIR /build
+COPY frontend/overview/package.json frontend/overview/package-lock.json frontend/overview/.nvmrc ./
+RUN test "$(node --version)" = "v24.22.3" \
+    && test "$(npm --version)" = "11.19.1" \
+    && test "$(cat .nvmrc)" = "24.22.3"
+RUN npm ci
+COPY frontend/overview/tsconfig.json frontend/overview/svelte.config.js frontend/overview/vite.config.ts ./
+COPY frontend/overview/src ./src
+COPY frontend/overview/scripts ./scripts
+RUN npm run build
+
+# Behavioral regression suite for the production gates: the real Node
+# measurement (distinct-URL inventory, per-file level-6 gzip, each cap failing
+# independently), the build-output registration gate and the lazy-CSS preload
+# base. It runs against the freshly built `dist/`.
+RUN npm run test:gate
+
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -15,6 +39,28 @@ WORKDIR /app
 # Dependencies first, so the Docker layer is kept on code changes
 COPY pyproject.toml README.md ./
 COPY src ./src
+# The built overview bundle is installed as `ida/static/overview/` package data
+# and served by the existing `/assets` mount. No HTML entry is emitted.
+COPY --from=overview-build /build/dist ./src/ida/static/overview
+# Point the served shell at the manifest-selected entry. The committed template
+# carries a token; this build-time step resolves the content-addressed entry
+# from the Vite manifest so the page never hardcodes a chunk name.
+RUN python - <<'PY'
+import json
+from pathlib import Path
+
+manifest = json.loads(
+    Path("src/ida/static/overview/manifest.json").read_text(encoding="utf-8")
+)
+entry = manifest["src/main.ts"]["file"]
+template = Path("src/ida/templates/overview.html")
+text = template.read_text(encoding="utf-8")
+token = "__OVERVIEW_ENTRY_FILE__"
+if token not in text:
+    raise SystemExit("overview template carries no entry token")
+template.write_text(text.replace(token, entry), encoding="utf-8")
+print(f"overview entry resolved from manifest: {entry}")
+PY
 RUN pip install --no-cache-dir .
 
 # Package gate (spec 003): the installed wheel, not the source tree, must carry
@@ -54,6 +100,80 @@ for name in REQUIRED:
 if problems:
     sys.exit("installed package is missing static assets:\n" + "\n".join(problems))
 print(f"installed package assets OK: {static_dir}")
+PY
+
+# Overview bundle gate (spec 004 revision 4, AC15): the installed package, not
+# the source tree, must carry the Vite manifest, the manifest-selected entry and
+# every reachable chunk, each a nonempty regular file. The shell must reference
+# that entry rather than a hardcoded name. The build stage measured each
+# installed JavaScript file with the pinned Node's node:zlib gzipSync level 6
+# and shipped `bundle-metrics.json`; here the installed bytes are re-hashed and
+# the two frozen early caps are enforced: 560 KiB decoded, 200 KiB build-gzip,
+# 48 KiB decoded CSS.
+RUN python - <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import ida
+from ida.overview import (
+    OVERVIEW_CSS_BUDGET,
+    OVERVIEW_JS_BUDGET,
+    OVERVIEW_JS_GZIP_BUDGET,
+    overview_build_metrics,
+    overview_bundle,
+)
+
+bundle = overview_bundle()
+metrics = overview_build_metrics()
+shell = (Path(ida.__file__).parent / "templates" / "overview.html").read_text(encoding="utf-8")
+if "__OVERVIEW_ENTRY_FILE__" in shell:
+    raise SystemExit("overview shell still carries the unresolved entry token")
+if f'src="{bundle["entry_url"]}"' not in shell:
+    raise SystemExit("overview shell does not reference the manifest-selected entry")
+
+problems = []
+if metrics["decodedJsBytes"] > OVERVIEW_JS_BUDGET:
+    problems.append(
+        f"decoded JavaScript is {metrics['decodedJsBytes']} bytes, cap is {OVERVIEW_JS_BUDGET}"
+    )
+if metrics["gzipJsBytes"] > OVERVIEW_JS_GZIP_BUDGET:
+    problems.append(
+        f"gzip JavaScript is {metrics['gzipJsBytes']} bytes, cap is {OVERVIEW_JS_GZIP_BUDGET}"
+    )
+if metrics["decodedCssBytes"] > OVERVIEW_CSS_BUDGET:
+    problems.append(
+        f"decoded CSS is {metrics['decodedCssBytes']} bytes, cap is {OVERVIEW_CSS_BUDGET}"
+    )
+if problems:
+    sys.exit("overview early bundle gate failed:\n" + "\n".join(problems))
+
+print(
+    "installed overview bundle OK: "
+    + json.dumps(
+        {
+            "entry": bundle["entry_url"],
+            "node": metrics["node"],
+            "zlib": metrics["zlib"],
+            "decoded_js_bytes": metrics["decodedJsBytes"],
+            "gzip_js_bytes": metrics["gzipJsBytes"],
+            "decoded_css_bytes": metrics["decodedCssBytes"],
+            "caps": metrics["caps"],
+            "files": [
+                {
+                    "file": item["file"],
+                    "bytes": item["bytes"],
+                    "gzipBytes": item["gzipBytes"],
+                    "lazy": item["lazy"],
+                    "sha256": item["sha256"],
+                }
+                for item in metrics["files"]
+            ],
+            "modules": metrics["modules"],
+        },
+        sort_keys=True,
+    )
+)
 PY
 
 # Bake in the dataset (network only at build time, fixed checksums)
