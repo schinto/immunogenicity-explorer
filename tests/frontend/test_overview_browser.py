@@ -49,6 +49,9 @@ PHONE_DEVICES = {"chromium": "Pixel 7", "webkit": "iPhone 13"}
 LIGHT_CANVAS = "rgb(237, 242, 246)"
 DARK_CANVAS = "rgb(16, 29, 41)"
 
+#: Directory of the controlled pinned-source dataset served by `overview_server`.
+PINNED_DATA_DIR: Path | None = None
+
 
 # ---------------------------------------------------------------------------
 # Controlled pinned-source fixture
@@ -275,8 +278,10 @@ def _controlled_cohorts() -> list[Cohort]:
 @pytest.fixture(scope="session")
 def overview_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Serve the app on loopback with the controlled pinned-source fixture."""
+    global PINNED_DATA_DIR
     directory = tmp_path_factory.mktemp("overview-data")
     _write_dataset(directory)
+    PINNED_DATA_DIR = directory
     original_files = data_v2.FILES
     original_dir = os.environ.get("IDA_DATA_DIR")
     digests = {
@@ -319,6 +324,19 @@ def playwright_instance(playwright_session: Any) -> Iterator[Any]:
     are using Playwright Sync API inside the asyncio loop".
     """
     yield playwright_session
+
+
+@pytest.fixture(autouse=True)
+def _pinned_dataset_environment(overview_server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `IDA_DATA_DIR` on the controlled dataset for every test of this module.
+
+    `tests/conftest.py` points `IDA_DATA_DIR` at an empty directory for each
+    test, which would run after the session server starts. Re-point it here so
+    the v2 snapshot is verified against the controlled pinned source.
+    """
+    assert PINNED_DATA_DIR is not None
+    monkeypatch.setenv("IDA_DATA_DIR", str(PINNED_DATA_DIR))
+    api_v2.reset_v2_cache()
 
 
 @pytest.fixture(scope="session")
