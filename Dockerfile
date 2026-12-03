@@ -36,6 +36,25 @@ COPY src ./src
 # The built overview bundle is installed as `ida/static/overview/` package data
 # and served by the existing `/assets` mount. No HTML entry is emitted.
 COPY --from=overview-build /build/dist ./src/ida/static/overview
+# Point the served shell at the manifest-selected entry. The committed template
+# carries a token; this build-time step resolves the content-addressed entry
+# from the Vite manifest so the page never hardcodes a chunk name.
+RUN python - <<'PY'
+import json
+from pathlib import Path
+
+manifest = json.loads(
+    Path("src/ida/static/overview/manifest.json").read_text(encoding="utf-8")
+)
+entry = manifest["src/main.ts"]["file"]
+template = Path("src/ida/templates/overview.html")
+text = template.read_text(encoding="utf-8")
+token = "__OVERVIEW_ENTRY_FILE__"
+if token not in text:
+    raise SystemExit("overview template carries no entry token")
+template.write_text(text.replace(token, entry), encoding="utf-8")
+print(f"overview entry resolved from manifest: {entry}")
+PY
 RUN pip install --no-cache-dir .
 
 # Package gate (spec 003): the installed wheel, not the source tree, must carry
@@ -78,17 +97,27 @@ print(f"installed package assets OK: {static_dir}")
 PY
 
 # Overview bundle gate (spec 004, AC15): the installed package, not the source
-# tree, must carry the Vite manifest, the stable entry and every reachable
-# chunk, each a nonempty regular file. The decoded JavaScript total is recorded
+# tree, must carry the Vite manifest, the manifest-selected entry and every
+# reachable chunk, each a nonempty regular file. The shell must reference that
+# entry rather than a hardcoded name. The decoded JavaScript total is recorded
 # for the handoff; the owner-approved 350 KiB cap is a separate gate decision.
 RUN python - <<'PY'
+from pathlib import Path
+
+import ida
 from ida.overview import overview_bundle
 
 bundle = overview_bundle()
+shell = (Path(ida.__file__).parent / "templates" / "overview.html").read_text(encoding="utf-8")
+if "__OVERVIEW_ENTRY_FILE__" in shell:
+    raise SystemExit("overview shell still carries the unresolved entry token")
+if f'src="{bundle["entry_url"]}"' not in shell:
+    raise SystemExit("overview shell does not reference the manifest-selected entry")
 print(
     "installed overview bundle OK: "
     f"{bundle['decoded_js_bytes']} decoded JS bytes, "
-    f"{len(bundle['chunks'])} reachable chunks, "
+    f"{bundle['decoded_css_bytes']} decoded CSS bytes, "
+    f"{len(bundle['chunks'])} reachable JS chunks, "
     f"entry {bundle['entry_url']}"
 )
 PY

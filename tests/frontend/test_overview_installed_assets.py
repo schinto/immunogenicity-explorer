@@ -3,14 +3,15 @@
 These tests run only inside the built image, where `immunogenicity-explorer` is
 installed as a wheel (spec 003's test gate placement:
 `pytest tests/frontend/ -m image`). They inspect the *installed* distribution,
-not the source tree: the wheel must ship the Vite manifest, the stable entry and
-every reachable chunk under `ida/static/overview/`, and the existing `/assets`
-mount must serve exactly those bytes same-origin with the expected media types
-and no HTML fallback.
+not the source tree: the wheel must ship the Vite manifest, the
+manifest-selected entry and every reachable chunk under
+`ida/static/overview/`, and the existing `/assets` mount must serve exactly
+those bytes same-origin with the expected media types and no HTML fallback.
 
 The decoded byte total is recorded here from the installed artifact. The
-owner-approved 350 KiB cap is reported in the implementation handoff; exceeding
-it stops progression to the next frontend slice rather than raising the cap or
+owner-approved 350 KiB JavaScript cap (including reachable lazy chunks) and
+48 KiB CSS cap are reported in the implementation handoff; exceeding a cap
+stops progression to the next frontend slice rather than raising the cap or
 dropping required modules.
 """
 
@@ -28,9 +29,11 @@ from fastapi.testclient import TestClient
 import ida
 from ida.app import app
 from ida.overview import (
+    OVERVIEW_CSS_BUDGET,
     OVERVIEW_ENTRY_KEY,
     OVERVIEW_JS_BUDGET,
     overview_bundle,
+    overview_entry_url,
     overview_static_dir,
 )
 
@@ -42,9 +45,6 @@ CONTEXT_NOTICE = (
     "ADA rates of different therapeutics are not comparable without their clinical context."
 )
 DOI_URL = "https://doi.org/10.3389/fimmu.2026.1816949"
-
-#: The stable same-origin entry of the built overview bundle.
-OVERVIEW_ENTRY_URL = "/assets/overview/main.js"
 
 client = TestClient(app, follow_redirects=False)
 
@@ -83,7 +83,7 @@ def test_the_installed_wheel_records_the_overview_manifest_and_chunks() -> None:
     """AC15: the manifest, entry and every reachable chunk are package data."""
     bundle = overview_bundle()
     recorded = {str(path) for path in metadata.files(DISTRIBUTION) or ()}
-    recorded_files = {entry["file"] for entry in bundle["chunks"]} | {
+    recorded_files = {entry["file"] for entry in [*bundle["chunks"], *bundle["css"]]} | {
         "manifest.json",
         bundle["entry_file"],
     }
@@ -97,19 +97,23 @@ def test_the_installed_wheel_records_the_overview_manifest_and_chunks() -> None:
         assert path.stat().st_size > 0, f"{file} is empty in the installed package"
 
 
-def test_the_manifest_resolves_a_single_stable_entry() -> None:
+def test_the_manifest_resolves_the_content_addressed_entry() -> None:
     """AC15: Python resolves the entry from the Vite manifest, not a chunk guess."""
     manifest = json.loads((overview_static_dir() / "manifest.json").read_text(encoding="utf-8"))
     bundle = overview_bundle()
 
     assert OVERVIEW_ENTRY_KEY in manifest
-    assert manifest[OVERVIEW_ENTRY_KEY]["file"] == "main.js"
+    entry_file = manifest[OVERVIEW_ENTRY_KEY]["file"]
     assert bundle["entry"] == OVERVIEW_ENTRY_KEY
-    assert bundle["entry_file"] == "main.js"
-    assert bundle["entry_url"] == OVERVIEW_ENTRY_URL
-    assert [entry["file"] for entry in bundle["chunks"] if not entry["lazy"]] == ["main.js"]
+    assert bundle["entry_file"] == entry_file
+    assert bundle["entry_url"] == f"/assets/overview/{entry_file}"
+    assert overview_entry_url() == bundle["entry_url"]
+    # The entry is content-addressed; the page must not hardcode a name.
+    assert entry_file != "main.js"
+    assert any(entry["file"] == entry_file and not entry["lazy"] for entry in bundle["chunks"])
     assert bundle["decoded_js_bytes"] > 0
     assert bundle["budget_bytes"] == OVERVIEW_JS_BUDGET == 350 * 1024
+    assert bundle["css_budget_bytes"] == OVERVIEW_CSS_BUDGET == 48 * 1024
 
 
 def test_the_mount_serves_every_reachable_chunk_as_javascript() -> None:
@@ -117,6 +121,7 @@ def test_the_mount_serves_every_reachable_chunk_as_javascript() -> None:
     bundle = overview_bundle()
 
     assert bundle["chunks"], "the manifest resolved no reachable chunks"
+    assert len({entry["url"] for entry in bundle["chunks"]}) == len(bundle["chunks"])
     for entry in bundle["chunks"]:
         path = overview_static_dir() / entry["file"]
         response = fetch(entry["url"])
@@ -130,9 +135,24 @@ def test_the_mount_serves_every_reachable_chunk_as_javascript() -> None:
         assert response.headers.get("location") is None
 
 
+def test_the_referenced_css_is_served_as_css_when_emitted() -> None:
+    """AC15: referenced CSS is present and served separately from the JS total."""
+    bundle = overview_bundle()
+
+    assert bundle["decoded_css_bytes"] == sum(entry["bytes"] for entry in bundle["css"])
+    for entry in bundle["css"]:
+        path = overview_static_dir() / entry["file"]
+        response = fetch(entry["url"])
+
+        assert path.is_file() and path.stat().st_size > 0
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0].strip().lower() == "text/css"
+        assert response.content == path.read_bytes()
+
+
 def test_the_overview_entry_is_served_nonempty_and_not_an_html_fallback() -> None:
-    """AC15: the stable entry URL is a real script, never an HTML page."""
-    response = fetch(OVERVIEW_ENTRY_URL)
+    """AC15: the manifest entry URL is a real script, never an HTML page."""
+    response = fetch(overview_bundle()["entry_url"])
     body = response.content
 
     assert response.status_code == 200
@@ -151,16 +171,22 @@ def test_a_missing_overview_asset_stays_a_json_404() -> None:
     assert "location" not in response.headers
 
 
-def test_the_overview_page_loads_only_the_local_entry() -> None:
-    """AC15: `/overview` references the local JS entry and keeps the no-JS notice."""
+def test_the_overview_page_loads_only_the_manifest_selected_entry() -> None:
+    """AC15: `/overview` references the manifest entry and keeps the no-JS notice."""
+    bundle = overview_bundle()
     response = client.get("/overview")
 
     assert response.status_code == 200
     html = response.text
     scripts = re.findall(r"<script[^>]*>", html.lower())
+    script_sources = re.findall(r'<script[^>]*\bsrc="([^"]+)"', html)
 
     assert len(scripts) == 1
-    assert f'src="{OVERVIEW_ENTRY_URL}"' in scripts[0]
+    # The served src is the manifest-selected entry, not a hardcoded chunk name
+    # and not the unresolved build token.
+    assert script_sources == [bundle["entry_url"]]
+    assert "__OVERVIEW_ENTRY_FILE__" not in html
+    assert 'src="/assets/overview/main.js"' not in html
     assert 'type="module"' in scripts[0]
     assert "<noscript>" in html.lower()
     assert "no-script-notice" in html
@@ -233,8 +259,11 @@ def test_the_production_artifact_records_its_decoded_bytes() -> None:
             {
                 "entry": bundle["entry_file"],
                 "decoded_js_bytes": total,
+                "decoded_css_bytes": bundle["decoded_css_bytes"],
                 "budget_bytes": OVERVIEW_JS_BUDGET,
+                "css_budget_bytes": OVERVIEW_CSS_BUDGET,
                 "chunks": inventory,
+                "css": [entry["file"] for entry in bundle["css"]],
                 "over_budget": total > OVERVIEW_JS_BUDGET,
             },
             sort_keys=True,
@@ -255,6 +284,15 @@ PINS = {
     "typescript": "6.0.3",
     "@sveltejs/vite-plugin-svelte": "7.3.1",
 }
+
+#: The approved modular ECharts registration of spec 004.
+APPROVED_INSTALLERS = [
+    "echarts/lib/chart/bar/install.js",
+    "echarts/lib/chart/scatter/install.js",
+    "echarts/lib/component/grid/install.js",
+    "echarts/lib/component/tooltip/install.js",
+    "echarts/lib/renderer/installSVGRenderer.js",
+]
 
 
 def test_the_package_configuration_carries_the_exact_pins() -> None:
@@ -279,7 +317,7 @@ def test_the_committed_lockfile_pins_the_same_exact_versions() -> None:
 
 
 def test_the_image_build_installs_the_lockfile_with_a_pinned_node() -> None:
-    """AC15: the image uses `npm ci` from the pinned Node/npm builder stage."""
+    """AC15: the image uses `npm ci` and resolves the entry from the manifest."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
 
     assert "FROM node:24.22.3-bookworm-slim@sha256:" in dockerfile
@@ -287,16 +325,36 @@ def test_the_image_build_installs_the_lockfile_with_a_pinned_node() -> None:
     assert "npm install" not in dockerfile
     assert "24.22.3" in dockerfile and "11.19.1" in dockerfile
     assert "COPY --from=overview-build /build/dist ./src/ida/static/overview" in dockerfile
+    # The shell token is resolved from the installed manifest at build time.
+    assert "__OVERVIEW_ENTRY_FILE__" in dockerfile
+    assert "manifest.json" in dockerfile
+
+
+def test_the_build_output_registration_gate_preserves_the_approved_modules() -> None:
+    """AC15: the build-output gate keeps exactly the five approved installers."""
+    registration = (FRONTEND / "scripts" / "registration.mjs").read_text(encoding="utf-8")
+    config = (FRONTEND / "vite.config.ts").read_text(encoding="utf-8")
+
+    for installer in APPROVED_INSTALLERS:
+        assert installer in registration, installer
+    assert "registrationGate()" in config
+    assert "APPROVED_CHART_DIRECTORIES" in registration
+    assert "APPROVED_RENDERERS" in registration
+
+
+def _write_manifest(tmp_path: Path, manifest: dict, files: dict[str, bytes]) -> None:
+    for name, data in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def test_measurement_reaches_lazy_dynamic_chunks(tmp_path: Path) -> None:
     """AC15: the manifest walk counts lazy dynamic chunks, not only the entry."""
-    (tmp_path / "chunks").mkdir()
-    (tmp_path / "main.js").write_bytes(b"entry")
-    (tmp_path / "chunks" / "lazy.js").write_bytes(b"lazy chunk")
     manifest = {
         OVERVIEW_ENTRY_KEY: {
-            "file": "main.js",
+            "file": "entry.js",
             "imports": [],
             "dynamicImports": ["lazy"],
         },
@@ -306,11 +364,66 @@ def test_measurement_reaches_lazy_dynamic_chunks(tmp_path: Path) -> None:
             "dynamicImports": [],
         },
     }
-    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_manifest(
+        tmp_path,
+        manifest,
+        {"entry.js": b"entry", "chunks/lazy.js": b"lazy chunk"},
+    )
 
     bundle = overview_bundle(tmp_path)
 
     lazy_by_file = {entry["file"]: entry["lazy"] for entry in bundle["chunks"]}
-    assert lazy_by_file == {"main.js": False, "chunks/lazy.js": True}
+    assert lazy_by_file == {"entry.js": False, "chunks/lazy.js": True}
     assert bundle["decoded_js_bytes"] == len(b"entry") + len(b"lazy chunk")
-    assert bundle["entry_url"] == "/assets/overview/main.js"
+    assert bundle["entry_url"] == "/assets/overview/entry.js"
+
+
+def test_a_shared_eager_and_lazy_chunk_is_counted_once_and_stays_eager(tmp_path: Path) -> None:
+    """AC15: a shared dependency reached both ways is counted once; eager wins."""
+    manifest = {
+        OVERVIEW_ENTRY_KEY: {
+            "file": "entry.js",
+            "imports": ["a"],
+            "dynamicImports": ["b"],
+        },
+        "a": {"file": "chunks/a.js", "imports": ["shared"], "dynamicImports": []},
+        "b": {"file": "chunks/b.js", "imports": ["shared"], "dynamicImports": []},
+        "shared": {"file": "chunks/shared.js", "imports": [], "dynamicImports": []},
+    }
+    payloads = {
+        "entry.js": b"entry",
+        "chunks/a.js": b"chunk a",
+        "chunks/b.js": b"chunk b",
+        "chunks/shared.js": b"shared",
+    }
+    _write_manifest(tmp_path, manifest, payloads)
+
+    bundle = overview_bundle(tmp_path)
+    by_file = {entry["file"]: entry for entry in bundle["chunks"]}
+
+    assert set(by_file) == set(payloads)
+    assert by_file["chunks/shared.js"]["lazy"] is False  # eager wins over the lazy path
+    assert by_file["chunks/b.js"]["lazy"] is True
+    assert bundle["decoded_js_bytes"] == sum(len(data) for data in payloads.values())
+    assert len({entry["url"] for entry in bundle["chunks"]}) == len(bundle["chunks"])
+
+
+def test_referenced_css_is_measured_separately_from_javascript(tmp_path: Path) -> None:
+    """AC15: referenced CSS is its own inventory and never inflates the JS total."""
+    manifest = {
+        OVERVIEW_ENTRY_KEY: {
+            "file": "entry.js",
+            "css": ["assets/main.css"],
+            "imports": [],
+            "dynamicImports": [],
+        }
+    }
+    _write_manifest(tmp_path, manifest, {"entry.js": b"js body", "assets/main.css": b"css body"})
+
+    bundle = overview_bundle(tmp_path)
+
+    assert [entry["file"] for entry in bundle["chunks"]] == ["entry.js"]
+    assert [entry["file"] for entry in bundle["css"]] == ["assets/main.css"]
+    assert bundle["decoded_js_bytes"] == len(b"js body")
+    assert bundle["decoded_css_bytes"] == len(b"css body")
+    assert bundle["css"][0]["url"] == "/assets/overview/assets/main.css"

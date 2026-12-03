@@ -3,6 +3,10 @@
 // tooltips and the SVG renderer. Named imports from `echarts/core` keep the
 // all-in-one bundle and unused modules out, and every addition must be
 // reviewed against the owner-approved 350 KiB decoded JavaScript cap.
+//
+// The Vite build runs `scripts/registration.mjs` as an output gate: it rejects
+// a build whose emitted modules drop one of these installers or pull in an
+// unapproved chart or renderer. Keep this list and that gate in step.
 import { BarChart, ScatterChart } from "echarts/charts";
 import { GridComponent, TooltipComponent } from "echarts/components";
 import { init, use } from "echarts/core";

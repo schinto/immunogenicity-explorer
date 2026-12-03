@@ -5,7 +5,8 @@
 
   // Slice 4 delivers the pinned toolchain and its production artifact only.
   // The dashboard panels, linked filters and observation requests arrive in
-  // slice 5; nothing here fetches data or claims a complete first view.
+  // slice 5; nothing here fetches data or claims a complete first view. The
+  // status text states exactly that instead of implying a load in progress.
   let chartNode: HTMLDivElement;
 
   onMount(() => {
@@ -26,6 +27,6 @@
 </script>
 
 <section class="overview-entry" aria-label="Overview dashboard">
-  <p id="overview-status" role="status">Loading overview</p>
+  <p id="overview-status">Overview dashboard views are not part of this build.</p>
   <div bind:this={chartNode} class="overview-chart-host" aria-hidden="true"></div>
 </section>

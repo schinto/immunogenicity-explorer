@@ -989,11 +989,11 @@ OVERVIEW_URL_PREFIX = "/assets/overview"
 #: The stable manifest entry key of the overview dashboard.
 OVERVIEW_ENTRY_KEY = "src/main.ts"
 
-#: The fixed entry file name; other chunks stay content-addressed.
-OVERVIEW_ENTRY_FILE = "main.js"
-
 #: The owner-approved decoded production JavaScript cap, including lazy chunks.
 OVERVIEW_JS_BUDGET = 350 * 1024
+
+#: The owner-approved decoded production CSS cap on the overview.
+OVERVIEW_CSS_BUDGET = 48 * 1024
 
 
 class OverviewBundleError(RuntimeError):
@@ -1017,50 +1017,84 @@ def read_overview_manifest(directory: Path | None = None) -> dict[str, dict[str,
     return manifest
 
 
+def _manifest_closure(
+    manifest: Mapping[str, Mapping[str, Any]], *, include_dynamic: bool
+) -> set[str]:
+    """Manifest keys reachable from the entry over the requested edge kinds."""
+    seen: set[str] = set()
+    stack = [OVERVIEW_ENTRY_KEY]
+    while stack:
+        key = stack.pop()
+        if key in seen:
+            continue
+        record = manifest.get(key)
+        if not isinstance(record, Mapping):
+            raise OverviewBundleError(f"dangling manifest reference: {key}")
+        seen.add(key)
+        for next_key in record.get("imports", []):
+            stack.append(str(next_key))
+        if include_dynamic:
+            for next_key in record.get("dynamicImports", []):
+                stack.append(str(next_key))
+    return seen
+
+
+def _emitted_kind(file: str) -> str | None:
+    """Classify an emitted artifact by extension; other assets are not counted."""
+    if file.endswith((".js", ".mjs")):
+        return "js"
+    if file.endswith(".css"):
+        return "css"
+    return None
+
+
 def overview_bundle(directory: Path | None = None) -> dict[str, Any]:
     """Resolve the entry and every reachable chunk, including lazy ones.
 
-    The manifest is the single source of truth for emitted files. Reachable
-    static imports and dynamic imports are traversed from the entry; the result
-    records each file with its decoded byte count so the JavaScript budget is
-    measured on the actual artifact rather than on a chunk-name guess.
+    The manifest is the single source of truth for emitted files. A static
+    import edge keeps a chunk eager even when a lazy dynamic edge also reaches
+    it (eager wins), and each emitted URL is counted exactly once whichever
+    manifest key references it. JavaScript and CSS are measured separately so
+    referenced CSS never inflates the early JavaScript total.
     """
     root = directory or OVERVIEW_STATIC_DIR
     manifest = read_overview_manifest(root)
     entry = manifest[OVERVIEW_ENTRY_KEY]
 
-    seen: set[str] = set()
-    queue: list[tuple[str, bool]] = [(OVERVIEW_ENTRY_KEY, False)]
-    chunks: list[dict[str, object]] = []
-    while queue:
-        key, lazy = queue.pop()
-        if key in seen:
-            continue
-        record = manifest.get(key)
-        if not isinstance(record, dict):
-            raise OverviewBundleError(f"dangling manifest reference: {key}")
-        seen.add(key)
-        for next_key in record.get("imports", []):
-            queue.append((str(next_key), lazy))
-        for next_key in record.get("dynamicImports", []):
-            queue.append((str(next_key), True))
-        for file in [record.get("file"), *record.get("css", [])]:
-            if not isinstance(file, str) or not file.endswith(".js"):
+    eager = _manifest_closure(manifest, include_dynamic=False)
+    reachable = _manifest_closure(manifest, include_dynamic=True)
+
+    by_file: dict[str, dict[str, Any]] = {}
+    for key in sorted(reachable):
+        record = manifest[key]
+        key_lazy = key not in eager
+        candidates = [record.get("file"), *record.get("css", [])]
+        for file in candidates:
+            if not isinstance(file, str):
+                continue
+            kind = _emitted_kind(file)
+            if kind is None:
                 continue
             path = root / file
             if not path.is_file():
                 raise OverviewBundleError(f"missing emitted chunk: {file}")
-            chunks.append(
-                {
+            existing = by_file.get(file)
+            if existing is None:
+                by_file[file] = {
                     "key": key,
                     "file": file,
                     "url": f"{OVERVIEW_URL_PREFIX}/{file}",
+                    "kind": kind,
                     "bytes": path.stat().st_size,
-                    "lazy": lazy,
+                    "lazy": key_lazy,
                 }
-            )
+            elif not key_lazy:
+                # Eager wins when one file is reached over both edge kinds.
+                existing["lazy"] = False
 
-    chunks.sort(key=lambda chunk: str(chunk["file"]))
+    items = [by_file[file] for file in sorted(by_file)]
+    chunks = [item for item in items if item["kind"] == "js"]
+    styles = [item for item in items if item["kind"] == "css"]
     entry_file = entry.get("file")
     if not isinstance(entry_file, str):
         raise OverviewBundleError("the overview entry has no emitted file")
@@ -1069,6 +1103,14 @@ def overview_bundle(directory: Path | None = None) -> dict[str, Any]:
         "entry_file": entry_file,
         "entry_url": f"{OVERVIEW_URL_PREFIX}/{entry_file}",
         "chunks": chunks,
+        "css": styles,
         "decoded_js_bytes": sum(int(chunk["bytes"]) for chunk in chunks),
+        "decoded_css_bytes": sum(int(style["bytes"]) for style in styles),
         "budget_bytes": OVERVIEW_JS_BUDGET,
+        "css_budget_bytes": OVERVIEW_CSS_BUDGET,
     }
+
+
+def overview_entry_url(directory: Path | None = None) -> str:
+    """The same-origin URL of the manifest-selected overview entry."""
+    return str(overview_bundle(directory)["entry_url"])
