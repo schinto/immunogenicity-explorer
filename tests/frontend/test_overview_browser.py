@@ -311,11 +311,14 @@ def overview_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 
 @pytest.fixture(scope="session")
-def playwright_instance() -> Iterator[Any]:
-    from playwright.sync_api import sync_playwright
+def playwright_instance(playwright_session: Any) -> Iterator[Any]:
+    """Reuse the single sync Playwright instance of the session.
 
-    with sync_playwright() as playwright:
-        yield playwright
+    `tests/frontend/conftest.py` opens one `sync_playwright()` for the whole
+    session because a second one in the same thread raises "It looks like you
+    are using Playwright Sync API inside the asyncio loop".
+    """
+    yield playwright_session
 
 
 @pytest.fixture(scope="session")
