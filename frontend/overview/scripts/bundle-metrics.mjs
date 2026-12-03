@@ -15,99 +15,130 @@
 // either the 560 KiB decoded cap or the 200 KiB build-gzip cap is exceeded, or
 // when a required module registration is missing. It never raises a cap.
 //
+// `measureBundle()` is exported so the regression suite can execute the real
+// measurement against fixture builds instead of inspecting source text.
+//
 // Usage: node scripts/bundle-metrics.mjs [dist-dir]
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
 import { inventory } from "./inventory.mjs";
 import { REQUIRED_INSTALLERS } from "./registration.mjs";
 
-const DECODED_CAP = 560 * 1024;
-const GZIP_CAP = 200 * 1024;
-const CSS_CAP = 48 * 1024;
+export const DEFAULT_CAPS = Object.freeze({
+  decodedJsBytes: 560 * 1024,
+  gzipJsBytes: 200 * 1024,
+  decodedCssBytes: 48 * 1024,
+});
+
 const MODULES_FILE = "overview-modules.json";
-const METRICS_FILE = "bundle-metrics.json";
+export const METRICS_FILE = "bundle-metrics.json";
 
-const directory = process.argv[2] ?? "dist";
-const shipped = inventory(directory);
+/**
+ * Measure every distinct reachable JavaScript URL in an emitted Vite build.
+ *
+ * @param {string} directory build output directory
+ * @param {{decodedJsBytes: number, gzipJsBytes: number, decodedCssBytes: number}} caps
+ * @returns {{report: object, problems: string[]}}
+ */
+export function measureBundle(directory, caps = DEFAULT_CAPS) {
+  const shipped = inventory(directory);
 
-let modules = [];
-let requiredModules = [...REQUIRED_INSTALLERS];
-const modulesPath = join(directory, MODULES_FILE);
-if (existsSync(modulesPath)) {
-  const record = JSON.parse(readFileSync(modulesPath, "utf8"));
-  modules = record.modules ?? [];
-  requiredModules = record.requiredModules ?? requiredModules;
-}
-
-const files = shipped.items.map((item) => {
-  const data = readFileSync(join(directory, item.file));
-  return {
-    key: item.key,
-    file: item.file,
-    url: item.url,
-    lazy: item.lazy,
-    bytes: data.length,
-    gzipBytes: gzipSync(data, { level: 6 }).length,
-    sha256: createHash("sha256").update(data).digest("hex"),
-  };
-});
-
-const css = shipped.css.map((item) => {
-  const data = readFileSync(join(directory, item.file));
-  return {
-    key: item.key,
-    file: item.file,
-    url: item.url,
-    lazy: item.lazy,
-    bytes: data.length,
-    sha256: createHash("sha256").update(data).digest("hex"),
-  };
-});
-
-const report = {
-  gate: "spec 004 revision 4 early production bundle gate",
-  node: process.version,
-  zlib: process.versions.zlib,
-  entry: shipped.entryKey,
-  entry_file: shipped.entryFile,
-  entry_url: shipped.entryUrl,
-  files,
-  css,
-  decodedJsBytes: files.reduce((sum, item) => sum + item.bytes, 0),
-  gzipJsBytes: files.reduce((sum, item) => sum + item.gzipBytes, 0),
-  decodedCssBytes: css.reduce((sum, item) => sum + item.bytes, 0),
-  caps: {
-    decodedJsBytes: DECODED_CAP,
-    gzipJsBytes: GZIP_CAP,
-    decodedCssBytes: CSS_CAP,
-  },
-  modules,
-  requiredModules,
-};
-
-writeFileSync(join(directory, METRICS_FILE), JSON.stringify(report, null, 2) + "\n");
-console.log(JSON.stringify(report, null, 2));
-
-const problems = [];
-if (report.decodedJsBytes > DECODED_CAP) {
-  problems.push(`decoded JavaScript is ${report.decodedJsBytes} bytes, cap is ${DECODED_CAP}`);
-}
-if (report.gzipJsBytes > GZIP_CAP) {
-  problems.push(`gzip JavaScript is ${report.gzipJsBytes} bytes, cap is ${GZIP_CAP}`);
-}
-if (report.decodedCssBytes > CSS_CAP) {
-  problems.push(`decoded CSS is ${report.decodedCssBytes} bytes, cap is ${CSS_CAP}`);
-}
-for (const installer of requiredModules) {
-  if (!modules.includes(installer)) {
-    problems.push(`required module is missing from the build output: ${installer}`);
+  let modules = [];
+  let requiredModules = [...REQUIRED_INSTALLERS];
+  const modulesPath = join(directory, MODULES_FILE);
+  if (existsSync(modulesPath)) {
+    const record = JSON.parse(readFileSync(modulesPath, "utf8"));
+    modules = record.modules ?? [];
+    requiredModules = record.requiredModules ?? requiredModules;
   }
+
+  const files = shipped.items.map((item) => {
+    const data = readFileSync(join(directory, item.file));
+    return {
+      key: item.key,
+      file: item.file,
+      url: item.url,
+      lazy: item.lazy,
+      bytes: data.length,
+      gzipBytes: gzipSync(data, { level: 6 }).length,
+      sha256: createHash("sha256").update(data).digest("hex"),
+    };
+  });
+
+  const css = shipped.css.map((item) => {
+    const data = readFileSync(join(directory, item.file));
+    return {
+      key: item.key,
+      file: item.file,
+      url: item.url,
+      lazy: item.lazy,
+      bytes: data.length,
+      sha256: createHash("sha256").update(data).digest("hex"),
+    };
+  });
+
+  const report = {
+    gate: "spec 004 revision 4 early production bundle gate",
+    node: process.version,
+    zlib: process.versions.zlib,
+    entry: shipped.entryKey,
+    entry_file: shipped.entryFile,
+    entry_url: shipped.entryUrl,
+    files,
+    css,
+    decodedJsBytes: files.reduce((sum, item) => sum + item.bytes, 0),
+    gzipJsBytes: files.reduce((sum, item) => sum + item.gzipBytes, 0),
+    decodedCssBytes: css.reduce((sum, item) => sum + item.bytes, 0),
+    caps: {
+      decodedJsBytes: caps.decodedJsBytes,
+      gzipJsBytes: caps.gzipJsBytes,
+      decodedCssBytes: caps.decodedCssBytes,
+    },
+    modules,
+    requiredModules,
+  };
+
+  const problems = [];
+  if (report.decodedJsBytes > caps.decodedJsBytes) {
+    problems.push(
+      `decoded JavaScript is ${report.decodedJsBytes} bytes, cap is ${caps.decodedJsBytes}`,
+    );
+  }
+  if (report.gzipJsBytes > caps.gzipJsBytes) {
+    problems.push(`gzip JavaScript is ${report.gzipJsBytes} bytes, cap is ${caps.gzipJsBytes}`);
+  }
+  if (report.decodedCssBytes > caps.decodedCssBytes) {
+    problems.push(
+      `decoded CSS is ${report.decodedCssBytes} bytes, cap is ${caps.decodedCssBytes}`,
+    );
+  }
+  for (const installer of requiredModules) {
+    if (!modules.includes(installer)) {
+      problems.push(`required module is missing from the build output: ${installer}`);
+    }
+  }
+
+  return { report, problems };
 }
-if (problems.length > 0) {
-  console.error(problems.join("\n"));
-  process.exit(1);
+
+/** Measure, persist `bundle-metrics.json` and return the process exit code. */
+export function main(argv = process.argv.slice(2), caps = DEFAULT_CAPS) {
+  const directory = argv[0] ?? "dist";
+  const { report, problems } = measureBundle(directory, caps);
+  writeFileSync(join(directory, METRICS_FILE), JSON.stringify(report, null, 2) + "\n");
+  console.log(JSON.stringify(report, null, 2));
+  if (problems.length > 0) {
+    console.error(problems.join("\n"));
+    return 1;
+  }
+  return 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main();
 }

@@ -9,8 +9,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { OVERVIEW_ASSET_MOUNT } from "./paths.mjs";
+
 export const ENTRY_KEY = "src/main.ts";
-export const URL_PREFIX = "/assets/overview";
+export const URL_PREFIX = OVERVIEW_ASSET_MOUNT;
 
 export function readManifest(directory) {
   return JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));

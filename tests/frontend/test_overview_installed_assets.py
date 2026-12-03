@@ -430,6 +430,20 @@ def test_the_image_gate_enforces_both_early_caps_with_node_gzip() -> None:
     assert "200 * 1024" in metrics_script
 
 
+def test_the_build_stage_runs_the_behavioral_gate_suite() -> None:
+    """AC15: the pinned Node build stage executes the real gate regression suite."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    package = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
+
+    assert package["scripts"]["test:gate"] == "node --test scripts/*.test.mjs"
+    assert "npm run test:gate" in dockerfile
+    # The gate suite reads the freshly emitted registration inventory.
+    assert dockerfile.index("RUN npm run build") < dockerfile.index("RUN npm run test:gate")
+    assert (FRONTEND / "scripts" / "bundle-metrics.test.mjs").is_file()
+    assert (FRONTEND / "scripts" / "registration.test.mjs").is_file()
+    assert (FRONTEND / "scripts" / "preload-base.test.mjs").is_file()
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = REPO_ROOT / "frontend" / "overview"
 
@@ -497,6 +511,7 @@ def test_the_build_output_registration_gate_preserves_the_approved_modules() -> 
     assert "registrationGate()" in config
     assert "APPROVED_CHART_DIRECTORIES" in registration
     assert "APPROVED_RENDERERS" in registration
+    assert "APPROVED_COMPONENT_INSTALLERS" in registration
 
 
 def _write_manifest(tmp_path: Path, manifest: dict, files: dict[str, bytes]) -> None:
@@ -544,8 +559,10 @@ def test_a_shared_eager_and_lazy_chunk_is_counted_once_and_stays_eager(tmp_path:
             "dynamicImports": ["b"],
         },
         "a": {"file": "chunks/a.js", "imports": ["shared"], "dynamicImports": []},
-        "b": {"file": "chunks/b.js", "imports": ["shared"], "dynamicImports": []},
+        "b": {"file": "chunks/b.js", "imports": ["shared-alias"], "dynamicImports": []},
+        # Two manifest keys, one emitted URL: the walk must not count it twice.
         "shared": {"file": "chunks/shared.js", "imports": [], "dynamicImports": []},
+        "shared-alias": {"file": "chunks/shared.js", "imports": [], "dynamicImports": []},
     }
     payloads = {
         "entry.js": b"entry",

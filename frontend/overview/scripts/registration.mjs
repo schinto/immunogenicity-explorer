@@ -24,6 +24,17 @@ export const APPROVED_CHART_DIRECTORIES = ["bar", "scatter"];
 /** Renderer installer file names that may appear in the output. */
 export const APPROVED_RENDERERS = ["installSVGRenderer.js"];
 
+// ECharts installers of the approved components, including the transitive
+// support the pinned grid/tooltip installers pull in. Any other component
+// installer (a `DatasetComponent`, for example) is a registration change and
+// must fail the gate.
+export const APPROVED_COMPONENT_INSTALLERS = [
+  "echarts/lib/component/axisPointer/install.js",
+  "echarts/lib/component/grid/install.js",
+  "echarts/lib/component/grid/installSimple.js",
+  "echarts/lib/component/tooltip/install.js",
+];
+
 function normalizeId(id) {
   const posix = String(id).replaceAll("\\", "/");
   const marker = "node_modules/";
@@ -60,6 +71,10 @@ export function registrationProblems(ids) {
     const renderer = id.match(/^echarts\/lib\/renderer\/(install[^/]*\.js)$/);
     if (renderer && !APPROVED_RENDERERS.includes(renderer[1])) {
       problems.push(`unapproved renderer installer in the build output: ${id}`);
+    }
+    const component = id.match(/^echarts\/lib\/component\/[^/]+\/install[^/]*\.js$/);
+    if (component && !APPROVED_COMPONENT_INSTALLERS.includes(id)) {
+      problems.push(`unapproved component installer in the build output: ${id}`);
     }
     if (id.startsWith("echarts/dist/echarts") || id === "echarts/index.js") {
       problems.push(`all-in-one ECharts bundle imported: ${id}`);

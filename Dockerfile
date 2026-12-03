@@ -21,6 +21,12 @@ COPY frontend/overview/src ./src
 COPY frontend/overview/scripts ./scripts
 RUN npm run build
 
+# Behavioral regression suite for the production gates: the real Node
+# measurement (distinct-URL inventory, per-file level-6 gzip, each cap failing
+# independently), the build-output registration gate and the lazy-CSS preload
+# base. It runs against the freshly built `dist/`.
+RUN npm run test:gate
+
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \

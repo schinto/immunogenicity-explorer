@@ -10,7 +10,8 @@
   },
   "scripts": {
     "build": "vite build && node scripts/bundle-metrics.mjs dist",
-    "measure": "node scripts/measure.mjs"
+    "measure": "node scripts/measure.mjs",
+    "test:gate": "node --test scripts/*.test.mjs"
   },
   "dependencies": {
     "echarts": "6.1.0",

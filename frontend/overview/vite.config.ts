@@ -1,6 +1,7 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vite";
 
+import { OVERVIEW_BASE } from "./scripts/paths.mjs";
 import { registrationGate } from "./scripts/registration.mjs";
 
 // The overview is a local Svelte dashboard mounted into the shared server
@@ -11,6 +12,10 @@ import { registrationGate } from "./scripts/registration.mjs";
 // chunk; the image build reads the manifest and writes the emitted entry
 // filename into the served shell, so the page never hardcodes a chunk name.
 export default defineConfig({
+  // Assets are served from the overview mount, not the site root. Without this
+  // base, the preload helper of a dynamic import prefixes emitted CSS with `/`,
+  // producing `/assets/<file>.css` instead of `/assets/overview/assets/<file>.css`.
+  base: OVERVIEW_BASE,
   plugins: [svelte(), registrationGate()],
   build: {
     manifest: "manifest.json",
