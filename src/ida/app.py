@@ -22,6 +22,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ida import __version__
+from ida.api_v2 import _accept_encoding, _accepts_gzip, _etag, _gzip, _if_none_match_matches
+from ida.api_v2 import _snapshot as _verified_v2_snapshot
 from ida.api_v2 import router as api_v2_router
 from ida.data import (
     PAGE_SIZE,
@@ -31,7 +33,17 @@ from ida.data import (
     load_cohorts,
     paginate,
 )
+from ida.data_v2 import DataSnapshotError, encode_json
 from ida.models import Cohort
+from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
+from ida.overview import (
+    InvalidObservationRequestError,
+    build_observation_payload,
+    build_payload,
+    parse_observation_query,
+    parse_structure,
+    resolve_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +159,14 @@ templates.env.filters["count"] = _format_count
 templates.env.filters["rate"] = _format_rate
 
 
+def _format_fixed2(value: object) -> str:
+    """Render an overview number to two decimal places, or an explicit dash."""
+    return DASH if value is None else format(value, ".2f")
+
+
+templates.env.filters["fixed2"] = _format_fixed2
+
+
 @app.exception_handler(DataUnavailableError)
 def data_unavailable(request: Request, exc: DataUnavailableError) -> Response:
     """Answer 503 for unavailable data.
@@ -230,6 +250,90 @@ def cohorts_json(
         "page_size": result.page_size,
         "items": [asdict(cohort) for cohort in result.items],
     }
+
+
+def _overview_body(request: Request, payload: object) -> Response:
+    """Encode one data route body with identity/gzip negotiation."""
+    encoded = encode_json(payload)
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
+    body = _gzip(encoded) if gzip_encoded else encoded
+    headers = {"Vary": "Accept-Encoding"}
+    if gzip_encoded:
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+def _overview_error(status_code: int, error: str, **extra: object) -> JSONResponse:
+    """A fixed, non-persisted JSON error body; never a partial result."""
+    return JSONResponse(
+        {"error": error, **extra},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/overview", response_class=HTMLResponse)
+def overview_page(request: Request) -> Response:
+    """Serve the JS-first shell and its short no-JS notice.
+
+    The shell retains the URL but never validates it, loads A, or renders
+    dashboard results, filters, detail tables or source-dependent status.
+    """
+    return templates.TemplateResponse(request, "overview.html", {})
+
+
+@app.get("/overview/data")
+def overview_data(request: Request) -> Response:
+    """Serve the first-view summary built by the overview service."""
+    values, structural = parse_structure(request.query_params.multi_items())
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
+        if structural:
+            return _overview_error(422, "invalid_filters", fields=sorted(structural))
+        return _overview_error(503, "overview_unavailable")
+    try:
+        filters = resolve_query(values, snapshot)
+    except OverviewInvalidFiltersError as error:
+        return _overview_error(
+            422, "invalid_filters", fields=sorted(structural | set(error.fields))
+        )
+    if structural:
+        return _overview_error(422, "invalid_filters", fields=sorted(structural))
+    return _overview_body(request, build_payload(snapshot, filters))
+
+
+@app.get("/overview/observations")
+def overview_observations(request: Request) -> Response:
+    """Serve the query-independent, versioned observation projection."""
+    try:
+        requested_version = parse_observation_query(request.query_params.multi_items())
+    except InvalidObservationRequestError:
+        return _overview_error(422, "invalid_observation_request")
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Overview snapshot unavailable: %s", type(error).__name__)
+        return _overview_error(503, "overview_unavailable")
+    if requested_version != snapshot.dataset_version:
+        return _overview_error(409, "overview_dataset_updated")
+
+    encoded = encode_json(build_observation_payload(snapshot))
+    gzip_encoded = _accepts_gzip(_accept_encoding(request))
+    body = _gzip(encoded) if gzip_encoded else encoded
+    etag = _etag(body)
+    headers = {
+        "ETag": etag,
+        "Vary": "Accept-Encoding",
+        "Cache-Control": "private, no-cache",
+    }
+    if gzip_encoded:
+        headers["Content-Encoding"] = "gzip"
+    if_none_match = ", ".join(request.headers.getlist("if-none-match"))
+    if _if_none_match_matches(if_none_match, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 @app.get("/health")
