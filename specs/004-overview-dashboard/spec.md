@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | **Draft** |
+| Status | **Frozen** |
 | Revision | 4 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-03 |
 
 Revision 4 revises the early Slice 4 and final JavaScript budgets as separate gates while retaining the pinned ECharts stack and the hard desktop and Android first-view timing gate. It carries forward the JS-first dashboard and two-stage data contract from [frozen revision 3](https://github.com/schinto/immunogenicity-explorer/blob/48120b4bfa278ea6a9ced7c7471dd287f79dce3a/specs/004-overview-dashboard/spec.md). Visual references, scientific behavior, API contracts and Slices 1–3 are unchanged. Revision 3 remains the frozen baseline on `main`; this draft does not authorize any implementation or release.
 
