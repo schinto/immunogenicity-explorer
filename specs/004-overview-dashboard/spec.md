@@ -2,12 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Status | **Frozen** |
-| Revision | 3 |
+| Status | **Draft** |
+| Revision | 4 |
 | Risk | medium |
-| Frozen on | 2026-12-02 |
+| Frozen on | — |
 
-Revision 3 replaces the dual dashboard path and single-payload contract of [frozen revision 2](https://github.com/schinto/immunogenicity-explorer/blob/91ca720dbc22cb41d961e97a0c452f04edef8aa3/specs/004-overview-dashboard/spec.md). It retains the approved visual reference, source links, Methods, and scientific scope. Spec 002 and its API stay unchanged. Revision 2 remains frozen on `main` until the new revision lands; this draft does not authorize work. Spec 004 slice 1 stays blocked pending a frozen revision 3 contract and explicit owner release. Rework against that contract and carry forward the applicable slice review findings.
+Revision 4 revises the early Slice 4 JavaScript budget while retaining the pinned ECharts stack and the hard desktop and Android first-view timing gate. It carries forward the JS-first dashboard and two-stage data contract from [frozen revision 3](https://github.com/schinto/immunogenicity-explorer/blob/48120b4bfa278ea6a9ced7c7471dd287f79dce3a/specs/004-overview-dashboard/spec.md). Visual references, scientific behavior, API contracts and Slices 1–3 are unchanged. Revision 3 remains the frozen baseline on `main`; this draft does not authorize any implementation or release.
 
 ## Goal
 
@@ -128,7 +128,11 @@ Measure JSON body bytes excluding HTTP headers, for successful identity and gzip
 
 The pre-draft sizing probe (compact UTF-8, gzip level 6, pinned runtime checksums verified) measured the modeled default at 104,541 / 20,801 bytes, the modeled baseline at 107,191 / 22,139 bytes, and a 2,297-row observation model at 236,393 / 57,922 bytes (decoded / gzip). This was a prototype, not installed-image evidence or a hardcoded runtime row count.
 
-The first frontend slice must build and measure the production JS bundle with the required registered ECharts modules and reachable lazy chunks. Report the decoded byte total and chunk inventory. If JS exceeds **350 KiB**, stop before subsequent frontend slices and obtain the owner's decision; do not silently raise the cap or drop required functionality. Recheck the final bundle at implementation acceptance.
+**Early production bundle gate (Slice 4, AC15).** Require **at most 560 KiB (573,440 bytes) decoded JavaScript** and propose **at most 200 KiB (204,800 bytes) gzip JavaScript**. Build the pinned stack with the required registered ECharts modules. Starting from the installed overview entry in the production manifest, inventory every distinct reachable JavaScript URL, including eager, shared and lazy chunks; count each URL once per total, even when not requested before first paint. Sum exact installed file byte lengths for the decoded total. For the reproducible gzip budget, compress each of the same files separately using `node:zlib` `gzipSync` with explicit level 6 and default remaining options on the pinned build Node version. Sum exact gzip member lengths, including framing. Record Node and zlib versions, URL inventory, module registrations, per-file bytes, and totals for both encodings. This gzip measurement is a build budget, not a claim that the deployed origin serves gzip for static files; record any observed HTTP encoding separately. CSS is not part of either JS total and its existing cap is unchanged.
+
+**Sizing evidence, not a pass.** [PR #41](https://github.com/schinto/immunogenicity-explorer/pull/41) at `7e12e3302abbbe09ac09f486594d14f8faece295` had one reachable JS chunk. Its [production image job](https://github.com/schinto/immunogenicity-explorer/actions/runs/47091557562/job/144201569280) recorded 534,806 installed decoded bytes and Vite reported `182.85 kB` gzip for the emitted entry, a rounded build figure (approximately 182,850 bytes). The proposed gzip cap leaves about 12% headroom over that figure. Use exact byte measurements from the installed artifact for the new gate, not the rounded log, a compression ratio, or a successful build alone.
+
+Given the installed Slice 4 production artifact, when its complete reachable JS inventory is measured, then both totals must be within their respective caps, with the required module registrations verified. Missing evidence or a cap violation blocks progression to Slice 5; report the exact totals or evidence gap and ask the owner rather than removing functionality or changing a cap. Passing this early gate does not establish final acceptance. On the final installed implementation, independently require the existing **p95 ≤ 2.5 s on each of desktop and 390 CSS px Android**, under the protocol above. Missing or failing timing evidence blocks acceptance regardless of bundle size.
 
 ### Query contract and recovery
 
@@ -305,7 +309,7 @@ Proposed implementation paths only; the spec PR changes none of them.
 1. Confirm revision 3 is frozen, the separate JS-first guidance PR is merged, and the owner has explicitly released rework. Use the pinned A/B contracts; retain and fix applicable slice 1 server findings, replace the duplicate dashboard with the shell/notice, and build query/error handling, C1/C6 and the versioned reusable observation response (R1–R3, R7–R8, AC17, AC22). Record the early size-verifier feasibility exercise under Owner-approved budgets before proceeding to Slice 2. Leave unimplemented panels out of public readiness claims.
 2. Add server distribution, context and year series, summary values and membership references (R4–R6, R9–R10, R12, AC18).
 3. Add the minimal SC/IV card data with explicit matching, ordering, counts and limits (R4, R10, R12, AC16).
-4. First frontend slice: use the approved revision 2 visual reference. Build and package the pinned stack and required chart modules, then measure and report the production JS bundle. If it exceeds 350 KiB, stop for the owner's decision (AC15).
+4. First frontend slice: keep the existing Slice 4 card and PR #41 paused until revision 4 is reviewed, frozen on `main`, and the host confirms a successful holdout update for that exact freeze. Resume only on separate owner authorization. Use the approved revision 2 visual reference and the pinned stack. Verify the early production bundle gate above and carry forward applicable PR #41 review findings; stop if any required evidence is missing or a cap is exceeded (AC15).
 5. Render the complete Svelte dashboard, tables, linked filters, background observations, source links and notes; add the Jinja Methods page and navigation. Verify timing and body budgets, recovery, system theme, desktop/phone functional equivalence and no-JS notice (AC13–AC15, AC17–AC22).
 
 ## Risks and open points
@@ -313,6 +317,7 @@ Proposed implementation paths only; the spec PR changes none of them.
 - The owner retains interactive charts and keyboard/touch equivalents without maintaining a second dashboard. A detail failure temporarily prevents cohort-level inspection; the validated aggregates remain usable with explicit detail recovery. Without JS, the supported alternatives are the cohort table and the pinned data download, not feature-equivalent dashboard controls.
 - Review the pinned A source reconciliation before building C. The owner withdrew the earlier 15-trial reference. Verify C4 against independently recounted group keys and distinct totals using the frozen inputs and matching rules; no fixed C4 reference number is an acceptance condition.
 - The owner approved the budget thresholds above. Record the representative timing query and the browser-visible readiness assertion in the implementation handoff. The approved desktop/390 px light/dark handoff is linked above and remains separate from runtime acceptance. Do not change B's asset contract inside C.
+- **Open before freeze — final shipped JavaScript budget.** The owner authorized 560 KiB for the early gate. The unchanged final asset row above still requires 350 KiB decoded, which the measured Slice 4 artifact already exceeds. Confirm whether to keep that stricter final target or apply the early decoded and gzip limits to the final bundle as separate asset gates. Do not infer a final change from the early decision. Either way, keep the final desktop and Android timing gate unchanged and hard.
 - Rollout adds C without stored-data migration or v1 changes. On a failed post-deploy health check, Factory host [`sf-accept deploy`](https://github.com/schinto/software-factory/blob/53bb03fd795854da97c9bf494a0197b491b5ef82/host/sf-accept/sf-accept#L810-L840) automatically restarts the previous image version if a distinct previous version exists, health-checks it, and records `rolled_back` only after success (`rollback_failed` if restoration fails; `failed` if no distinct prior version). See [project deployment and health-check notes](../../deploy/README.md#step-2-verify). A later manual device-smoke failure is not that automatic trigger; route it to the operator and verify `/health` after any recovery. No deployment is requested.
 
 ## Acceptance
