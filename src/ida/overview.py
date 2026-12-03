@@ -3,9 +3,9 @@
 One Python service builds every filtered result and both delivery stages from
 A's complete, verified snapshot: the first-view summary at `/overview/data`
 (view version 2) and the query-independent, lossless observation projection at
-`/overview/observations`. Slice 1 fills C1, C6 and C7; later slices add the
-remaining panels without changing this computation. The shell at `/overview`
-never loads or aggregates A.
+`/overview/observations`. Slice 1 fills C1, C6 and C7; slice 2 adds C2, C3 and
+C5. Later slices add the remaining panels without changing this computation.
+The shell at `/overview` never loads or aggregates A.
 """
 
 from __future__ import annotations
@@ -479,6 +479,123 @@ def _c1(rows: Sequence[ProjectedRow]) -> dict[str, object]:
     }
 
 
+def _c2(rows: Sequence[ProjectedRow], filters: OverviewFilters) -> dict[str, object]:
+    """ADA histogram over the selected exposed rows; every class stays present."""
+    buckets: dict[str, list[ProjectedRow]] = {key: [] for key in ADA_BINS}
+    for row in rows:
+        exact_rate = _exact_rate(row)
+        assert exact_rate is not None
+        buckets[ada_bin(exact_rate)].append(row)
+    bins = []
+    for key in ADA_BINS:
+        members = buckets[key]
+        small = 0
+        for row in members:
+            n = row.derived["ada_n"]
+            assert isinstance(n, int)
+            if n < 10:
+                small += 1
+        bins.append(
+            {
+                "key": key,
+                "cohorts": len(members),
+                "small_cohorts": small,
+                "observations": [row.source_index for row in members],
+            }
+        )
+    return {
+        "scale": filters.params.get("scale", "linear"),
+        "zero_positive": len(buckets["zero"]),
+        "bins": bins,
+    }
+
+
+#: C3 facet keys, in frozen order.
+CONTEXT_FACETS: tuple[str, ...] = ("indication", "route", "modality", "species")
+
+#: Display label for a missing category value.
+MISSING_LABEL = "Not reported"
+
+
+def _spelling_variants(values: Sequence[str]) -> list[list[str]]:
+    """Pairs of labels in one facet that differ only by letter case."""
+    real = [value for value in values if value != MISSING]
+    pairs = [
+        sorted([left, right])
+        for position, left in enumerate(real)
+        for right in real[position + 1 :]
+        if left != right and left.casefold() == right.casefold()
+    ]
+    pairs.sort()
+    return pairs
+
+
+def _c3(rows: Sequence[ProjectedRow]) -> dict[str, object]:
+    """Exact, case-distinct context groups with missing last and variant notes."""
+    facets = []
+    for facet in CONTEXT_FACETS:
+        buckets: dict[str, list[ProjectedRow]] = {}
+        for row in rows:
+            buckets.setdefault(_facet_value(row, facet), []).append(row)
+        groups = [
+            {
+                "value": value,
+                "label": MISSING_LABEL if value == MISSING else value,
+                "cohorts": len(members),
+                "observations": [row.source_index for row in members],
+            }
+            for value, members in buckets.items()
+        ]
+        groups.sort(key=lambda group: (str(group["label"]), str(group["value"])))
+        groups = [group for group in groups if group["value"] != MISSING] + [
+            group for group in groups if group["value"] == MISSING
+        ]
+        facets.append(
+            {
+                "key": facet,
+                "groups": groups,
+                "spelling_variants": _spelling_variants([group["value"] for group in groups]),
+            }
+        )
+    return {"facets": facets}
+
+
+def _median(values: Sequence[Fraction]) -> Fraction:
+    """Median of exact values; the mean of the middle two for an even count."""
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _c5(rows: Sequence[ProjectedRow]) -> dict[str, object]:
+    """Cohort counts and exact medians per trial start year, unknown last."""
+    buckets: dict[str, list[ProjectedRow]] = {}
+    for row in rows:
+        buckets.setdefault(_facet_value(row, "year"), []).append(row)
+    years = []
+    for year in _ordered(buckets):
+        members = buckets[year]
+        median: Decimal | None = None
+        if year != MISSING and len(members) >= 10:
+            rates: list[Fraction] = []
+            for row in members:
+                exact_rate = _exact_rate(row)
+                assert exact_rate is not None
+                rates.append(exact_rate)
+            median = _fraction_to_decimal(_median(rates))
+        years.append(
+            {
+                "year": year,
+                "cohorts": len(members),
+                "median_pct": median,
+                "observations": [row.source_index for row in members],
+            }
+        )
+    return {"years": years}
+
+
 def _assay_sensitivity_state(row: ProjectedRow) -> str:
     text = row.clinical["ADA assay sensitivity or calculation"].strip().casefold()
     if text == "not tested":
@@ -635,6 +752,9 @@ def build_payload(snapshot: Snapshot, filters: OverviewFilters) -> dict[str, obj
         },
         "panels": {
             "c1": c1,
+            "c2": _c2(exposed, filters),
+            "c3": _c3(exposed),
+            "c5": _c5(exposed),
             "c6": _c6(exposed, _source_diagnostics(snapshot, filters)),
             "c7": _c7(filters, naive),
         },
