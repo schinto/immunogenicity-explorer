@@ -196,14 +196,11 @@ def test_stylesheet_declares_only_the_local_faces() -> None:
 
 
 def test_assets_deliver_no_script_and_no_mockup_diagnostic() -> None:
-    """AC7: B ships no top-level script; spec 004 owns the `overview/` subdirectory."""
-    entries = sorted(path.name for path in STATIC_DIR.iterdir())
-    delivered = sorted(path.name for path in STATIC_DIR.iterdir() if path.is_file())
-    subdirectories = sorted(path.name for path in STATIC_DIR.iterdir() if path.is_dir())
+    """AC7: B ships no script and neither mockup diagnostic marker."""
+    delivered = sorted(path.name for path in STATIC_DIR.iterdir())
 
     assert delivered == sorted([*MANIFEST, *NOTICES])
-    assert subdirectories == ["overview"]
-    assert not any(name.endswith((".js", ".mjs", ".ts")) for name in entries)
+    assert not any(name.endswith((".js", ".mjs", ".ts")) for name in delivered)
 
     css = fetch("/assets/explorer.css").text
     for marker in ("<script", "auditMockup", "#mockup-check", "Mockup check"):

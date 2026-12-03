@@ -2986,8 +2986,8 @@ def test_primary_navigation_tracks_the_active_destination() -> None:
     }
     for path, current in cases.items():
         links = _navigation(client.get(path).text)
-        assert [link["text"] for link in links] == ["Overview", "Cohorts", "Methods"], path
-        assert [link["href"] for link in links] == ["/overview", "/", "/about/methods"], path
+        assert [link["text"] for link in links] == ["Cohorts", "Overview", "Methods"], path
+        assert [link["href"] for link in links] == ["/", "/overview", "/about/methods"], path
         assert [link["text"] for link in links if link["current"]] == current, path
 
 
