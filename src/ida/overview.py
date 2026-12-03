@@ -11,11 +11,14 @@ The shell at `/overview` never loads or aggregates A.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from ida.data_v2 import ProjectedRow, Snapshot
@@ -974,4 +977,98 @@ def build_observation_payload(snapshot: Snapshot) -> dict[str, object]:
         "rows": len(values),
         "dictionaries": dictionaries,
         "columns": {name: columns[name] for name in OBSERVATION_COLUMNS},
+    }
+
+
+#: The installed directory of the built overview assets.
+OVERVIEW_STATIC_DIR = Path(__file__).parent / "static" / "overview"
+
+#: The same-origin URL prefix of the built overview assets.
+OVERVIEW_URL_PREFIX = "/assets/overview"
+
+#: The stable manifest entry key of the overview dashboard.
+OVERVIEW_ENTRY_KEY = "src/main.ts"
+
+#: The fixed entry file name; other chunks stay content-addressed.
+OVERVIEW_ENTRY_FILE = "main.js"
+
+#: The owner-approved decoded production JavaScript cap, including lazy chunks.
+OVERVIEW_JS_BUDGET = 350 * 1024
+
+
+class OverviewBundleError(RuntimeError):
+    """The built overview artifact is missing or inconsistent."""
+
+
+def overview_static_dir() -> Path:
+    """The installed `ida/static/overview/` directory of the current package."""
+    return OVERVIEW_STATIC_DIR
+
+
+def read_overview_manifest(directory: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read the Vite build manifest from the installed overview directory."""
+    manifest_path = (directory or OVERVIEW_STATIC_DIR) / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise OverviewBundleError(f"cannot read the overview manifest: {manifest_path}") from error
+    if not isinstance(manifest, dict) or OVERVIEW_ENTRY_KEY not in manifest:
+        raise OverviewBundleError("the overview manifest has no dashboard entry")
+    return manifest
+
+
+def overview_bundle(directory: Path | None = None) -> dict[str, Any]:
+    """Resolve the entry and every reachable chunk, including lazy ones.
+
+    The manifest is the single source of truth for emitted files. Reachable
+    static imports and dynamic imports are traversed from the entry; the result
+    records each file with its decoded byte count so the JavaScript budget is
+    measured on the actual artifact rather than on a chunk-name guess.
+    """
+    root = directory or OVERVIEW_STATIC_DIR
+    manifest = read_overview_manifest(root)
+    entry = manifest[OVERVIEW_ENTRY_KEY]
+
+    seen: set[str] = set()
+    queue: list[tuple[str, bool]] = [(OVERVIEW_ENTRY_KEY, False)]
+    chunks: list[dict[str, object]] = []
+    while queue:
+        key, lazy = queue.pop()
+        if key in seen:
+            continue
+        record = manifest.get(key)
+        if not isinstance(record, dict):
+            raise OverviewBundleError(f"dangling manifest reference: {key}")
+        seen.add(key)
+        for next_key in record.get("imports", []):
+            queue.append((str(next_key), lazy))
+        for next_key in record.get("dynamicImports", []):
+            queue.append((str(next_key), True))
+        for file in [record.get("file"), *record.get("css", [])]:
+            if not isinstance(file, str) or not file.endswith(".js"):
+                continue
+            path = root / file
+            if not path.is_file():
+                raise OverviewBundleError(f"missing emitted chunk: {file}")
+            chunks.append(
+                {
+                    "key": key,
+                    "file": file,
+                    "url": f"{OVERVIEW_URL_PREFIX}/{file}",
+                    "bytes": path.stat().st_size,
+                    "lazy": lazy,
+                }
+            )
+
+    chunks.sort(key=lambda chunk: str(chunk["file"]))
+    entry_file = entry.get("file")
+    if not isinstance(entry_file, str):
+        raise OverviewBundleError("the overview entry has no emitted file")
+    return {
+        "entry": OVERVIEW_ENTRY_KEY,
+        "entry_file": entry_file,
+        "entry_url": f"{OVERVIEW_URL_PREFIX}/{entry_file}",
+        "chunks": chunks,
+        "decoded_js_bytes": sum(int(chunk["bytes"]) for chunk in chunks),
+        "budget_bytes": OVERVIEW_JS_BUDGET,
     }

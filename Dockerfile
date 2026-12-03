@@ -3,6 +3,24 @@
 # The dataset is baked in at build time and verified via SHA-256
 # (scripts/fetch_data.py). The image is therefore immutable and needs no network
 # at runtime. Data license: CC BY 4.0, see DATA.md.
+
+# Pinned overview frontend toolchain (spec 004). Node.js 24.22.3 with its
+# bundled npm 11.19.1 builds the local Svelte/ECharts bundle; `npm ci` installs
+# exactly the committed package-lock.json. This stage is discarded, so the
+# shipped image carries no Node runtime or dev server.
+FROM node:24.22.3-bookworm-slim@sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1 AS overview-build
+
+WORKDIR /build
+COPY frontend/overview/package.json frontend/overview/package-lock.json frontend/overview/.nvmrc ./
+RUN test "$(node --version)" = "v24.22.3" \
+    && test "$(npm --version)" = "11.19.1" \
+    && test "$(cat .nvmrc)" = "24.22.3"
+RUN npm ci
+COPY frontend/overview/tsconfig.json frontend/overview/svelte.config.js frontend/overview/vite.config.ts ./
+COPY frontend/overview/src ./src
+COPY frontend/overview/scripts ./scripts
+RUN npm run build
+
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -15,6 +33,9 @@ WORKDIR /app
 # Dependencies first, so the Docker layer is kept on code changes
 COPY pyproject.toml README.md ./
 COPY src ./src
+# The built overview bundle is installed as `ida/static/overview/` package data
+# and served by the existing `/assets` mount. No HTML entry is emitted.
+COPY --from=overview-build /build/dist ./src/ida/static/overview
 RUN pip install --no-cache-dir .
 
 # Package gate (spec 003): the installed wheel, not the source tree, must carry
@@ -54,6 +75,22 @@ for name in REQUIRED:
 if problems:
     sys.exit("installed package is missing static assets:\n" + "\n".join(problems))
 print(f"installed package assets OK: {static_dir}")
+PY
+
+# Overview bundle gate (spec 004, AC15): the installed package, not the source
+# tree, must carry the Vite manifest, the stable entry and every reachable
+# chunk, each a nonempty regular file. The decoded JavaScript total is recorded
+# for the handoff; the owner-approved 350 KiB cap is a separate gate decision.
+RUN python - <<'PY'
+from ida.overview import overview_bundle
+
+bundle = overview_bundle()
+print(
+    "installed overview bundle OK: "
+    f"{bundle['decoded_js_bytes']} decoded JS bytes, "
+    f"{len(bundle['chunks'])} reachable chunks, "
+    f"entry {bundle['entry_url']}"
+)
 PY
 
 # Bake in the dataset (network only at build time, fixed checksums)

@@ -1,0 +1,24 @@
+{
+  "name": "immunogenicity-overview",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@11.19.1",
+  "engines": {
+    "node": "24.22.3",
+    "npm": "11.19.1"
+  },
+  "scripts": {
+    "build": "vite build",
+    "measure": "node scripts/measure.mjs"
+  },
+  "dependencies": {
+    "echarts": "6.1.0",
+    "svelte": "5.57.3"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.3.8"
+  }
+}
