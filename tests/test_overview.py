@@ -673,11 +673,66 @@ def test_exposure_partition_and_separate_baseline(
         "observations": [18, 19],
     }
     assert with_baseline["plot_points"]["ref"] == default["plot_points"]["ref"]
+
+    # C2, C3 and C5 share the same selected exposed membership with and
+    # without the optional naive baseline; naive rows are never pooled in.
+    exposed_refs = [1, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16]
+    for view in (default, with_baseline):
+        panels = view["panels"]
+        assert (
+            sorted(ref for entry in panels["c2"]["bins"] for ref in entry["observations"])
+            == exposed_refs
+        )
+        for facet in panels["c3"]["facets"]:
+            assert (
+                sorted(ref for group in facet["groups"] for ref in group["observations"])
+                == exposed_refs
+            )
+        assert (
+            sorted(ref for entry in panels["c5"]["years"] for ref in entry["observations"])
+            == exposed_refs
+        )
+        assert [entry["year"] for entry in panels["c5"]["years"]] == ["1999", "2026"]
+        years = {entry["year"]: entry for entry in panels["c5"]["years"]}
+        assert years["1999"]["cohorts"] == 10
+        assert years["1999"]["median_pct"] == 10
+        assert years["2026"]["cohorts"] == 1
+        assert years["2026"]["median_pct"] is None
+
     # Both naive spellings appear only in the requested baseline.
     observations = _decoded_columns(_observations().json())
     assert {row["exposure"] for row in observations} == {"exposed", "naive"}
     naive = [row for row in observations if row["exposure"] == "naive"]
     assert [row["source_index"] for row in naive] == [18, 19]
+
+    # Every panel reference resolves in the unchanged detail snapshot, and
+    # both exposure partitions remain present there.
+    by_ref = {row["source_index"]: row for row in observations}
+    panel_refs = (
+        [ref for entry in with_baseline["panels"]["c2"]["bins"] for ref in entry["observations"]]
+        + [
+            ref
+            for facet in with_baseline["panels"]["c3"]["facets"]
+            for group in facet["groups"]
+            for ref in group["observations"]
+        ]
+        + [ref for entry in with_baseline["panels"]["c5"]["years"] for ref in entry["observations"]]
+    )
+    for ref in panel_refs:
+        assert by_ref[ref]["exposure"] == "exposed"
+    assert by_ref[18]["exposure"] == "naive"
+    assert by_ref[19]["exposure"] == "naive"
+
+    # hide_small drops the n = 4 cohort, taking 1999 below ten, so its median
+    # becomes null; the threshold applies to the single-cohort 2026 too.
+    hidden = _data("/overview/data?hide_small=1").json()
+    hidden_years = {entry["year"]: entry for entry in hidden["panels"]["c5"]["years"]}
+    assert hidden_years["1999"]["cohorts"] == 9
+    assert hidden_years["1999"]["observations"] == [1, 8, 9, 10, 12, 13, 14, 15, 16]
+    assert hidden_years["1999"]["median_pct"] is None
+    assert hidden_years["2026"]["cohorts"] == 1
+    assert hidden_years["2026"]["median_pct"] is None
+    assert 6 not in hidden["plot_points"]["ref"]
 
 
 def test_idc_selection_ties_and_no_reselection(
@@ -1346,6 +1401,24 @@ def test_typed_boundaries_beat_rounded_wire_values(
     assert 1 in _data("/overview/data?ada_bin=0-10").json()["plot_points"]["ref"]
     assert c6["discrepancy_over_2_pp"] == 5
 
+    # C2 must use the same unrounded typed rate in both scale modes: the two
+    # giant cohorts whose wire rate is 10 stay in 0-10, and exact 10 is in
+    # 10-20. Binning the serialized percentage would put both in 10-20.
+    for suffix in ("", "?scale=log"):
+        c2 = _data(f"/overview/data{suffix}").json()["panels"]["c2"]
+        bins = {entry["key"]: entry for entry in c2["bins"]}
+        assert 1 in bins["0-10"]["observations"]
+        assert 2 in bins["0-10"]["observations"]
+        assert 1 not in bins["10-20"]["observations"]
+        assert 2 not in bins["10-20"]["observations"]
+        assert 5 in bins["10-20"]["observations"]
+        assert bins["0-10"]["cohorts"] == len(bins["0-10"]["observations"])
+        assert bins["10-20"]["cohorts"] == len(bins["10-20"]["observations"])
+        assert sum(entry["cohorts"] for entry in c2["bins"]) == len(payload["plot_points"]["ref"])
+        assert sorted(ref for entry in c2["bins"] for ref in entry["observations"]) == sorted(
+            payload["plot_points"]["ref"]
+        )
+
     # 2: typed 0.5000000000001 pp is flagged although the wire shows 0.5.
     just_above_half = decoded[2]
     assert just_above_half["source_rate_pct"] == 10.5
@@ -1956,26 +2029,26 @@ def test_c2_distribution_bins_scale_and_small(
         "80-90",
         "90-100",
     ]
-    bins = {entry["key"]: entry for entry in c2["bins"]}
-    assert bins["zero"]["cohorts"] == 2
-    assert bins["zero"]["small_cohorts"] == 1
-    assert bins["zero"]["observations"] == [1, 6]
-    assert bins["0-10"]["cohorts"] == 1
-    assert bins["0-10"]["observations"] == [2]
+    # Every ordered class, its cohort and small-cohort counts and its refs.
+    expected = [
+        ("zero", 2, 1, [1, 6]),
+        ("0-10", 1, 0, [2]),
+        ("10-20", 2, 1, [3, 4]),
+        ("20-30", 1, 0, [9]),
+        ("30-40", 1, 0, [10]),
+        ("40-50", 1, 0, [11]),
+        ("50-60", 1, 0, [12]),
+        ("60-70", 1, 0, [13]),
+        ("70-80", 1, 0, [14]),
+        ("80-90", 1, 0, [15]),
+        ("90-100", 3, 0, [5, 7, 8]),
+    ]
+    assert [
+        (entry["key"], entry["cohorts"], entry["small_cohorts"], entry["observations"])
+        for entry in c2["bins"]
+    ] == expected
     # The exact bound 10 enters the higher class; n = 10 is not small.
-    assert bins["10-20"]["cohorts"] == 2
-    assert bins["10-20"]["small_cohorts"] == 1
-    assert bins["10-20"]["observations"] == [3, 4]
-    assert bins["20-30"]["observations"] == [9]
-    assert bins["30-40"]["observations"] == [10]
-    assert bins["40-50"]["observations"] == [11]
-    assert bins["50-60"]["observations"] == [12]
-    assert bins["60-70"]["observations"] == [13]
-    assert bins["70-80"]["observations"] == [14]
-    assert bins["80-90"]["observations"] == [15]
-    # Exact 90 and exact 100 both enter the last class.
-    assert bins["90-100"]["cohorts"] == 3
-    assert bins["90-100"]["observations"] == [5, 7, 8]
+    assert sum(entry["cohorts"] for entry in c2["bins"]) == 15
 
     # Log mode changes only the count axis, never membership or zero visibility.
     log = _data("/overview/data?scale=log").json()["panels"]["c2"]
@@ -1990,27 +2063,57 @@ def test_c2_distribution_bins_scale_and_small(
 
     # Hide small cohorts removes only n < 10; n = 10 stays.
     hidden = _data("/overview/data?hide_small=1").json()
-    hidden_bins = {entry["key"]: entry for entry in hidden["panels"]["c2"]["bins"]}
-    assert [entry["key"] for entry in hidden["panels"]["c2"]["bins"]] == [
-        entry["key"] for entry in c2["bins"]
+    hidden_expected = [
+        ("zero", 1, 0, [1]),
+        ("0-10", 1, 0, [2]),
+        ("10-20", 1, 0, [4]),
+        ("20-30", 1, 0, [9]),
+        ("30-40", 1, 0, [10]),
+        ("40-50", 1, 0, [11]),
+        ("50-60", 1, 0, [12]),
+        ("60-70", 1, 0, [13]),
+        ("70-80", 1, 0, [14]),
+        ("80-90", 1, 0, [15]),
+        ("90-100", 3, 0, [5, 7, 8]),
     ]
-    assert hidden_bins["zero"]["observations"] == [1]
-    assert hidden_bins["zero"]["small_cohorts"] == 0
-    assert hidden_bins["10-20"]["observations"] == [4]
-    assert hidden_bins["10-20"]["small_cohorts"] == 0
+    assert [
+        (
+            entry["key"],
+            entry["cohorts"],
+            entry["small_cohorts"],
+            entry["observations"],
+        )
+        for entry in hidden["panels"]["c2"]["bins"]
+    ] == hidden_expected
+    assert hidden["panels"]["c2"]["zero_positive"] == 1
     assert 4 in hidden["plot_points"]["ref"]
     assert 3 not in hidden["plot_points"]["ref"]
     assert 6 not in hidden["plot_points"]["ref"]
 
     # A narrowed view keeps every key and reports explicit zero bins.
     narrowed = _data("/overview/data?ada_bin=zero").json()["panels"]["c2"]
-    assert [entry["key"] for entry in narrowed["bins"]] == [entry["key"] for entry in c2["bins"]]
-    narrowed_bins = {entry["key"]: entry for entry in narrowed["bins"]}
-    assert narrowed_bins["zero"]["cohorts"] == 2
-    for key in ("0-10", "10-20", "20-30", "90-100"):
-        assert narrowed_bins[key]["cohorts"] == 0
-        assert narrowed_bins[key]["small_cohorts"] == 0
-        assert narrowed_bins[key]["observations"] == []
+    narrowed_expected = [
+        ("zero", 2, 1, [1, 6]),
+        ("0-10", 0, 0, []),
+        ("10-20", 0, 0, []),
+        ("20-30", 0, 0, []),
+        ("30-40", 0, 0, []),
+        ("40-50", 0, 0, []),
+        ("50-60", 0, 0, []),
+        ("60-70", 0, 0, []),
+        ("70-80", 0, 0, []),
+        ("80-90", 0, 0, []),
+        ("90-100", 0, 0, []),
+    ]
+    assert [
+        (
+            entry["key"],
+            entry["cohorts"],
+            entry["small_cohorts"],
+            entry["observations"],
+        )
+        for entry in narrowed["bins"]
+    ] == narrowed_expected
 
     # A valid empty view still carries every fixed class and facet contract.
     empty = _data("/overview/data?has_assay=1").json()
@@ -2037,25 +2140,33 @@ def test_c2_distribution_bins_scale_and_small(
 
 
 def _context_rows() -> list[dict[str, str]]:
-    """Case-only categories, a non-case control and explicit missing values."""
+    """Case-only categories, a non-case control and explicit missing values.
+
+    The rates make every group's mean differ from its count, so ordering by
+    rate or by count would disagree with ordering by displayed name:
+    indication name order is A, B, a but rate order is a (90), missing (70),
+    B (50), A (mean 15); route name order starts Intravenous (50) but rate
+    order starts missing (60). Count order also starts with the two-cohort
+    groups, not with the first displayed name.
+    """
     specs = [
-        (1, "Disease A", "Subcutaneous"),
-        (2, "Disease A", "subcutaneous"),
-        (3, "Disease a", "Subcutaneous"),
-        (4, "Disease B", "Intravenous"),
-        (5, "", ""),
+        (1, "Disease A", "Subcutaneous", 1),
+        (2, "Disease A", "subcutaneous", 2),
+        (3, "Disease a", "Subcutaneous", 9),
+        (4, "Disease B", "Intravenous", 5),
+        (5, "", "", 7),
     ]
     return [
         _ada_row(
             index,
-            1,
+            x,
             10,
             **{
                 "Disease Indication Category": indication,
                 "Therapeutic Route of Administration": route,
             },
         )
-        for index, indication, route in specs
+        for index, indication, route, x in specs
     ]
 
 
@@ -2145,36 +2256,38 @@ def test_c3_context_groups_and_spelling_variants(
 
 
 def _year_rows() -> list[dict[str, str]]:
-    """Consecutive years with 10, 9 and 10 cohorts, exact medians and missing."""
-    rows: list[dict[str, str]] = []
-    index = 0
-    # 2001: rates 5..50 in steps of five -> median (25 + 30) / 2 = 27.5.
-    for x in range(1, 11):
-        index += 1
-        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2001-06-01"}))
-    # 2002: nine cohorts -> below the median-line threshold.
-    for x in range(1, 10):
-        index += 1
-        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2002-06-01"}))
-    # 2003: rates 10..55 -> median (30 + 35) / 2 = 32.5.
-    for x in range(2, 12):
-        index += 1
-        rows.append(_ada_row(index, x, 20, **{"Trial Start Date": "2003-06-01"}))
-    # 2004: middle two exact rates are 1/3 each -> median 1/3.
-    for x in (0, 0, 0, 0):
-        index += 1
-        rows.append(_ada_row(index, x, 10, **{"Trial Start Date": "2004-03-01"}))
-    for _ in range(4):
-        index += 1
-        rows.append(_ada_row(index, 1, 3, **{"Trial Start Date": "2004-03-01"}))
-    for _ in range(2):
-        index += 1
-        rows.append(_ada_row(index, 10, 10, **{"Trial Start Date": "2004-03-01"}))
-    # Missing/invalid year prefixes.
-    for date in ("", "18xx", "not a year"):
-        index += 1
-        rows.append(_ada_row(index, 1, 20, **{"Trial Start Date": date}))
-    return rows
+    """Out-of-order source: missing dates, 10/9/10, exact thirds and an odd 11.
+
+    Groups are round-robin interleaved so insertion order is neither
+    chronological nor grouped: the first row has a blank date and the 2026
+    lookalike ``20`` is not a year. The 2004 group keeps four n = 3 rows so
+    ``hide_small=1`` drops that year below the ten-cohort median gate.
+    """
+    groups: list[list[tuple[str, int, int]]] = [
+        [
+            (date, x, 20)
+            for date, x in zip(
+                ("", "18xx", "not a year", "199", "20", "", "0000", "999", "", "abcd"),
+                (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+                strict=False,
+            )
+        ],
+        [("2001-06-01", x, 20) for x in range(1, 11)],
+        [("2002-06-01", x, 20) for x in range(1, 10)],
+        [("2003-06-01", x, 20) for x in range(2, 12)],
+        [("2004-03-01", x, n) for x, n in [(0, 10)] * 4 + [(1, 3)] * 4 + [(10, 10)] * 2],
+        [("2005-05-01", x, 20) for x in (1, 1, 1, 1, 1, 6, 12, 12, 12, 12, 12)],
+    ]
+    specs = [
+        group[position]
+        for position in range(max(len(group) for group in groups))
+        for group in groups
+        if position < len(group)
+    ]
+    return [
+        _ada_row(index, x, n, **{"Trial Start Date": date})
+        for index, (date, x, n) in enumerate(specs, 1)
+    ]
 
 
 def test_c5_year_counts_order_and_exact_medians(
@@ -2185,20 +2298,31 @@ def test_c5_year_counts_order_and_exact_medians(
 
     c5 = _data().json()["panels"]["c5"]
     years = c5["years"]
-    assert [entry["year"] for entry in years] == ["2001", "2002", "2003", "2004", "~missing"]
+    # Chronological output from interleaved input, unknown-year category last.
+    assert [entry["year"] for entry in years] == [
+        "2001",
+        "2002",
+        "2003",
+        "2004",
+        "2005",
+        "~missing",
+    ]
     by_year = {entry["year"]: entry for entry in years}
     # Consecutive 10 / 9 / 10 cohorts; the middle year keeps its count bar.
     assert by_year["2001"]["cohorts"] == 10
     assert by_year["2002"]["cohorts"] == 9
     assert by_year["2003"]["cohorts"] == 10
     assert by_year["2004"]["cohorts"] == 10
-    assert by_year["~missing"]["cohorts"] == 3
+    assert by_year["2005"]["cohorts"] == 11
+    # Ten unknown-date cohorts: enough for the sample gate, still a null median.
+    assert by_year["~missing"]["cohorts"] == 10
 
-    assert by_year["2001"]["observations"] == list(range(1, 11))
-    assert by_year["2002"]["observations"] == list(range(11, 20))
-    assert by_year["2003"]["observations"] == list(range(20, 30))
-    assert by_year["2004"]["observations"] == list(range(30, 40))
-    assert by_year["~missing"]["observations"] == [40, 41, 42]
+    assert by_year["2001"]["observations"] == [2, 8, 14, 20, 26, 32, 38, 44, 50, 56]
+    assert by_year["2002"]["observations"] == [3, 9, 15, 21, 27, 33, 39, 45, 51]
+    assert by_year["2003"]["observations"] == [4, 10, 16, 22, 28, 34, 40, 46, 52, 57]
+    assert by_year["2004"]["observations"] == [5, 11, 17, 23, 29, 35, 41, 47, 53, 58]
+    assert by_year["2005"]["observations"] == [6, 12, 18, 24, 30, 36, 42, 48, 54, 59, 60]
+    assert by_year["~missing"]["observations"] == [1, 7, 13, 19, 25, 31, 37, 43, 49, 55]
 
     assert by_year["2001"]["median_pct"] == 27.5
     assert by_year["2002"]["median_pct"] is None
@@ -2207,6 +2331,11 @@ def test_c5_year_counts_order_and_exact_medians(
     # not a mean of rounded wire percentages.
     assert by_year["2004"]["median_pct"] == pytest.approx(100 / 3, abs=1e-9)
     assert by_year["2004"]["median_pct"] != pytest.approx(33.33, abs=1e-6)
+    # Eleven odd cohorts with a distinct middle: 30, not the minimum 5 and
+    # not the mean 355/11.
+    assert by_year["2005"]["median_pct"] == 30
+    assert by_year["2005"]["median_pct"] != pytest.approx(5)
+    assert by_year["2005"]["median_pct"] != pytest.approx(355 / 11)
     assert by_year["~missing"]["median_pct"] is None
 
     # The same year key drives the filter and the series.
@@ -2218,14 +2347,35 @@ def test_c5_year_counts_order_and_exact_medians(
 
     unknown = _data("/overview/data?year=%7Emissing").json()["panels"]["c5"]["years"]
     assert [entry["year"] for entry in unknown] == ["~missing"]
-    assert unknown[0]["cohorts"] == 3
+    assert unknown[0]["cohorts"] == 10
     assert unknown[0]["median_pct"] is None
 
     known = _data("/overview/data?year=2001").json()["panels"]["c5"]["years"]
     assert [entry["year"] for entry in known] == ["2001"]
     assert known[0]["median_pct"] == 27.5
 
+    # hide_small removes the four n = 3 rows from 2004, so its count drops
+    # below ten and its median becomes null; the n = 10 rows stay.
+    hidden = _data("/overview/data?hide_small=1").json()
+    hidden_years = {entry["year"]: entry for entry in hidden["panels"]["c5"]["years"]}
+    assert [entry["year"] for entry in hidden["panels"]["c5"]["years"]] == [
+        "2001",
+        "2002",
+        "2003",
+        "2004",
+        "2005",
+        "~missing",
+    ]
+    assert hidden_years["2004"]["cohorts"] == 6
+    assert hidden_years["2004"]["observations"] == [5, 11, 17, 23, 53, 58]
+    assert hidden_years["2004"]["median_pct"] is None
+    assert {29, 35, 41, 47}.isdisjoint(
+        ref for entry in hidden["panels"]["c5"]["years"] for ref in entry["observations"]
+    )
+    assert hidden_years["2001"]["median_pct"] == 27.5
+    assert hidden_years["2005"]["median_pct"] == 30
+
     decoded = {row["source_index"] for row in _decoded_columns(_observations().json())}
     referenced = [ref for entry in years for ref in entry["observations"]]
-    assert len(referenced) == len(set(referenced)) == 42
+    assert len(referenced) == len(set(referenced)) == 60
     assert set(referenced) == decoded
