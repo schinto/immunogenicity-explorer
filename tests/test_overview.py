@@ -2259,9 +2259,14 @@ def _year_rows() -> list[dict[str, str]]:
     """Out-of-order source: missing dates, 10/9/10, exact thirds and an odd 11.
 
     Groups are round-robin interleaved so insertion order is neither
-    chronological nor grouped: the first row has a blank date and the 2026
-    lookalike ``20`` is not a year. The 2004 group keeps four n = 3 rows so
-    ``hide_small=1`` drops that year below the ten-cohort median gate.
+    chronological nor grouped. The known years first appear as 2004, 2002,
+    2005, 2001, 2003, so an emitter that preserves insertion order cannot
+    pass the chronological-order assertion. The first row has a blank date
+    and the lookalikes ``20``, ``199`` and ``0000`` are not years. The 2004
+    group has an even group of ten with distinct middle rates 100/3 and 50,
+    so its exact median differs from a median over wire-rounded rates; its
+    two small cohorts make ``hide_small=1`` drop it below the ten-cohort
+    median gate.
     """
     groups: list[list[tuple[str, int, int]]] = [
         [
@@ -2272,11 +2277,11 @@ def _year_rows() -> list[dict[str, str]]:
                 strict=False,
             )
         ],
-        [("2001-06-01", x, 20) for x in range(1, 11)],
+        [("2004-03-01", x, n) for x, n in [(0, 10)] * 4 + [(1, 3), (1, 2)] + [(10, 10)] * 4],
         [("2002-06-01", x, 20) for x in range(1, 10)],
-        [("2003-06-01", x, 20) for x in range(2, 12)],
-        [("2004-03-01", x, n) for x, n in [(0, 10)] * 4 + [(1, 3)] * 4 + [(10, 10)] * 2],
         [("2005-05-01", x, 20) for x in (1, 1, 1, 1, 1, 6, 12, 12, 12, 12, 12)],
+        [("2001-06-01", x, 20) for x in range(1, 11)],
+        [("2003-06-01", x, 20) for x in range(2, 12)],
     ]
     specs = [
         group[position]
@@ -2317,20 +2322,22 @@ def test_c5_year_counts_order_and_exact_medians(
     # Ten unknown-date cohorts: enough for the sample gate, still a null median.
     assert by_year["~missing"]["cohorts"] == 10
 
-    assert by_year["2001"]["observations"] == [2, 8, 14, 20, 26, 32, 38, 44, 50, 56]
+    assert by_year["2001"]["observations"] == [5, 11, 17, 23, 29, 35, 41, 47, 53, 58]
     assert by_year["2002"]["observations"] == [3, 9, 15, 21, 27, 33, 39, 45, 51]
-    assert by_year["2003"]["observations"] == [4, 10, 16, 22, 28, 34, 40, 46, 52, 57]
-    assert by_year["2004"]["observations"] == [5, 11, 17, 23, 29, 35, 41, 47, 53, 58]
-    assert by_year["2005"]["observations"] == [6, 12, 18, 24, 30, 36, 42, 48, 54, 59, 60]
+    assert by_year["2003"]["observations"] == [6, 12, 18, 24, 30, 36, 42, 48, 54, 59]
+    assert by_year["2004"]["observations"] == [2, 8, 14, 20, 26, 32, 38, 44, 50, 56]
+    assert by_year["2005"]["observations"] == [4, 10, 16, 22, 28, 34, 40, 46, 52, 57, 60]
     assert by_year["~missing"]["observations"] == [1, 7, 13, 19, 25, 31, 37, 43, 49, 55]
 
     assert by_year["2001"]["median_pct"] == 27.5
     assert by_year["2002"]["median_pct"] is None
     assert by_year["2003"]["median_pct"] == 32.5
-    # Exact typed rates: the median of two exact 100/3 percentages is 100/3,
-    # not a mean of rounded wire percentages.
-    assert by_year["2004"]["median_pct"] == pytest.approx(100 / 3, abs=1e-9)
-    assert by_year["2004"]["median_pct"] != pytest.approx(33.33, abs=1e-6)
+    # Even ten with distinct middle exact rates 100/3 and 50: the exact median
+    # is 125/3 == 41.666666666667 at the frozen twelve-place wire precision.
+    # A median taken after wire-rounding each rate yields 41.6666666666665.
+    median_2004 = Decimal(str(by_year["2004"]["median_pct"]))
+    assert median_2004 == Decimal("41.666666666667")
+    assert median_2004 != Decimal("41.6666666666665")
     # Eleven odd cohorts with a distinct middle: 30, not the minimum 5 and
     # not the mean 355/11.
     assert by_year["2005"]["median_pct"] == 30
@@ -2354,8 +2361,8 @@ def test_c5_year_counts_order_and_exact_medians(
     assert [entry["year"] for entry in known] == ["2001"]
     assert known[0]["median_pct"] == 27.5
 
-    # hide_small removes the four n = 3 rows from 2004, so its count drops
-    # below ten and its median becomes null; the n = 10 rows stay.
+    # hide_small removes the two small 2004 cohorts, so its count drops below
+    # ten and its median becomes null; the n = 10 cohorts stay.
     hidden = _data("/overview/data?hide_small=1").json()
     hidden_years = {entry["year"]: entry for entry in hidden["panels"]["c5"]["years"]}
     assert [entry["year"] for entry in hidden["panels"]["c5"]["years"]] == [
@@ -2366,10 +2373,10 @@ def test_c5_year_counts_order_and_exact_medians(
         "2005",
         "~missing",
     ]
-    assert hidden_years["2004"]["cohorts"] == 6
-    assert hidden_years["2004"]["observations"] == [5, 11, 17, 23, 53, 58]
+    assert hidden_years["2004"]["cohorts"] == 8
+    assert hidden_years["2004"]["observations"] == [2, 8, 14, 20, 38, 44, 50, 56]
     assert hidden_years["2004"]["median_pct"] is None
-    assert {29, 35, 41, 47}.isdisjoint(
+    assert {26, 32}.isdisjoint(
         ref for entry in hidden["panels"]["c5"]["years"] for ref in entry["observations"]
     )
     assert hidden_years["2001"]["median_pct"] == 27.5
