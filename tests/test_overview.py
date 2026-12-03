@@ -1698,31 +1698,71 @@ def test_observation_validators_both_encodings_and_conditional_errors(
 def test_conditional_503_then_recovery(
     monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
 ) -> None:
-    """A conditional request on an unavailable snapshot is an uncached 503."""
-    stale = '"sha256-cached-representation"'
-    for encoding in ("identity", "gzip"):
-        for path in (
-            "/overview/observations?dataset_version=1.0.0",
-            "/overview/data",
-        ):
-            error = client.get(path, headers={"Accept-Encoding": encoding, "If-None-Match": stale})
-            assert error.status_code == 503, (encoding, path)
-            assert error.json() == {"error": "overview_unavailable"}
-            assert error.headers["cache-control"] == "no-store"
-            assert "etag" not in error.headers
+    """AC22: a real cached validator gets an uncached 503, then its own 304.
 
-    # Once the verified snapshot is available the stale validator serves 200.
+    For each negotiated representation the validator is captured from a healthy
+    200, the pinned snapshot is then made unavailable, and the conditional
+    request must answer 503 with `no-store` and no ETag instead of a stale 304.
+    After recovery the same validator matches an empty 304 and an ordinary
+    unconditional request still returns the complete 200 body.
+    """
+    path = "/overview/observations?dataset_version=1.0.0"
     _prepare(monkeypatch, overview_data_dir)
-    for encoding in ("identity", "gzip"):
-        recovered = client.get(
-            "/overview/observations?dataset_version=1.0.0",
-            headers={"Accept-Encoding": encoding, "If-None-Match": stale},
+
+    healthy: dict[str, tuple[str, bytes, str | None]] = {}
+    for encoding, content_encoding in (("identity", None), ("gzip", "gzip")):
+        response = client.get(path, headers={"Accept-Encoding": encoding})
+        assert response.status_code == 200, encoding
+        assert response.headers.get("content-encoding") == content_encoding
+        assert response.headers["cache-control"] == "private, no-cache"
+        etag = response.headers["etag"]
+        assert etag.startswith('"sha256-'), encoding
+        healthy[encoding] = (etag, response.content, content_encoding)
+
+    # Each representation has its own strong validator for the same snapshot.
+    assert healthy["identity"][0] != healthy["gzip"][0]
+
+    # Induce genuine unavailability: the pinned input no longer verifies.
+    (overview_data_dir / "clinical_trials.csv").write_bytes(b"tampered\n")
+    api_v2.reset_v2_cache()
+
+    for encoding, (etag, _body, _content_encoding) in healthy.items():
+        conditional_headers = {"Accept-Encoding": encoding, "If-None-Match": etag}
+        conditional = client.get(path, headers=conditional_headers)
+        assert conditional.status_code == 503, encoding
+        assert conditional.json() == {"error": "overview_unavailable"}
+        assert conditional.headers["cache-control"] == "no-store"
+        assert "etag" not in conditional.headers
+        # The summary route stays an uncached 503 while the snapshot is down.
+        summary = client.get(
+            "/overview/data",
+            headers={"Accept-Encoding": encoding, "If-None-Match": etag},
         )
-        assert recovered.status_code == 200, encoding
-        body = recovered.content
-        if encoding == "gzip" and body.startswith(b"\x1f\x8b"):
-            body = gzip.decompress(body)
-        assert b'"rows":13' in body.replace(b" ", b"")
+        assert summary.status_code == 503, encoding
+        assert summary.json() == {"error": "overview_unavailable"}
+        assert summary.headers["cache-control"] == "no-store"
+        assert "etag" not in summary.headers
+
+    # Once the verified snapshot is back, each real validator matches its own 304.
+    _prepare(monkeypatch, overview_data_dir)
+    api_v2.reset_v2_cache()
+    for encoding, (etag, body, content_encoding) in healthy.items():
+        not_modified = client.get(
+            path, headers={"Accept-Encoding": encoding, "If-None-Match": etag}
+        )
+        assert not_modified.status_code == 304, encoding
+        assert not_modified.content == b""
+        assert not_modified.headers["etag"] == etag
+        assert not_modified.headers["vary"] == "Accept-Encoding"
+        assert not_modified.headers.get("content-encoding") == content_encoding
+        assert not_modified.headers["cache-control"] == "private, no-cache"
+
+        # Ordinary full 200 control: same validator, complete body.
+        full = client.get(path, headers={"Accept-Encoding": encoding})
+        assert full.status_code == 200, encoding
+        assert full.headers["etag"] == etag
+        assert full.headers.get("content-encoding") == content_encoding
+        assert full.content == body
 
 
 # --- Finding 4: restored invalid/default query and source-link rejection fixtures ---
