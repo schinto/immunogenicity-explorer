@@ -3,9 +3,11 @@
 Slice 1 covers the JS-first shell, the version-2 first-view summary (C1, C6,
 C7), the query-independent observation snapshot, the query/recovery contract
 and the observation lifecycle. Slice 2 adds the server-owned C2 distribution,
-C3 context and C5 trial-year series. Every test writes its own four pinned-input
-files under `tmp_path` and pins the trusted digest map at the manifest
-boundary, so verification, parsing and selection run without `data/idc/`.
+C3 context and C5 trial-year series. Slice 3 adds the C4 SC/IV across-study
+membership and matched within-trial contrasts. Every test writes its own four
+pinned-input files under `tmp_path` and pins the trusted digest map at the
+manifest boundary, so verification, parsing and selection run without
+`data/idc/`.
 """
 
 from __future__ import annotations
@@ -27,8 +29,9 @@ from fastapi.testclient import TestClient
 
 import ida.api_v2 as api_v2
 from ida.app import app
-from ida.data_v2 import CLINICAL_FIELDS, THERAPEUTIC_FIELDS
+from ida.data_v2 import CLINICAL_FIELDS, THERAPEUTIC_FIELDS, load_snapshot
 from ida.idc_manifest import V2_RUNTIME_FILES
+from ida.overview import OverviewFilters, build_payload
 
 client = TestClient(app)
 
@@ -2386,3 +2389,517 @@ def test_c5_year_counts_order_and_exact_medians(
     referenced = [ref for entry in years for ref in entry["observations"]]
     assert len(referenced) == len(set(referenced)) == 60
     assert set(referenced) == decoded
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: C4 within-trial SC/IV contrasts and the across-study distribution
+# ---------------------------------------------------------------------------
+
+SC = "Subcutaneous"
+IV = "Intravenous"
+COMBINED = "Subcutaneous or Intravenous"
+
+
+def _route_row(
+    trial: str,
+    arm: str,
+    target: str,
+    inn: str,
+    route: str,
+    x: int,
+    n: int,
+    *,
+    sequence: str = "001",
+) -> dict[str, str]:
+    """One selected exposed cohort with an exact x/n and a blank source rate."""
+    return _clinical(
+        **{
+            "Trial ID": trial,
+            "IDC Row identifier": f"{trial}_{arm}_{sequence}",
+            "Immunogenicity testing": target,
+            "Molecule Assessed for ADA INN Name": inn,
+            "Therapeutic Route of Administration": route,
+            "Number of Patients analyzed for ADA": str(n),
+            "Number of ADA+ patients": str(x),
+            "Frequency of ADA+ patients": "",
+        }
+    )
+
+
+def _c4_rows() -> list[dict[str, str]]:
+    """Multi-arm SC/IV groups covering odd, even, tied, unmatched and conflict cases.
+
+    Rates are x/20 unless noted. Group keys are (trial, INN, ADA target).
+    """
+    return [
+        # 1-2: one SC arm against one IV arm -> +5 pp.
+        _route_row("CT1001", "A1", "Anti-Alpha Antibodies", "Alpha", SC, 2, 20),
+        _route_row("CT1001", "A2", "Anti-Alpha Antibodies", "Alpha", IV, 1, 20),
+        # 3-5: even SC pair (10 and 30) against IV 5 -> exact median 20, +15 pp.
+        # The 30 readout sorts after 10 even though "A10" precedes "A2" as text.
+        _route_row("CT1002", "A2", "Anti-Beta Antibodies", "Beta", SC, 6, 20),
+        _route_row("CT1002", "A10", "Anti-Beta Antibodies", "Beta", SC, 2, 20),
+        _route_row("CT1002", "A20", "Anti-Beta Antibodies", "Beta", IV, 1, 20),
+        # 6-9: odd SC triple (10, 20, 50) against IV 5 -> exact median 20, +15 pp.
+        _route_row("CT1003", "A1", "Anti-Gamma Antibodies", "Gamma", SC, 10, 20),
+        _route_row("CT1003", "A2", "Anti-Gamma Antibodies", "Gamma", SC, 4, 20),
+        _route_row("CT1003", "A3", "Anti-Gamma Antibodies", "Gamma", SC, 2, 20),
+        _route_row("CT1003", "A4", "Anti-Gamma Antibodies", "Gamma", IV, 1, 20),
+        # 10: SC only, contributes to the across-study distribution but no contrast.
+        _route_row("CT1004", "A1", "Anti-Delta Antibodies", "Delta", SC, 3, 20),
+        # 11: IV only, same across-study-only rule.
+        _route_row("CT1005", "A1", "Anti-Epsilon Antibodies", "Epsilon", IV, 3, 20),
+        # 12-13: opposite routes but different INNs in one trial and target:
+        # neither arm has a same-INN partner, so no contrast and no exclusion.
+        _route_row("CT1006", "A1", "Anti-Zeta Antibodies", "Eta", SC, 2, 20),
+        _route_row("CT1006", "A2", "Anti-Zeta Antibodies", "Theta", IV, 1, 20),
+        # 14-16: a consistent combined-route arm in a trial/target that does
+        # match is merely ineligible: it never enters a contrast and is not a
+        # conflict, so no exclusion is counted.
+        _route_row("CT1007", "A1", "Anti-Eta Antibodies", "Iota", SC, 2, 20),
+        _route_row("CT1007", "A2", "Anti-Eta Antibodies", "Iota", IV, 1, 20),
+        _route_row("CT1007", "A3", "Anti-Eta Antibodies", "Iota", COMBINED, 8, 20),
+        # 17-19: tied SC rates sort by parsed arm ID, not by source order.
+        _route_row("CT1008", "A2", "Anti-Theta Antibodies", "Kappa", SC, 2, 20),
+        _route_row("CT1008", "A10", "Anti-Theta Antibodies", "Kappa", SC, 2, 20),
+        _route_row("CT1008", "A1", "Anti-Theta Antibodies", "Kappa", IV, 1, 20),
+        # 20-21: every contributing arm below ten patients -> all_small true.
+        _route_row("CT1009", "A1", "Anti-Iota Antibodies", "Lambda", SC, 2, 4),
+        _route_row("CT1009", "A2", "Anti-Iota Antibodies", "Lambda", IV, 1, 4),
+    ]
+
+
+def _independent_contrast_keys(rows: Sequence[dict[str, str]]) -> tuple[int, int]:
+    """Recount distinct matching trial and INN keys from the raw fixture rows."""
+    groups: set[tuple[str, str, str]] = set()
+    for row in rows:
+        inn = row["Molecule Assessed for ADA INN Name"].strip()
+        route = row["Therapeutic Route of Administration"]
+        if route not in {SC, IV} or not inn:
+            continue
+        groups.add((row["Trial ID"], inn, row["Immunogenicity testing"]))
+    # A group counts only when both exact routes are present for its key.
+    complete = set()
+    for trial, inn, target in groups:
+        routes = {
+            row["Therapeutic Route of Administration"]
+            for row in rows
+            if row["Trial ID"] == trial
+            and row["Immunogenicity testing"] == target
+            and row["Molecule Assessed for ADA INN Name"].strip() == inn
+        }
+        if {SC, IV} <= routes:
+            complete.add((trial, inn, target))
+    return len({trial for trial, _, _ in complete}), len({inn for _, inn, _ in complete})
+
+
+def test_c4_contrasts_across_studies_and_matching_counts(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R4/R10/AC16: exact arm order, exact medians, differences and counts."""
+    rows = _c4_rows()
+    _prepare_rows(monkeypatch, overview_data_dir, rows)
+
+    payload = _data().json()
+    assert payload["view_version"] == 2
+    assert payload["observation_version"] == 1
+    c4 = payload["panels"]["c4"]
+
+    # Across-study sides keep every eligible exact-route cohort, in source
+    # order, including the unmatched SC-only and IV-only groups and the
+    # different-INN arms; the combined label never appears.
+    assert c4["across_studies"] == {
+        "sc": [1, 3, 4, 6, 7, 8, 10, 12, 14, 17, 18, 20],
+        "iv": [2, 5, 9, 11, 13, 15, 19, 21],
+    }
+
+    contrasts = c4["contrasts"]
+    assert [(entry["trial_id"], entry["inn"], entry["ada_target"]) for entry in contrasts] == [
+        ("CT1001", "Alpha", "Anti-Alpha Antibodies"),
+        ("CT1002", "Beta", "Anti-Beta Antibodies"),
+        ("CT1003", "Gamma", "Anti-Gamma Antibodies"),
+        ("CT1007", "Iota", "Anti-Eta Antibodies"),
+        ("CT1008", "Kappa", "Anti-Theta Antibodies"),
+        ("CT1009", "Lambda", "Anti-Iota Antibodies"),
+    ]
+    assert [set(entry) for entry in contrasts] == [
+        {
+            "trial_id",
+            "inn",
+            "ada_target",
+            "sc",
+            "iv",
+            "sc_median_pct",
+            "iv_median_pct",
+            "difference_pp",
+            "all_small",
+        }
+    ] * 6
+
+    by_key = {(entry["trial_id"], entry["inn"]): entry for entry in contrasts}
+    alpha = by_key[("CT1001", "Alpha")]
+    assert (alpha["sc"], alpha["iv"]) == ([1], [2])
+    assert (alpha["sc_median_pct"], alpha["iv_median_pct"]) == (10, 5)
+    assert alpha["difference_pp"] == 5
+    assert alpha["all_small"] is False
+
+    beta = by_key[("CT1002", "Beta")]
+    # Exact ascending rate order, not source order and not arm-ID-only order.
+    assert (beta["sc"], beta["iv"]) == ([4, 3], [5])
+    assert (beta["sc_median_pct"], beta["iv_median_pct"]) == (20, 5)
+    assert beta["difference_pp"] == 15
+
+    gamma = by_key[("CT1003", "Gamma")]
+    assert (gamma["sc"], gamma["iv"]) == ([8, 7, 6], [9])
+    assert (gamma["sc_median_pct"], gamma["iv_median_pct"]) == (20, 5)
+    assert gamma["difference_pp"] == 15
+
+    # Combined route is excluded, but its same-INN SC/IV arms still contrast.
+    iota = by_key[("CT1007", "Iota")]
+    assert (iota["sc"], iota["iv"]) == ([14], [15])
+    assert iota["difference_pp"] == 5
+
+    # Equal rates break by ascending parsed arm ID: "A10" < "A2".
+    kappa = by_key[("CT1008", "Kappa")]
+    assert (kappa["sc"], kappa["iv"]) == ([18, 17], [19])
+    assert (kappa["sc_median_pct"], kappa["iv_median_pct"]) == (10, 5)
+    assert kappa["difference_pp"] == 5
+
+    small = by_key[("CT1009", "Lambda")]
+    assert (small["sc_median_pct"], small["iv_median_pct"]) == (50, 25)
+    assert small["difference_pp"] == 25
+    assert small["all_small"] is True
+
+    # A consistent non-exact route is ineligible, not conflicting.
+    assert c4["excluded_conflicting_arms"] == 0
+    # Distinct totals agree with an independent recount of the fixture keys.
+    expected_trials, expected_inns = _independent_contrast_keys(rows)
+    assert (
+        c4["matched_trials"] == expected_trials == len({entry["trial_id"] for entry in contrasts})
+    )
+    assert c4["matched_inns"] == expected_inns == len({entry["inn"] for entry in contrasts})
+
+    # Every C4 reference resolves once in the unchanged observation snapshot,
+    # and the combined-route cohort still exists there as a selected exposed row.
+    # The across-study sides intentionally reuse refs that a contrast lists too.
+    decoded = {row["source_index"]: row for row in _decoded_columns(_observations().json())}
+    side_refs = c4["across_studies"]["sc"] + c4["across_studies"]["iv"]
+    contrast_refs = [ref for entry in contrasts for ref in entry["sc"] + entry["iv"]]
+    assert len(side_refs) == len(set(side_refs))
+    assert len(contrast_refs) == len(set(contrast_refs))
+    assert set(side_refs) <= set(decoded)
+    assert set(contrast_refs) <= set(decoded)
+    assert decoded[16]["exposure"] == "exposed"
+    assert all(decoded[ref]["exposure"] == "exposed" for ref in set(contrast_refs))
+    # Prior panels and the plot membership are unchanged by adding C4.
+    assert set(payload["panels"]) >= {"c1", "c2", "c3", "c4", "c5", "c6", "c7"}
+    assert set(payload["plot_points"]["ref"]) == set(decoded)
+
+
+def test_c4_filters_and_empty_contrasts(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """R10: filters narrow C4 membership; unmatched views stay valid and empty."""
+    rows = _c4_rows()
+    _prepare_rows(monkeypatch, overview_data_dir, rows)
+
+    hidden = _data("/overview/data?hide_small=1").json()["panels"]["c4"]
+    # Only the all-small n = 4 group disappears; the n = 20 groups remain.
+    assert [(entry["trial_id"], entry["inn"]) for entry in hidden["contrasts"]] == [
+        ("CT1001", "Alpha"),
+        ("CT1002", "Beta"),
+        ("CT1003", "Gamma"),
+        ("CT1007", "Iota"),
+        ("CT1008", "Kappa"),
+    ]
+    assert hidden["matched_trials"] == 5
+    assert hidden["matched_inns"] == 5
+    assert hidden["excluded_conflicting_arms"] == 0
+    assert 20 not in hidden["across_studies"]["sc"]
+    assert 21 not in hidden["across_studies"]["iv"]
+    # hide_small keeps the n = 20 groups but removes their n = 4 peers.
+    assert hidden["across_studies"]["sc"] == [1, 3, 4, 6, 7, 8, 10, 12, 14, 17, 18]
+    assert hidden["across_studies"]["iv"] == [2, 5, 9, 11, 13, 15, 19]
+
+    sc_only = _data("/overview/data?route=Subcutaneous").json()
+    c4 = sc_only["panels"]["c4"]
+    assert c4["across_studies"]["iv"] == []
+    assert c4["across_studies"]["sc"] == [1, 3, 4, 6, 7, 8, 10, 12, 14, 17, 18, 20]
+    assert c4["contrasts"] == []
+    assert (c4["matched_trials"], c4["matched_inns"]) == (0, 0)
+    # The combined-route arm is filtered out here; it was only ineligible.
+    assert c4["excluded_conflicting_arms"] == 0
+
+    # A valid empty view still returns the fixed C4 shape without contrasts.
+    empty = _data("/overview/data?has_assay=1").json()
+    assert empty["state"] == "empty"
+    assert empty["panels"]["c4"] == {
+        "across_studies": {"sc": [], "iv": []},
+        "contrasts": [],
+        "matched_trials": 0,
+        "matched_inns": 0,
+        "excluded_conflicting_arms": 0,
+    }
+
+
+def _direct_c4(
+    monkeypatch: pytest.MonkeyPatch,
+    directory: Path,
+    rows: list[dict[str, str]],
+    params: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Build C4 through the Python service with a checksum-verified snapshot.
+
+    The four synthetic input files are written and their digests pinned, then
+    `load_snapshot` verifies and projects them. `build_payload` runs directly,
+    without HTTP or rendering, as AC16 requires.
+    """
+    _prepare_rows(monkeypatch, directory, rows)
+    snapshot = load_snapshot(directory)
+    payload = build_payload(snapshot, OverviewFilters(params=params or {}))
+    panels = payload["panels"]
+    assert isinstance(panels, dict)
+    return panels["c4"]
+
+
+def test_c4_direct_service_ac16_one_two_three_arms(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC16: direct build_payload gives +5/+15/+15 pp for one/two/three arms."""
+    rows = [
+        # One SC arm [10] against IV [5] -> +5 pp.
+        _route_row("CT2001", "A1", "Anti-Alpha Antibodies", "Alpha", SC, 2, 20),
+        _route_row("CT2001", "A2", "Anti-Alpha Antibodies", "Alpha", IV, 1, 20),
+        # Two SC arms [10, 30] -> exact median 20 against IV [5] -> +15 pp.
+        _route_row("CT2002", "A10", "Anti-Beta Antibodies", "Beta", SC, 6, 20),
+        _route_row("CT2002", "A2", "Anti-Beta Antibodies", "Beta", SC, 2, 20),
+        _route_row("CT2002", "A3", "Anti-Beta Antibodies", "Beta", IV, 1, 20),
+        # Three SC arms [10, 20, 50] -> exact median 20 against IV [5] -> +15.
+        _route_row("CT2003", "A3", "Anti-Gamma Antibodies", "Gamma", SC, 10, 20),
+        _route_row("CT2003", "A2", "Anti-Gamma Antibodies", "Gamma", SC, 4, 20),
+        _route_row("CT2003", "A1", "Anti-Gamma Antibodies", "Gamma", SC, 2, 20),
+        _route_row("CT2003", "A4", "Anti-Gamma Antibodies", "Gamma", IV, 1, 20),
+        # SC only and IV only never contrast.
+        _route_row("CT2004", "A1", "Anti-Delta Antibodies", "Delta", SC, 3, 20),
+        _route_row("CT2005", "A1", "Anti-Epsilon Antibodies", "Epsilon", IV, 3, 20),
+        # Opposite exact routes with different INNs never contrast.
+        _route_row("CT2006", "A1", "Anti-Zeta Antibodies", "Eta", SC, 2, 20),
+        _route_row("CT2006", "A2", "Anti-Zeta Antibodies", "Theta", IV, 1, 20),
+        # Equal exact rates break by parsed arm ID: A10 before A2.
+        _route_row("CT2007", "A2", "Anti-Theta Antibodies", "Kappa", SC, 2, 20),
+        _route_row("CT2007", "A10", "Anti-Theta Antibodies", "Kappa", SC, 2, 20),
+        _route_row("CT2007", "A1", "Anti-Theta Antibodies", "Kappa", IV, 1, 20),
+        # Every contributing arm below ten patients.
+        _route_row("CT2008", "A1", "Anti-Iota Antibodies", "Lambda", SC, 2, 4),
+        _route_row("CT2008", "A2", "Anti-Iota Antibodies", "Lambda", IV, 1, 4),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert [(entry["trial_id"], entry["inn"], entry["ada_target"]) for entry in contrasts] == [
+        ("CT2001", "Alpha", "Anti-Alpha Antibodies"),
+        ("CT2002", "Beta", "Anti-Beta Antibodies"),
+        ("CT2003", "Gamma", "Anti-Gamma Antibodies"),
+        ("CT2007", "Kappa", "Anti-Theta Antibodies"),
+        ("CT2008", "Lambda", "Anti-Iota Antibodies"),
+    ]
+    assert [entry["difference_pp"] for entry in contrasts] == [5, 15, 15, 5, 25]
+    assert [entry["sc_median_pct"] for entry in contrasts] == [10, 20, 20, 10, 50]
+    assert [entry["iv_median_pct"] for entry in contrasts] == [5, 5, 5, 5, 25]
+    assert [entry["all_small"] for entry in contrasts] == [False, False, False, False, True]
+
+    beta = contrasts[1]
+    assert beta["sc"] == [4, 3]
+    gamma = contrasts[2]
+    assert gamma["sc"] == [8, 7, 6]
+    kappa = contrasts[3]
+    assert kappa["sc"] == [15, 14]
+
+    expected_trials, expected_inns = _independent_contrast_keys(rows)
+    assert c4["matched_trials"] == expected_trials == 5
+    assert c4["matched_inns"] == expected_inns == 5
+    assert c4["excluded_conflicting_arms"] == 0
+
+    across = c4["across_studies"]
+    assert isinstance(across, dict)
+    assert across["sc"] == [1, 3, 4, 6, 7, 8, 10, 12, 14, 15, 17]
+    assert across["iv"] == [2, 5, 9, 11, 13, 16, 18]
+
+
+def test_c4_direct_service_conflicts_across_source_rows(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """C4: unselected or filtered source rows establish conflicts; ineligible is not conflict."""
+    disease_b = _route_row("CT3001", "A1", "Anti-X Antibodies", "Beta", SC, 1, 20, sequence="002")
+    disease_b["Disease Indication Category"] = "Disease B"
+    rows = [
+        # CT3001/A1/Anti-X: selected SC row says Alpha, a lower-rate unselected
+        # row says Beta and is hidden by the indication filter below.
+        _route_row("CT3001", "A1", "Anti-X Antibodies", "Alpha", SC, 2, 20),
+        disease_b,
+        _route_row("CT3001", "A2", "Anti-X Antibodies", "Alpha", IV, 1, 20),
+        # CT3002/A1/Anti-Y: the same arm carries both exact routes, so its
+        # selected and unselected rows disagree on route.
+        _route_row("CT3002", "A1", "Anti-Y Antibodies", "Gamma", SC, 2, 20),
+        _route_row("CT3002", "A1", "Anti-Y Antibodies", "Gamma", IV, 1, 20, sequence="002"),
+        _route_row("CT3002", "A2", "Anti-Y Antibodies", "Gamma", IV, 2, 20),
+        # CT3003: a separate Intramuscular arm and a combined-route arm are
+        # each merely ineligible; the exact SC/IV arms still contrast.
+        _route_row("CT3003", "A1", "Anti-Z Antibodies", "Delta", SC, 2, 20),
+        _route_row("CT3003", "A2", "Anti-Z Antibodies", "Delta", IV, 1, 20),
+        _route_row("CT3003", "A3", "Anti-Z Antibodies", "Delta", "Intramuscular", 2, 20),
+        _route_row("CT3003", "A4", "Anti-Z Antibodies", "Delta", COMBINED, 2, 20),
+    ]
+
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    # Conflicts exclude an arm from matching only: the exact-route across-study
+    # refs still carry the conflicting selected arms (CT3001/A1 and CT3002/A1).
+    assert c4["across_studies"] == {"sc": [1, 4, 7], "iv": [3, 6, 8]}
+    assert c4["excluded_conflicting_arms"] == 2
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert [(entry["trial_id"], entry["inn"]) for entry in contrasts] == [
+        ("CT3003", "Delta"),
+    ]
+    assert (contrasts[0]["sc"], contrasts[0]["iv"]) == ([7], [8])
+    assert contrasts[0]["difference_pp"] == 5
+
+    # The indication filter hides the disagreeing CT3001 row, yet the conflict
+    # still counts and still excludes the arm from matching.
+    filtered = _direct_c4(
+        monkeypatch,
+        overview_data_dir,
+        rows,
+        params={"indication": "Disease A"},
+    )
+    assert filtered["excluded_conflicting_arms"] == 2
+    # Filtering never changes the conflict-independent across-study membership.
+    assert filtered["across_studies"] == {"sc": [1, 4, 7], "iv": [3, 6, 8]}
+    filtered_contrasts = filtered["contrasts"]
+    assert isinstance(filtered_contrasts, list)
+    assert [(entry["trial_id"], entry["inn"]) for entry in filtered_contrasts] == [
+        ("CT3003", "Delta"),
+    ]
+
+
+def test_c4_exact_rates_not_wire_rounding(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """C4: exact rate order, median and difference, not the 12-place wire values."""
+    # Two distinct SC rates that differ by 100/(3e15) pp: both wire-round to
+    # 33.333333333333, so a wire-based sort would fall back to arm ID.
+    scale = 3 * 10**15
+    exact_third = 10**15
+    rows = [
+        # A1 has the higher exact rate but sorts first by arm ID; exact order is
+        # A2 then A1.
+        _route_row("CT6001", "A1", "Anti-X Antibodies", "Alpha", SC, exact_third + 1, scale),
+        _route_row("CT6001", "A2", "Anti-X Antibodies", "Alpha", SC, exact_third, scale),
+        _route_row("CT6001", "A3", "Anti-X Antibodies", "Alpha", IV, 1, 20),
+        # An even SC pair 100/3 and 50: exact median is 125/3 = 41.666...667,
+        # while the mean of the wire-rounded values is 41.6666666666665.
+        _route_row("CT6002", "A1", "Anti-Y Antibodies", "Beta", SC, 1, 3),
+        _route_row("CT6002", "A2", "Anti-Y Antibodies", "Beta", SC, 1, 2),
+        _route_row("CT6002", "A3", "Anti-Y Antibodies", "Beta", IV, 1, 20),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert len(contrasts) == 2
+
+    ordered = contrasts[0]
+    assert (ordered["trial_id"], ordered["inn"]) == ("CT6001", "Alpha")
+    # Exact ascending order is A2 (10^15) then A1 (10^15 + 1); wire values tie.
+    assert ordered["sc"] == [2, 1]
+    assert ordered["iv"] == [3]
+
+    median = contrasts[1]
+    assert (median["trial_id"], median["inn"]) == ("CT6002", "Beta")
+    assert median["sc_median_pct"] == Decimal("41.666666666667")
+    assert median["sc_median_pct"] != Decimal("41.6666666666665")
+    assert median["iv_median_pct"] == 5
+    assert median["difference_pp"] == Decimal("36.666666666667")
+    assert median["difference_pp"] != Decimal("36.6666666666665")
+
+
+def test_c4_distinct_totals_and_lexicographic_order(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """C4: distinct trial/INN totals, not contrast counts, in lexicographic key order."""
+    rows = [
+        # Insertion order is deliberately not the output order.
+        _route_row("CT4001", "A5", "Anti-Beta Antibodies", "Beta", SC, 2, 20),
+        _route_row("CT4001", "A6", "Anti-Beta Antibodies", "Beta", IV, 1, 20),
+        _route_row("CT4001", "A1", "Anti-Zeta Antibodies", "Alpha", SC, 2, 20),
+        _route_row("CT4001", "A2", "Anti-Zeta Antibodies", "Alpha", IV, 1, 20),
+        _route_row("CT4001", "A3", "Anti-Alpha Antibodies", "Alpha", SC, 4, 20),
+        _route_row("CT4001", "A4", "Anti-Alpha Antibodies", "Alpha", IV, 1, 20),
+        # INN Alpha is shared with CT4001 but is a different trial.
+        _route_row("CT4002", "A1", "Anti-Alpha Antibodies", "Alpha", SC, 2, 20),
+        _route_row("CT4002", "A2", "Anti-Alpha Antibodies", "Alpha", IV, 1, 20),
+        _route_row("CT4002", "A3", "Anti-Gamma Antibodies", "Gamma", SC, 2, 20),
+        _route_row("CT4002", "A4", "Anti-Gamma Antibodies", "Gamma", IV, 1, 20),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert [(entry["trial_id"], entry["inn"], entry["ada_target"]) for entry in contrasts] == [
+        ("CT4001", "Alpha", "Anti-Alpha Antibodies"),
+        ("CT4001", "Alpha", "Anti-Zeta Antibodies"),
+        ("CT4001", "Beta", "Anti-Beta Antibodies"),
+        ("CT4002", "Alpha", "Anti-Alpha Antibodies"),
+        ("CT4002", "Gamma", "Anti-Gamma Antibodies"),
+    ]
+    # Five contrasts, but only two distinct trials and three distinct INNs.
+    expected_trials, expected_inns = _independent_contrast_keys(rows)
+    assert c4["matched_trials"] == expected_trials == 2
+    assert c4["matched_inns"] == expected_inns == 3
+    assert c4["matched_trials"] != len(contrasts)
+    assert c4["matched_inns"] != len(contrasts)
+
+
+def test_c4_direct_service_difference_detects_early_rounding(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC16: the emitted difference is exact, not the gap of two rounded medians.
+
+    SC 1/3 (33.333...333) against IV 2/3 (66.666...667). Subtracting the exact
+    fractions once gives -33.333333333333 pp. Subtracting the already serialized
+    12-place medians would instead give -33.333333333334 pp, so this case fails
+    that specific early-rounding regression.
+    """
+    rows = [
+        _route_row("CT7001", "A1", "Anti-X Antibodies", "Alpha", SC, 1, 3),
+        _route_row("CT7001", "A2", "Anti-X Antibodies", "Alpha", IV, 2, 3),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert len(contrasts) == 1
+    entry = contrasts[0]
+    assert (entry["trial_id"], entry["inn"]) == ("CT7001", "Alpha")
+    assert entry["sc_median_pct"] == Decimal("33.333333333333")
+    assert entry["iv_median_pct"] == Decimal("66.666666666667")
+    assert entry["difference_pp"] == Decimal("-33.333333333333")
+    assert entry["difference_pp"] != Decimal("-33.333333333334")
+
+
+def test_c4_direct_service_all_small_requires_every_arm(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """AC16: all_small is false when one matched arm has ten patients.
+
+    One SC arm (n = 9, below ten) and one IV arm (n = 10, not small) form the
+    boundary: `all` yields false while an `any` shortcut would wrongly yield
+    true. The existing exact-denominator control (CT2008, all n = 4) is retained.
+    """
+    rows = [
+        _route_row("CT7002", "A1", "Anti-X Antibodies", "Alpha", SC, 1, 9),
+        _route_row("CT7002", "A2", "Anti-X Antibodies", "Alpha", IV, 1, 10),
+    ]
+    c4 = _direct_c4(monkeypatch, overview_data_dir, rows)
+    contrasts = c4["contrasts"]
+    assert isinstance(contrasts, list)
+    assert len(contrasts) == 1
+    assert contrasts[0]["all_small"] is False
