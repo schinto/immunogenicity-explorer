@@ -618,17 +618,53 @@ def _arm_id(row: ProjectedRow) -> str:
     return str(cohort_key[1])
 
 
-def _c4(rows: Sequence[ProjectedRow]) -> dict[str, object]:
+def _cohort_key(row: ProjectedRow) -> list[str]:
+    cohort_key = row.derived["cohort_key"]
+    assert isinstance(cohort_key, list)
+    return [str(part) for part in cohort_key]
+
+
+def _conflicting_arm_keys(
+    source_rows: Sequence[ProjectedRow],
+) -> set[tuple[str, str, str]]:
+    """Exposed cohort keys whose source rows disagree on route or assessed INN.
+
+    The check runs over every exposed source row, including rows that timepoint
+    selection did not pick and rows the current filters hide, and ignores
+    filters entirely. A key is `(trial, parsed arm ID, ADA target)` from the
+    derived cohort key. Blank route or INN values are missing, not
+    disagreements. A single non-exact route is merely ineligible, not a
+    conflict.
+    """
+    seen: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
+    for row in source_rows:
+        if row.derived["exposure"] != "exposed":
+            continue
+        cohort_key = row.derived["cohort_key"]
+        if not isinstance(cohort_key, list):
+            continue
+        key = (str(cohort_key[0]), str(cohort_key[1]), str(cohort_key[2]))
+        routes, inns = seen.setdefault(key, (set(), set()))
+        route = _row_route(row).strip()
+        if route:
+            routes.add(route)
+        inn = _row_inn(row)
+        if inn:
+            inns.add(inn)
+    return {key for key, (routes, inns) in seen.items() if len(routes) > 1 or len(inns) > 1}
+
+
+def _c4(
+    rows: Sequence[ProjectedRow], conflicting_keys: set[tuple[str, str, str]]
+) -> dict[str, object]:
     """Minimal SC/IV comparison: across-study membership and matched contrasts.
 
-    Matching is scoped to one (trial, ADA target) bucket of selected exposed
-    rows. An arm is conflicting and excluded from matching when its own
-    metadata is inconsistent (the same parsed arm carries more than one route
-    or INN in the bucket) or when it names a route other than the exact
-    `Subcutaneous`/`Intravenous` pair while the bucket does contain an exact
-    arm; the combined label is therefore excluded and reported. Ineligible
-    routes alone, a missing INN or a missing opposite route never make a
-    contrast and are not counted as conflicts.
+    `rows` are the selected exposed rows after filters and provide both the
+    across-study sides and the comparison inputs. `conflicting_keys` comes from
+    all exposed source rows, so a route or INN disagreement excludes its arm
+    even when the disagreeing row is unselected or hidden by the current
+    filters. A separate non-exact-route arm stays eligible for the across-study
+    sides but never matches, and is not counted as a conflict.
     """
     across_sc = [row for row in rows if _row_route(row) == ROUTE_SC]
     across_iv = [row for row in rows if _row_route(row) == ROUTE_IV]
@@ -639,31 +675,14 @@ def _c4(rows: Sequence[ProjectedRow]) -> dict[str, object]:
         assert isinstance(cohort_key, list)
         buckets.setdefault((str(cohort_key[0]), str(cohort_key[2])), []).append(row)
 
-    excluded_conflicting_arms = 0
     contrasts: list[dict[str, object]] = []
     for trial_target in sorted(buckets):
         bucket = buckets[trial_target]
-        by_arm: dict[str, list[ProjectedRow]] = {}
-        for row in bucket:
-            by_arm.setdefault(_arm_id(row), []).append(row)
-
-        conflicting: set[str] = set()
-        for arm, entries in by_arm.items():
-            if len(entries) > 1:
-                routes = {_row_route(row) for row in entries}
-                inns = {_row_inn(row) for row in entries}
-                if len(routes) > 1 or len(inns) > 1:
-                    conflicting.add(arm)
-        if any(_row_route(row) in {ROUTE_SC, ROUTE_IV} for row in bucket):
-            for arm, entries in by_arm.items():
-                if any(_row_route(row) not in {ROUTE_SC, ROUTE_IV} for row in entries):
-                    conflicting.add(arm)
-        excluded_conflicting_arms += len(conflicting)
-
         eligible = [
             row
             for row in bucket
-            if _arm_id(row) not in conflicting and _row_route(row) in {ROUTE_SC, ROUTE_IV}
+            if tuple(_cohort_key(row)) not in conflicting_keys
+            and _row_route(row) in {ROUTE_SC, ROUTE_IV}
         ]
         for inn in sorted({_row_inn(row) for row in eligible if _row_inn(row)}):
             sc = [row for row in eligible if _row_route(row) == ROUTE_SC and _row_inn(row) == inn]
@@ -700,7 +719,7 @@ def _c4(rows: Sequence[ProjectedRow]) -> dict[str, object]:
         "contrasts": contrasts,
         "matched_trials": len({entry["trial_id"] for entry in contrasts}),
         "matched_inns": len({entry["inn"] for entry in contrasts}),
-        "excluded_conflicting_arms": excluded_conflicting_arms,
+        "excluded_conflicting_arms": len(conflicting_keys),
     }
 
 
@@ -849,6 +868,7 @@ def build_payload(snapshot: Snapshot, filters: OverviewFilters) -> dict[str, obj
     exposed = _selected_rows(snapshot, filters, "exposed")
     naive = _selected_rows(snapshot, filters, "naive") if filters.baseline else []
     c1 = _c1(exposed)
+    conflicting_keys = _conflicting_arm_keys(snapshot.rows)
     return {
         "view_version": VIEW_VERSION,
         "dataset_version": snapshot.dataset_version,
@@ -869,7 +889,7 @@ def build_payload(snapshot: Snapshot, filters: OverviewFilters) -> dict[str, obj
             "c1": c1,
             "c2": _c2(exposed, filters),
             "c3": _c3(exposed),
-            "c4": _c4(exposed),
+            "c4": _c4(exposed, conflicting_keys),
             "c5": _c5(exposed),
             "c6": _c6(exposed, _source_diagnostics(snapshot, filters)),
             "c7": _c7(filters, naive),
