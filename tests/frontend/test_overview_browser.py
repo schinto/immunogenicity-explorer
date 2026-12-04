@@ -611,18 +611,24 @@ def keyboard_focus_ring_visible(page: Any, selector: str) -> bool:
 
 
 def assert_deadline_boundary(
-    *, pending_at_ms: int, failed_at_ms: int, deadline_ms: int = 5000, tolerance_ms: int = 2
+    *,
+    pending_at_ms: int,
+    failed_at_ms: int,
+    deadline_ms: int = 5000,
+    tolerance_ms: int = 2,
+    expected_pending_ms: int | None = None,
 ) -> None:
     """Require a stage to be pending pre-deadline and fail at its own deadline.
 
-    ``pending_at_ms`` is sampled on the frozen clock 20 ms before the deadline;
+    ``pending_at_ms`` is sampled on the frozen clock before the deadline;
     ``failed_at_ms`` is the actual signal-abort time relative to the stage
     request start, sampled with ``run_for`` so an early timer keeps its own
     timestamp. A failure before the boundary or one that only appears later is
     rejected; the ±2 ms window admits only the boundary itself, not the
     reviewer's +4,990 ms early-expiry counterexample.
     """
-    assert pending_at_ms == deadline_ms - 20, "not sampled just before its own deadline"
+    expected = deadline_ms - 20 if expected_pending_ms is None else expected_pending_ms
+    assert pending_at_ms == expected, "not sampled just before its own deadline"
     assert deadline_ms - tolerance_ms <= failed_at_ms <= deadline_ms + tolerance_ms, (
         "did not fail at its deadline"
     )
@@ -735,6 +741,26 @@ def freeze_stage_before_deadline(page: Any, start: int) -> int:
     return now - start
 
 
+def freeze_stage_before_timer_deadline(page: Any, start: int) -> tuple[int, int]:
+    """Freeze 20 ms before the stage timer's own deadline.
+
+    Unlike ``freeze_stage_before_deadline``, the target is derived from the
+    recorded timer deadline, so a request that genuinely began after its timer
+    is still sampled before the timer fires. Returns the pending age relative to
+    the request start and the independently computed expectation for it.
+    """
+    timer_start = page.evaluate("() => window.__stageStarts.at(-1)")
+    deadline = page.evaluate("() => window.__stageDeadlines.at(-1)")
+    assert isinstance(timer_start, int), "the stage timer was never created"
+    assert isinstance(deadline, int), "the stage deadline was never created"
+    assert deadline == timer_start + 5000, (timer_start, deadline)
+    target = deadline - 20
+    page.clock.pause_at(target / 1000)
+    now = page.evaluate("() => Date.now()")
+    assert now == target, (now, target)
+    return now - start, target - start
+
+
 def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -> int:
     """Advance to the stage timer's boundary and sample this request's abort.
 
@@ -749,10 +775,12 @@ def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -
     assert isinstance(deadline, int), "the stage deadline was never created"
     # Advance with run_for so every due timer fires at its own scheduled time.
     # A jump (pause_at) would report the target time even for an early timer.
+    # The running clock can already have passed the boundary between the
+    # pre-deadline sample and this call, in which case the timer has fired.
     now = page.evaluate("() => Date.now()")
     remaining = deadline - now
-    assert remaining > 0, (deadline, now)
-    page.clock.run_for(remaining)
+    if remaining > 0:
+        page.clock.run_for(remaining)
     page.wait_for_selector(failure_selector)
     result = page.evaluate(
         """(start) => {
@@ -1434,8 +1462,8 @@ def test_fetch_relative_early_deadline_is_rejected(
     """AC15/AC22: a request that is only 4,990 ms old at abort cannot pass.
 
     The timer keeps its full 5,000 ms from its own start, but the request begins
-    10 ms later. The ordinary boundary assertion measures the abort against the
-    request's own start and rejects the 4,990 ms expiry on both stages, while
+    after it. The ordinary boundary assertion measures the abort against the
+    request's own start and rejects the shorter expiry on both stages, while
     the pending, query, history and request-count conditions stay valid.
     """
     summary_page = chromium_browser.new_context(
@@ -1449,13 +1477,18 @@ def test_fetch_relative_early_deadline_is_rejected(
     summary_page.wait_for_selector("#loading-overview")
     summary_page.wait_for_function("() => window.__stageFetches.length >= 1")
     start = stage_fetch_start(summary_page)
-    pending_at = freeze_stage_before_deadline(summary_page, start)
+    pending_at, expected_pending = freeze_stage_before_timer_deadline(summary_page, start)
+    assert summary_page.locator("#loading-overview").count() == 1
     failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
     # The genuinely delayed request is measurably younger than its timer's
     # 5,000 ms deadline; any value strictly below the boundary is early.
     assert 4900 <= failed_at <= 4995, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
-        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+        assert_deadline_boundary(
+            pending_at_ms=pending_at,
+            failed_at_ms=failed_at,
+            expected_pending_ms=expected_pending,
+        )
     for route in summary_held:
         route.abort()
     summary_page.context.close()
@@ -1474,11 +1507,16 @@ def test_fetch_relative_early_deadline_is_rejected(
         "() => (window.__stageFetches.at(-1)?.url || '').includes('/overview/observations')"
     )
     start = stage_fetch_start(detail_page)
-    pending_at = freeze_stage_before_deadline(detail_page, start)
+    pending_at, expected_pending = freeze_stage_before_timer_deadline(detail_page, start)
+    assert detail_page.locator("#loading-observations").count() == 1
     failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
     assert 4900 <= failed_at <= 4995, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
-        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+        assert_deadline_boundary(
+            pending_at_ms=pending_at,
+            failed_at_ms=failed_at,
+            expected_pending_ms=expected_pending,
+        )
     for route in detail_held:
         route.abort()
     detail_page.context.close()
