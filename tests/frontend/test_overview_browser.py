@@ -1202,7 +1202,9 @@ def test_early_and_late_stage_timers_are_rejected(
     pending_at = freeze_stage_before_deadline(summary_page, start)
     if shift < 0:
         with pytest.raises(AssertionError, match="ended before its deadline"):
-            assert summary_page.locator("#loading-overview").count() == 1
+            assert summary_page.locator("#loading-overview").count() == 1, (
+                "ended before its deadline"
+            )
     else:
         failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
         with pytest.raises(AssertionError, match="did not fail at its deadline"):
@@ -1225,7 +1227,9 @@ def test_early_and_late_stage_timers_are_rejected(
     pending_at = freeze_stage_before_deadline(detail_page, start)
     if shift < 0:
         with pytest.raises(AssertionError, match="ended before its deadline"):
-            assert detail_page.locator("#loading-observations").count() == 1
+            assert detail_page.locator("#loading-observations").count() == 1, (
+                "ended before its deadline"
+            )
     else:
         failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
         with pytest.raises(AssertionError, match="did not fail at its deadline"):
@@ -2528,8 +2532,11 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
 
     # The same holds for chip removal: a staged draft stays out of the query.
     page.select_option("#filter-route", "Intravenous")
+    chip_label = _summary_payload(overview_server, "?modality=Protein")["panels"]["c7"]["chips"][0][
+        "label"
+    ]
     assert page.locator("#filter-chips button").first.get_attribute("aria-label") == (
-        "Remove Modality: Protein"
+        f"Remove {chip_label}"
     )
     page.locator("#filter-chips button").first.click()
     page.wait_for_function("() => location.search === ''")
@@ -3008,7 +3015,7 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
                 f"({_number_text(observation['discrepancy_pp'])} pp)"
             )
             flagged_states.add(observation["source_rate_pct"] is None)
-            cue = " (opens in a new tab)" if observation["source_href"] else ""
+            cue = "(opens in a new tab)" if observation["source_href"] else ""
             label = " · ".join(
                 str(observation[name])
                 for name in ("trial_id", "arm_id", "ada_target")
