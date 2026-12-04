@@ -629,27 +629,32 @@ def assert_deadline_boundary(
 
 
 def install_deadline_clock(
-    page: Any, deadline_shift_ms: int = 0, abort_shift_ms: int = 0, fetch_shift_ms: int = 0
+    page: Any,
+    deadline_shift_ms: int = 0,
+    abort_shift_ms: int = 0,
+    fetch_shift_ms: int = 0,
+    noop_abort_after_ms: int = 0,
 ) -> None:
-    """Record each stage's timer start, fetch start, and signal-specific abort.
+    """Record each stage's timer start, fetch start, and first signal abort.
 
     The stage timer is created before its request event, so measuring the
     request is too late for a boundary assertion. This init script records the
     exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation and records every
-    stage fetch together with the exact ``AbortSignal`` it was given. Every
-    ``AbortController.abort`` is recorded with the signal it aborts, so the
-    boundary helper can pair an abort with the request that carried its signal
-    instead of the last abort in the page. ``deadline_shift`` moves the whole
-    stage timer; ``abort_shift`` keeps the recorded 5 s boundary but lets the
-    callback fire early or late; ``fetch_shift`` simulates a request that began
-    later than its timer, which is the fetch-relative expiry case a
-    timer-relative check would miss.
+    stage fetch together with the exact ``AbortSignal`` it was given. Only the
+    first ``AbortController.abort`` that actually transitions a signal is
+    recorded, so a later no-op call on an already-aborted signal cannot replace
+    an early abort time. ``deadline_shift`` moves the whole stage timer;
+    ``abort_shift`` keeps the recorded 5 s boundary but fires the callback early
+    or late; ``fetch_shift`` genuinely delays the request start; and
+    ``noop_abort_after_ms`` schedules a second, no-op ``abort()`` after the real
+    early transition on the same signal.
     """
     script = """
         (() => {
             const shift = __SHIFT__;
             const abortShift = __ABORT_SHIFT__;
             const fetchShift = __FETCH_SHIFT__;
+            const noopAfter = __NOOP_AFTER__;
             window.__stageDeadlines = [];
             window.__stageStarts = [];
             window.__stageFetches = [];
@@ -666,20 +671,42 @@ def install_deadline_clock(
             const originalFetch = window.fetch;
             window.fetch = function (input, ...args) {
                 const url = typeof input === "string" ? input : (input && input.url) || "";
+                if (!url.includes("/overview/")) {
+                    return originalFetch.apply(this, [input, ...args]);
+                }
                 const init = args[0];
                 const signal = (init && init.signal) || (input && input.signal) || null;
-                if (url.includes("/overview/")) {
-                    window.__stageFetches.push({
-                        url,
-                        signal,
-                        start: Date.now() + fetchShift,
+                const target = this;
+                const callArgs = [input, ...args];
+                const invoke = () => {
+                    window.__stageFetches.push({ url, signal, start: Date.now() });
+                    return originalFetch.apply(target, callArgs);
+                };
+                if (fetchShift) {
+                    return new Promise((resolve, reject) => {
+                        originalTimeout.call(window, () => {
+                            try {
+                                resolve(invoke());
+                            } catch (error) {
+                                reject(error);
+                            }
+                        }, fetchShift);
                     });
                 }
-                return originalFetch.call(this, input, ...args);
+                return invoke();
             };
             const originalAbort = AbortController.prototype.abort;
             AbortController.prototype.abort = function (...args) {
-                window.__stageAborts.push({ time: Date.now(), signal: this.signal });
+                // Record only the transition from live to aborted. A later
+                // no-op abort() on the same signal must not replace this time.
+                if (!this.signal.aborted) {
+                    window.__stageAborts.push({ time: Date.now(), signal: this.signal });
+                    if (noopAfter > 0) {
+                        originalTimeout.call(window, () => {
+                            originalAbort.call(this);
+                        }, noopAfter);
+                    }
+                }
                 return originalAbort.apply(this, args);
             };
         })();
@@ -688,6 +715,7 @@ def install_deadline_clock(
         script.replace("__SHIFT__", str(deadline_shift_ms))
         .replace("__ABORT_SHIFT__", str(abort_shift_ms))
         .replace("__FETCH_SHIFT__", str(fetch_shift_ms))
+        .replace("__NOOP_AFTER__", str(noop_abort_after_ms))
     )
 
 
@@ -737,7 +765,8 @@ def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -
                 (entry) => entry.signal === request.signal && entry.time >= request.start
             );
             if (!aborts.length) return {error: 'no abort for this request signal'};
-            return {elapsed: aborts.at(-1).time - request.start};
+            // The first real transition on this signal, never a later no-op.
+            return {elapsed: aborts[0].time - request.start};
         }""",
         start,
     )
@@ -1347,6 +1376,58 @@ def test_near_boundary_early_abort_is_rejected(chromium_browser: Any, overview_s
     detail_page.context.close()
 
 
+def test_onschedule_noop_abort_cannot_mask_an_early_transition(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: a real +4,990 ms abort cannot pass via a +5,000 ms no-op call.
+
+    The signal first transitions at +4,990 ms; the same, already-aborted signal
+    then receives an on-time ``abort()`` at +5,000 ms. The helper must sample
+    the first real transition, so the ordinary boundary assertion rejects the
+    early expiry even though the recorded scheduled deadline stays +5,000 ms.
+    """
+    summary_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    summary_page.clock.install()
+    install_deadline_clock(summary_page, abort_shift_ms=-10, noop_abort_after_ms=10)
+    summary_held: list[Any] = []
+    summary_page.route("**/overview/data*", lambda route: summary_held.append(route))
+    summary_page.goto(f"{overview_server}/overview", wait_until="load")
+    summary_page.wait_for_selector("#loading-overview")
+    start = stage_fetch_start(summary_page)
+    pending_at = freeze_stage_before_deadline(summary_page, start)
+    failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
+    assert 4985 <= failed_at <= 4990, failed_at
+    with pytest.raises(AssertionError, match="did not fail at its deadline"):
+        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    assert summary_page.evaluate("() => window.__stageAborts.length") == 1
+    for route in summary_held:
+        route.abort()
+    summary_page.context.close()
+
+    detail_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    detail_page.clock.install()
+    install_deadline_clock(detail_page, abort_shift_ms=-10, noop_abort_after_ms=10)
+    detail_held: list[Any] = []
+    detail_page.route("**/overview/observations*", lambda route: detail_held.append(route))
+    detail_page.goto(f"{overview_server}/overview", wait_until="load")
+    detail_page.wait_for_selector("#kpi-cohorts")
+    detail_page.wait_for_selector("#loading-observations")
+    start = stage_fetch_start(detail_page)
+    pending_at = freeze_stage_before_deadline(detail_page, start)
+    failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
+    assert 4985 <= failed_at <= 4990, failed_at
+    with pytest.raises(AssertionError, match="did not fail at its deadline"):
+        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    assert detail_page.evaluate("() => window.__stageAborts.length") == 1
+    for route in detail_held:
+        route.abort()
+    detail_page.context.close()
+
+
 def test_fetch_relative_early_deadline_is_rejected(
     chromium_browser: Any, overview_server: str
 ) -> None:
@@ -1366,6 +1447,7 @@ def test_fetch_relative_early_deadline_is_rejected(
     summary_page.route("**/overview/data*", lambda route: summary_held.append(route))
     summary_page.goto(f"{overview_server}/overview", wait_until="load")
     summary_page.wait_for_selector("#loading-overview")
+    summary_page.wait_for_function("() => window.__stageFetches.length >= 1")
     start = stage_fetch_start(summary_page)
     pending_at = freeze_stage_before_deadline(summary_page, start)
     failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
@@ -1386,6 +1468,9 @@ def test_fetch_relative_early_deadline_is_rejected(
     detail_page.goto(f"{overview_server}/overview", wait_until="load")
     detail_page.wait_for_selector("#kpi-cohorts")
     detail_page.wait_for_selector("#loading-observations")
+    detail_page.wait_for_function(
+        "() => (window.__stageFetches.at(-1)?.url || '').includes('/overview/observations')"
+    )
     start = stage_fetch_start(detail_page)
     pending_at = freeze_stage_before_deadline(detail_page, start)
     failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
@@ -2733,39 +2818,82 @@ def test_table_membership_rejects_same_count_substitution(
 ) -> None:
     """AC13/AC14: a schema-valid same-count wrong-member view fails membership.
 
-    The positive control renders the normal ready summary and details and passes
-    the exact membership assertion. The negative control swaps two real
-    references in the summary coordinates: the row count, the accepted summary
-    and the detail payload stay valid, so only the membership assertion can
-    reject the substituted view.
+    The positive control renders the normal filtered ready summary and details
+    and passes the exact membership assertion. The negative control replaces one
+    selected reference of a filtered view with a distinct eligible reference
+    that is not already part of that selection, then re-sorts the summary's three
+    parallel arrays so the wire stays schema-valid and ascending. The row count
+    and the accepted summary stay valid, so only the membership assertion can
+    reject the substituted view. A separate malformed out-of-order summary must
+    fail closed instead of rendering partial details.
     """
-    expected = _expected_table_labels(overview_server, "")
-    assert len(expected) >= 2
-    assert expected[0] != expected[1], expected
+    # A filtered query so a distinct eligible reference exists outside the
+    # current selection while the shared observation snapshot still covers it.
+    search = "?route=Subcutaneous"
+    summary = _summary_payload(overview_server, search)
+    selected = list(summary["plot_points"]["ref"])
+    full = _summary_payload(overview_server)["plot_points"]["ref"]
+    candidates = [ref for ref in full if ref not in selected]
+    assert candidates, (selected, full)
+    replacement = candidates[0]
+    expected = _expected_table_labels(overview_server, search)
+    assert len(expected) == len(selected) >= 2
 
     positive = open_page(chromium_browser)
-    positive.goto(f"{overview_server}/overview", wait_until="load")
+    positive.goto(f"{overview_server}/overview{search}", wait_until="load")
     wait_details(positive)
-    assert_table_membership(positive, overview_server, "")
+    assert_table_membership(positive, overview_server, search)
     positive.context.close()
 
-    def swap_refs(route: Any) -> None:
-        response = route.fetch()
-        body = response.json()
-        refs = body["plot_points"]["ref"]
-        # Same number of rows, different membership: exchange two genuine
-        # references so the summary stays schema-valid and every reference is
-        # still covered by the observation payload.
-        refs[0], refs[1] = refs[1], refs[0]
-        route.fulfill(response=response, body=json.dumps(body))
+    def substitute_member(route: Any) -> None:
+        def mutate(body: dict[str, Any]) -> None:
+            points = body["plot_points"]
+            triples = list(zip(points["ref"], points["rate_pct"], points["small"], strict=True))
+            # Keep every member distinct and keep the count unchanged.
+            triples[0] = (replacement, *triples[0][1:])
+            triples.sort(key=lambda triple: triple[0])
+            points["ref"] = [triple[0] for triple in triples]
+            points["rate_pct"] = [triple[1] for triple in triples]
+            points["small"] = [triple[2] for triple in triples]
+
+        _mutated_summary(route, mutate)
 
     page = open_page(chromium_browser)
-    page.route("**/overview/data*", swap_refs)
-    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.route("**/overview/data*", substitute_member)
+    page.goto(f"{overview_server}/overview{search}", wait_until="load")
     wait_details(page)
+    assert page.locator("#kpi-cohorts").inner_text().strip() == str(
+        summary["panels"]["c1"]["cohorts"]
+    )
+    rendered = [
+        text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()
+    ]
+    assert len(rendered) == len(expected), (rendered, expected)
+    assert rendered != expected, "the substitution did not change the member set"
+    assert rendered[0] != expected[0]
     with pytest.raises(AssertionError, match="table membership mismatch"):
-        assert_table_membership(page, overview_server, "")
+        assert_table_membership(page, overview_server, search)
     page.context.close()
+
+    def out_of_order(route: Any) -> None:
+        def mutate(body: dict[str, Any]) -> None:
+            points = body["plot_points"]
+            # Reversed but parallel-aligned: the member set is unchanged and
+            # every array length still matches, so only the frozen ascending
+            # order can reject this summary.
+            points["ref"] = list(reversed(points["ref"]))
+            points["rate_pct"] = list(reversed(points["rate_pct"]))
+            points["small"] = list(reversed(points["small"]))
+
+        _mutated_summary(route, mutate)
+
+    malformed = open_page(chromium_browser)
+    malformed.route("**/overview/data*", out_of_order)
+    malformed.goto(f"{overview_server}/overview{search}", wait_until="load")
+    malformed.wait_for_selector("#overview-unavailable")
+    assert malformed.locator("#observations-table").count() == 0
+    assert malformed.locator("#summary-retry").count() == 1
+    malformed.context.close()
 
 
 def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
@@ -2773,18 +2901,39 @@ def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
 ) -> None:
     """AC13/AC14: two groups sharing a trial stay distinct by INN and target.
 
-    The positive control mutates a real summary into two contrast groups that
-    share ``trial_id`` but differ in ``inn`` and ``ada_target``; both rows must
-    render as separate full-tuple groups. The isolated negative drops one group
-    from an otherwise valid summary and is rejected by the same group assertion.
+    Both groups use their own real, matching SC/IV observation arms; only the
+    trial id is shared. The difference chart must plot each group on its own
+    full-tuple coordinate, and the contrast table must render both complete arm
+    rows. The isolated negative removes exactly one of these shared-trial groups
+    and the same group assertion rejects it.
     """
     summary = _summary_payload(overview_server)
     assert summary["panels"]["c4"]["contrasts"], summary["panels"]["c4"]
     base = summary["panels"]["c4"]["contrasts"][0]
-    twin = dict(base)
-    twin["inn"] = "Beta"
-    twin["ada_target"] = "Anti-Beta Antibodies"
+    rows = _observation_rows(overview_server)
+    rate = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["rate_pct"], strict=True))
+    small = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["small"], strict=True))
+    across = summary["panels"]["c4"]["across_studies"]
+    sc_ref = next(ref for ref in across["sc"] if rows[ref]["inn"] == "Beta")
+    iv_ref = next(ref for ref in across["iv"] if rows[ref]["inn"] == "Beta")
+    twin = {
+        "trial_id": base["trial_id"],  # share the trial with the first group
+        "inn": "Beta",
+        "ada_target": base["ada_target"],
+        "sc": [sc_ref],
+        "iv": [iv_ref],
+        "sc_median_pct": rate[sc_ref],
+        "iv_median_pct": rate[iv_ref],
+        "difference_pp": rate[sc_ref] - rate[iv_ref],
+        "all_small": small[sc_ref] or small[iv_ref],
+    }
+    assert twin["sc"] != base["sc"] and twin["iv"] != base["iv"]
     mutated = [base, twin]
+    labels = [
+        f"{contrast['trial_id']} · {contrast['inn']} · {contrast['ada_target']}"
+        for contrast in mutated
+    ]
+    assert labels[0] != labels[1], labels
 
     def duplicate_group(route: Any) -> None:
         def mutate(body: dict[str, Any]) -> None:
@@ -2795,18 +2944,38 @@ def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
     page = open_page(chromium_browser)
     page.route("**/overview/data*", duplicate_group)
     page.goto(f"{overview_server}/overview", wait_until="load")
-    wait_ready(page)
+    wait_details(page)
     assert_c4_contrast_groups(page, mutated)
-    rows = page.locator("#c4-contrasts-table tbody tr")
-    assert rows.nth(0).locator("td").nth(0).inner_text().strip() == base["inn"]
-    assert rows.nth(1).locator("td").nth(0).inner_text().strip() == "Beta"
+    page.wait_for_function(
+        "() => document.querySelector('#c4-difference-chart')?.dataset.differenceCoordinates"
+    )
+    coordinates = json.loads(
+        page.locator("#c4-difference-chart").get_attribute("data-difference-coordinates") or "[]"
+    )
+    assert coordinates == [
+        {
+            "label": labels[index],
+            "trial_id": contrast["trial_id"],
+            "inn": contrast["inn"],
+            "ada_target": contrast["ada_target"],
+            "difference": contrast["difference_pp"],
+        }
+        for index, contrast in enumerate(mutated)
+    ], coordinates
+    assert len({point["label"] for point in coordinates}) == 2
+    for contrast in mutated:
+        row = page.locator(_contrast_selector(contrast))
+        assert row.count() == 1
+        text = row.inner_text()
+        for ref in (*contrast["sc"], *contrast["iv"]):
+            assert rows[ref]["arm_id"] in text, (rows[ref]["arm_id"], text)
+            assert f"{rows[ref]['x']}/{rows[ref]['n']}" in text, text
+        assert row.locator("th").inner_text().strip() == contrast["trial_id"]
     page.context.close()
 
     def drop_group(route: Any) -> None:
         def mutate(body: dict[str, Any]) -> None:
-            body["panels"]["c4"]["contrasts"] = [
-                contrast for contrast in body["panels"]["c4"]["contrasts"][:-1]
-            ]
+            body["panels"]["c4"]["contrasts"] = json.loads(json.dumps([base]))
 
         _mutated_summary(route, mutate)
 
@@ -2814,9 +2983,8 @@ def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
     page.route("**/overview/data*", drop_group)
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
-    full_groups = summary["panels"]["c4"]["contrasts"]
     with pytest.raises(AssertionError, match="contrast group missing or merged"):
-        assert_c4_contrast_groups(page, full_groups)
+        assert_c4_contrast_groups(page, mutated)
     page.context.close()
 
 
@@ -2863,6 +3031,91 @@ def test_c5_median_segments_only_bridge_adjacent_eligible_years(
     assert overlay.locator("line").count() == 1
     assert "zu wenige Kohorten" in page.locator("#c5-table").inner_text()
     page.unroute("**/overview/data*")
+    page.context.close()
+
+
+def test_c5_renders_the_server_projected_frequency_distribution(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC14: C5 shows each year's cohort frequency distribution.
+
+    The distribution is read from the server-projected plot coordinates of the
+    year's ordered observation references, so no client rate is recalculated.
+    Two synthetic years keep identical counts and medians while carrying
+    different reference distributions; the rendered values must follow the
+    references, not the summary statistics. The unknown-year row keeps its own
+    presentation and distribution.
+    """
+    summary = _summary_payload(overview_server)
+    rate = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["rate_pct"], strict=True))
+    small = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["small"], strict=True))
+    refs = list(summary["plot_points"]["ref"])
+    assert len(refs) >= 4
+
+    def expected_rates(ref_list: list[int]) -> list[str]:
+        return [
+            f"#{ref}: {rate[ref]:.2f}%" + (" · small cohort (n < 10)" if small[ref] else "")
+            for ref in ref_list
+        ]
+
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    for year in summary["panels"]["c5"]["years"]:
+        row = page.locator(
+            "#c5-table tbody tr",
+            has_text=("Unknown year" if year["year"] == "~missing" else year["year"]),
+        ).first
+        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
+        assert rendered == expected_rates(year["observations"]), (year, rendered)
+    assert page.locator("#c5-table").inner_text().count("Unknown year") >= 1
+    page.context.close()
+
+    split = [refs[0], refs[1]]
+    other = [refs[2], refs[3]]
+
+    def patch_c5(route: Any) -> None:
+        def mutate(body: dict[str, Any]) -> None:
+            body["panels"]["c5"]["years"] = [
+                {"year": "2001", "cohorts": 10, "median_pct": 30.0, "observations": split},
+                {"year": "2002", "cohorts": 10, "median_pct": 30.0, "observations": other},
+            ]
+
+        _mutated_summary(route, mutate)
+
+    mutated = open_page(chromium_browser)
+    mutated.route("**/overview/data*", patch_c5)
+    mutated.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(mutated)
+    rows = mutated.locator("#c5-table tbody tr")
+    assert rows.count() == 2
+    for index, ref_list in enumerate((split, other)):
+        row = rows.nth(index)
+        assert row.locator("th").inner_text().strip() == ("2001" if index == 0 else "2002")
+        assert row.locator("td").nth(0).inner_text().strip() == "10"
+        assert row.locator("td").nth(2).inner_text().strip() == "30.00%"
+        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
+        assert rendered == expected_rates(ref_list), (index, rendered)
+    assert expected_rates(split) != expected_rates(other)
+    mutated.context.close()
+
+
+def test_c6_names_the_uncaptured_fields(chromium_browser: Any, overview_server: str) -> None:
+    """AC13: C6 renders explicit, readable limitations for uncaptured fields."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    text = page.locator("#c6-limitations").inner_text().lower()
+    for required in (
+        "assay sensitivity",
+        "tolerance",
+        "cut-point",
+        "drug concentrations",
+        "patient-level persistence",
+        "hla",
+        "product quality",
+    ):
+        assert required in text, (required, text)
     page.context.close()
 
 

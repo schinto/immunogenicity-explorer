@@ -496,6 +496,14 @@
     }
     if (!candidate.plot_points) return false;
     if (!isRefArray(candidate.plot_points.ref)) return false;
+    // The frozen contract requires unique ascending source indices; a reorder
+    // is not a schema-valid summary even though it keeps the same members.
+    if (
+      !candidate.plot_points.ref.every(
+        (ref, index, refs) => index === 0 || ref > refs[index - 1],
+      )
+    )
+      return false;
     if (!Array.isArray(candidate.plot_points.rate_pct)) return false;
     if (!Array.isArray(candidate.plot_points.small)) return false;
     if (candidate.plot_points.rate_pct.length !== candidate.plot_points.ref.length) return false;
@@ -1574,6 +1582,17 @@
 
     const c4Diff = chartFor("c4-difference-chart");
     if (c4Diff) {
+      // Each contrast is one full trial/INN/ADA-target tuple. Using the trial
+      // alone would merge two valid groups that share a trial onto one ECharts
+      // category ordinal and overplot equal differences, so the plotted
+      // category and coordinate carry the unambiguous full-tuple label.
+      const diffRows = summary.panels.c4.contrasts.map((contrast) => ({
+        label: `${contrast.trial_id} · ${contrast.inn} · ${contrast.ada_target}`,
+        trial_id: contrast.trial_id,
+        inn: contrast.inn,
+        ada_target: contrast.ada_target,
+        difference: contrast.difference_pp,
+      }));
       c4Diff.setOption(
         {
           animation: false,
@@ -1589,16 +1608,16 @@
           },
           yAxis: {
             type: "category",
-            data: summary.panels.c4.contrasts.map((contrast) => contrast.trial_id),
+            data: diffRows.map((row) => row.label),
             axisLabel: { color: colors.secondary },
           },
           series: [
             {
               type: "scatter",
               symbolSize: 8,
-              data: summary.panels.c4.contrasts.map((contrast) => ({
-                value: [contrast.difference_pp, contrast.trial_id],
-                name: contrast.trial_id,
+              data: diffRows.map((row) => ({
+                value: [row.difference, row.label],
+                name: row.label,
               })),
               itemStyle: { color: colors.rate },
             },
@@ -1606,6 +1625,8 @@
         },
         true,
       );
+      const diffHost = chartNodes.get("c4-difference-chart");
+      if (diffHost) diffHost.dataset.differenceCoordinates = JSON.stringify(diffRows);
       // The contrast categories are trials, not a filter facet. No chart
       // control maps them onto an unrelated parameter; the adjacent
       // accessible contrast table carries the data equivalent.
@@ -1956,11 +1977,11 @@
           <h3>Unknown year (separate from the time axis)</h3>
           <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
           <table id="c5-table">
-            <caption>Cohort counts and median ADA frequency by trial start year</caption>
-            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Filter</th></tr></thead>
+            <caption>Cohort counts, cohort frequency distribution and median ADA frequency by trial start year</caption>
+            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Cohort ADA frequencies</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Filter</th></tr></thead>
             <tbody>
               {#each summary.panels.c5.years as year}
-                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td></tr>
+                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td><ul class="c5-rate-values">{#each groupRates(year.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td></tr>
               {/each}
             </tbody>
           </table>
@@ -1986,6 +2007,16 @@
               <div><dt>{SOURCE_ROWS[key] ?? key}</dt><dd>{value}</dd></div>
             {/each}
           </dl>
+          <div id="c6-limitations" class="scope-note">
+            <h3>Not captured in this dataset</h3>
+            <ul>
+              <li>Structured numeric assay sensitivity, tolerance and cut-point information (free text may exist).</li>
+              <li>Drug concentrations.</li>
+              <li>Patient-level persistence.</li>
+              <li>HLA type.</li>
+              <li>Product quality attributes.</li>
+            </ul>
+          </div>
           <details class="why"><summary>Why this view? — C6 Data gaps</summary><p>{WHY.c6} {#each WHY_REFS.c6 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
@@ -2335,6 +2366,13 @@
     border: 1px solid var(--outline);
     border-radius: 0.35rem;
     cursor: pointer;
+  }
+  /* Rate-distribution lists inside fixed-layout table cells stay narrow and
+     wrap instead of forcing the row into horizontal overflow at 390 px. */
+  .c3-rate-values ul,
+  .c5-rate-values {
+    margin: 0;
+    padding-left: 1rem;
   }
   #overview table a {
     display: inline-flex;
