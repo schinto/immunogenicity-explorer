@@ -64,10 +64,9 @@
       c7: { exploratory: boolean; chips: Chip[]; reset_url: string; baseline: null | { cohorts: number; observations: Ref[] } };
     };
   };
+  type ExactIntegerToken = { __ida_unsafe_integer__: string };
   type Observation = {
     source_index: number;
-    x: number;
-    n: number;
     // Exact decimal text of the count tokens. JSON integers outside the JS
     // safe range are kept as their literal digits so x/n never round.
     x_text: string;
@@ -92,7 +91,7 @@
     dataset_version: string;
     rows: number;
     dictionaries: Record<string, string[]>;
-    columns: Record<string, (number | boolean | null)[]>;
+    columns: Record<string, (number | boolean | null | ExactIntegerToken)[]>;
   };
 
   const PARAM_ORDER = [
@@ -297,6 +296,14 @@
       if (params.has(name)) result[name] = params.get(name) ?? "";
     }
     return result;
+  }
+
+  function committedValue(name: string): string {
+    return queryFromUrl()[name] ?? "";
+  }
+
+  function actionLabel(name: string, value: string): "Clear" | "Filter" {
+    return committedValue(name) === value ? "Clear" : "Filter";
   }
 
   function syncForm(params: Record<string, string>) {
@@ -785,10 +792,12 @@
   }
 
   // JSON numbers beyond the JS safe range are not representable as `number`.
-  // Each such integer token is wrapped in a private sentinel string so its
-  // exact digits survive parsing; the observation decoder accepts the sentinel
-  // for count cells only. A literal JSON string is never treated as a count.
-  const UNSAFE_INTEGER_PREFIX = "\u0000ida-unsafe-int:";
+  // Each such integer token is rewritten as a private marker object before
+  // parsing, so the exact digits survive. The marker object cannot originate
+  // from a JSON string, and invalid number syntax is left untouched so the
+  // whole document fails closed instead of being normalized.
+  const UNSAFE_INTEGER_FIELD = "__ida_unsafe_integer__";
+  const JSON_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
   function quoteUnsafeIntegers(text: string): string {
     let out = "";
@@ -820,10 +829,15 @@
         if (/^-?\d+$/.test(token)) {
           const numeric = Number(token);
           if (!Number.isSafeInteger(numeric)) {
-            out += JSON.stringify(UNSAFE_INTEGER_PREFIX + token);
+            out += `{"${UNSAFE_INTEGER_FIELD}":${JSON.stringify(token)}}`;
             index = end;
             continue;
           }
+        } else if (!JSON_NUMBER.test(token)) {
+          // Leave malformed numeric syntax in place; JSON.parse must reject it.
+          out += token;
+          index = end;
+          continue;
         }
         out += token;
         index = end;
@@ -923,14 +937,16 @@
           return { text: String(cell), big: BigInt(cell) };
         }
         if (
-          typeof cell === "string"
-          && cell.startsWith(UNSAFE_INTEGER_PREFIX)
-          && /^[0-9]+$/.test(cell.slice(UNSAFE_INTEGER_PREFIX.length))
+          cell !== null
+          && typeof cell === "object"
+          && !Array.isArray(cell)
+          && Object.keys(cell).length === 1
+          && typeof (cell as ExactIntegerToken)[UNSAFE_INTEGER_FIELD] === "string"
         ) {
-          const text = cell.slice(UNSAFE_INTEGER_PREFIX.length);
-          return { text, big: BigInt(text) };
+          const text = (cell as ExactIntegerToken)[UNSAFE_INTEGER_FIELD];
+          if (/^[0-9]+$/.test(text)) return { text, big: BigInt(text) };
         }
-        // A literal JSON string is not an integer cell.
+        // A literal JSON string is never an integer cell.
         return null;
       };
       const numeric = (name: string): number | null => {
@@ -963,8 +979,6 @@
       if ((sourceRate === null) !== (discrepancy === null)) return null;
       decoded.set(source_index, {
         source_index,
-        x: Number(xCount.text),
-        n: Number(nCount.text),
         x_text: xCount.text,
         n_text: nCount.text,
         trial_id: texts.trial_id,
@@ -1388,45 +1402,75 @@
         },
         true,
       );
+      const applied = chart.getOption().series as Array<{
+        name?: string;
+        symbol?: string;
+        data?: Array<{ value?: number[] } | number[]>;
+      }>;
+      if (host) {
+        host.dataset.series = JSON.stringify(
+          applied.map((entry) => ({
+            name: entry.name ?? "",
+            symbol: entry.symbol ?? "",
+            data: (entry.data ?? []).map((item) =>
+              Array.isArray(item) ? item : (item.value ?? []),
+            ),
+          })),
+        );
+      }
       bindChartClick(`c3-chart-${facet.key}`, (name) => toggleFacet(facet.key, name));
     }
 
     const c4 = chartFor("c4-chart");
     if (c4) {
-      const sc = summary.panels.c4.across_studies.sc
-        .map((ref) => points.get(ref))
-        .filter((value): value is number => value !== undefined);
-      const iv = summary.panels.c4.across_studies.iv
-        .map((ref) => points.get(ref))
-        .filter((value): value is number => value !== undefined);
       // The category axis and the series data share one ordered arm key list,
-      // so each distribution is plotted under its own route label.
+      // so each distribution is plotted under its own route label. Small
+      // cohorts keep their refs and are drawn as separate triangle series.
       const arms = ["SC across studies", "IV across studies"];
-      const series = [
+      const routeRows = [
+        ...summary.panels.c4.across_studies.sc.map((ref) => ({ arm: 0, ref })),
+        ...summary.panels.c4.across_studies.iv.map((ref) => ({ arm: 1, ref })),
+      ]
+        .filter(({ ref }) => points.get(ref) !== undefined)
+        .map(({ arm, ref }) => ({
+          arm,
+          ref,
+          rate: points.get(ref) as number,
+          small: smallRefs.has(ref),
+          symbol: smallRefs.has(ref) ? "triangle" : "circle",
+        }));
+      const series = [0, 1].flatMap((arm) => [
         {
-          name: arms[0],
+          name: arms[arm],
           type: "scatter",
+          symbol: "circle",
           symbolSize: 5,
-          data: sc.map((value) => [value, 0]),
+          data: routeRows
+            .filter((row) => row.arm === arm && !row.small)
+            .map((row) => ({ value: [row.rate, row.arm], ref: row.ref })),
+          itemStyle: { color: arm === 0 ? colors.rate : colors.quantity },
+        },
+        {
+          name: arms[arm],
+          type: "scatter",
+          symbol: "triangle",
+          symbolSize: 8,
+          data: routeRows
+            .filter((row) => row.arm === arm && row.small)
+            .map((row) => ({ value: [row.rate, row.arm], ref: row.ref })),
           itemStyle: { color: colors.rate },
         },
-        {
-          name: arms[1],
-          type: "scatter",
-          symbolSize: 5,
-          data: iv.map((value) => [value, 1]),
-          itemStyle: { color: colors.quantity },
-        },
-      ];
+      ]);
       // Semantic coordinate evidence for the rendered chart, generated from
-      // the exact plotted series data rather than re-derived independently.
-      const coordinates = series.flatMap((entry) =>
-        (entry.data as number[][]).map(([rate, index]) => ({
-          series: entry.name,
-          rate,
-          category: arms[index],
-        })),
-      );
+      // the exact plotted route rows rather than re-derived independently.
+      const coordinates = routeRows.map((row) => ({
+        series: arms[row.arm],
+        category: arms[row.arm],
+        rate: row.rate,
+        ref: row.ref,
+        small: row.small,
+        symbol: row.symbol,
+      }));
       const host = chartNodes.get("c4-chart");
       if (host) host.dataset.coordinates = JSON.stringify(coordinates);
       c4.setOption(
@@ -1452,6 +1496,22 @@
         },
         true,
       );
+      if (host) {
+        const applied = c4.getOption().series as Array<{
+          name?: string;
+          symbol?: string;
+          data?: Array<{ value?: number[] } | number[]>;
+        }>;
+        host.dataset.series = JSON.stringify(
+          applied.map((entry) => ({
+            name: entry.name ?? "",
+            symbol: entry.symbol ?? "",
+            data: (entry.data ?? []).map((item) =>
+              Array.isArray(item) ? item : (item.value ?? []),
+            ),
+          })),
+        );
+      }
     }
 
     const c4Diff = chartFor("c4-difference-chart");
@@ -1745,7 +1805,7 @@
             <thead><tr><th scope="col">Class</th><th scope="col">Cohorts</th><th scope="col">Small cohorts (n &lt; 10)</th><th scope="col">Filter</th></tr></thead>
             <tbody>
               {#each summary.panels.c2.bins as bin}
-                <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`Filter ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key)}>{form.ada_bin === bin.key ? "Clear" : "Filter"}</button></td></tr>
+                <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("ada_bin", bin.key)} ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key)}>{actionLabel("ada_bin", bin.key)}</button></td></tr>
               {/each}
             </tbody>
           </table>
@@ -1768,7 +1828,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel(facet.key, group.value)} ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{actionLabel(facet.key, group.value)}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1812,7 +1872,7 @@
               <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{observation.arm_id} · {#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{observation.arm_id} · {#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr data-trial={contrast.trial_id}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{observation.arm_id} · {countText(observation)} · {formatPct(observation.rate_pct)}{observation.small ? " · n < 10" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{observation.arm_id} · {countText(observation)} · {formatPct(observation.rate_pct)}{observation.small ? " · n < 10" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1842,7 +1902,7 @@
             <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Filter</th></tr></thead>
             <tbody>
               {#each summary.panels.c5.years as year}
-                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`Filter trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{form.year === year.year ? "Clear" : "Filter"}</button></td></tr>
+                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td></tr>
               {/each}
             </tbody>
           </table>

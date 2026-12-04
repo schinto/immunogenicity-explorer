@@ -496,6 +496,7 @@ PHONE_CONTROLS = (
     "#overview-filters select",
     "#filter-chips button",
     "#reset-overview",
+    "#c7-reset",
     ".why summary",
     ".group-details > summary",
 )
@@ -520,6 +521,7 @@ PHONE_HIT_AREAS = PHONE_CONTROLS + (
     "#invalid-reset-link",
     "#empty-reset",
     "#reset-overview",
+    "#c7-reset",
     "#reload-details",
     "#reload-overview",
 )
@@ -609,32 +611,39 @@ def keyboard_focus_ring_visible(page: Any, selector: str) -> bool:
 
 
 def assert_deadline_boundary(
-    *, pending_at_ms: int, failed_at_ms: int, deadline_ms: int = 5000
+    *, pending_at_ms: int, failed_at_ms: int, deadline_ms: int = 5000, tolerance_ms: int = 25
 ) -> None:
-    """Require a stage to stay pending until its own deadline and fail there.
+    """Require a stage to be pending pre-deadline and fail at its own deadline.
 
-    The measured values are offsets from the request start on the controlled
-    clock. An implementation that aborts early is still pending at the deadline
-    check and a late abort is not yet failed at the boundary; both are rejected.
+    ``pending_at_ms`` is sampled on the frozen clock 20 ms before the deadline;
+    ``failed_at_ms`` is the actual fetch-relative time when the failure state
+    became visible after advancing to the stage timer's exact deadline. A
+    failure before the boundary or one that only appears later is rejected.
     """
-    assert pending_at_ms < deadline_ms, "aborted before its own deadline"
-    assert failed_at_ms >= deadline_ms, "did not fail at its deadline"
+    assert pending_at_ms == deadline_ms - 20, "not sampled just before its own deadline"
+    assert deadline_ms <= failed_at_ms <= deadline_ms + tolerance_ms, "did not fail at its deadline"
 
 
-def install_deadline_clock(page: Any) -> None:
+def install_deadline_clock(page: Any, deadline_shift_ms: int = 0) -> None:
     """Record the controlled-clock start of every 5 s stage deadline.
 
     The stage timer is created before its request event, so measuring the
     request is too late for a boundary assertion. This init script records the
-    exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation.
+    exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation. ``deadline_shift``
+    lets a negative control move only the timer while all other conditions stay
+    valid.
     """
-    page.add_init_script(
-        """(() => {
+    script = """
+        (() => {
+            const shift = __SHIFT__;
             window.__stageDeadlines = [];
             window.__stageFetches = [];
             const originalTimeout = window.setTimeout;
             window.setTimeout = function (callback, delay, ...args) {
-                if (delay === 5000) window.__stageDeadlines.push(Date.now());
+                if (delay === 5000 || delay === 5000 + shift) {
+                    window.__stageDeadlines.push(Date.now() + 5000 + shift);
+                    delay = 5000 + shift;
+                }
                 return originalTimeout.call(this, callback, delay, ...args);
             };
             const originalFetch = window.fetch;
@@ -643,16 +652,33 @@ def install_deadline_clock(page: Any) -> None:
                 if (url.includes("/overview/")) window.__stageFetches.push(Date.now());
                 return originalFetch.call(this, input, ...args);
             };
-        })();"""
-    )
+        })();
+        """
+    page.add_init_script(script.replace("__SHIFT__", str(deadline_shift_ms)))
 
 
-def advance_to_fetch_offset(page: Any, offset_ms: int) -> int:
-    """Advance the controlled clock to ``fetch start + offset`` of the latest stage."""
+def stage_fetch_start(page: Any) -> int:
+    """Return the controlled-clock start of the latest overview stage request."""
     start = page.evaluate("() => window.__stageFetches.at(-1)")
-    now = page.evaluate("() => Date.now()")
-    page.clock.fast_forward(max(0, start + offset_ms - now))
+    assert isinstance(start, int), "the stage request was never issued"
     return start
+
+
+def freeze_stage_before_deadline(page: Any, start: int) -> int:
+    """Freeze the clock 20 ms before the request's 5 s deadline."""
+    page.clock.pause_at(start + 4980)
+    now = page.evaluate("() => Date.now()")
+    assert now == start + 4980, (now, start)
+    return now - start
+
+
+def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -> int:
+    """Advance to the stage timer's exact deadline and wait for its failure."""
+    deadline = page.evaluate("() => window.__stageDeadlines.at(-1)")
+    assert isinstance(deadline, int), "the stage deadline was never created"
+    page.clock.pause_at(deadline)
+    page.wait_for_selector(failure_selector)
+    return deadline - start
 
 
 def touch_edge_activate(page: Any, selector: str) -> None:
@@ -761,6 +787,9 @@ PHONE_FILTER_FORM = (
 #: Shell destinations shared by every state, including the no-script shell and
 #: the keyboard-revealed skip link.
 PHONE_SHELL = ("#primary-navigation a", "footer .doi-link", "#skip-link")
+
+#: Both reset destinations rendered by an accepted summary.
+PHONE_RESETS = ("#reset-overview", "#c7-reset")
 
 #: Chart/table actions rendered by the accepted summary before details resolve.
 PHONE_CHART_ACTIONS = (".chart-action", "#c5-table button")
@@ -1117,13 +1146,11 @@ def test_summary_deadline_aborts_one_request_and_recovers(
     page.wait_for_selector("#loading-overview")
     assert len(requests) == 1
     history_length = page.evaluate("() => history.length")
-    start = advance_to_fetch_offset(page, 4980)
-    pending_at = page.evaluate("() => Date.now()") - start
+    start = stage_fetch_start(page)
+    pending_at = freeze_stage_before_deadline(page, start)
     assert page.locator("#loading-overview").count() == 1, "ended before its deadline"
     assert page.locator("#overview-unavailable").count() == 0
-    advance_to_fetch_offset(page, 5000)
-    page.wait_for_selector("#overview-unavailable")
-    failed_at = page.evaluate("() => Date.now()") - start
+    failed_at = fail_stage_at_exact_deadline(page, start, "#overview-unavailable")
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     assert len(requests) == 1, "a timed-out summary must not retry automatically"
     assert page.evaluate("() => location.search") == "?route=Subcutaneous"
@@ -1143,13 +1170,66 @@ def test_summary_deadline_aborts_one_request_and_recovers(
 
 def test_deadline_boundary_check_rejects_early_and_late_aborts() -> None:
     """AC15/AC22 negative controls through the deadline-boundary assertion."""
-    assert_deadline_boundary(pending_at_ms=4999, failed_at_ms=5000)
+    assert_deadline_boundary(pending_at_ms=4980, failed_at_ms=5000)
+    with pytest.raises(AssertionError, match="not sampled just before"):
+        # Sampling exactly at the boundary is not a pre-deadline observation.
+        assert_deadline_boundary(pending_at_ms=4999, failed_at_ms=5000)
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
-        # An abort after 4 s is already failed at the 5 s boundary check.
-        assert_deadline_boundary(pending_at_ms=4000, failed_at_ms=4000)
-    with pytest.raises(AssertionError, match="before its own deadline"):
-        # A 6 s abort is still pending at the 5 s boundary.
-        assert_deadline_boundary(pending_at_ms=6000, failed_at_ms=6000)
+        # An implementation that only fails after 6 s misses its own deadline.
+        assert_deadline_boundary(pending_at_ms=4980, failed_at_ms=6000)
+    with pytest.raises(AssertionError, match="did not fail at its deadline"):
+        assert_deadline_boundary(pending_at_ms=4980, failed_at_ms=0)
+
+
+@pytest.mark.parametrize("shift", [-1000, 1000])
+def test_early_and_late_stage_timers_are_rejected(
+    chromium_browser: Any, overview_server: str, shift: int
+) -> None:
+    """AC15/AC22: only the timer moves; the normal boundary check rejects it."""
+    summary_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    summary_page.clock.install()
+    install_deadline_clock(summary_page, deadline_shift_ms=shift)
+    held: list[Any] = []
+    summary_page.route("**/overview/data*", lambda route: held.append(route))
+    summary_page.goto(f"{overview_server}/overview", wait_until="load")
+    summary_page.wait_for_selector("#loading-overview")
+    start = stage_fetch_start(summary_page)
+    pending_at = freeze_stage_before_deadline(summary_page, start)
+    if shift < 0:
+        with pytest.raises(AssertionError, match="ended before its deadline"):
+            assert summary_page.locator("#loading-overview").count() == 1
+    else:
+        failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
+        with pytest.raises(AssertionError, match="did not fail at its deadline"):
+            assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    for route in held:
+        route.abort()
+    summary_page.context.close()
+
+    detail_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    detail_page.clock.install()
+    install_deadline_clock(detail_page, deadline_shift_ms=shift)
+    held_details: list[Any] = []
+    detail_page.route("**/overview/observations*", lambda route: held_details.append(route))
+    detail_page.goto(f"{overview_server}/overview", wait_until="load")
+    detail_page.wait_for_selector("#kpi-cohorts")
+    detail_page.wait_for_selector("#loading-observations")
+    start = stage_fetch_start(detail_page)
+    pending_at = freeze_stage_before_deadline(detail_page, start)
+    if shift < 0:
+        with pytest.raises(AssertionError, match="ended before its deadline"):
+            assert detail_page.locator("#loading-observations").count() == 1
+    else:
+        failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
+        with pytest.raises(AssertionError, match="did not fail at its deadline"):
+            assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    for route in held_details:
+        route.abort()
+    detail_page.context.close()
 
 
 def test_invalid_filters_are_named_without_a_retry(
@@ -1266,13 +1346,11 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     page.wait_for_selector("#loading-observations")
     assert len(detail_requests) == 1
     history_length = page.evaluate("() => history.length")
-    start = advance_to_fetch_offset(page, 4980)
+    start = stage_fetch_start(page)
+    pending_at = freeze_stage_before_deadline(page, start)
     assert page.locator("#loading-observations").count() == 1, "ended before its deadline"
     assert page.locator("#observations-retry").count() == 0
-    pending_at = page.evaluate("() => Date.now()") - start
-    advance_to_fetch_offset(page, 5000)
-    page.wait_for_selector("#observations-retry")
-    failed_at = page.evaluate("() => Date.now()") - start
+    failed_at = fail_stage_at_exact_deadline(page, start, "#observations-retry")
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     assert len(detail_requests) == 1, "a timed-out detail request must not retry"
     assert page.evaluate("() => location.search") == "?route=Subcutaneous"
@@ -2374,30 +2452,91 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     page = open_page(chromium_browser)
     page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
     wait_ready(page)
-    committed_cohorts = _summary_payload(overview_server, "?modality=Protein&ada_bin=zero")[
-        "panels"
-    ]["c1"]["cohorts"]
+    first_bin = _summary_payload(overview_server, "?modality=Protein")["panels"]["c2"]["bins"][0][
+        "key"
+    ]
 
-    # An unrelated, unsubmitted draft must not be applied by a single-facet
-    # chart action: only the clicked facet changes.
+    def rendered_bins(search: str) -> list[dict[str, Any]]:
+        expected = _summary_payload(overview_server, search)["panels"]["c2"]["bins"]
+        rendered = page.locator("#c2-table tbody tr").evaluate_all(
+            """(rows) => rows.map((row) => ({
+                key: row.querySelector('th').textContent.trim(),
+                cohorts: row.querySelectorAll('td')[0].textContent.trim(),
+                small: row.querySelectorAll('td')[1].textContent.trim(),
+            }))"""
+        )
+        assert rendered == [
+            {
+                "key": bin["key"],
+                "cohorts": str(bin["cohorts"]),
+                "small": str(bin["small_cohorts"]),
+            }
+            for bin in expected
+        ], rendered
+        return rendered
+
+    # Labels read the committed query, not an unsubmitted same-facet draft.
+    history_length = page.evaluate("() => history.length")
     page.select_option("#filter-route", "Intravenous")
-    page.locator("#c2-table .chart-action").first.click()
-    page.wait_for_function("() => location.search.includes('ada_bin=zero')")
-    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
-    assert page.evaluate("() => location.search") == "?modality=Protein&ada_bin=zero"
-    assert "route=" not in page.evaluate("() => location.search")
-    assert page.locator("#kpi-cohorts").inner_text().strip() == str(committed_cohorts)
-    page.locator("#c2-table .chart-action").first.click()
+    page.select_option("#filter-ada-bin", first_bin)
+    action = page.locator("#c2-table .chart-action").first
+    assert action.inner_text().strip() == "Filter"
+    assert action.get_attribute("aria-label") == f"Filter ADA frequency class {first_bin}"
+    action.click()
+    page.wait_for_function("() => location.search.includes('ada_bin=')")
+    expected_search = f"?modality=Protein&ada_bin={first_bin}"
+    page.wait_for_function(f"() => location.search === {json.dumps(expected_search)}")
+    assert page.evaluate("() => history.length") == history_length + 1
+    assert page.locator("#filter-chips li").count() == 2
+    expected_summary = _summary_payload(overview_server, expected_search)
+    page.wait_for_function(
+        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        f" === {json.dumps(str(expected_summary['panels']['c1']['cohorts']))}"
+    )
+    assert page.locator("#kpi-cohorts").inner_text().strip() == str(
+        expected_summary["panels"]["c1"]["cohorts"]
+    )
+    assert rendered_bins(expected_search)
+    action = page.locator("#c2-table .chart-action").first
+    assert action.inner_text().strip() == "Clear"
+    assert action.get_attribute("aria-label") == f"Clear ADA frequency class {first_bin}"
+
+    # An unrelated draft stays out of the query and does not change the label.
+    page.select_option("#filter-route", "Intravenous")
+    page.select_option("#filter-ada-bin", "")
+    action = page.locator("#c2-table .chart-action").first
+    assert action.inner_text().strip() == "Clear", "a clear action was labelled Filter"
+    action.click()
     page.wait_for_function("() => location.search === '?modality=Protein'")
-    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    assert page.evaluate("() => history.length") == history_length + 2
+    assert page.locator("#filter-chips li").count() == 1
+    restored = _summary_payload(overview_server, "?modality=Protein")
+    page.wait_for_function(
+        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        f" === {json.dumps(str(restored['panels']['c1']['cohorts']))}"
+    )
+    assert page.locator("#kpi-cohorts").inner_text().strip() == str(
+        restored["panels"]["c1"]["cohorts"]
+    )
+    assert rendered_bins("?modality=Protein")
+    assert page.locator("#c2-table .chart-action").first.inner_text().strip() == "Filter"
 
     # The same holds for chip removal: a staged draft stays out of the query.
     page.select_option("#filter-route", "Intravenous")
+    assert page.locator("#filter-chips button").first.get_attribute("aria-label") == (
+        "Remove Modality: Protein"
+    )
     page.locator("#filter-chips button").first.click()
     page.wait_for_function("() => location.search === ''")
-    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
-    assert "route=" not in page.evaluate("() => location.search")
+    assert page.evaluate("() => history.length") == history_length + 3
+    assert page.locator("#filter-chips li").count() == 0
+    unfiltered = _summary_payload(overview_server, "")
+    page.wait_for_function(
+        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        f" === {json.dumps(str(unfiltered['panels']['c1']['cohorts']))}"
+    )
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    assert rendered_bins("")
 
     page.locator("#c2-table .chart-action").first.click()
     page.wait_for_function("() => location.search.includes('ada_bin=zero')")
@@ -2482,6 +2621,25 @@ def _c4_expected(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def assert_c4_rendered_series(series: list[dict[str, Any]], expected: list[dict[str, Any]]) -> None:
+    """Require the rendered ECharts series to carry every exact route/small point."""
+    by_series = {}
+    for entry in series:
+        by_series[(entry["name"], entry["symbol"])] = entry["data"]
+    wanted = {}
+    for row in expected:
+        name = f"{row['arm']} across studies"
+        symbol = "triangle" if row["small"] else "circle"
+        wanted.setdefault((name, symbol), []).append(row["rate"])
+    assert set(wanted) <= set(by_series), (by_series, wanted)
+    for key, data in by_series.items():
+        if data:
+            assert key in wanted, (key, data)
+    for key, rates in wanted.items():
+        values = [value[0] for value in by_series[key]]
+        assert sorted(values) == sorted(rates), (key, values, rates)
+
+
 def _hold_routes(routes: list[Any]) -> Any:
     """Return a one-argument route handler that keeps the request pending."""
 
@@ -2505,14 +2663,20 @@ def assert_c4_coordinate_mapping(
             "series": f"{row['arm']} across studies",
             "category": f"{row['arm']} across studies",
             "rate": row["rate"],
+            "ref": row["ref"],
+            "small": row["small"],
+            "symbol": "triangle" if row["small"] else "circle",
         }
         for row in expected
     ]
     assert len(coordinates) == len(wanted), (coordinates, wanted)
-    for point, want in zip(coordinates, wanted, strict=True):
-        assert point.get("series") == want["series"], (point, want)
-        assert point.get("category") == want["category"], (point, want)
-        assert point.get("rate") == want["rate"], (point, want)
+    for point, want in zip(
+        sorted(coordinates, key=lambda p: (p.get("series"), p.get("ref"))),
+        sorted(wanted, key=lambda p: (p["series"], p["ref"])),
+        strict=True,
+    ):
+        for name in ("series", "category", "rate", "ref", "small", "symbol"):
+            assert point.get(name) == want[name], (point, want)
         assert point["series"] == point["category"], point
 
 
@@ -2568,12 +2732,18 @@ def test_c4_chart_and_summary_table_map_routes_while_details_are_pending_and_fai
             page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
         )
         assert_c4_coordinate_mapping(coordinates, expected)
-        # Negative control through the same assertion: exchanging the two
-        # route categories while holding valid visible values must fail.
+        series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
+        assert_c4_rendered_series(series, expected)
+        # Negative controls through the same assertions: a swapped route
+        # category or a discarded small symbol must fail.
         swapped = [dict(point) for point in coordinates]
         swapped[0]["category"] = "IV across studies"
         with pytest.raises(AssertionError):
             assert_c4_coordinate_mapping(swapped, expected)
+        demoted = [dict(entry) for entry in series]
+        demoted[0]["symbol"] = "circle" if demoted[0]["symbol"] == "triangle" else "triangle"
+        with pytest.raises(AssertionError):
+            assert_c4_rendered_series(demoted, expected)
 
         if mode == "held":
             for route in held:
@@ -2646,6 +2816,15 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
                         (item) => item.textContent.trim()),
                 }))"""
             )
+            # Completeness: every server group is rendered exactly once, so a
+            # missing table group cannot pass because only existing rows are
+            # inspected.
+            assert len(rendered) == len(groups), (facet, rendered, list(groups))
+            rendered_refs = [
+                int(item.split(":")[0].lstrip("#")) for row in rendered for item in row["rates"]
+            ]
+            expected_refs = [point["ref"] for points in groups.values() for point in points]
+            assert sorted(rendered_refs) == sorted(expected_refs), (facet, rendered_refs)
             for row in rendered:
                 wanted = groups[row["group"]]
                 assert row["rates"] == [
@@ -2657,14 +2836,40 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
                 page.locator(f"#c3-chart-{facet}").get_attribute("data-points") or "[]"
             )
             assert len(points) == sum(len(entries) for entries in groups.values())
+            summary_points = {
+                ref: (rate, small)
+                for ref, rate, small in zip(
+                    summary["plot_points"]["ref"],
+                    summary["plot_points"]["rate_pct"],
+                    summary["plot_points"]["small"],
+                    strict=True,
+                )
+            }
             for point in points:
-                assert point["symbol"] == ("triangle" if point["small"] else "circle"), point
-                assert (
-                    point["rate"]
-                    == summary["plot_points"]["rate_pct"][
-                        summary["plot_points"]["ref"].index(point["ref"])
-                    ]
-                ), point
+                rate, small = summary_points[point["ref"]]
+                assert point["rate"] == rate, point
+                assert point["small"] is small, point
+                assert point["symbol"] == ("triangle" if small else "circle"), point
+            series = json.loads(
+                page.locator(f"#c3-chart-{facet}").get_attribute("data-series") or "[]"
+            )
+            rendered_series = {(entry["name"], entry["symbol"]): entry["data"] for entry in series}
+            assert set(rendered_series) == {
+                ("Cohort", "circle"),
+                ("Small cohort (n < 10)", "triangle"),
+            }, rendered_series
+            rendered_rates = {
+                "Cohort": sorted(value[0] for value in rendered_series[("Cohort", "circle")]),
+                "Small cohort (n < 10)": sorted(
+                    value[0] for value in rendered_series[("Small cohort (n < 10)", "triangle")]
+                ),
+            }
+            assert rendered_rates == {
+                "Cohort": sorted(point["rate"] for point in points if not point["small"]),
+                "Small cohort (n < 10)": sorted(
+                    point["rate"] for point in points if point["small"]
+                ),
+            }, rendered_rates
         if mode == "held":
             for route in held:
                 route.abort()
@@ -2724,7 +2929,33 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
         assert rendered["cells"][3] == wanted["wilson"], rendered
         assert rendered["cells"][4] == wanted["source_rate"], rendered
         assert rendered["cells"][5] == wanted["small"], rendered
-    # C3 ready rows mark small cohorts as well.
+    # Each contrast arm carries its own count, rate and source without an
+    # interval for the difference itself.
+    for contrast in summary["panels"]["c4"]["contrasts"]:
+        row = page.locator(f"#c4-contrasts-table tbody tr[data-trial='{contrast['trial_id']}']")
+        if row.count() == 0:
+            continue
+        cells = row.locator("td").all_inner_texts()
+        for cell_index, refs in ((1, contrast["sc"]), (2, contrast["iv"])):
+            rendered_arms = row.locator("td").nth(cell_index).locator("div").all_inner_texts()
+            wanted_arms = []
+            for ref in refs:
+                observation = observations[ref]
+                cue = " (opens in a new tab)" if observation["source_href"] else ""
+                wanted_arms.append(
+                    f"{observation['arm_id']} · {observation['x']}/{observation['n']} · "
+                    f"{observation['rate_pct']:.2f}%"
+                    + (" · n < 10" if observation["small"] else "")
+                    + f" · {observation['source_type'] or 'Source not reported'}: "
+                    f"{observation['source_identifier'] or 'Not reported'}{cue}"
+                )
+            assert rendered_arms == wanted_arms, rendered_arms
+        assert cells[5] == f"{contrast['sc_median_pct']:.2f}%"
+        assert cells[6] == f"{contrast['iv_median_pct']:.2f}%"
+        assert cells[7] == _number_text(contrast["difference_pp"])
+        assert "–" not in cells[7], cells[7]
+    # C3 ready rows mark small cohorts and expose the flagged source-rate
+    # comparison for every observation, flagged or not.
     small_refs = [
         ref
         for ref, flag in zip(
@@ -2735,6 +2966,60 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
     if small_refs:
         marks = page.locator("#panel-c3 li", has_text="small cohort (n < 10)").count()
         assert marks >= len(small_refs), marks
+    c3_groups = [
+        (facet["key"], group)
+        for facet in summary["panels"]["c3"]["facets"]
+        for group in facet["groups"]
+    ]
+    detail_items = page.locator("#panel-c3 .group-details li").evaluate_all(
+        """(items) => items.map((item) => ({
+            ref: Number(item.getAttribute('data-ref')),
+            text: item.textContent.trim(),
+        }))"""
+    )
+    assert len(detail_items) == sum(len(group["observations"]) for _, group in c3_groups), (
+        len(detail_items),
+        c3_groups,
+    )
+    flagged_states = set()
+    seen = 0
+    for facet_key, group in c3_groups:
+        row = page.locator(f"#c3-table-{facet_key} tbody tr").filter(
+            has=page.locator("th", has_text=group["label"])
+        )
+        rendered_refs = row.locator(".group-details li").evaluate_all(
+            "(items) => items.map((item) => Number(item.getAttribute('data-ref')))"
+        )
+        assert rendered_refs == group["observations"], (facet_key, group["label"])
+        for ref in group["observations"]:
+            observation = observations[ref]
+            source_rate = (
+                "Not reported"
+                if observation["source_rate_pct"] is None
+                else f"{observation['source_rate_pct']:.2f}% "
+                f"({_number_text(observation['discrepancy_pp'])} pp)"
+            )
+            flagged_states.add(observation["source_rate_pct"] is None)
+            cue = " (opens in a new tab)" if observation["source_href"] else ""
+            label = " · ".join(
+                str(observation[name])
+                for name in ("trial_id", "arm_id", "ada_target")
+                if observation[name]
+            )
+            expected_text = (
+                f"{label}: {observation['x']}/{observation['n']} "
+                f"({observation['rate_pct']:.2f}%, 95% Wilson "
+                f"{observation['wilson_lo_pct']:.2f}% – {observation['wilson_hi_pct']:.2f}%)"
+                + (" · small cohort (n < 10)" if observation["small"] else "")
+                + f" · Source rate: {source_rate} · "
+                f"{observation['source_type'] or 'Source not reported'}: "
+                f"{observation['source_identifier'] or 'Not reported'}{cue}"
+            )
+            assert detail_items[seen]["ref"] == ref, detail_items[seen]
+            assert detail_items[seen]["text"] == expected_text, detail_items[seen]
+            seen += 1
+    assert seen == len(detail_items)
+    assert flagged_states, "the C3 detail must expose the source-rate field"
     page.context.close()
 
     # Asymmetric mutation: a single small flag and a distinctive rate on the
@@ -2759,6 +3044,62 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
 # ---------------------------------------------------------------------------
 # Methods, navigation and no-script shell
 # ---------------------------------------------------------------------------
+
+
+def test_c3_source_rate_context_covers_flagged_and_unflagged_rows(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC14: the ready C3 detail shows flagged source rates and nulls."""
+    summary = _summary_payload(overview_server)
+    refs = [
+        ref
+        for facet in summary["panels"]["c3"]["facets"]
+        for group in facet["groups"]
+        for ref in group["observations"]
+    ]
+    raw, _first_x, _first_n = _details_text(overview_server)
+    payload = json.loads(raw)
+    flagged_ref = refs[0]
+    flagged_index = payload["columns"]["source_index"].index(flagged_ref)
+    rate = payload["columns"]["rate_pct"][flagged_index]
+    payload["columns"]["source_rate_pct"][flagged_index] = rate
+    payload["columns"]["discrepancy_pp"][flagged_index] = 0
+    unflagged_ref = next(
+        ref
+        for ref in refs
+        if payload["columns"]["source_rate_pct"][payload["columns"]["source_index"].index(ref)]
+        is None
+    )
+    body = json.dumps(payload)
+
+    page = open_page(chromium_browser)
+    page.route(
+        "**/overview/observations*",
+        lambda route: route.fulfill(status=200, content_type="application/json", body=body),
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(page)
+    flagged = page.locator(f"#panel-c3 li[data-ref='{flagged_ref}']").first.inner_text()
+    assert f" · Source rate: {rate:.2f}% (0 pp) · " in flagged, flagged
+    unflagged = page.locator(f"#panel-c3 li[data-ref='{unflagged_ref}']").first.inner_text()
+    assert " · Source rate: Not reported · " in unflagged, unflagged
+    page.context.close()
+
+    # A source rate without its paired discrepancy fails closed instead of
+    # showing a misleading partial comparison; the summary stays visible.
+    payload["columns"]["discrepancy_pp"][flagged_index] = None
+    page = open_page(chromium_browser)
+    page.route(
+        "**/overview/observations*",
+        lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps(payload)
+        ),
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#observations-retry")
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#kpi-cohorts").count() == 1
+    page.context.close()
 
 
 def test_methods_and_navigation_work_on_every_desktop_engine(
@@ -2845,6 +3186,8 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     wait_details(page)
+    exact_initial_rows = page.locator("#observations-table tbody th").all_inner_texts()
+    assert len(exact_initial_rows) == 6, exact_initial_rows
     expand_disclosures(page)
 
     report = layout_offenders(page)
@@ -2908,6 +3251,15 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         "() => document.querySelectorAll('#observations-table tbody tr').length === 4"
     )
     expand_disclosures(page)
+    assert_phone_state(
+        page,
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "reset": PHONE_RESETS,
+            "chips": ("#filter-chips button",),
+        },
+    )
     chip = page.locator("#filter-chips button").first.bounding_box()
     assert chip is not None and chip["width"] >= 44 and chip["height"] >= 44
     assert undersized_controls(page, PHONE_HIT_AREAS) == []
@@ -2925,21 +3277,38 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     focus_and_activate(page, "#apply-overview-filters")
     page.wait_for_function("() => location.search.includes('scale=log')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 4"
+    )
+    exact_filtered_rows = page.locator("#observations-table tbody th").all_inner_texts()
+    assert page.evaluate("() => location.pathname + location.search") == (
+        "/overview?route=Subcutaneous&scale=log"
+    )
     focus_and_activate(page, "#reset-overview")
     page.wait_for_function("() => location.search === ''")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
 
     # Phone Back/Forward repeats AC13: URL-backed history restores the exact
-    # query and membership, and the restored controls stay usable.
+    # canonical query and the exact fixture cohort identities, not just counts.
     page.go_back()
     page.wait_for_function("() => location.search.includes('scale=log')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
-    assert page.locator("#observations-table tbody tr").count() == 4
+    assert page.evaluate("() => location.pathname + location.search") == (
+        "/overview?route=Subcutaneous&scale=log"
+    )
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 4"
+    )
+    assert page.locator("#observations-table tbody th").all_inner_texts() == exact_filtered_rows
     assert_phone_state(page, {"shell": PHONE_SHELL, "filters": PHONE_FILTER_FORM})
     page.go_forward()
     page.wait_for_function("() => location.search === ''")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
-    assert page.locator("#observations-table tbody tr").count() == 6
+    assert page.evaluate("() => location.pathname + location.search") == "/overview"
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 6"
+    )
+    assert page.locator("#observations-table tbody th").all_inner_texts() == exact_initial_rows
 
     # Detail-failure and summary-failure recovery: the Retry control is really
     # activated (touch and keyboard) and recovers, not merely sized.
@@ -2956,7 +3325,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "filters": PHONE_FILTER_FORM,
             "chart actions": PHONE_CHART_ACTIONS,
             "disclosures": PHONE_DISCLOSURES,
-            "recovery": ("#observations-retry", "#reset-overview"),
+            "recovery": ("#observations-retry",) + PHONE_RESETS,
         },
     )
     assert keyboard_focus_ring_visible(detail_failure, "#observations-retry")
@@ -3006,7 +3375,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "disclosures": PHONE_DISCLOSURES + PHONE_DETAIL_DISCLOSURES,
             "sources": PHONE_SOURCE_LINKS,
             "chips": ("#filter-chips button",),
-            "reset": ("#reset-overview",),
+            "reset": PHONE_RESETS,
         },
     )
     assert keyboard_focus_ring_visible(baseline_page, "#apply-overview-filters")
@@ -3085,7 +3454,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "filters": PHONE_FILTER_FORM,
             "chart actions": PHONE_CHART_ACTIONS,
             "disclosures": PHONE_DISCLOSURES,
-            "reset": ("#reset-overview",),
+            "reset": PHONE_RESETS,
         },
     )
     assert keyboard_focus_ring_visible(detail_loading, "#apply-overview-filters")
@@ -3105,7 +3474,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "chart actions": PHONE_CHART_ACTIONS,
             "disclosures": PHONE_DISCLOSURES,
             "chips": ("#filter-chips button",),
-            "reset": ("#reset-overview",),
+            "reset": PHONE_RESETS,
         },
     )
     assert layout_offenders(detail_loading)["intrinsic"] == []
@@ -3167,6 +3536,22 @@ def test_phone_hit_probe_rejects_an_unusable_or_occluded_control(
         )
     )
     assert undersized_controls(page, ["#apply-overview-filters"]) != []
+    page.close()
+
+    page = phone_page(playwright_instance, engine, profile, "light")
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    assert_phone_state(page, {"reset": PHONE_RESETS})
+    page.add_style_tag(
+        content=(
+            "#c7-reset { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; overflow: hidden !important; }"
+        )
+    )
+    with pytest.raises(AssertionError, match="undersized"):
+        assert_phone_state(page, {"reset": PHONE_RESETS})
     page.close()
 
     occluded = phone_page(playwright_instance, engine, profile, "light")
@@ -3355,6 +3740,45 @@ def test_unsafe_integer_counts_are_preserved_exactly(
 
     page = open_page(chromium_browser)
     page.route("**/overview/observations*", _served_details(overview_server, stringify))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#observations-retry")
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    page.context.close()
+
+    # A marker-like JSON string cannot impersonate the private integer token
+    # provenance even when it contains the exact digits.
+    def marker_string(payload: Any) -> Any:
+        marker = "__ida_unsafe_integer__:" + big_x
+        return payload.replace(f'"x":[{first_x},', f'"x":["{marker}",', 1)
+
+    page = open_page(chromium_browser)
+    page.route("**/overview/observations*", _served_details(overview_server, marker_string))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#observations-retry")
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    page.context.close()
+
+    # Invalid integer syntax (a forbidden leading zero) must fail the whole
+    # payload closed instead of being normalized into a valid string token.
+    def leading_zero(payload: Any) -> Any:
+        return payload.replace(f'"x":[{first_x},', f'"x":[0{first_x},', 1)
+
+    page = open_page(chromium_browser)
+    page.route("**/overview/observations*", _served_details(overview_server, leading_zero))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#observations-retry")
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    page.context.close()
+
+    # Counts outside 0 <= x <= n fail closed without hiding the valid summary.
+    def x_above_n(payload: Any) -> Any:
+        return payload.replace(f'"x":[{first_x},', f'"x":[{int(first_n) + 1},', 1)
+
+    page = open_page(chromium_browser)
+    page.route("**/overview/observations*", _served_details(overview_server, x_above_n))
     page.goto(f"{overview_server}/overview", wait_until="load")
     page.wait_for_selector("#observations-retry")
     assert page.locator("#observations-table").count() == 0
