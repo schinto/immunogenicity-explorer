@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import re
+import urllib.request
 import warnings
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -616,16 +617,144 @@ def touch_edge_activate(page: Any, selector: str) -> None:
     page.touchscreen.tap(box["x"] + 3, box["y"] + 3)
 
 
-def assert_phone_state(page: Any, controls: Sequence[str]) -> None:
-    """Require named controls to exist, be sized, hit-testable and unclipped."""
-    for selector in controls:
-        assert page.locator(selector).count() >= 1, f"{selector} is missing"
-        assert page.locator(selector).first.is_visible(), f"{selector} is not visible"
-        assert page.locator(selector).first.is_enabled(), f"{selector} is disabled"
-    small = undersized_controls(page, controls)
-    assert small == [], small
-    offenders = hit_test_offenders(page, controls)
-    assert offenders == [], offenders
+def _control_probe(page: Any, selector: str) -> dict[str, Any]:
+    """Probe every matching node, not just the first one.
+
+    Hidden and disabled siblings are reported separately from undersized or
+    occluded controls, so a state probe cannot accept a hidden first match
+    while an unusable visible sibling stays unchecked.
+    """
+    return page.evaluate(
+        """(selector) => {
+            const result = {count: 0, hidden: [], disabled: [], undersized: [], occluded: []};
+            const nodes = [...document.querySelectorAll(selector)];
+            result.count = nodes.length;
+            const describe = (node) => node
+                ? node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') : null;
+            nodes.forEach((node, index) => {
+                if (!(node instanceof HTMLElement)) {
+                    result.hidden.push({index});
+                    return;
+                }
+                const style = getComputedStyle(node);
+                const rect = node.getBoundingClientRect();
+                const check = node.checkVisibility ? node.checkVisibility({
+                    checkOpacity: true,
+                    checkVisibilityCSS: true,
+                }) : true;
+                const visible = check && style.visibility !== 'hidden'
+                    && style.display !== 'none' && Number(style.opacity) !== 0
+                    && rect.width > 0 && rect.height > 0;
+                if (!visible) {
+                    result.hidden.push({index});
+                    return;
+                }
+                if (node.matches(':disabled')
+                    || node.getAttribute('aria-disabled') === 'true') {
+                    result.disabled.push({index});
+                    return;
+                }
+                if (rect.width < 44 || rect.height < 44) {
+                    result.undersized.push({
+                        index,
+                        width: Math.round(rect.width * 100) / 100,
+                        height: Math.round(rect.height * 100) / 100,
+                    });
+                    return;
+                }
+                node.scrollIntoView({block: 'center', inline: 'center'});
+                const box = node.getBoundingClientRect();
+                // Edge midpoints and the center stay inside rounded controls
+                // (pills, bordered buttons) while still detecting an occluder
+                // at any edge of the actual hit area.
+                const points = [
+                    [box.left + box.width / 2, box.top + 3],
+                    [box.left + box.width / 2, box.bottom - 3],
+                    [box.left + 3, box.top + box.height / 2],
+                    [box.right - 3, box.top + box.height / 2],
+                    [box.left + box.width / 2, box.top + box.height / 2],
+                ];
+                for (const [x, y] of points) {
+                    const hit = document.elementFromPoint(x, y);
+                    const wrapped = hit instanceof HTMLLabelElement
+                        && (hit.control === node || hit.contains(node));
+                    if (!hit || !(hit === node || node.contains(hit) || wrapped)) {
+                        result.occluded.push({
+                            index,
+                            point: [Math.round(x), Math.round(y)],
+                            hit: describe(hit),
+                        });
+                        break;
+                    }
+                }
+            });
+            return result;
+        }""",
+        selector,
+    )
+
+
+#: Form controls expected in every state whose accepted summary renders the
+#: filter form; the full group is checked, not a handpicked first select.
+PHONE_FILTER_FORM = (
+    "#filter-indication",
+    "#filter-route",
+    "#filter-modality",
+    "#filter-species",
+    "#filter-randomized",
+    "#filter-year",
+    "#filter-ada-bin",
+    "#filter-has-assay",
+    "#filter-scale",
+    'label[for="filter-baseline"]',
+    'label[for="filter-hide-small"]',
+    "#apply-overview-filters",
+)
+
+#: Shell destinations shared by every JavaScript-enabled summary state.
+PHONE_SHELL = ("#primary-navigation a",)
+
+#: Chart/table actions rendered by the accepted summary before details resolve.
+PHONE_CHART_ACTIONS = (".chart-action", "#c5-table button")
+
+#: Disclosures and the local citation anchors they reveal when expanded.
+PHONE_DISCLOSURES = (".why summary", "details.why a")
+
+#: Observation-dependent disclosure summaries and their source anchors.
+PHONE_DETAIL_DISCLOSURES = (".group-details > summary", "details.group-details a")
+
+#: Source anchors by rendered observation surface in the ready-with-baseline
+#: state; every rendered surface is checked, and the empty branch has its own.
+PHONE_SOURCE_LINKS = (
+    "#observations-table a",
+    "#baseline-table a",
+    "#c4-across-studies-table a",
+    "#c4-contrasts-table a",
+    "#panel-c3 table a",
+)
+
+
+def assert_phone_state(page: Any, groups: dict[str, Sequence[str]] | Sequence[str]) -> None:
+    """Require every expected action group to be usable in the current state.
+
+    Each expected selector must have at least one match and every matching
+    visible, enabled control must expose a real 44 x 44 hit area that is not
+    occluded. Hidden and disabled siblings are failures of this probe, so a
+    regression on a later sibling cannot hide behind an earlier match.
+    """
+    if not isinstance(groups, dict):
+        groups = {"state": groups}
+    expand_disclosures(page)
+    for group, selectors in groups.items():
+        for selector in selectors:
+            report = _control_probe(page, selector)
+            assert report["count"] >= 1, f"{group}: {selector} is missing"
+            assert report["hidden"] == [], f"{group}: {selector} hidden {report['hidden']}"
+            assert report["disabled"] == [], f"{group}: {selector} disabled {report['disabled']}"
+            assert report["undersized"] == [], (
+                f"{group}: {selector} undersized {report['undersized']}"
+            )
+            assert report["occluded"] == [], f"{group}: {selector} occluded {report['occluded']}"
     report = layout_offenders(page)
     assert report["viewport"] == 390, report
     assert report["document"] <= report["viewport"], report["offenders"]
@@ -849,6 +978,98 @@ def test_summary_network_failure_retries_exactly_once(
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
 
 
+def test_repeated_summary_503_keeps_the_query_and_recovers_on_explicit_retry(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: repeated summary 503s never auto-retry or leak a stale view."""
+    page = open_page(chromium_browser)
+    calls: dict[str, Any] = {"count": 0, "urls": []}
+    observation_requests: list[str] = []
+    page.on(
+        "request",
+        lambda request: (
+            observation_requests.append(request.url)
+            if "/overview/observations" in request.url
+            else None
+        ),
+    )
+
+    def handler(route: Any) -> None:
+        calls["count"] += 1
+        calls["urls"].append(route.request.url)
+        if calls["count"] <= 2:
+            route.fulfill(
+                status=503,
+                content_type="application/json",
+                body='{"error":"overview_unavailable"}',
+            )
+        else:
+            route.continue_()
+
+    page.route("**/overview/data*", handler)
+    page.goto(f"{overview_server}/overview?route=Subcutaneous", wait_until="load")
+    page.wait_for_selector("#overview-unavailable")
+    assert calls["count"] == 1
+    history_length = page.evaluate("() => history.length")
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.locator("#overview-content").count() == 0
+    assert page.locator("#kpi-cohorts").count() == 0
+    assert observation_requests == []
+
+    with page.expect_response(lambda response: "/overview/data" in response.url) as first_retry:
+        page.click("#summary-retry")
+    assert first_retry.value.status == 503
+    assert calls["count"] == 2
+    page.wait_for_selector("#overview-unavailable")
+    assert page.evaluate("() => history.length") == history_length
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.locator("#overview-content").count() == 0
+    assert observation_requests == []
+
+    with page.expect_response(lambda response: "/overview/data" in response.url) as recovered:
+        page.click("#summary-retry")
+    assert recovered.value.status == 200
+    wait_ready(page)
+    assert calls["count"] == 3
+    assert all("route=Subcutaneous" in url for url in calls["urls"])
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.evaluate("() => history.length") == history_length
+    wait_details(page)
+    assert page.locator("#observations-table tbody tr").count() == 4
+
+
+def test_summary_deadline_aborts_one_request_and_recovers(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: the summary's own 5 s deadline aborts; no automatic retry."""
+    context = chromium_browser.new_context(viewport=DESKTOP_VIEWPORT, color_scheme="light")
+    page = context.new_page()
+    page.clock.install()
+    requests: list[str] = []
+    page.on(
+        "request",
+        lambda request: requests.append(request.url) if "/overview/data" in request.url else None,
+    )
+    held: list[Any] = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    page.goto(f"{overview_server}/overview?route=Subcutaneous", wait_until="load")
+    page.wait_for_selector("#loading-overview")
+    assert len(requests) == 1
+    page.clock.fast_forward(5000)
+    page.wait_for_selector("#overview-unavailable")
+    assert len(requests) == 1, "a timed-out summary must not retry automatically"
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.locator("#overview-content").count() == 0
+    page.unroute("**/overview/data*")
+    with page.expect_response(lambda response: "/overview/data" in response.url) as recovered:
+        page.click("#summary-retry")
+    assert recovered.value.status == 200
+    wait_ready(page)
+    assert len(requests) == 2
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "4"
+    context.close()
+
+
 def test_invalid_filters_are_named_without_a_retry(
     chromium_browser: Any, overview_server: str
 ) -> None:
@@ -934,6 +1155,53 @@ def test_detail_failure_keeps_summary_and_retries_one_request(
     assert "dataset_version=" in request_info.value.url
     wait_details(page)
     assert page.locator("#observations-table tbody tr").count() >= 6
+
+
+def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: the detail request's 5 s deadline fails only details."""
+    context = chromium_browser.new_context(viewport=DESKTOP_VIEWPORT, color_scheme="light")
+    page = context.new_page()
+    page.clock.install()
+    detail_requests: list[str] = []
+    page.on(
+        "request",
+        lambda request: (
+            detail_requests.append(request.url) if "/overview/observations" in request.url else None
+        ),
+    )
+    held: list[Any] = []
+    page.route("**/overview/observations*", lambda route: held.append(route))
+    page.goto(f"{overview_server}/overview?route=Subcutaneous", wait_until="load")
+    page.wait_for_selector("#kpi-cohorts")
+    for _ in range(20):
+        if detail_requests:
+            break
+        page.clock.run_for(50)
+    assert detail_requests, "the readiness chain never started the detail request"
+    page.wait_for_selector("#loading-observations")
+    assert len(detail_requests) == 1
+    history_length = page.evaluate("() => history.length")
+    page.clock.fast_forward(5000)
+    page.wait_for_selector("#observations-retry")
+    assert len(detail_requests) == 1, "a timed-out detail request must not retry"
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.evaluate("() => history.length") == history_length
+    # The accepted summary stays fully usable; no partial detail table appears.
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "4"
+    assert page.locator("#c2-table tbody tr").count() == 11
+    assert page.locator("#c4-across-studies-summary-table").count() == 1
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#loading-observations").count() == 0
+    page.unroute("**/overview/observations*")
+    with page.expect_request("**/overview/observations*") as retried:
+        page.click("#observations-retry")
+    assert "dataset_version=" in retried.value.url
+    wait_details(page)
+    assert page.locator("#observations-table tbody tr").count() == 4
+    assert len(detail_requests) == 2
+    context.close()
 
 
 def test_detail_version_conflict_keeps_the_valid_summary(
@@ -2078,6 +2346,125 @@ def test_c5_median_segments_only_bridge_adjacent_eligible_years(
     page.context.close()
 
 
+def _summary_payload(origin: str, search: str = "") -> dict[str, Any]:
+    """Fetch the real summary JSON the page under test receives."""
+    with urllib.request.urlopen(f"{origin}/overview/data{search}", timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _c4_expected(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build the exact SC/IV coordinate rows from the accepted summary."""
+    rate = dict(zip(payload["plot_points"]["ref"], payload["plot_points"]["rate_pct"], strict=True))
+    small = dict(zip(payload["plot_points"]["ref"], payload["plot_points"]["small"], strict=True))
+    rows = []
+    for arm, refs in (
+        ("SC", payload["panels"]["c4"]["across_studies"]["sc"]),
+        ("IV", payload["panels"]["c4"]["across_studies"]["iv"]),
+    ):
+        for ref in refs:
+            rows.append({"arm": arm, "ref": ref, "rate": rate[ref], "small": small[ref]})
+    return rows
+
+
+def _hold_routes(routes: list[Any]) -> Any:
+    """Return a one-argument route handler that keeps the request pending."""
+
+    def handler(route: Any) -> None:
+        routes.append(route)
+
+    return handler
+
+
+def assert_c4_coordinate_mapping(
+    coordinates: list[dict[str, Any]], expected: list[dict[str, Any]]
+) -> None:
+    """Require every plotted point under its own exact SC/IV route category.
+
+    ``coordinates`` is the chart's declared series/category/rate inventory, not
+    a re-derived payload, so exchanging the two route bins changes the declared
+    category and fails here.
+    """
+    wanted = [
+        {
+            "series": f"{row['arm']} across studies",
+            "category": f"{row['arm']} across studies",
+            "rate": row["rate"],
+        }
+        for row in expected
+    ]
+    assert len(coordinates) == len(wanted), (coordinates, wanted)
+    for point, want in zip(coordinates, wanted, strict=True):
+        assert point.get("series") == want["series"], (point, want)
+        assert point.get("category") == want["category"], (point, want)
+        assert point.get("rate") == want["rate"], (point, want)
+        assert point["series"] == point["category"], point
+
+
+def test_c4_chart_and_summary_table_map_routes_while_details_are_pending_and_failed(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC22: exact C4 route coordinates before observations resolve."""
+    expected = _c4_expected(_summary_payload(overview_server))
+    assert expected, "the controlled fixture must render C4 coordinates"
+    sc_rates = [row["rate"] for row in expected if row["arm"] == "SC"]
+    iv_rates = [row["rate"] for row in expected if row["arm"] == "IV"]
+    # Asymmetric route rates: exchanging the SC and IV bins is observable.
+    assert sc_rates != iv_rates, (sc_rates, iv_rates)
+
+    for mode in ("held", "failed"):
+        page = open_page(chromium_browser)
+        held: list[Any] = []
+        if mode == "held":
+            page.route("**/overview/observations*", _hold_routes(held))
+        else:
+            page.route("**/overview/observations*", lambda route: route.abort("failed"))
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        wait_ready(page)
+        page.wait_for_selector("#loading-observations" if mode == "held" else "#observations-retry")
+        # The observation-dependent table is absent; the semantic summary
+        # equivalent is present without x/n, Wilson bounds or source anchors.
+        assert page.locator("#c4-across-studies-table").count() == 0
+        assert page.locator("#c4-across-studies-summary-table").count() == 1
+        rendered = page.locator("#c4-across-studies-summary-table tbody tr").evaluate_all(
+            """(rows) => rows.map((row) => ({
+                arm: row.querySelector('th').textContent.trim(),
+                ref: row.querySelectorAll('td')[0].textContent.trim(),
+                rate: row.querySelectorAll('td')[1].textContent.trim(),
+                small: row.querySelectorAll('td')[2].textContent.trim(),
+                anchors: row.querySelectorAll('a').length,
+            }))"""
+        )
+        assert rendered == [
+            {
+                "arm": row["arm"],
+                "ref": str(row["ref"]),
+                "rate": f"{row['rate']:.2f}%",
+                "small": "n < 10" if row["small"] else "",
+                "anchors": 0,
+            }
+            for row in expected
+        ], rendered
+        table_text = page.locator("#c4-across-studies-summary-table").inner_text()
+        assert "x/n" not in table_text and "Wilson" not in table_text, table_text
+
+        page.wait_for_function("() => document.querySelector('#c4-chart')?.dataset.coordinates")
+        coordinates = json.loads(
+            page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
+        )
+        assert_c4_coordinate_mapping(coordinates, expected)
+        # Negative control through the same assertion: exchanging the two
+        # route categories while holding valid visible values must fail.
+        swapped = [dict(point) for point in coordinates]
+        swapped[0]["category"] = "IV across studies"
+        with pytest.raises(AssertionError):
+            assert_c4_coordinate_mapping(swapped, expected)
+
+        if mode == "held":
+            for route in held:
+                route.abort()
+        page.context.close()
+
+
 # ---------------------------------------------------------------------------
 # Methods, navigation and no-script shell
 # ---------------------------------------------------------------------------
@@ -2261,16 +2648,13 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     expand_disclosures(detail_failure)
     assert_phone_state(
         detail_failure,
-        [
-            "#observations-retry",
-            "#apply-overview-filters",
-            "#reset-overview",
-            "#filter-indication",
-            "#filter-route",
-            "#filter-scale",
-            ".chart-action",
-            ".why summary",
-        ],
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "chart actions": PHONE_CHART_ACTIONS,
+            "disclosures": PHONE_DISCLOSURES,
+            "recovery": ("#observations-retry", "#reset-overview"),
+        },
     )
     assert keyboard_focus_ring_visible(detail_failure, "#observations-retry")
     detail_failure.unroute("**/overview/observations*")
@@ -2285,12 +2669,14 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     summary_failure.wait_for_selector("#overview-unavailable")
     assert_phone_state(
         summary_failure,
-        [
-            "#summary-retry",
-            "#unavailable-cohort-link",
-            "#unavailable-download-link",
-            "#primary-navigation a",
-        ],
+        {
+            "shell": PHONE_SHELL,
+            "recovery": (
+                "#summary-retry",
+                "#unavailable-cohort-link",
+                "#unavailable-download-link",
+            ),
+        },
     )
     assert keyboard_focus_ring_visible(summary_failure, "#summary-retry")
     summary_failure.unroute("**/overview/data*")
@@ -2310,17 +2696,14 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     expand_disclosures(baseline_page)
     assert_phone_state(
         baseline_page,
-        [
-            "#apply-overview-filters",
-            "#reset-overview",
-            ".why summary",
-            ".group-details > summary",
-            "#observations-table a",
-            "#baseline-table a",
-            "#c4-across-studies-table a",
-            "#c4-contrasts-table a",
-            "#c3-table-indication a",
-        ],
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "chart actions": PHONE_CHART_ACTIONS,
+            "disclosures": PHONE_DISCLOSURES + PHONE_DETAIL_DISCLOSURES,
+            "sources": PHONE_SOURCE_LINKS,
+            "reset": ("#reset-overview",),
+        },
     )
     assert keyboard_focus_ring_visible(baseline_page, "#apply-overview-filters")
     assert keyboard_focus_ring_visible(baseline_page, ".why summary")
@@ -2348,17 +2731,13 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert empty_page.locator("#c6-table-empty").count() == 1
     assert_phone_state(
         empty_page,
-        [
-            "#empty-reset",
-            "#reset-overview",
-            "#apply-overview-filters",
-            "#filter-indication",
-            "#filter-route",
-            "#filter-scale",
-            'label[for="filter-baseline"]',
-            'label[for="filter-hide-small"]',
-            "#baseline-table-empty a",
-        ],
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "chips": ("#filter-chips button",),
+            "sources": ("#baseline-table-empty a",),
+            "recovery": ("#empty-reset", "#reset-overview"),
+        },
     )
     assert keyboard_focus_ring_visible(empty_page, "#empty-reset")
     for table_id in ("#baseline-table-empty", "#c6-table-empty"):
@@ -2379,7 +2758,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     loading_page.wait_for_selector("#loading-overview")
     assert loading_page.locator("#loading-overview").is_visible()
     assert loading_page.locator("#primary-navigation a").count() == 3
-    assert_phone_state(loading_page, ["#primary-navigation a"])
+    assert_phone_state(loading_page, {"shell": PHONE_SHELL})
     assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/"]')
     assert held, "the held summary request was never issued"
     for route in held:
@@ -2397,16 +2776,13 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert detail_loading.locator("#loading-observations").is_visible()
     assert_phone_state(
         detail_loading,
-        [
-            "#primary-navigation a",
-            "#apply-overview-filters",
-            "#reset-overview",
-            "#filter-indication",
-            "#filter-route",
-            "#filter-scale",
-            ".chart-action",
-            ".why summary",
-        ],
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "chart actions": PHONE_CHART_ACTIONS,
+            "disclosures": PHONE_DISCLOSURES,
+            "reset": ("#reset-overview",),
+        },
     )
     assert keyboard_focus_ring_visible(detail_loading, "#apply-overview-filters")
     detail_loading.select_option("#filter-route", "Intravenous")
@@ -2414,6 +2790,19 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     detail_loading.wait_for_function("() => location.search.includes('route=Intravenous')")
     detail_loading.wait_for_function(
         "() => document.querySelectorAll('#filter-chips li').length === 1"
+    )
+    # The controls that become visible only after the filter commits while the
+    # detail request is still held must pass the same state probe.
+    assert_phone_state(
+        detail_loading,
+        {
+            "shell": PHONE_SHELL,
+            "filters": PHONE_FILTER_FORM,
+            "chart actions": PHONE_CHART_ACTIONS,
+            "disclosures": PHONE_DISCLOSURES,
+            "chips": ("#filter-chips button",),
+            "reset": ("#reset-overview",),
+        },
     )
     assert layout_offenders(detail_loading)["intrinsic"] == []
     assert held_details, "the held detail request was never issued"
@@ -2520,7 +2909,7 @@ def test_phone_hit_probe_rejects_an_unusable_or_occluded_control(
         wait_until="load",
     )
     empty_negative.wait_for_selector("#overview-empty")
-    assert_phone_state(empty_negative, ["#apply-overview-filters"])
+    assert_phone_state(empty_negative, {"filters": PHONE_FILTER_FORM})
     empty_negative.add_style_tag(
         content=(
             "#apply-overview-filters { width: 1px !important; height: 1px !important;"
@@ -2529,8 +2918,64 @@ def test_phone_hit_probe_rejects_an_unusable_or_occluded_control(
         )
     )
     with pytest.raises(AssertionError):
-        assert_phone_state(empty_negative, ["#apply-overview-filters"])
+        assert_phone_state(empty_negative, {"filters": PHONE_FILTER_FORM})
     empty_negative.close()
+
+    # Negative control: a shrunken previously omitted select (modality) in the
+    # held-open detail-loading state must fail through the same group probe.
+    omitted_loading = phone_page(playwright_instance, engine, profile, "light")
+    omitted_held: list[Any] = []
+    omitted_loading.route("**/overview/observations*", lambda route: omitted_held.append(route))
+    omitted_loading.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(omitted_loading)
+    omitted_loading.wait_for_selector("#loading-observations")
+    assert_phone_state(omitted_loading, {"filters": PHONE_FILTER_FORM})
+    omitted_loading.add_style_tag(
+        content=(
+            "#filter-modality { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; }"
+        )
+    )
+    with pytest.raises(AssertionError):
+        assert_phone_state(omitted_loading, {"filters": PHONE_FILTER_FORM})
+    for route in omitted_held:
+        route.abort()
+    omitted_loading.close()
+
+    # Negative control: a hidden sibling among several matching controls must
+    # be reported as hidden, not skipped because the first match is usable.
+    hidden_sibling = phone_page(playwright_instance, engine, profile, "light")
+    hidden_sibling.goto(
+        f"{overview_server}/overview?ada_bin=10-20&baseline=1&hide_small=1",
+        wait_until="load",
+    )
+    hidden_sibling.wait_for_selector("#overview-empty")
+    hidden_sibling.wait_for_selector("#filter-chips button")
+    assert_phone_state(hidden_sibling, {"chips": ("#filter-chips button",)})
+    hidden_sibling.add_style_tag(
+        content="#filter-chips li:nth-child(2) button { display: none !important; }"
+    )
+    with pytest.raises(AssertionError, match="hidden"):
+        assert_phone_state(hidden_sibling, {"chips": ("#filter-chips button",)})
+    hidden_sibling.close()
+
+    # Negative control: a shrunken expanded local citation anchor must fail the
+    # same disclosure probe.
+    citation_negative = phone_page(playwright_instance, engine, profile, "light")
+    citation_negative.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(citation_negative)
+    assert_phone_state(citation_negative, {"disclosures": PHONE_DISCLOSURES})
+    citation_negative.add_style_tag(
+        content=(
+            "details.why a { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; overflow: hidden !important; }"
+        )
+    )
+    with pytest.raises(AssertionError):
+        assert_phone_state(citation_negative, {"disclosures": PHONE_DISCLOSURES})
+    citation_negative.close()
 
 
 def test_xn_and_wilson_details_are_complete(chromium_browser: Any, overview_server: str) -> None:

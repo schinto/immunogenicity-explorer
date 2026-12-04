@@ -1008,6 +1008,29 @@
     ];
   }
 
+  function c4SummaryRows(): { arm: string; ref: Ref; rate: number; small: boolean }[] {
+    // The semantic table equivalent of the C4 across-studies chart while the
+    // observation snapshot is pending or failed. It exposes only the summary
+    // coordinate (rate and small flag); x/n, Wilson bounds and sources are
+    // observation-dependent and are not presented here.
+    if (!summary) return [];
+    const rateByRef = new Map<number, number>();
+    const smallByRef = new Map<number, boolean>();
+    summary.plot_points.ref.forEach((ref, index) => {
+      rateByRef.set(ref, summary!.plot_points.rate_pct[index]);
+      smallByRef.set(ref, summary!.plot_points.small[index]);
+    });
+    const rows: { arm: string; ref: Ref; rate: number; small: boolean }[] = [];
+    for (const [arm, refs] of acrossStudies()) {
+      for (const ref of refs) {
+        const rate = rateByRef.get(ref);
+        if (rate === undefined) continue;
+        rows.push({ arm, ref, rate, small: smallByRef.get(ref) ?? false });
+      }
+    }
+    return rows;
+  }
+
   function commit(overrides: Record<string, string>, push = true) {
     const params = { ...form, ...overrides };
     const search = canonicalSearch(params);
@@ -1284,6 +1307,36 @@
       const iv = summary.panels.c4.across_studies.iv
         .map((ref) => points.get(ref))
         .filter((value): value is number => value !== undefined);
+      // The category axis and the series data share one ordered arm key list,
+      // so each distribution is plotted under its own route label.
+      const arms = ["SC across studies", "IV across studies"];
+      const series = [
+        {
+          name: arms[0],
+          type: "scatter",
+          symbolSize: 5,
+          data: sc.map((value) => [value, 0]),
+          itemStyle: { color: colors.rate },
+        },
+        {
+          name: arms[1],
+          type: "scatter",
+          symbolSize: 5,
+          data: iv.map((value) => [value, 1]),
+          itemStyle: { color: colors.quantity },
+        },
+      ];
+      // Semantic coordinate evidence for the rendered chart, generated from
+      // the exact plotted series data rather than re-derived independently.
+      const coordinates = series.flatMap((entry) =>
+        (entry.data as number[][]).map(([rate, index]) => ({
+          series: entry.name,
+          rate,
+          category: arms[index],
+        })),
+      );
+      const host = chartNodes.get("c4-chart");
+      if (host) host.dataset.coordinates = JSON.stringify(coordinates);
       c4.setOption(
         {
           animation: false,
@@ -1300,23 +1353,10 @@
           },
           yAxis: {
             type: "category",
-            data: ["SC across studies", "IV across studies"],
+            data: arms,
             axisLabel: { color: colors.secondary },
           },
-          series: [
-            {
-              type: "scatter",
-              symbolSize: 5,
-              data: sc.map((value) => [value, 1]),
-              itemStyle: { color: colors.rate },
-            },
-            {
-              type: "scatter",
-              symbolSize: 5,
-              data: iv.map((value) => [value, 0]),
-              itemStyle: { color: colors.quantity },
-            },
-          ],
+          series,
         },
         true,
       );
@@ -1650,6 +1690,17 @@
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
           <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          {#if detailsPhase !== "ready"}
+            <table id="c4-across-studies-summary-table">
+              <caption>Across-studies SC and IV summary rates; counts, intervals and sources load with observations</caption>
+              <thead><tr><th scope="col">Arm</th><th scope="col">Cohort reference</th><th scope="col">ADA frequency</th><th scope="col">Small cohort</th></tr></thead>
+              <tbody>
+                {#each c4SummaryRows() as row}
+                  <tr><th scope="row">{row.arm}</th><td>{row.ref}</td><td>{formatPct(row.rate)}</td><td>{row.small ? "n < 10" : ""}</td></tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
           {#if detailsPhase === "ready"}
             <table id="c4-across-studies-table">
               <caption>Across-studies SC and IV observations</caption>
