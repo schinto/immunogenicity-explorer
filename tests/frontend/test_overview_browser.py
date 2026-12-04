@@ -580,6 +580,73 @@ def test_filter_changes_reuse_one_observation_snapshot(
     assert page.evaluate("() => window.__detailRequests") == 1
 
 
+def test_a_filter_change_while_details_pend_shares_the_pending_request(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC21/AC22: a second accepted summary never aborts or duplicates the detail fetch."""
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.add_init_script(
+        """(() => {
+            window.__detailRequests = 0;
+            const original = window.fetch;
+            window.fetch = (...args) => {
+                if (String(args[0]).includes('/overview/observations')) window.__detailRequests += 1;
+                return original(...args);
+            };
+        })();"""
+    )
+    page.route("**/overview/observations*", lambda route: held.append(route))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    page.wait_for_function("() => window.__detailRequests === 1")
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => location.search.includes('route=Subcutaneous')")
+    # The first detail response is still pending; the new summary must not
+    # reset the detail lifecycle or start a second request.
+    assert page.locator("#observations-table").count() == 0
+    assert page.evaluate("() => window.__detailRequests") == 1
+    assert held, "the observation request was not intercepted"
+    page.unroute("**/overview/observations*")
+    held[0].continue_()
+    wait_details(page)
+    assert page.locator("#observations-table tbody tr").count() >= 1
+
+
+def test_a_detail_failure_stays_latched_across_a_filter_change(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC21/AC22: a failed detail fetch is not auto-retried by a new summary."""
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            window.__detailRequests = 0;
+            const original = window.fetch;
+            window.fetch = (...args) => {
+                if (String(args[0]).includes('/overview/observations')) window.__detailRequests += 1;
+                return original(...args);
+            };
+        })();"""
+    )
+    page.route("**/overview/observations*", lambda route: route.abort("failed"))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    page.wait_for_selector("#observations-unavailable")
+    assert page.locator("#observations-table").count() == 0
+    assert page.evaluate("() => window.__detailRequests") == 1
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => location.search.includes('route=Subcutaneous')")
+    page.wait_for_selector("#observations-unavailable")
+    assert page.evaluate("() => window.__detailRequests") == 1
+    assert page.locator("#observations-table").count() == 0
+    page.unroute("**/overview/observations*")
+    with page.expect_request("**/overview/observations*"):
+        page.click("#observations-retry")
+    wait_details(page)
+
+
 # ---------------------------------------------------------------------------
 # Summary recovery
 # ---------------------------------------------------------------------------
