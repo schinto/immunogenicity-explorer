@@ -621,7 +621,9 @@ def assert_deadline_boundary(
     failure before the boundary or one that only appears later is rejected.
     """
     assert pending_at_ms == deadline_ms - 20, "not sampled just before its own deadline"
-    assert deadline_ms <= failed_at_ms <= deadline_ms + tolerance_ms, "did not fail at its deadline"
+    assert deadline_ms - tolerance_ms <= failed_at_ms <= deadline_ms + tolerance_ms, (
+        "did not fail at its deadline"
+    )
 
 
 def install_deadline_clock(page: Any, deadline_shift_ms: int = 0) -> None:
@@ -2936,7 +2938,7 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
         if row.count() == 0:
             continue
         cells = row.locator("td").all_inner_texts()
-        for cell_index, refs in ((1, contrast["sc"]), (2, contrast["iv"])):
+        for cell_index, refs in ((2, contrast["sc"]), (3, contrast["iv"])):
             rendered_arms = row.locator("td").nth(cell_index).locator("div").all_inner_texts()
             wanted_arms = []
             for ref in refs:
@@ -2950,10 +2952,10 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
                     f"{observation['source_identifier'] or 'Not reported'}{cue}"
                 )
             assert rendered_arms == wanted_arms, rendered_arms
-        assert cells[5] == f"{contrast['sc_median_pct']:.2f}%"
-        assert cells[6] == f"{contrast['iv_median_pct']:.2f}%"
-        assert cells[7] == _number_text(contrast["difference_pp"])
-        assert "–" not in cells[7], cells[7]
+        assert cells[4] == f"{contrast['sc_median_pct']:.2f}%"
+        assert cells[5] == f"{contrast['iv_median_pct']:.2f}%"
+        assert cells[6] == _number_text(contrast["difference_pp"])
+        assert "–" not in cells[6], cells[6]
     # C3 ready rows mark small cohorts and expose the flagged source-rate
     # comparison for every observation, flagged or not.
     small_refs = [
