@@ -668,7 +668,8 @@ def stage_fetch_start(page: Any) -> int:
 
 def freeze_stage_before_deadline(page: Any, start: int) -> int:
     """Freeze the clock 20 ms before the request's 5 s deadline."""
-    page.clock.pause_at(start + 4980)
+    # Playwright's pause_at takes epoch seconds, while Date.now reports ms.
+    page.clock.pause_at((start + 4980) / 1000)
     now = page.evaluate("() => Date.now()")
     assert now == start + 4980, (now, start)
     return now - start
@@ -678,7 +679,7 @@ def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -
     """Advance to the stage timer's exact deadline and wait for its failure."""
     deadline = page.evaluate("() => window.__stageDeadlines.at(-1)")
     assert isinstance(deadline, int), "the stage deadline was never created"
-    page.clock.pause_at(deadline)
+    page.clock.pause_at(deadline / 1000)
     page.wait_for_selector(failure_selector)
     return deadline - start
 
@@ -2488,6 +2489,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     page.wait_for_function("() => location.search.includes('ada_bin=')")
     expected_search = f"?modality=Protein&ada_bin={first_bin}"
     page.wait_for_function(f"() => location.search === {json.dumps(expected_search)}")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
     assert page.evaluate("() => history.length") == history_length + 1
     assert page.locator("#filter-chips li").count() == 2
     expected_summary = _summary_payload(overview_server, expected_search)
@@ -2510,6 +2512,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert action.inner_text().strip() == "Clear", "a clear action was labelled Filter"
     action.click()
     page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.evaluate("() => history.length") == history_length + 2
     assert page.locator("#filter-chips li").count() == 1
     restored = _summary_payload(overview_server, "?modality=Protein")
@@ -2939,7 +2942,10 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
             continue
         cells = row.locator("td").all_inner_texts()
         for cell_index, refs in ((2, contrast["sc"]), (3, contrast["iv"])):
-            rendered_arms = row.locator("td").nth(cell_index).locator("div").all_inner_texts()
+            rendered_arms = [
+                " ".join(text.split())
+                for text in row.locator("td").nth(cell_index).locator("div").all_inner_texts()
+            ]
             wanted_arms = []
             for ref in refs:
                 observation = observations[ref]
@@ -2976,7 +2982,7 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
     detail_items = page.locator("#panel-c3 .group-details li").evaluate_all(
         """(items) => items.map((item) => ({
             ref: Number(item.getAttribute('data-ref')),
-            text: item.textContent.trim(),
+            text: item.textContent.replace(/\\s+/g, ' ').trim(),
         }))"""
     )
     assert len(detail_items) == sum(len(group["observations"]) for _, group in c3_groups), (
@@ -3081,9 +3087,12 @@ def test_c3_source_rate_context_covers_flagged_and_unflagged_rows(
     )
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_details(page)
-    flagged = page.locator(f"#panel-c3 li[data-ref='{flagged_ref}']").first.inner_text()
+    expand_disclosures(page)
+    flagged = page.locator(f"#panel-c3 li[data-ref='{flagged_ref}']").first.text_content() or ""
+    flagged = " ".join(flagged.split())
     assert f" · Source rate: {rate:.2f}% (0 pp) · " in flagged, flagged
-    unflagged = page.locator(f"#panel-c3 li[data-ref='{unflagged_ref}']").first.inner_text()
+    unflagged = page.locator(f"#panel-c3 li[data-ref='{unflagged_ref}']").first.text_content() or ""
+    unflagged = " ".join(unflagged.split())
     assert " · Source rate: Not reported · " in unflagged, unflagged
     page.context.close()
 
