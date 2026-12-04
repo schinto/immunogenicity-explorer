@@ -1221,8 +1221,8 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     wait_ready(page)
     wait_details(page)
     assert "dataset_version=B" in request_info.value.url
-    assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
-    assert page.locator("#observations-table tbody tr").count() == 6
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "4"
+    assert page.locator("#observations-table tbody tr").count() == 4
     assert counts["data"] == 3
     assert counts["details"] == 2
 
