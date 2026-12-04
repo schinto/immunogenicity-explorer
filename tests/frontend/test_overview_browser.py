@@ -1505,7 +1505,7 @@ def test_source_links_use_only_fixed_destinations(
             SOURCE_DESTINATIONS["2004-001236-23"],
             SOURCE_DESTINATIONS["10.1002/example(A)+B"],
         },
-        ("#c4-contrasts-table", "tbody tr div"): {
+        ("#c4-contrasts-table", "tr div"): {
             SOURCE_DESTINATIONS["NCT00611208"],
             SOURCE_DESTINATIONS["2004-001236-23"],
         },
@@ -2454,7 +2454,16 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         assert trace["values_visible_at"] is not None, trace
         assert trace["summaryResponseAt"] is not None, trace
         assert trace["values_visible_at"] >= trace["summaryResponseAt"], trace
-        assert first_view_order_ok(trace), trace
+        order_evidence = {
+            "mark": trace["mark"],
+            "values_visible_at": trace["values_visible_at"],
+            "readiness": trace["snapshot"].get("readinessFrames"),
+            "frames": [
+                (frame["seq"], frame["frameTime"], frame["at"], frame["visible"])
+                for frame in trace["frames"]
+            ],
+        }
+        assert first_view_order_ok(trace), order_evidence
         # Negative control: a mark that fires before the readiness frames fails
         # the same predicate used for the accepted sample.
         premature = dict(trace)
