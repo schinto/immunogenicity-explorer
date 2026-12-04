@@ -2369,7 +2369,9 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     detail_loading.select_option("#filter-route", "Intravenous")
     focus_and_activate(detail_loading, "#apply-overview-filters")
     detail_loading.wait_for_function("() => location.search.includes('route=Intravenous')")
-    assert detail_loading.locator("#filter-chips li").count() == 1
+    detail_loading.wait_for_function(
+        "() => document.querySelectorAll('#filter-chips li').length === 1"
+    )
     assert layout_offenders(detail_loading)["intrinsic"] == []
     assert held_details, "the held detail request was never issued"
     for route in held_details:
