@@ -2214,17 +2214,17 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     toggle = "#c2-table .chart-action"
     touch_edge_activate(page, toggle)
     page.wait_for_function("() => location.search.includes('ada_bin=')")
-    assert page.locator("#filter-chips li").count() == 2
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
     touch_edge_activate(page, toggle)
     page.wait_for_function("() => !location.search.includes('ada_bin=')")
-    assert page.locator("#filter-chips li").count() == 1
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     page.select_option("#filter-scale", "log")
     focus_and_activate(page, "#apply-overview-filters")
     page.wait_for_function("() => location.search.includes('scale=log')")
-    assert page.locator("#filter-chips li").count() == 1
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     focus_and_activate(page, "#reset-overview")
     page.wait_for_function("() => location.search === ''")
-    assert page.locator("#filter-chips li").count() == 0
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
 
     # Detail-failure and summary-failure recovery: the Retry control is really
     # activated (touch and keyboard) and recovers, not merely sized.
