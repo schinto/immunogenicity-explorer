@@ -1983,6 +1983,15 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+  /* The no-script fallback links live in the Jinja shell but the overview
+     stylesheet is still linked there, so they keep a real touch target. */
+  :global(#no-script-notice a),
+  :global(#no-script-links a) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+  }
   .why {
     margin-top: 0.5rem;
   }
@@ -1993,6 +2002,11 @@
     align-items: center;
     cursor: pointer;
     color: var(--accent);
+  }
+  .why summary:focus-visible,
+  .group-details > summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
   .group-details > summary {
     font-weight: 600;
