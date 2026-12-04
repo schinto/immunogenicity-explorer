@@ -68,6 +68,10 @@
     source_index: number;
     x: number;
     n: number;
+    // Exact decimal text of the count tokens. JSON integers outside the JS
+    // safe range are kept as their literal digits so x/n never round.
+    x_text: string;
+    n_text: string;
     trial_id: string | null;
     arm_id: string | null;
     ada_target: string | null;
@@ -780,9 +784,12 @@
     }
   }
 
-  // Decode JSON without rounding integer tokens outside the safe range: such
-  // tokens are quoted first, then rejected during validation. String contents
-  // are scanned so a digit sequence inside text is never rewritten.
+  // JSON numbers beyond the JS safe range are not representable as `number`.
+  // Each such integer token is wrapped in a private sentinel string so its
+  // exact digits survive parsing; the observation decoder accepts the sentinel
+  // for count cells only. A literal JSON string is never treated as a count.
+  const UNSAFE_INTEGER_PREFIX = "\u0000ida-unsafe-int:";
+
   function quoteUnsafeIntegers(text: string): string {
     let out = "";
     let inString = false;
@@ -813,7 +820,7 @@
         if (/^-?\d+$/.test(token)) {
           const numeric = Number(token);
           if (!Number.isSafeInteger(numeric)) {
-            out += JSON.stringify(token);
+            out += JSON.stringify(UNSAFE_INTEGER_PREFIX + token);
             index = end;
             continue;
           }
@@ -910,6 +917,22 @@
         if (cell < 0 || cell >= dictionary.length) return null;
         texts[name] = dictionary[cell];
       }
+      const exactCount = (name: string): { text: string; big: bigint } | null => {
+        const cell = payload.columns[name][index];
+        if (typeof cell === "number" && Number.isSafeInteger(cell)) {
+          return { text: String(cell), big: BigInt(cell) };
+        }
+        if (
+          typeof cell === "string"
+          && cell.startsWith(UNSAFE_INTEGER_PREFIX)
+          && /^[0-9]+$/.test(cell.slice(UNSAFE_INTEGER_PREFIX.length))
+        ) {
+          const text = cell.slice(UNSAFE_INTEGER_PREFIX.length);
+          return { text, big: BigInt(text) };
+        }
+        // A literal JSON string is not an integer cell.
+        return null;
+      };
       const numeric = (name: string): number | null => {
         const cell = payload.columns[name][index];
         return typeof cell === "number" && Number.isFinite(cell) ? cell : null;
@@ -920,17 +943,19 @@
         if (typeof cell === "number" && Number.isFinite(cell)) return cell;
         return undefined;
       };
-      const x = numeric("x");
-      const n = numeric("n");
+      const xCount = exactCount("x");
+      const nCount = exactCount("n");
       const rate = numeric("rate_pct");
       const lo = numeric("wilson_lo_pct");
       const hi = numeric("wilson_hi_pct");
       const sourceRate = optionalNumber("source_rate_pct");
       const discrepancy = optionalNumber("discrepancy_pp");
       const small = payload.columns.small[index];
-      if (x === null || n === null || rate === null || lo === null || hi === null) return null;
+      if (xCount === null || nCount === null || rate === null || lo === null || hi === null) {
+        return null;
+      }
       if (sourceRate === undefined || discrepancy === undefined) return null;
-      if (!Number.isInteger(x) || !Number.isInteger(n) || n <= 0 || x < 0 || x > n) return null;
+      if (nCount.big <= 0n || xCount.big < 0n || xCount.big > nCount.big) return null;
       if (typeof small !== "boolean") return null;
       if (texts.exposure !== "exposed" && texts.exposure !== "naive") return null;
       // The source rate and its discrepancy are a pair: either both exist or
@@ -938,8 +963,10 @@
       if ((sourceRate === null) !== (discrepancy === null)) return null;
       decoded.set(source_index, {
         source_index,
-        x,
-        n,
+        x: Number(xCount.text),
+        n: Number(nCount.text),
+        x_text: xCount.text,
+        n_text: nCount.text,
         trial_id: texts.trial_id,
         arm_id: texts.arm_id,
         ada_target: texts.ada_target,
@@ -1031,34 +1058,41 @@
     return rows;
   }
 
-  function commit(overrides: Record<string, string>, push = true) {
-    const params = { ...form, ...overrides };
+  function commitFrom(base: Record<string, string>, overrides: Record<string, string>, push = true) {
+    const params = { ...base, ...overrides };
     const search = canonicalSearch(params);
     syncForm(params);
     void loadSummary(search, push);
   }
 
+  // Single-facet actions (chart/table toggles, chip removal) act on the
+  // canonical committed query. Unsubmitted form drafts apply only when the
+  // form itself is submitted.
+  function commitCommitted(overrides: Record<string, string>) {
+    commitFrom(queryFromUrl(), overrides);
+  }
+
   function applyFilters(event: Event) {
     event.preventDefault();
-    commit({});
+    commitFrom(form, {});
   }
 
   function onFilterKey(event: KeyboardEvent) {
     if (event.key === "Enter") {
       event.preventDefault();
-      commit({});
+      commitFrom(form, {});
     }
   }
 
   function toggleFacet(param: string, value: string) {
-    const current = form[param] ?? "";
-    commit({ [param]: current === value ? "" : value });
+    const current = queryFromUrl()[param] ?? "";
+    commitCommitted({ [param]: current === value ? "" : value });
   }
 
   function removeChip(chip: Chip) {
-    if (chip.param === "baseline") commit({ baseline: "0" });
-    else if (chip.param === "hide_small") commit({ hide_small: "0" });
-    else commit({ [chip.param]: "" });
+    if (chip.param === "baseline") commitCommitted({ baseline: "0" });
+    else if (chip.param === "hide_small") commitCommitted({ hide_small: "0" });
+    else commitCommitted({ [chip.param]: "" });
   }
 
   function resetOverview(event: Event) {
@@ -1116,6 +1150,29 @@
   function formatNumber(value: number | null): string {
     if (value === null || !Number.isFinite(value)) return "Not available";
     return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  }
+
+  function countText(observation: Observation): string {
+    return `${observation.x_text}/${observation.n_text}`;
+  }
+
+  // The first response carries every plotted cohort's rate and small flag, so
+  // a semantic table equivalent exists before (or without) the observations.
+  function groupRates(refs: Ref[]): { ref: Ref; rate: number; small: boolean }[] {
+    if (!summary) return [];
+    const inventory = new Map<number, { rate: number; small: boolean }>();
+    summary.plot_points.ref.forEach((ref, index) => {
+      inventory.set(ref, {
+        rate: summary!.plot_points.rate_pct[index],
+        small: summary!.plot_points.small[index],
+      });
+    });
+    const rows: { ref: Ref; rate: number; small: boolean }[] = [];
+    for (const ref of refs) {
+      const entry = inventory.get(ref);
+      if (entry) rows.push({ ref, ...entry });
+    }
+    return rows;
   }
 
   function formatPct(value: number | null): string {
@@ -1263,16 +1320,34 @@
       );
       bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
     }
+    const smallRefs = new Set<number>();
+    summary.plot_points.ref.forEach((ref, index) => {
+      if (summary!.plot_points.small[index]) smallRefs.add(ref);
+    });
     for (const facet of summary.panels.c3.facets) {
       const chart = chartFor(`c3-chart-${facet.key}`);
       if (!chart) continue;
-      const rows: { value: number[]; name: string }[] = [];
+      const rows: { value: number[]; name: string; ref: number }[] = [];
       facet.groups.forEach((group, index) => {
         for (const ref of group.observations) {
           const rate = points.get(ref);
-          if (rate !== undefined) rows.push({ value: [rate, index], name: group.value });
+          if (rate !== undefined) rows.push({ value: [rate, index], name: group.value, ref });
         }
       });
+      const regular = rows.filter((row) => !smallRefs.has(row.ref));
+      const small = rows.filter((row) => smallRefs.has(row.ref));
+      const host = chartNodes.get(`c3-chart-${facet.key}`);
+      if (host) {
+        host.dataset.points = JSON.stringify(
+          rows.map((row) => ({
+            ref: row.ref,
+            category: facet.groups[row.value[1]]?.value ?? "",
+            rate: row.value[0],
+            small: smallRefs.has(row.ref),
+            symbol: smallRefs.has(row.ref) ? "triangle" : "circle",
+          })),
+        );
+      }
       chart.setOption(
         {
           animation: false,
@@ -1292,7 +1367,24 @@
             data: facet.groups.map((group) => groupLabel(facet, group)),
             axisLabel: { color: colors.secondary },
           },
-          series: [{ type: "scatter", symbolSize: 6, data: rows, itemStyle: { color: colors.quantity } }],
+          series: [
+            {
+              type: "scatter",
+              name: "Cohort",
+              symbol: "circle",
+              symbolSize: 6,
+              data: regular.map((row) => ({ value: row.value, name: row.name })),
+              itemStyle: { color: colors.quantity },
+            },
+            {
+              type: "scatter",
+              name: "Small cohort (n < 10)",
+              symbol: "triangle",
+              symbolSize: 8,
+              data: small.map((row) => ({ value: row.value, name: row.name })),
+              itemStyle: { color: colors.rate },
+            },
+          ],
         },
         true,
       );
@@ -1676,7 +1768,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {observation.x}/{observation.n} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}) · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1704,11 +1796,11 @@
           {#if detailsPhase === "ready"}
             <table id="c4-across-studies-table">
               <caption>Across-studies SC and IV observations</caption>
-              <thead><tr><th scope="col">Arm</th><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
+              <thead><tr><th scope="col">Arm</th><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson</th><th scope="col">Source rate comparison</th><th scope="col">Small cohort</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each acrossStudies() as [arm, refs]}
                   {#each observationsFor(refs) as observation}
-                    <tr><th scope="row">{arm}</th><td>{observationLabel(observation)}</td><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                    <tr><th scope="row">{arm}</th><td>{observationLabel(observation)}</td><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.small ? "n < 10" : ""}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
                   {/each}
                 {/each}
               </tbody>
@@ -1814,7 +1906,7 @@
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                  <tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1829,7 +1921,7 @@
                 {#each observationsFor(summary.plot_points.ref) as observation}
                   <tr class:small={observation.small}>
                     <th scope="row">{observationLabel(observation)}</th>
-                    <td>{observation.x}/{observation.n}</td>
+                    <td>{countText(observation)}</td>
                     <td>{formatPct(observation.rate_pct)}</td>
                     <td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td>
                     <td>{observation.source_rate_pct === null ? "·" : formatPct(observation.source_rate_pct)}{#if observation.discrepancy_pp !== null} ({formatNumber(observation.discrepancy_pp)} pp){/if}</td>
@@ -1853,7 +1945,7 @@
             <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
             <tbody>
               {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                <tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
               {/each}
             </tbody>
           </table>
