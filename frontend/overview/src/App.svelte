@@ -903,7 +903,6 @@
       hide_small: "0",
       scale: "linear",
     };
-    history.pushState({ overview: "" }, "", "/overview");
     void loadSummary("", true);
   }
 

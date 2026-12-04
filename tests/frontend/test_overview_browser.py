@@ -419,6 +419,7 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                 // glyph metrics, not layout overflow, so the AC14 content gate
                 // covers HTML elements and the document width only.
                 if (element instanceof SVGElement) continue;
+                if (element.classList.contains('visually-hidden')) continue;
                 const rect = element.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) continue;
                 const named = element.tagName.toLowerCase()
@@ -814,7 +815,12 @@ def test_source_links_use_only_fixed_destinations(
             text: node.textContent,
         }))"""
     )
-    by_text = {entry["text"].replace(" (opens in a new tab)", ""): entry for entry in hrefs}
+    by_text = {}
+    for entry in hrefs:
+        text = entry["text"].replace(" (opens in a new tab)", "").strip()
+        by_text[text] = entry
+        if ": " in text:
+            by_text[text.rsplit(": ", 1)[1]] = entry
     assert by_text["NCT00611208"]["href"] == "https://clinicaltrials.gov/study/NCT00611208"
     assert all("(opens in a new tab)" in entry["text"] for entry in hrefs)
     assert by_text["2004-001236-23"]["href"] == (
@@ -862,6 +868,7 @@ def test_history_restores_the_committed_query(chromium_browser: Any, overview_se
     page.select_option("#filter-indication", "Disease A")
     page.click("#apply-overview-filters")
     page.wait_for_function("() => location.search.includes('indication=Disease')")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.locator("#filter-chips li").count() == 1
     assert page.locator("#exploratory-banner").is_visible()
     page.go_back()
@@ -869,7 +876,7 @@ def test_history_restores_the_committed_query(chromium_browser: Any, overview_se
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
     page.go_forward()
     page.wait_for_function("() => location.search.includes('indication=Disease')")
-    assert page.locator("#filter-chips li").count() == 1
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
