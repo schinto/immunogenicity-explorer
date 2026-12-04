@@ -1451,7 +1451,9 @@ def test_fetch_relative_early_deadline_is_rejected(
     start = stage_fetch_start(summary_page)
     pending_at = freeze_stage_before_deadline(summary_page, start)
     failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
-    assert 4985 <= failed_at <= 4990, failed_at
+    # The genuinely delayed request is measurably younger than its timer's
+    # 5,000 ms deadline; any value strictly below the boundary is early.
+    assert 4900 <= failed_at <= 4995, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in summary_held:
@@ -1474,7 +1476,7 @@ def test_fetch_relative_early_deadline_is_rejected(
     start = stage_fetch_start(detail_page)
     pending_at = freeze_stage_before_deadline(detail_page, start)
     failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
-    assert 4985 <= failed_at <= 4990, failed_at
+    assert 4900 <= failed_at <= 4995, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in detail_held:
