@@ -1604,6 +1604,10 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         page.wait_for_function(
             "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
         )
+        page.wait_for_function(
+            "() => performance.getEntriesByType('resource')"
+            ".some((entry) => entry.name.includes('/overview/observations'))"
+        )
         trace = page.evaluate(
             """() => {
                 const mark = performance.getEntriesByName('overview-first-meaningful-view')[0];
