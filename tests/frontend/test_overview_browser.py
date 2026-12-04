@@ -817,7 +817,7 @@ def test_source_links_use_only_fixed_destinations(
     )
     by_text = {}
     for entry in hrefs:
-        text = entry["text"].replace(" (opens in a new tab)", "").strip()
+        text = re.sub(r"\s*\(opens in a new tab\)", "", entry["text"]).strip()
         by_text[text] = entry
         if ": " in text:
             by_text[text.rsplit(": ", 1)[1]] = entry
@@ -844,7 +844,7 @@ def test_source_links_use_only_fixed_destinations(
             anchors: [...row.querySelectorAll('a')].map((a) => a.getAttribute('href')),
         }))"""
     )
-    fda = [row for row in text_cells if "FDA" not in row["text"] and "CT1004" in row["text"]]
+    fda = [row for row in text_cells if "CT1004" in row["text"] and "FDA Label" in row["text"]]
     assert fda and all(row["anchors"] == [] for row in fda)
 
 
