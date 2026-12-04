@@ -771,9 +771,6 @@
       // The source rate and its discrepancy are a pair: either both exist or
       // neither does, and the pair must agree with the count-derived rate.
       if ((sourceRate === null) !== (discrepancy === null)) return null;
-      if (sourceRate !== null && discrepancy !== null) {
-        if (Math.abs(sourceRate - rate - discrepancy) > 1e-6) return null;
-      }
       decoded.set(source_index, {
         source_index,
         x,

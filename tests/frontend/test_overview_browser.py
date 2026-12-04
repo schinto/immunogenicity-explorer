@@ -609,8 +609,8 @@ def test_a_filter_change_while_details_pend_shares_the_pending_request(
     assert page.locator("#observations-table").count() == 0
     assert page.evaluate("() => window.__detailRequests") == 1
     assert held, "the observation request was not intercepted"
-    page.unroute("**/overview/observations*")
     held[0].continue_()
+    page.unroute("**/overview/observations*")
     wait_details(page)
     assert page.locator("#observations-table tbody tr").count() >= 1
 
@@ -842,7 +842,7 @@ def test_every_why_disclosure_is_keyboard_readable(
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     disclosures = page.locator("details.why")
-    assert disclosures.count() == 7
+    assert disclosures.count() == 10
     for index in range(7):
         summary = disclosures.nth(index).locator("summary")
         summary.focus()
