@@ -2267,9 +2267,7 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
     # other frame timestamp may appear between them (callbacks batched into the
     # first frame share its timestamp and are not an intervening frame).
     between = [frame for frame in before_mark if first["seq"] < frame["seq"] < second["seq"]]
-    if any(frame["frameTime"] != first_time for frame in between):
-        return False
-    return True
+    return not any(frame["frameTime"] != first_time for frame in between)
 
 
 def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
