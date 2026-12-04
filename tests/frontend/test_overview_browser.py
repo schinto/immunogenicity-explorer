@@ -1468,11 +1468,15 @@ def _anchor_report(node_text: str, anchors: list[dict[str, Any]]) -> dict[str, A
     return {"text": node_text, "anchors": anchors}
 
 
-def assert_source_cell(entry: dict[str, Any], label: str, surface: str) -> None:
+def assert_source_cell(
+    entry: dict[str, Any], label: str, surface: str, arm: str | None = None
+) -> None:
     """Assert one rendered source cell against the exact expectation for its label.
 
     The expectation is chosen by the exact cohort label, never by substring, so
     a link on the wrong arm (SC swapped with IV) cannot satisfy another row.
+    When ``arm`` is given, the rendered arm ID must match it as well, so an
+    incorrect arm label paired with the expected URL cannot pass.
     """
     try:
         source_type, identifier, href = OBSERVATION_SOURCES[label]
@@ -1480,6 +1484,10 @@ def assert_source_cell(entry: dict[str, Any], label: str, surface: str) -> None:
         raise AssertionError(f"{surface}: unexpected observation row {label!r}") from None
     anchors = entry["anchors"]
     text = entry["text"]
+    if arm is not None:
+        assert text.startswith(f"{arm} · "), (
+            f"{surface}: {label} arm mismatch, expected {arm}: {text!r}"
+        )
     if href is None:
         assert anchors == [], f"{surface}: {label} must not link: {anchors}"
         if identifier is None:
@@ -1593,8 +1601,8 @@ def test_source_links_use_only_fixed_destinations(
     assert contrast["header"] == "CT1001"
     assert contrast["cells"][0]["text"].strip() == "Alpha"
     assert contrast["cells"][1]["text"].strip() == "Anti-Alpha Antibodies"
-    assert_source_cell(contrast["cells"][2], EXPOSED_LABELS[0], "#c4-contrasts-table SC")
-    assert_source_cell(contrast["cells"][3], EXPOSED_LABELS[2], "#c4-contrasts-table IV")
+    assert_source_cell(contrast["cells"][2], EXPOSED_LABELS[0], "#c4-contrasts-table SC", arm="A1")
+    assert_source_cell(contrast["cells"][3], EXPOSED_LABELS[2], "#c4-contrasts-table IV", arm="A2")
 
     # C3: exact group membership and per-observation source on every facet.
     expected_groups = {
@@ -1656,6 +1664,13 @@ def test_source_probe_rejects_swapped_missing_cue_and_wrong_empty_link() -> None
     valid = _anchor_report(f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor)])
     assert_source_cell(valid, EXPOSED_LABELS[0], "control")
 
+    # Contrast arm: the rendered arm ID is part of the expectation.
+    valid_contrast = _anchor_report(f"A1 · Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor)])
+    assert_source_cell(valid_contrast, EXPOSED_LABELS[0], "control", arm="A1")
+    wrong_arm = _anchor_report(f"A2 · Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor)])
+    with pytest.raises(AssertionError, match="arm mismatch"):
+        assert_source_cell(wrong_arm, EXPOSED_LABELS[0], "control", arm="A1")
+
     swapped = _anchor_report(f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor, href=EU_URL)])
     with pytest.raises(AssertionError, match="link mismatch"):
         assert_source_cell(swapped, EXPOSED_LABELS[0], "control")
@@ -1669,6 +1684,16 @@ def test_source_probe_rejects_swapped_missing_cue_and_wrong_empty_link() -> None
     wrong_empty_link = _anchor_report(f"Journal Article: <b>x</b> {CUE}", [dict(anchor)])
     with pytest.raises(AssertionError, match="must not link"):
         assert_source_cell(wrong_empty_link, BASELINE_LABELS[1], "control")
+
+    # Empty baseline branch: changing only the linked CT1006 destination must
+    # fail through the same exact-destination probe.
+    empty_linked = _anchor_report(f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor)])
+    assert_source_cell(empty_linked, BASELINE_LABELS[0], "control")
+    wrong_empty_destination = _anchor_report(
+        f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor, href=EU_URL)]
+    )
+    with pytest.raises(AssertionError, match="link mismatch"):
+        assert_source_cell(wrong_empty_destination, BASELINE_LABELS[0], "control")
 
     literal = _anchor_report("Journal Article: <b>x</b>", [])
     assert_source_cell(literal, BASELINE_LABELS[1], "control")
@@ -2240,6 +2265,10 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "#observations-retry",
             "#apply-overview-filters",
             "#reset-overview",
+            "#filter-indication",
+            "#filter-route",
+            "#filter-scale",
+            ".chart-action",
             ".why summary",
         ],
     )
@@ -2317,7 +2346,20 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     empty_page.wait_for_selector("#baseline-table-empty", state="attached")
     assert empty_page.locator("#baseline-table-empty tbody tr").count() == 2
     assert empty_page.locator("#c6-table-empty").count() == 1
-    assert_phone_state(empty_page, ["#empty-reset", "#reset-overview", "#baseline-table-empty a"])
+    assert_phone_state(
+        empty_page,
+        [
+            "#empty-reset",
+            "#reset-overview",
+            "#apply-overview-filters",
+            "#filter-indication",
+            "#filter-route",
+            "#filter-scale",
+            "#filter-baseline",
+            "#filter-hide-small",
+            "#baseline-table-empty a",
+        ],
+    )
     assert keyboard_focus_ring_visible(empty_page, "#empty-reset")
     for table_id in ("#baseline-table-empty", "#c6-table-empty"):
         table = empty_page.locator(table_id)
@@ -2362,6 +2404,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "#filter-indication",
             "#filter-route",
             "#filter-scale",
+            ".chart-action",
             ".why summary",
         ],
     )
@@ -2446,6 +2489,48 @@ def test_phone_hit_probe_rejects_an_unusable_or_occluded_control(
     )
     assert hit_test_offenders(occluded, ["#reset-overview"]) != []
     occluded.close()
+
+    # Negative control: a chart action shrunk only while the detail request is
+    # held open must fail the same per-state action probe.
+    chart_loading = phone_page(playwright_instance, engine, profile, "light")
+    held: list[Any] = []
+    chart_loading.route("**/overview/observations*", lambda route: held.append(route))
+    chart_loading.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(chart_loading)
+    chart_loading.wait_for_selector("#loading-observations")
+    assert_phone_state(chart_loading, [".chart-action"])
+    chart_loading.add_style_tag(
+        content=(
+            ".chart-action { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; overflow: hidden !important; }"
+        )
+    )
+    with pytest.raises(AssertionError):
+        assert_phone_state(chart_loading, [".chart-action"])
+    for route in held:
+        route.abort()
+    chart_loading.close()
+
+    # Negative control: an unusable form control in the empty-with-baseline
+    # state must fail the same probe.
+    empty_negative = phone_page(playwright_instance, engine, profile, "light")
+    empty_negative.goto(
+        f"{overview_server}/overview?ada_bin=10-20&baseline=1&hide_small=1",
+        wait_until="load",
+    )
+    empty_negative.wait_for_selector("#overview-empty")
+    assert_phone_state(empty_negative, ["#apply-overview-filters"])
+    empty_negative.add_style_tag(
+        content=(
+            "#apply-overview-filters { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; overflow: hidden !important; }"
+        )
+    )
+    with pytest.raises(AssertionError):
+        assert_phone_state(empty_negative, ["#apply-overview-filters"])
+    empty_negative.close()
 
 
 def test_xn_and_wilson_details_are_complete(chromium_browser: Any, overview_server: str) -> None:
@@ -2532,8 +2617,29 @@ def first_view_order_failure(trace: dict[str, Any]) -> str | None:
     ]
     if not firsts or not seconds:
         return "readiness-callback-identity"
-    if not (firsts[-1]["visible"] and seconds[-1]["visible"]):
+    first_callback = firsts[-1]
+    second_callback = seconds[-1]
+    if not (first_callback["visible"] and second_callback["visible"]):
         return "readiness-callback-hidden"
+    # The accepted frames alone are not enough: the identified callbacks must
+    # really have executed, in order, before the mark. A callback whose recorded
+    # execution time is missing, out of order, or after the mark cannot have
+    # produced the view the mark claims.
+    executed = [first_callback.get("executedAt"), second_callback.get("executedAt")]
+    if not all(isinstance(value, (int, float)) for value in executed):
+        return "readiness-execution-missing"
+    first_executed, second_executed = executed
+    if second_executed < first_executed:
+        return "readiness-execution-order"
+    if second_executed > mark:
+        return "readiness-callback-after-mark"
+    # The fetch invocation itself must start after the mark, not merely the
+    # resource entry that the browser recorded for it.
+    requests = trace.get("observationRequests") or []
+    if not requests:
+        return "missing-observation-request"
+    if any(request < mark for request in requests):
+        return "observation-request-before-mark"
     # No other readiness-phase callback may sit between the accepted frames.
     if any(
         frame.get("phase") and first_time < frame["frameTime"] < second_time for frame in frames
@@ -2647,15 +2753,20 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                 window.requestAnimationFrame = (callback) => raf((time) => {
                     const seq = ++window.__frameSeq;
                     const state = window.__viewState();
-                    window.__overviewEvents.push({
+                    const event = {
                         type: 'frame',
                         at: performance.now(),
                         frameTime: time,
                         seq,
                         visible: state.ok,
                         phase: callback.__overviewPhase || null,
-                    });
+                    };
+                    window.__overviewEvents.push(event);
                     callback(time);
+                    // The time the identified callback actually finished
+                    // executing, not its scheduled frame timestamp, is what
+                    // proves it ran before the mark.
+                    event.executedAt = performance.now();
                 });
                 const mark = performance.mark.bind(performance);
                 performance.mark = (name, options) => {
@@ -2807,6 +2918,26 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             dict(frame, phase=None) if frame.get("phase") else frame for frame in trace["frames"]
         ]
         assert first_view_order_failure(unrelated) == "readiness-callback-identity", unrelated
+        # Negative control: identical frame timestamps, phase tags, adjacency
+        # and visible values, but the identified second callback actually
+        # executes after the mark. Frame timestamps alone must not pass it.
+        late_callback = dict(trace)
+        late_callback["frames"] = [
+            dict(frame, executedAt=trace["mark"] + 1)
+            if frame.get("phase") == "ready-second" and frame["frameTime"] == readiness[1]
+            else dict(frame)
+            for frame in trace["frames"]
+        ]
+        assert first_view_order_failure(late_callback) == "readiness-callback-after-mark", (
+            late_callback
+        )
+        # Negative control: the fetch call itself starts before the mark while
+        # Resource Timing still reports a post-mark entry.
+        early_request = dict(trace)
+        early_request["observationRequests"] = [trace["mark"] - 1]
+        assert first_view_order_failure(early_request) == "observation-request-before-mark", (
+            early_request
+        )
         # Negative control: an intervening animation frame between the two
         # readiness frames, seen only through the independent witness.
         first_time, second_time = readiness
@@ -2879,6 +3010,105 @@ def test_failed_readiness_chain_never_marks_or_starts_details(
     )
     assert report["marks"] == 0, report
     assert report["details"] == 0, report
+    page.context.close()
+
+
+def test_superseded_readiness_chain_never_marks_or_starts_details(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: a query committed during the readiness chain supersedes it.
+
+    The first accepted summary starts a readiness chain. After its first
+    readiness callback executes, the test commits a real filter change and
+    holds the newer summary response. The stale chain must not emit the mark or
+    start details for the newer view while it is still being accepted; once the
+    newer response arrives, exactly one mark and one detail request belong to
+    the new view.
+    """
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            window.__dataRequests = 0;
+            window.__observationRequests = 0;
+            window.__filterCommitted = false;
+            window.__readyFirstRan = false;
+            window.__readySecondRan = false;
+            const original = window.fetch;
+            window.fetch = (...args) => {
+                const url = String(args[0]);
+                if (url.includes('/overview/data')) window.__dataRequests += 1;
+                if (url.includes('/overview/observations')) window.__observationRequests += 1;
+                return original(...args);
+            };
+            const raf = window.requestAnimationFrame.bind(window);
+            window.requestAnimationFrame = (callback) => raf((time) => {
+                const phase = callback.__overviewPhase;
+                callback(time);
+                if (phase === 'ready-first') {
+                    window.__readyFirstRan = true;
+                    if (!window.__filterCommitted) {
+                        window.__filterCommitted = true;
+                        const select = document.querySelector('#filter-route');
+                        select.value = 'Subcutaneous';
+                        select.dispatchEvent(new Event('change', { bubbles: true }));
+                        const form = document.querySelector('#overview-filters');
+                        form.dispatchEvent(new Event('submit', {
+                            bubbles: true, cancelable: true,
+                        }));
+                    }
+                }
+                if (phase === 'ready-second') window.__readySecondRan = true;
+            });
+        })();"""
+    )
+    held: list[Any] = []
+    data_requests: list[str] = []
+
+    def hold_second_summary(route: Any) -> None:
+        data_requests.append(route.request.url)
+        if len(data_requests) == 1:
+            route.continue_()
+        else:
+            held.append(route)
+
+    page.route("**/overview/data*", hold_second_summary)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_function("() => window.__filterCommitted === true")
+    page.wait_for_function("() => window.__dataRequests >= 2")
+    page.wait_for_function("() => document.querySelector('#loading-overview') !== null")
+    assert held, "the superseded chain issued no superseding summary request"
+    # While the newer summary is held, the superseded chain must stay silent:
+    # no mark and no observation request for the newer, not-yet-accepted view.
+    held_report = page.evaluate(
+        """() => ({
+            marks: performance.getEntriesByName('overview-first-meaningful-view').length,
+            observations: window.__observationRequests,
+            readySecond: window.__readySecondRan,
+        })"""
+    )
+    assert held_report["marks"] == 0, held_report
+    assert held_report["observations"] == 0, held_report
+    assert held_report["readySecond"] is False, held_report
+    # Accept the newer summary; its own chain now legitimately marks and fetches.
+    for route in held:
+        route.continue_()
+    page.wait_for_function(
+        "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
+    )
+    wait_details(page)
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 4"
+    )
+    final = page.evaluate(
+        """() => ({
+            marks: performance.getEntriesByName('overview-first-meaningful-view').length,
+            observations: window.__observationRequests,
+            search: location.search,
+        })"""
+    )
+    assert final["marks"] == 1, final
+    assert final["observations"] == 1, final
+    assert "route=Subcutaneous" in final["search"], final
     page.context.close()
 
 

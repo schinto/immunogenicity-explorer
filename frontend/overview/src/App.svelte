@@ -419,7 +419,7 @@
       phase = body.state === "empty" ? "empty" : "ready";
       reconcileDetails();
       await tick();
-      await firstMeaningfulView();
+      await firstMeaningfulView(generation);
     } catch (error) {
       if (generation !== summaryGeneration) return;
       if (controller.signal.aborted) phase = "unavailable";
@@ -588,38 +588,50 @@
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
 
-  async function firstMeaningfulView() {
+  async function firstMeaningfulView(generation: number) {
+    // The readiness chain is bound to the accepted summary generation it was
+    // started for. A query committed while the chain is in flight supersedes
+    // it: the stale chain must neither emit the mark nor start details for the
+    // newer view, whose own accepted response starts a fresh chain.
+    const current = () => generation === summaryGeneration && summary !== null;
+    if (!current()) return;
     // The readiness chain may only start once the exact accepted C1 values and
     // a populated C2 chart (or its visible exact table) are actually visible;
     // nothing here marks or starts details if that never happens.
     let visibleGuard = 0;
     while (!viewIsVisible() && visibleGuard < 60) {
+      if (!current()) return;
       await afterTask();
+      if (!current()) return;
       await nextFrame();
       visibleGuard += 1;
     }
-    if (!viewIsVisible()) return;
+    if (!current() || !viewIsVisible()) return;
     // Two distinct consecutive animation frames, measured from the callbacks
     // themselves and after the visible values, prove that the visible C1/C2
     // view survived one full frame before the mark and the observation request.
     const first = await nextFrame("ready-first");
+    if (!current()) return;
     let second = await nextFrame("ready-second");
     let guard = 0;
     while (!(second > first) && guard < 4) {
+      if (!current()) return;
       await afterTask();
+      if (!current()) return;
       second = await nextFrame("ready-second");
       guard += 1;
     }
-    // A readiness chain that never observed two distinct frames is not proven:
-    // emit no mark and start no details, so the two-stage fetch can never run
-    // ahead of the visible C1/C2 view.
-    if (!(second > first)) return;
+    // A readiness chain that never observed two distinct frames is not proven,
+    // and a superseded generation is not the accepted view: emit no mark and
+    // start no details, so the two-stage fetch can never run ahead of the
+    // visible C1/C2 view.
+    if (!current() || !(second > first)) return;
     // The mark carries the exact readiness frames so the public evidence can
     // tie the two frames to this chain rather than to unrelated callbacks.
     performance.mark("overview-first-meaningful-view", {
       detail: { readinessFrames: [first, second] },
     });
-    startObservationsIfNeeded();
+    startObservationsIfNeeded(generation);
   }
 
   function reconcileDetails() {
@@ -647,7 +659,8 @@
     detailsPhase = "idle";
   }
 
-  function startObservationsIfNeeded() {
+  function startObservationsIfNeeded(generation?: number) {
+    if (generation !== undefined && generation !== summaryGeneration) return;
     if (!summary || !pinnedVersion) return;
     if (detailTerminal && detailTerminalVersion === pinnedVersion) {
       detailsPhase = detailTerminal;
