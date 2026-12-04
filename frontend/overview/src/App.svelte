@@ -295,8 +295,13 @@
 
   function resetSummaryState() {
     summary = null;
-    observations = null;
-    detailsPhase = "idle";
+    // The detail snapshot belongs to the live dataset version: a filter change
+    // reuses the one observation fetch instead of requesting details again
+    // (spec 004 AC22). It is only requested when no snapshot exists yet.
+    detailsPhase =
+      observations && pinnedVersion !== null && startedForVersion === pinnedVersion
+        ? "ready"
+        : "idle";
     detailsError = "";
   }
 
@@ -390,7 +395,7 @@
 
   function startObservationsIfNeeded(force = false) {
     if (!summary || !pinnedVersion) return;
-    if (!force && startedForVersion === pinnedVersion) return;
+    if (!force && observations && startedForVersion === pinnedVersion) return;
     startedForVersion = pinnedVersion;
     void loadObservations();
   }
@@ -1453,6 +1458,12 @@
     border: 1px solid var(--outline);
     border-radius: 0.35rem;
     cursor: pointer;
+  }
+  #overview table a,
+  #c6-source-rows a {
+    min-width: 0;
+    min-height: 0;
+    display: inline;
   }
   .why {
     margin-top: 0.5rem;

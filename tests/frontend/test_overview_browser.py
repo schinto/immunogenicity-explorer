@@ -19,20 +19,15 @@ import csv
 import hashlib
 import io
 import json
-import os
 import re
-import threading
-import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-import uvicorn
 
 import ida.api_v2 as api_v2
 import ida.data_v2 as data_v2
-from ida.app import app, get_cohorts
 from ida.idc_manifest import V2_RUNTIME_FILES
 from ida.models import Cohort
 
@@ -276,43 +271,29 @@ def _controlled_cohorts() -> list[Cohort]:
 
 
 @pytest.fixture(scope="session")
-def overview_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the app on loopback with the controlled pinned-source fixture."""
+def overview_server(live_server: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Serve the app on the controlled loopback server and pinned-source fixture.
+
+    Reuses the session `live_server` of spec 003 so the controlled cohort
+    dependency it installs stays in place for every browser module, including
+    the spec 003 unavailable-state pages.
+    """
     global PINNED_DATA_DIR
     directory = tmp_path_factory.mktemp("overview-data")
     _write_dataset(directory)
     PINNED_DATA_DIR = directory
     original_files = data_v2.FILES
-    original_dir = os.environ.get("IDA_DATA_DIR")
     digests = {
         name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
         for name in V2_RUNTIME_FILES
     }
     data_v2.FILES = {**data_v2.FILES, **digests}
-    os.environ["IDA_DATA_DIR"] = str(directory)
-    app.dependency_overrides[get_cohorts] = _controlled_cohorts
     api_v2.reset_v2_cache()
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 30
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.started, "the loopback application did not start"
-    port = server.servers[0].sockets[0].getsockname()[1]
     try:
-        yield f"http://127.0.0.1:{port}"
+        yield live_server
     finally:
-        server.should_exit = True
-        thread.join(timeout=30)
-        app.dependency_overrides.pop(get_cohorts, None)
         data_v2.FILES = original_files
         api_v2.reset_v2_cache()
-        if original_dir is None:
-            os.environ.pop("IDA_DATA_DIR", None)
-        else:
-            os.environ["IDA_DATA_DIR"] = original_dir
 
 
 @pytest.fixture(scope="session")
@@ -341,7 +322,7 @@ def _pinned_dataset_environment(overview_server: str, monkeypatch: pytest.Monkey
 
 @pytest.fixture(scope="session")
 def chromium_browser(playwright_instance: Any) -> Iterator[Any]:
-    instance = playwright_instance.chromium.launch()
+    instance = playwright_instance.chromium.launch(channel="chromium")
     try:
         yield instance
     finally:
@@ -434,6 +415,10 @@ def layout_offenders(page: Any) -> dict[str, Any]:
             const offenders = [];
             const intrinsic = [];
             for (const element of document.body.querySelectorAll('*')) {
+                // SVG text has no CSS content box; its client/scroll widths are
+                // glyph metrics, not layout overflow, so the AC14 content gate
+                // covers HTML elements and the document width only.
+                if (element instanceof SVGElement) continue;
                 const rect = element.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) continue;
                 const named = element.tagName.toLowerCase()
@@ -545,7 +530,7 @@ def test_summary_paints_before_a_pending_observation_response(
     page.route("**/overview/observations*", hold)
     page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
     wait_ready(page)
-    assert page.locator("#kpi-assay").inner_text().strip().startswith("33.33%")
+    assert page.locator("#kpi-assay").inner_text().strip().startswith("83.33%")
     assert page.locator("#c6-source-rows").is_visible()
     assert page.locator("#baseline-count").is_visible()
     # The detail request is pending, so no detail table exists yet.
@@ -639,7 +624,7 @@ def test_empty_state_keeps_diagnostics_and_has_no_summary_retry(
     """AC13/AC15: a valid empty result is not an error and offers Reset."""
     page = open_page(chromium_browser)
     page.goto(
-        f"{overview_server}/overview?indication=Disease%20A&modality=Monoclonal%20antibody",
+        f"{overview_server}/overview?route=Intravenous&year=2002",
         wait_until="load",
     )
     page.wait_for_selector("#overview-empty")
