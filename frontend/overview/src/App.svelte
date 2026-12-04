@@ -1852,8 +1852,13 @@
     cursor: pointer;
   }
   #overview table a {
+    display: inline-block;
+    width: 100%;
+    min-width: 0;
     max-width: 100%;
+    min-height: 44px;
     overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .why {
     margin-top: 0.5rem;
