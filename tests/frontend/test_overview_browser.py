@@ -873,6 +873,7 @@ def _mutated_details(route: Any, mutate: Any) -> None:
 
 def _details_route(mutation: Any) -> Any:
     """Return a two-argument Playwright route handler applying one mutation."""
+
     def handler(route: Any, request: Any = None) -> None:
         _mutated_details(route, mutation)
 
