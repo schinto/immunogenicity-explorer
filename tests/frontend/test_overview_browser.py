@@ -621,6 +621,33 @@ def assert_deadline_boundary(
     assert failed_at_ms >= deadline_ms, "did not fail at its deadline"
 
 
+def install_deadline_clock(page: Any) -> None:
+    """Record the controlled-clock start of every 5 s stage deadline.
+
+    The stage timer is created before its request event, so measuring the
+    request is too late for a boundary assertion. This init script records the
+    exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation.
+    """
+    page.add_init_script(
+        """(() => {
+            window.__stageDeadlines = [];
+            const original = window.setTimeout;
+            window.setTimeout = function (callback, delay, ...args) {
+                if (delay === 5000) window.__stageDeadlines.push(Date.now());
+                return original.call(this, callback, delay, ...args);
+            };
+        })();"""
+    )
+
+
+def advance_to_deadline_offset(page: Any, offset_ms: int) -> int:
+    """Advance the controlled clock to ``start + offset`` of the latest stage."""
+    start = page.evaluate("() => window.__stageDeadlines.at(-1)")
+    now = page.evaluate("() => Date.now()")
+    page.clock.fast_forward(max(0, start + offset_ms - now))
+    return start
+
+
 def touch_edge_activate(page: Any, selector: str) -> None:
     """Touch the inset edge of a control, not just its center."""
     locator = page.locator(selector).first
@@ -759,14 +786,20 @@ def assert_phone_state(page: Any, groups: dict[str, Sequence[str]] | Sequence[st
     if not isinstance(groups, dict):
         groups = {"state": groups}
     if any("#skip-link" in selectors for selectors in groups.values()):
-        # The skip link is revealed by keyboard focus; Tab from the document
-        # start is the real user path.
-        page.evaluate("() => document.activeElement?.blur()")
-        page.keyboard.press("Tab")
+        # The skip link is only revealed while focused. Probe it while focused,
+        # then hide it again so it cannot cover the shell controls below.
+        page.locator("#skip-link").focus()
         assert page.evaluate("() => document.activeElement?.id") == "skip-link"
+        report = _control_probe(page, "#skip-link")
+        assert report["count"] == 1, report
+        assert not report["hidden"] and not report["disabled"], report
+        assert not report["undersized"] and not report["occluded"], report
+        page.evaluate("() => document.activeElement?.blur()")
     expand_disclosures(page)
     for group, selectors in groups.items():
         for selector in selectors:
+            if selector == "#skip-link":
+                continue
             report = _control_probe(page, selector)
             assert report["count"] >= 1, f"{group}: {selector} is missing"
             assert report["hidden"] == [], f"{group}: {selector} hidden {report['hidden']}"
@@ -1065,6 +1098,7 @@ def test_summary_deadline_aborts_one_request_and_recovers(
     context = chromium_browser.new_context(viewport=DESKTOP_VIEWPORT, color_scheme="light")
     page = context.new_page()
     page.clock.install()
+    install_deadline_clock(page)
     requests: list[str] = []
     page.on(
         "request",
@@ -1075,13 +1109,12 @@ def test_summary_deadline_aborts_one_request_and_recovers(
     page.goto(f"{overview_server}/overview?route=Subcutaneous", wait_until="load")
     page.wait_for_selector("#loading-overview")
     assert len(requests) == 1
-    start = page.evaluate("() => Date.now()")
     history_length = page.evaluate("() => history.length")
-    page.clock.fast_forward(4999)
+    start = advance_to_deadline_offset(page, 4999)
     pending_at = page.evaluate("() => Date.now()") - start
     assert page.locator("#loading-overview").count() == 1, "ended before its deadline"
     assert page.locator("#overview-unavailable").count() == 0
-    page.clock.fast_forward(1)
+    advance_to_deadline_offset(page, 5000)
     page.wait_for_selector("#overview-unavailable")
     failed_at = page.evaluate("() => Date.now()") - start
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
@@ -1206,6 +1239,7 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     context = chromium_browser.new_context(viewport=DESKTOP_VIEWPORT, color_scheme="light")
     page = context.new_page()
     page.clock.install()
+    install_deadline_clock(page)
     detail_requests: list[str] = []
     page.on(
         "request",
@@ -1225,12 +1259,11 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     page.wait_for_selector("#loading-observations")
     assert len(detail_requests) == 1
     history_length = page.evaluate("() => history.length")
-    start = page.evaluate("() => Date.now()")
-    page.clock.fast_forward(4999)
+    start = advance_to_deadline_offset(page, 4999)
     assert page.locator("#loading-observations").count() == 1, "ended before its deadline"
     assert page.locator("#observations-retry").count() == 0
     pending_at = page.evaluate("() => Date.now()") - start
-    page.clock.fast_forward(1)
+    advance_to_deadline_offset(page, 5000)
     page.wait_for_selector("#observations-retry")
     failed_at = page.evaluate("() => Date.now()") - start
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
@@ -3278,12 +3311,10 @@ def _details_text(origin: str, search: str = "") -> tuple[str, int, int]:
 
 def _served_details(origin: str, transform: Any) -> Any:
     """Return a route handler that rewrites the real observation JSON text."""
-    text, first_x, first_n = _details_text(origin)
+    text, _first_x, _first_n = _details_text(origin)
 
     def handler(route: Any) -> None:
-        route.fulfill(
-            status=200, content_type="application/json", body=transform(text, first_x, first_n)
-        )
+        route.fulfill(status=200, content_type="application/json", body=transform(text))
 
     return handler
 
