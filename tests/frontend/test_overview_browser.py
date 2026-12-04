@@ -1272,7 +1272,7 @@ def test_mounted_charts_follow_an_in_place_theme_change(
     expected = page.evaluate(
         """() => {
             const value = getComputedStyle(document.documentElement)
-                .getPropertyValue('--text').trim();
+                .getPropertyValue('--text-secondary').trim();
             const probe = document.createElement('span');
             probe.style.color = value;
             document.body.appendChild(probe);
