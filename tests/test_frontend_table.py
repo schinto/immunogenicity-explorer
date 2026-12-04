@@ -470,6 +470,11 @@ def test_ac3_every_root_state_marks_cohorts_as_the_current_page(
         # Spec 004 revision 4 extends the shared primary navigation; the
         # Cohorts destination must still be the single current page here.
         assert len(links) == 3
+        assert [tag_attributes(link).get("href") for link in links] == [
+            "/",
+            "/overview",
+            "/about/methods",
+        ]
         cohorts = [link for link in links if tag_attributes(link).get("href") == "/"]
         assert len(cohorts) == 1
         assert tag_attributes(cohorts[0]).get("aria-current") == "page"

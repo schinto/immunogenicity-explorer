@@ -197,13 +197,22 @@
   let pinnedVersion: string | null = null;
   let observationsUrl = "";
   let observationVersion = 1;
-  let startedForVersion: string | null = null;
+  // The observation snapshot is query-independent and belongs to exactly one
+  // dataset version. `detailVersion` records which version it was decoded for;
+  // `detailRequestVersion`/`detailPending` describe the one in-flight request so
+  // a second accepted summary shares it instead of aborting it.
+  let detailVersion: string | null = null;
+  let detailRequestVersion: string | null = null;
+  let detailPending = false;
+  let detailTerminal: "unavailable" | "updated" | null = null;
+  let detailTerminalVersion: string | null = null;
   let detailController: AbortController | null = null;
   let summaryController: AbortController | null = null;
   let summaryGeneration = 0;
   let observationGeneration = 0;
   let retryPending = false;
-  let lastRequestedSearch = "";
+  let lastRequestedSearch: string | null = null;
+  let summaryConflict = false;
   let themeScheme = "light";
 
   // Form controls mirror the committed canonical query.
@@ -223,8 +232,19 @@
 
   const chartNodes = new Map<string, HTMLDivElement>();
   const charts = new Map<string, ReturnType<typeof init>>();
+  const clickBound = new Set<string>();
   let chartsDirty = false;
   let themeMedia: MediaQueryList | null = null;
+
+  function bindChartClick(key: string, handler: (name: string) => void) {
+    const chart = charts.get(key);
+    if (!chart || clickBound.has(key)) return;
+    clickBound.add(key);
+    chart.on("click", (params) => {
+      const name = typeof params.name === "string" ? params.name : "";
+      if (name) handler(name);
+    });
+  }
 
   function chartHost(node: HTMLDivElement) {
     const key = node.id;
@@ -291,21 +311,37 @@
     detailsPhase = "unavailable";
     detailsError = message;
     observations = null;
+    detailVersion = null;
+    detailTerminal = "unavailable";
+    detailTerminalVersion = pinnedVersion;
   }
 
   function resetSummaryState() {
     summary = null;
-    // The detail snapshot belongs to the live dataset version: a filter change
-    // reuses the one observation fetch instead of requesting details again
-    // (spec 004 AC22). It is only requested when no snapshot exists yet.
-    detailsPhase =
-      observations && pinnedVersion !== null && startedForVersion === pinnedVersion
-        ? "ready"
-        : "idle";
-    detailsError = "";
+  }
+
+  function canonicalHistoryUpdate(search: string, push: boolean) {
+    const state = { overview: search };
+    if (push) history.pushState(state, "", `/overview${search}`);
+    else history.replaceState(state, "", `/overview${search}`);
+  }
+
+  function expectedObservationsUrl(datasetVersion: string, candidate: string): boolean {
+    try {
+      const url = new URL(candidate, window.location.origin);
+      if (url.origin !== window.location.origin) return false;
+      if (url.pathname !== "/overview/observations") return false;
+      const params = [...url.searchParams.keys()];
+      return params.length === 1 && url.searchParams.get("dataset_version") === datasetVersion;
+    } catch {
+      return false;
+    }
   }
 
   async function loadSummary(search: string, push: boolean) {
+    // A summary dataset-version conflict is latched: only an explicit page
+    // reload may leave it. popstate and form actions must not resume fetching.
+    if (summaryConflict) return;
     summaryGeneration += 1;
     const generation = summaryGeneration;
     lastRequestedSearch = search;
@@ -314,6 +350,9 @@
     summaryController = controller;
     resetSummaryState();
     phase = "loading";
+    // The requested canonical address is committed before the request so a
+    // failure, retry or version conflict keeps the query the user asked for.
+    canonicalHistoryUpdate(search, push);
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch(`/overview/data${search}`, {
@@ -322,24 +361,35 @@
         cache: "no-store",
       });
       if (generation !== summaryGeneration) return;
-      const body = await response.json().catch(() => null);
-      if (generation !== summaryGeneration) return;
       if (response.status === 422) {
-        const fields = body && Array.isArray(body.fields) ? body.fields.map(String) : [];
-        invalidFields = fields.sort();
-        phase = "invalid";
+        const body = await response.json().catch(() => null);
+        if (generation !== summaryGeneration) return;
+        const fields =
+          body && Array.isArray(body.fields)
+            ? body.fields.filter((field: unknown): field is string => typeof field === "string").sort()
+            : [];
+        if (body && fields.length) {
+          invalidFields = fields;
+          phase = "invalid";
+          return;
+        }
+        phase = "unavailable";
         return;
       }
       if (!response.ok) {
         phase = "unavailable";
         return;
       }
+      const body = await response.json().catch(() => null);
+      if (generation !== summaryGeneration) return;
       if (!isSummary(body)) {
         phase = "unavailable";
         return;
       }
       if (pinnedVersion !== null && body.dataset_version !== pinnedVersion) {
         phase = "updated";
+        summaryConflict = true;
+        summary = null;
         return;
       }
       if (pinnedVersion === null) pinnedVersion = body.dataset_version;
@@ -348,20 +398,30 @@
       summary = body;
       syncForm(body.query);
       phase = body.state === "empty" ? "empty" : "ready";
-      const canonical = canonicalSearch(body.query);
-      if (push) {
-        history.pushState({ overview: canonical }, "", `/overview${canonical}`);
-      } else {
-        history.replaceState({ overview: canonical }, "", `/overview${canonical}`);
-      }
+      reconcileDetails();
       await tick();
       await firstMeaningfulView();
     } catch (error) {
       if (generation !== summaryGeneration) return;
-      phase = "unavailable";
+      if (controller.signal.aborted) phase = "unavailable";
+      else phase = "unavailable";
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function isShare(value: unknown): value is Share {
+    if (!value || typeof value !== "object") return false;
+    const share = value as Partial<Share>;
+    return (
+      Number.isInteger(share.available) &&
+      Number.isInteger(share.eligible) &&
+      (typeof share.percent === "number" || share.percent === null)
+    );
+  }
+
+  function isRefArray(value: unknown): value is Ref[] {
+    return Array.isArray(value) && value.every((ref) => Number.isInteger(ref) && ref > 0);
   }
 
   function isSummary(value: unknown): value is Summary {
@@ -371,12 +431,51 @@
     if (typeof candidate.dataset_version !== "string" || !candidate.dataset_version) return false;
     if (candidate.observation_version !== 1) return false;
     if (typeof candidate.observations_url !== "string") return false;
+    if (!expectedObservationsUrl(candidate.dataset_version, candidate.observations_url)) return false;
     if (candidate.state !== "ready" && candidate.state !== "empty") return false;
-    if (!candidate.plot_points || !Array.isArray(candidate.plot_points.ref)) return false;
-    if (!candidate.panels || !candidate.panels.c1 || !candidate.panels.c2) return false;
-    if (!Array.isArray(candidate.panels.c2.bins)) return false;
-    if (!candidate.panels.c3 || !Array.isArray(candidate.panels.c3.facets)) return false;
-    if (!candidate.panels.c4 || !candidate.panels.c5 || !candidate.panels.c6) return false;
+    if (!candidate.query || typeof candidate.query !== "object") return false;
+    if (!candidate.vocabulary || typeof candidate.vocabulary !== "object") return false;
+    for (const facet of FACETS) {
+      const values = candidate.vocabulary[facet];
+      if (!Array.isArray(values) || !values.every((entry) => typeof entry === "string")) return false;
+    }
+    if (!candidate.plot_points) return false;
+    if (!isRefArray(candidate.plot_points.ref)) return false;
+    if (!Array.isArray(candidate.plot_points.rate_pct)) return false;
+    if (!Array.isArray(candidate.plot_points.small)) return false;
+    if (candidate.plot_points.rate_pct.length !== candidate.plot_points.ref.length) return false;
+    if (candidate.plot_points.small.length !== candidate.plot_points.ref.length) return false;
+    const panels = candidate.panels;
+    if (!panels) return false;
+    const c1 = panels.c1;
+    if (!c1 || typeof c1 !== "object") return false;
+    for (const key of ["trials", "inns", "cohorts", "patients_analyzed"] as const) {
+      if (!Number.isInteger(c1[key])) return false;
+    }
+    if (!isShare(c1.assay_description) || !isShare(c1.nab_data)) return false;
+    const c2 = panels.c2;
+    if (!c2 || typeof c2 !== "object" || !Array.isArray(c2.bins)) return false;
+    if (typeof c2.scale !== "string" || !Number.isInteger(c2.zero_positive)) return false;
+    if (!c2.bins.every((bin) => bin && typeof bin.key === "string" && Number.isInteger(bin.cohorts) && Number.isInteger(bin.small_cohorts) && isRefArray(bin.observations))) return false;
+    const c3 = panels.c3;
+    if (!c3 || !Array.isArray(c3.facets)) return false;
+    if (!c3.facets.every((facet) => facet && typeof facet.key === "string" && Array.isArray(facet.groups) && Array.isArray(facet.spelling_variants) && facet.groups.every((group: Group) => group && typeof group.value === "string" && typeof group.label === "string" && Number.isInteger(group.cohorts) && isRefArray(group.observations)))) return false;
+    const c4 = panels.c4;
+    if (!c4 || typeof c4 !== "object" || !Array.isArray(c4.contrasts)) return false;
+    if (!c4.across_studies || !isRefArray(c4.across_studies.sc) || !isRefArray(c4.across_studies.iv)) return false;
+    if (!Number.isInteger(c4.matched_trials) || !Number.isInteger(c4.matched_inns) || !Number.isInteger(c4.excluded_conflicting_arms)) return false;
+    if (!c4.contrasts.every((contrast) => contrast && typeof contrast.trial_id === "string" && typeof contrast.inn === "string" && typeof contrast.ada_target === "string" && isRefArray(contrast.sc) && isRefArray(contrast.iv) && typeof contrast.sc_median_pct === "number" && typeof contrast.iv_median_pct === "number" && typeof contrast.difference_pp === "number" && typeof contrast.all_small === "boolean")) return false;
+    const c5 = panels.c5;
+    if (!c5 || !Array.isArray(c5.years)) return false;
+    if (!c5.years.every((year) => year && typeof year.year === "string" && Number.isInteger(year.cohorts) && (typeof year.median_pct === "number" || year.median_pct === null) && isRefArray(year.observations))) return false;
+    const c6 = panels.c6;
+    if (!c6 || !Array.isArray(c6.completeness) || !c6.source_rows || typeof c6.source_rows !== "object") return false;
+    if (!c6.completeness.every((field) => field && typeof field.key === "string" && isShare(field.share) && Array.isArray(field.states) && field.states.every((state: GapState) => state && typeof state.key === "string" && Number.isInteger(state.cohorts)))) return false;
+    if (!Object.values(c6.source_rows).every((count) => Number.isInteger(count))) return false;
+    const c7 = panels.c7;
+    if (!c7 || typeof c7 !== "object" || typeof c7.exploratory !== "boolean" || !Array.isArray(c7.chips) || typeof c7.reset_url !== "string") return false;
+    if (!c7.chips.every((chip) => chip && typeof chip.param === "string" && typeof chip.value === "string" && typeof chip.label === "string")) return false;
+    if (c7.baseline !== null && !(c7.baseline && Number.isInteger(c7.baseline.cohorts) && isRefArray(c7.baseline.observations))) return false;
     return true;
   }
 
@@ -393,20 +492,59 @@
     startObservationsIfNeeded();
   }
 
-  function startObservationsIfNeeded(force = false) {
+  function reconcileDetails() {
+    if (!pinnedVersion) return;
+    if (detailTerminal && detailTerminalVersion === pinnedVersion) {
+      detailsPhase = detailTerminal;
+      return;
+    }
+    if (observations && detailVersion === pinnedVersion) {
+      if (coversCurrentRefs(observations)) {
+        detailsPhase = "ready";
+        detailsError = "";
+      } else {
+        // A snapshot that does not cover every reference of the accepted query
+        // is never partially revealed, not even after a filter change.
+        fail("The observation data did not cover the current view.");
+      }
+      return;
+    }
+    if (detailPending && detailRequestVersion === pinnedVersion) {
+      detailsPhase = "loading";
+      return;
+    }
+    if (detailsPhase === "unavailable" || detailsPhase === "updated") return;
+    detailsPhase = "idle";
+  }
+
+  function startObservationsIfNeeded() {
     if (!summary || !pinnedVersion) return;
-    if (!force && observations && startedForVersion === pinnedVersion) return;
-    startedForVersion = pinnedVersion;
+    if (detailTerminal && detailTerminalVersion === pinnedVersion) {
+      detailsPhase = detailTerminal;
+      return;
+    }
+    if (observations && detailVersion === pinnedVersion) {
+      reconcileDetails();
+      return;
+    }
+    if (detailPending && detailRequestVersion === pinnedVersion) {
+      // Share the single pending request; never abort and refetch it.
+      detailsPhase = "loading";
+      return;
+    }
     void loadObservations();
   }
 
   async function loadObservations() {
-    if (!pinnedVersion) return;
+    if (!pinnedVersion || detailPending) return;
+    const requestedVersion = pinnedVersion;
     observationGeneration += 1;
     const generation = observationGeneration;
     detailController?.abort();
     const controller = new AbortController();
     detailController = controller;
+    detailPending = true;
+    detailRequestVersion = requestedVersion;
     detailsPhase = "loading";
     detailsError = "";
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -416,24 +554,27 @@
         signal: controller.signal,
         cache: "no-store",
       });
-      const body = await response.json().catch(() => null);
       if (generation !== observationGeneration) return;
       if (response.status === 409) {
         detailsPhase = "updated";
         observations = null;
+        detailVersion = null;
+        detailTerminal = "updated";
+        detailTerminalVersion = requestedVersion;
         return;
       }
       if (!response.ok) {
         fail("The observation data could not be served.");
         return;
       }
+      // Read the raw body so integer count tokens can be decoded exactly
+      // instead of being rounded by `response.json()`.
+      const text = await response.text();
+      if (generation !== observationGeneration) return;
+      const body = parseExactJson(text);
+      if (generation !== observationGeneration) return;
       if (!isObservationPayload(body, observationVersion)) {
         fail("The observation data did not match its contract.");
-        return;
-      }
-      if (body.dataset_version !== pinnedVersion) {
-        detailsPhase = "updated";
-        observations = null;
         return;
       }
       const decoded = decodeObservations(body);
@@ -441,12 +582,26 @@
         fail("The observation data did not match its contract.");
         return;
       }
-      if (!coversCurrentRefs(decoded)) {
-        fail("The observation data did not cover the current view.");
+      // The body is fully validated before any version classification.
+      if (body.dataset_version !== requestedVersion) {
+        detailsPhase = "updated";
+        observations = null;
+        detailVersion = null;
+        detailTerminal = "updated";
+        detailTerminalVersion = requestedVersion;
         return;
       }
       observations = decoded;
-      detailsPhase = "ready";
+      detailVersion = requestedVersion;
+      detailTerminal = null;
+      detailTerminalVersion = null;
+      if (summary && pinnedVersion === requestedVersion && coversCurrentRefs(decoded)) {
+        detailsPhase = "ready";
+      } else {
+        // The summary is still loading (no references yet) or a newer accepted
+        // summary has not arrived: keep the pending state until reconcile runs.
+        detailsPhase = "loading";
+      }
     } catch (error) {
       if (generation !== observationGeneration) return;
       if (controller.signal.aborted) {
@@ -455,7 +610,64 @@
         fail("The observation request failed.");
       }
     } finally {
+      if (generation === observationGeneration) detailPending = false;
       clearTimeout(timer);
+    }
+  }
+
+  // Decode JSON without rounding integer tokens outside the safe range: such
+  // tokens are quoted first, then rejected during validation. String contents
+  // are scanned so a digit sequence inside text is never rewritten.
+  function quoteUnsafeIntegers(text: string): string {
+    let out = "";
+    let inString = false;
+    let index = 0;
+    while (index < text.length) {
+      const char = text[index];
+      if (inString) {
+        out += char;
+        if (char === "\\") {
+          out += text[index + 1] ?? "";
+          index += 2;
+          continue;
+        }
+        if (char === '"') inString = false;
+        index += 1;
+        continue;
+      }
+      if (char === '"') {
+        inString = true;
+        out += char;
+        index += 1;
+        continue;
+      }
+      if (char === "-" || (char >= "0" && char <= "9")) {
+        let end = index + 1;
+        while (end < text.length && /[0-9.eE+-]/.test(text[end])) end += 1;
+        const token = text.slice(index, end);
+        if (/^-?\d+$/.test(token)) {
+          const numeric = Number(token);
+          if (!Number.isSafeInteger(numeric)) {
+            out += JSON.stringify(token);
+            index = end;
+            continue;
+          }
+        }
+        out += token;
+        index = end;
+        continue;
+      }
+      out += char;
+      index += 1;
+    }
+    return out;
+  }
+
+  function parseExactJson(text: string): unknown {
+    try {
+      return JSON.parse(quoteUnsafeIntegers(text));
+    } catch {
+      return null;
     }
   }
 
@@ -465,7 +677,12 @@
     if (candidate.observation_version !== version) return false;
     if (typeof candidate.dataset_version !== "string" || !candidate.dataset_version) return false;
     if (!Number.isInteger(candidate.rows) || (candidate.rows ?? -1) < 0) return false;
-    if (!candidate.columns || !candidate.dictionaries) return false;
+    if (!candidate.columns || typeof candidate.columns !== "object") return false;
+    if (!candidate.dictionaries || typeof candidate.dictionaries !== "object") return false;
+    for (const name of TEXT_COLUMNS) {
+      const dictionary = candidate.dictionaries[name];
+      if (!Array.isArray(dictionary) || !dictionary.every((entry) => typeof entry === "string")) return false;
+    }
     return true;
   }
 
@@ -530,18 +747,33 @@
       }
       const numeric = (name: string): number | null => {
         const cell = payload.columns[name][index];
-        return typeof cell === "number" ? cell : null;
+        return typeof cell === "number" && Number.isFinite(cell) ? cell : null;
+      };
+      const optionalNumber = (name: string): number | null | undefined => {
+        const cell = payload.columns[name][index];
+        if (cell === null) return null;
+        if (typeof cell === "number" && Number.isFinite(cell)) return cell;
+        return undefined;
       };
       const x = numeric("x");
       const n = numeric("n");
       const rate = numeric("rate_pct");
       const lo = numeric("wilson_lo_pct");
       const hi = numeric("wilson_hi_pct");
+      const sourceRate = optionalNumber("source_rate_pct");
+      const discrepancy = optionalNumber("discrepancy_pp");
       const small = payload.columns.small[index];
       if (x === null || n === null || rate === null || lo === null || hi === null) return null;
+      if (sourceRate === undefined || discrepancy === undefined) return null;
       if (!Number.isInteger(x) || !Number.isInteger(n) || n <= 0 || x < 0 || x > n) return null;
       if (typeof small !== "boolean") return null;
       if (texts.exposure !== "exposed" && texts.exposure !== "naive") return null;
+      // The source rate and its discrepancy are a pair: either both exist or
+      // neither does, and the pair must agree with the count-derived rate.
+      if ((sourceRate === null) !== (discrepancy === null)) return null;
+      if (sourceRate !== null && discrepancy !== null) {
+        if (Math.abs(sourceRate - rate - discrepancy) > 1e-6) return null;
+      }
       decoded.set(source_index, {
         source_index,
         x,
@@ -606,6 +838,14 @@
     return result;
   }
 
+  function acrossStudies(): [string, Ref[]][] {
+    if (!summary) return [];
+    return [
+      ["SC", summary.panels.c4.across_studies.sc],
+      ["IV", summary.panels.c4.across_studies.iv],
+    ];
+  }
+
   function commit(overrides: Record<string, string>, push = true) {
     const params = { ...form, ...overrides };
     const search = canonicalSearch(params);
@@ -652,20 +892,26 @@
       scale: "linear",
     };
     history.pushState({ overview: "" }, "", "/overview");
-    void loadSummary("", false);
+    void loadSummary("", true);
   }
 
   function retrySummary(event?: Event) {
     event?.preventDefault();
     if (retryPending) return;
     retryPending = true;
-    void loadSummary(lastRequestedSearch || initialQuery(), false).finally(() => {
+    void loadSummary(lastRequestedSearch ?? initialQuery(), false).finally(() => {
       retryPending = false;
     });
   }
 
   function retryDetails(event: Event) {
     event.preventDefault();
+    // Retry is the only authorized recovery from a detail failure; it clears
+    // the latched terminal state and performs exactly one new request.
+    detailTerminal = null;
+    detailTerminalVersion = null;
+    detailsPhase = "idle";
+    detailPending = false;
     void loadObservations();
   }
 
@@ -778,23 +1024,27 @@
           series: [
             {
               type: "bar",
-              data: summary.panels.c2.bins.map((bin) => (log && bin.cohorts === 0 ? null : bin.cohorts)),
+              data: summary.panels.c2.bins.map((bin) => ({
+                value: log && bin.cohorts === 0 ? null : bin.cohorts,
+                name: bin.key,
+              })),
               itemStyle: { color: colors.rate },
             },
           ],
         },
         true,
       );
+      bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
     }
 
     for (const facet of summary.panels.c3.facets) {
       const chart = chartFor(`c3-chart-${facet.key}`);
       if (!chart) continue;
-      const rows: (number[] | null)[] = [];
+      const rows: { value: number[]; name: string }[] = [];
       facet.groups.forEach((group, index) => {
         for (const ref of group.observations) {
           const rate = points.get(ref);
-          if (rate !== undefined) rows.push([rate, index]);
+          if (rate !== undefined) rows.push({ value: [rate, index], name: group.value });
         }
       });
       chart.setOption(
@@ -820,6 +1070,7 @@
         },
         true,
       );
+      bindChartClick(`c3-chart-${facet.key}`, (name) => toggleFacet(facet.key, name));
     }
 
     const c4 = chartFor("c4-chart");
@@ -868,6 +1119,46 @@
       );
     }
 
+    const c4Diff = chartFor("c4-difference-chart");
+    if (c4Diff) {
+      c4Diff.setOption(
+        {
+          animation: false,
+          backgroundColor: "transparent",
+          textStyle: { color: colors.text },
+          grid: { left: 56, right: 16, top: 24, bottom: 32 },
+          tooltip: { trigger: "item" },
+          xAxis: {
+            type: "value",
+            name: "difference (pp)",
+            axisLabel: { color: colors.secondary },
+            splitLine: { lineStyle: { color: colors.divider } },
+          },
+          yAxis: {
+            type: "category",
+            data: summary.panels.c4.contrasts.map((contrast) => contrast.trial_id),
+            axisLabel: { color: colors.secondary },
+          },
+          series: [
+            {
+              type: "scatter",
+              symbolSize: 8,
+              data: summary.panels.c4.contrasts.map((contrast) => ({
+                value: [contrast.difference_pp, contrast.trial_id],
+                name: contrast.trial_id,
+              })),
+              itemStyle: { color: colors.rate },
+            },
+          ],
+        },
+        true,
+      );
+      bindChartClick("c4-difference-chart", (name) => {
+        const match = summary!.panels.c4.contrasts.find((entry) => entry.trial_id === name);
+        if (match) toggleFacet("indication", match.inn);
+      });
+    }
+
     const c5 = chartFor("c5-chart");
     if (c5) {
       const years = summary.panels.c5.years.filter((year) => year.year !== "~missing");
@@ -881,7 +1172,13 @@
           xAxis: {
             type: "category",
             data: years.map((year) => year.year),
-            axisLabel: { color: colors.secondary },
+            axisLabel: {
+              color: colors.secondary,
+              formatter: (value: string) => {
+                const year = summary!.panels.c5.years.find((entry) => entry.year === value);
+                return year && year.median_pct === null ? `${value}*` : value;
+              },
+            },
             axisLine: { lineStyle: { color: colors.divider } },
           },
           yAxis: [
@@ -905,18 +1202,49 @@
               itemStyle: { color: colors.quantity },
             },
             {
-              type: "line",
+              type: "scatter",
               yAxisIndex: 1,
-              connectNulls: false,
-              symbolSize: 6,
-              data: years.map((year) => year.median_pct),
+              symbolSize: 7,
+              data: years.map((year, index) =>
+                year.median_pct === null ? null : [index, year.median_pct],
+              ),
               itemStyle: { color: colors.rate },
-              lineStyle: { color: colors.rate },
             },
           ],
         },
         true,
       );
+      bindChartClick("c5-chart", (name) => toggleFacet("year", name));
+    }
+
+    const c5Unknown = chartFor("c5-unknown-chart");
+    if (c5Unknown) {
+      const unknown = summary.panels.c5.years.filter((year) => year.year === "~missing");
+      c5Unknown.setOption(
+        {
+          animation: false,
+          backgroundColor: "transparent",
+          textStyle: { color: colors.text },
+          grid: { left: 48, right: 16, top: 24, bottom: 32 },
+          tooltip: { trigger: "axis" },
+          xAxis: {
+            type: "category",
+            data: ["Unknown year"],
+            axisLabel: { color: colors.secondary },
+            axisLine: { lineStyle: { color: colors.divider } },
+          },
+          yAxis: { type: "value", axisLabel: { color: colors.secondary } },
+          series: [
+            {
+              type: "bar",
+              data: unknown.map((year) => year.cohorts),
+              itemStyle: { color: colors.quantity },
+            },
+          ],
+        },
+        true,
+      );
+      bindChartClick("c5-unknown-chart", () => toggleFacet("year", "~missing"));
     }
   }
 
@@ -950,9 +1278,8 @@
   });
 </script>
 
-<section id="overview" aria-labelledby="overview-title" data-scheme={themeScheme}>
+<section id="overview" aria-label="Overview" data-scheme={themeScheme}>
   <div class="overview-heading">
-    <h1 id="overview-title">Overview</h1>
     <p id="overview-rule">Highest reported value per cohort (IDC rule). Displayed maximum is count-derived.</p>
   </div>
 
@@ -1096,21 +1423,21 @@
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products.</p>
           {#each summary.panels.c3.facets as facet}
             <h3 id={`c3-${facet.key}-title`}>{CONTEXT_LABELS[facet.key]}</h3>
+            <details class="why"><summary>Why this view? — C3 Context: {CONTEXT_LABELS[facet.key]}</summary><p>{WHY.c3} {#each WHY_REFS.c3 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
             {#if facet.spelling_variants.length}
               <p class="spelling-note">Spelling variants retained as distinct categories: {facet.spelling_variants.map((pair) => pair.join(" / ")).join("; ")}</p>
             {/if}
             <div class="chart" id={`c3-chart-${facet.key}`} use:chartHost role="img" aria-label={`${CONTEXT_LABELS[facet.key]} rate distribution`}></div>
             <table id={`c3-table-${facet.key}`}>
               <caption>{CONTEXT_LABELS[facet.key]} categories and cohort counts</caption>
-              <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Filter</th></tr></thead>
+              <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><table><thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th></tr></thead><tbody>{#each observationsFor(group.observations) as observation}<tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td></tr>{/each}</tbody></table></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
                 {/each}
               </tbody>
             </table>
           {/each}
-          <details class="why"><summary>Why this view? — C3 Context</summary><p>{WHY.c3} {#each WHY_REFS.c3 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
@@ -1119,13 +1446,27 @@
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
+          <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          {#if detailsPhase === "ready"}
+            <table id="c4-across-studies-table">
+              <caption>Across-studies SC and IV observations</caption>
+              <thead><tr><th scope="col">Arm</th><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
+              <tbody>
+                {#each acrossStudies() as [arm, refs]}
+                  {#each observationsFor(refs) as observation}
+                    <tr><th scope="row">{arm}</th><td>{observationLabel(observation)}</td><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                  {/each}
+                {/each}
+              </tbody>
+            </table>
+          {/if}
           {#if summary.panels.c4.contrasts.length}
             <table id="c4-contrasts-table">
               <caption>Within-trial SC minus IV median differences in percentage points</caption>
-              <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC refs</th><th scope="col">IV refs</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
+              <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{contrast.sc.join(", ")}</td><td>{contrast.iv.join(", ")}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#each observationsFor(contrast.sc) as observation}<div>{observation.arm_id} · {#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}</td><td>{#each observationsFor(contrast.iv) as observation}<div>{observation.arm_id} · {#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1140,6 +1481,9 @@
           <p class="tier">descriptive across products</p>
           <p class="caveat">Newer drug-tolerant assays can detect more ADA; changes over calendar time may reflect measurement changes, not a clinical trend.</p>
           <div class="chart" id="c5-chart" use:chartHost role="img" aria-label="Cohort counts and median rates by trial start year"></div>
+          <p id="c5-sparse-note" class="sparse-note">* zu wenige Kohorten: years with fewer than 10 cohorts have no median point.</p>
+          <h3>Unknown year (separate from the time axis)</h3>
+          <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
           <table id="c5-table">
             <caption>Cohort counts and median ADA frequency by trial start year</caption>
             <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th></tr></thead>
@@ -1206,10 +1550,10 @@
             <p>Naive cohorts are kept separate and never merged into exposed values.</p>
             <table id="baseline-table">
               <caption>Therapeutic-naive baseline observations</caption>
-              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source</th></tr></thead>
+              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                  <tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer" title="Opens in a new tab">{sourceText(observation)}</a>{:else}{sourceText(observation)}{/if}</td></tr>
+                  <tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1219,7 +1563,7 @@
             <h3>Exposed cohort details</h3>
             <table id="observations-table">
               <caption>Selected exposed observations for the current view</caption>
-              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source</th></tr></thead>
+              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.plot_points.ref) as observation}
                   <tr class:small={observation.small}>
@@ -1229,7 +1573,8 @@
                     <td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td>
                     <td>{observation.source_rate_pct === null ? "·" : formatPct(observation.source_rate_pct)}{#if observation.discrepancy_pp !== null} ({formatNumber(observation.discrepancy_pp)} pp){/if}</td>
                     <td>{observation.small ? "Small cohort (n < 10)" : "·"}</td>
-                    <td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer" title="Opens in a new tab">{sourceText(observation)}</a>{:else}{sourceText(observation)}{/if}</td>
+                    <td>{observation.source_type ?? "Not reported"}</td>
+                    <td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -1240,6 +1585,26 @@
     {:else if phase === "empty"}
       <section id="empty-panels" aria-label="Empty view diagnostics">
         <p>No matching exposed cohorts. Applicable diagnostics and any baseline remain visible.</p>
+        {#if detailsPhase === "ready" && summary.panels.c7.baseline}
+          <h3>Therapeutic-naive baseline</h3>
+          <p>The therapeutic-naive baseline has {summary.panels.c7.baseline.cohorts} cohorts and is kept separate from exposed values.</p>
+          <table id="baseline-table-empty">
+            <caption>Therapeutic-naive baseline observations</caption>
+            <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
+            <tbody>
+              {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
+                <tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+              {/each}
+            </tbody>
+          </table>
+        {:else if detailsPhase === "loading"}
+          <p id="loading-empty-observations" role="status">Loading the separate naive baseline</p>
+        {:else if detailsPhase === "unavailable"}
+          <div id="empty-observations-unavailable" role="alert">
+            <p>The separate naive baseline details could not be loaded.</p>
+            <button type="button" id="empty-observations-retry" on:click={retryDetails}>Retry observations</button>
+          </div>
+        {/if}
         <table id="c6-table-empty">
           <caption>Source rows before timepoint selection</caption>
           <thead><tr><th scope="col">Diagnostic</th><th scope="col">Source rows</th></tr></thead>
@@ -1310,6 +1675,7 @@
   .chip-remove,
   #summary-retry,
   #observations-retry,
+  #empty-observations-retry,
   #invalid-retry,
   .chart-action,
   #overview a,
@@ -1319,6 +1685,17 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+  }
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
   .filter-check {
     min-height: 44px;
@@ -1384,13 +1761,18 @@
     font-size: 0.8rem;
     letter-spacing: 0.02em;
     text-transform: uppercase;
-    color: var(--status-muted);
+    color: var(--text-secondary);
   }
   .caveat {
-    color: var(--error);
-    background: var(--error-surface);
+    color: var(--text-secondary);
+    background: var(--surface-secondary);
+    border-left: 4px solid var(--divider);
     padding: 0.5rem;
     border-radius: 0.35rem;
+  }
+  .sparse-note {
+    color: var(--text-secondary);
+    font-size: 0.85rem;
   }
   .kpis {
     display: grid;
@@ -1447,7 +1829,7 @@
   }
   tr.small th[scope="row"]::after {
     content: " · small cohort (n < 10)";
-    color: var(--status-muted);
+    color: var(--text-secondary);
     font-size: 0.8rem;
   }
   .chart-action {
@@ -1458,12 +1840,6 @@
     border: 1px solid var(--outline);
     border-radius: 0.35rem;
     cursor: pointer;
-  }
-  #overview table a,
-  #c6-source-rows a {
-    min-width: 0;
-    min-height: 0;
-    display: inline;
   }
   .why {
     margin-top: 0.5rem;

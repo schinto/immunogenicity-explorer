@@ -988,17 +988,51 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         page = context.new_page()
         page.goto(f"{origin}/overview", wait_until="load")
         page.wait_for_selector("#overview-content")
-        assert page.locator("#kpi-cohorts").inner_text().strip()
-        assert page.locator("#c2-table tbody tr").count() >= 1
+        # Deterministic fixture expectations: all four accepted KPIs, the C2
+        # distribution rows and their cohort total, not just non-emptiness.
+        assert page.locator("#kpi-trials").inner_text().strip() == "5"
+        assert page.locator("#kpi-inns").inner_text().strip()
+        assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+        assert page.locator("#kpi-patients").inner_text().strip()
+        rows = page.locator("#c2-table tbody tr")
+        assert rows.count() == 11
+        labels = [
+            rows.nth(index).locator("th").inner_text().strip() for index in range(rows.count())
+        ]
+        assert labels == [
+            "zero",
+            "0-10",
+            "10-20",
+            "20-30",
+            "30-40",
+            "40-50",
+            "50-60",
+            "60-70",
+            "70-80",
+            "80-90",
+            "90-100",
+        ]
+        totals = [
+            int(rows.nth(index).locator("td").first.inner_text().strip())
+            for index in range(rows.count())
+        ]
+        assert sum(totals) == 6
         assert page.locator("#c2-chart").is_visible()
         page.wait_for_function(
             "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
         )
-        return float(
-            page.evaluate(
-                "() => performance.getEntriesByName('overview-first-meaningful-view')[0].startTime"
-            )
+        trace = page.evaluate(
+            """() => {
+                const mark = performance.getEntriesByName('overview-first-meaningful-view')[0];
+                const observations = performance.getEntriesByType('resource')
+                  .filter((entry) => entry.name.includes('/overview/observations'));
+                return {mark: mark.startTime, observations: observations.map((e) => e.startTime)};
+            }"""
         )
+        # The observation request must start after the two-frame mark, not before.
+        assert trace["observations"], "no observation request was traced"
+        assert all(start >= trace["mark"] for start in trace["observations"]), trace
+        return float(trace["mark"])
     finally:
         context.close()
 

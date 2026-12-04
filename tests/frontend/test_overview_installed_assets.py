@@ -159,6 +159,20 @@ def test_the_referenced_css_is_served_as_css_when_emitted() -> None:
         assert response.content == path.read_bytes()
 
 
+def test_the_shared_stylesheet_counts_toward_the_css_budget() -> None:
+    """AC15: the 48 KiB CSS cap covers the shared shell stylesheet plus Vite CSS."""
+    bundle = overview_bundle()
+    shared = fetch("/assets/explorer.css")
+    shared_body = shared.content
+
+    assert shared.status_code == 200
+    assert shared.headers["content-type"].split(";")[0].strip().lower() == "text/css"
+    total_css = bundle["decoded_css_bytes"] + len(shared_body)
+    assert total_css <= OVERVIEW_CSS_BUDGET, (
+        f"shared plus overview CSS is {total_css} bytes, cap is {OVERVIEW_CSS_BUDGET}"
+    )
+
+
 def test_the_overview_entry_is_served_nonempty_and_not_an_html_fallback() -> None:
     """AC15: the manifest entry URL is a real script, never an HTML page."""
     response = fetch(overview_bundle()["entry_url"])
