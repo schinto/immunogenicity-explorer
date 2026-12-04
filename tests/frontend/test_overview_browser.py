@@ -2656,7 +2656,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#filter-chips li").count() == 2
     expected_summary = _summary_payload(overview_server, expected_search)
     page.wait_for_function(
-        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        "() => document.querySelector('#kpi-cohorts')?.textContent.trim()"
         f" === {json.dumps(str(expected_summary['panels']['c1']['cohorts']))}"
     )
     assert page.locator("#kpi-cohorts").inner_text().strip() == str(
@@ -2680,7 +2680,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#filter-chips li").count() == 1
     restored = _summary_payload(overview_server, "?modality=Protein")
     page.wait_for_function(
-        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        "() => document.querySelector('#kpi-cohorts')?.textContent.trim()"
         f" === {json.dumps(str(restored['panels']['c1']['cohorts']))}"
     )
     assert page.locator("#kpi-cohorts").inner_text().strip() == str(
@@ -2704,7 +2704,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#filter-chips li").count() == 0
     unfiltered = _summary_payload(overview_server, "")
     page.wait_for_function(
-        "() => document.querySelector('#kpi-cohorts').textContent.trim()"
+        "() => document.querySelector('#kpi-cohorts')?.textContent.trim()"
         f" === {json.dumps(str(unfiltered['panels']['c1']['cohorts']))}"
     )
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
@@ -3094,7 +3094,7 @@ def assert_table_membership(page: Any, origin: str, search: str) -> None:
     summary = _summary_payload(origin, search)
     page.wait_for_selector("#observations-table")
     page.wait_for_function(
-        "(wanted) => document.querySelector('#kpi-cohorts').textContent.trim()"
+        "(wanted) => document.querySelector('#kpi-cohorts')?.textContent.trim()"
         " === wanted.cohorts"
         " && document.querySelectorAll('#observations-table tbody th').length"
         " === wanted.rows",
