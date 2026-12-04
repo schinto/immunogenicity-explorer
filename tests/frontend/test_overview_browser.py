@@ -1117,6 +1117,7 @@ def test_detail_conflict_in_empty_state_keeps_reload_and_reloads_b(
     """AC21: an empty accepted summary keeps the reload action and reuses the query."""
     page = open_page(chromium_browser)
     counts = {"data": 0, "details": 0}
+    stored: dict[str, Any] = {}
 
     def data(route: Any) -> None:
         counts["data"] += 1
@@ -1133,13 +1134,17 @@ def test_detail_conflict_in_empty_state_keeps_reload_and_reloads_b(
     def details(route: Any) -> None:
         counts["details"] += 1
         if counts["details"] == 1:
+            # Capture the valid A body without re-requesting the nonexistent B.
+            stored["body"] = route.fetch().json()
             route.fulfill(
                 status=409,
                 content_type="application/json",
                 body='{"error":"overview_dataset_updated"}',
             )
             return
-        _mutated_details(route, lambda body: body.__setitem__("dataset_version", "B"))
+        body = dict(stored["body"])
+        body["dataset_version"] = "B"
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
 
     page.route("**/overview/data*", data)
     page.route("**/overview/observations*", details)
@@ -1154,19 +1159,6 @@ def test_detail_conflict_in_empty_state_keeps_reload_and_reloads_b(
     with page.expect_request("**/overview/observations*") as request_info:
         page.click("#reload-details")
     page.wait_for_selector("#overview-empty")
-    print(
-        "DEBUG EMPTY",
-        page.evaluate(
-            """() => ({
-                href: location.href,
-                updated: !!document.querySelector('#dataset-updated'),
-                emptyUpdated: !!document.querySelector('#empty-detail-dataset-updated'),
-                loading: !!document.querySelector('#loading-empty-observations'),
-                unavailable: !!document.querySelector('#empty-observations-unavailable'),
-                empty: !!document.querySelector('#overview-empty'),
-            })"""
-        ),
-    )
     page.wait_for_function(
         "() => !document.querySelector('#empty-detail-dataset-updated')"
         " && !document.querySelector('#dataset-updated')"
@@ -1184,6 +1176,7 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     """AC21: a ready view exposes same-query reload and then serves valid B details."""
     page = open_page(chromium_browser)
     counts = {"data": 0, "details": 0}
+    stored: dict[str, Any] = {}
 
     def data(route: Any) -> None:
         counts["data"] += 1
@@ -1200,9 +1193,16 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     def details(route: Any) -> None:
         counts["details"] += 1
         if "dataset_version=B" in route.request.url:
-            _mutated_details(route, lambda body: body.__setitem__("dataset_version", "B"))
+            body = dict(stored["body"])
+            body["dataset_version"] = "B"
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
             return
-        route.continue_()
+        stored["body"] = route.fetch().json()
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(stored["body"]),
+        )
 
     page.route("**/overview/data*", data)
     page.route("**/overview/observations*", details)
@@ -1219,23 +1219,6 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     with page.expect_request("**/overview/observations*") as request_info:
         page.click("#reload-overview")
     wait_ready(page)
-    print(
-        "DEBUG READY",
-        page.evaluate(
-            """() => ({
-                href: location.href,
-                content: !!document.querySelector('#overview-content'),
-                updated: !!document.querySelector('#dataset-updated'),
-                unavailable: !!document.querySelector('#overview-unavailable'),
-                obsLoading: !!document.querySelector('#loading-observations'),
-                obsUnavailable: !!document.querySelector('#observations-unavailable'),
-                detailUpdated: !!document.querySelector('#detail-dataset-updated'),
-                kpi: document.querySelector('#kpi-cohorts')
-                    ? document.querySelector('#kpi-cohorts').textContent : null,
-                text: document.body.innerText.slice(0, 160),
-            })"""
-        ),
-    )
     wait_details(page)
     assert "dataset_version=B" in request_info.value.url
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
@@ -1428,16 +1411,16 @@ def test_c3_source_fields_and_methods_bibliography_are_fixed(
         assert entry["target"] == "_blank"
         assert "noopener" in (entry["rel"] or "") and "noreferrer" in (entry["rel"] or "")
 
-    rows = page.locator("#panel-c3 table tbody tr").evaluate_all(
-        """(nodes) => nodes.map((row) => ({
-            text: row.textContent,
-            anchors: [...row.querySelectorAll('a')].map((a) => a.getAttribute('href')),
+    items = page.locator("#panel-c3 table li").evaluate_all(
+        """(nodes) => nodes.map((item) => ({
+            text: item.textContent,
+            anchors: [...item.querySelectorAll('a')].map((a) => a.getAttribute('href')),
         }))"""
     )
-    fda_rows = [row for row in rows if "CT1004" in row["text"] and "FDA Label" in row["text"]]
-    assert fda_rows and all(row["anchors"] == [] for row in fda_rows)
-    markup_rows = [row for row in rows if "<b>x</b>" in row["text"]]
-    assert markup_rows and all(row["anchors"] == [] for row in markup_rows)
+    fda_items = [item for item in items if "CT1004" in item["text"] and "FDA Label" in item["text"]]
+    assert fda_items and all(item["anchors"] == [] for item in fda_items)
+    markup_items = [item for item in items if "<b>x</b>" in item["text"]]
+    assert markup_items and all(item["anchors"] == [] for item in markup_items)
 
     urls = collectors(page)["requests"]
     page.goto(f"{overview_server}/about/methods", wait_until="load")
