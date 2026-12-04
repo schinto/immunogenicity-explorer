@@ -327,15 +327,25 @@
   }
 
   function expectedObservationsUrl(datasetVersion: string, candidate: string): boolean {
+    return observationsRouteMatches(candidate) && observationParam(candidate) === datasetVersion;
+  }
+
+  function observationParam(candidate: string): string | null {
     try {
       const url = new URL(candidate, window.location.origin);
-      if (url.origin !== window.location.origin) return false;
-      if (url.pathname !== "/overview/observations") return false;
-      const params = [...url.searchParams.keys()];
-      return params.length === 1 && url.searchParams.get("dataset_version") === datasetVersion;
+      if (url.origin !== window.location.origin || url.pathname !== "/overview/observations") {
+        return null;
+      }
+      if ([...url.searchParams.keys()].length !== 1) return null;
+      return url.searchParams.get("dataset_version");
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  function observationsRouteMatches(candidate: string): boolean {
+    const param = observationParam(candidate);
+    return param !== null && param !== "";
   }
 
   async function loadSummary(search: string, push: boolean) {
@@ -393,6 +403,11 @@
         return;
       }
       if (pinnedVersion === null) pinnedVersion = body.dataset_version;
+      // The live summary's observation route must target the pinned version.
+      if (!expectedObservationsUrl(body.dataset_version, body.observations_url)) {
+        phase = "unavailable";
+        return;
+      }
       observationsUrl = body.observations_url;
       observationVersion = body.observation_version;
       summary = body;
@@ -431,7 +446,7 @@
     if (typeof candidate.dataset_version !== "string" || !candidate.dataset_version) return false;
     if (candidate.observation_version !== 1) return false;
     if (typeof candidate.observations_url !== "string") return false;
-    if (!expectedObservationsUrl(candidate.dataset_version, candidate.observations_url)) return false;
+    if (!observationsRouteMatches(candidate.observations_url)) return false;
     if (candidate.state !== "ready" && candidate.state !== "empty") return false;
     if (!candidate.query || typeof candidate.query !== "object") return false;
     if (!candidate.vocabulary || typeof candidate.vocabulary !== "object") return false;
@@ -1430,7 +1445,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><table><thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th></tr></thead><tbody>{#each observationsFor(group.observations) as observation}<tr><th scope="row">{observationLabel(observation)}</th><td>{observation.x}/{observation.n}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td></tr>{/each}</tbody></table></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {observation.x}/{observation.n} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)})</li>{/each}</ul></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1560,7 +1575,7 @@
             <h3>Exposed cohort details</h3>
             <table id="observations-table">
               <caption>Selected exposed observations for the current view</caption>
-              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
+              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.plot_points.ref) as observation}
                   <tr class:small={observation.small}>
@@ -1570,8 +1585,7 @@
                     <td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td>
                     <td>{observation.source_rate_pct === null ? "·" : formatPct(observation.source_rate_pct)}{#if observation.discrepancy_pp !== null} ({formatNumber(observation.discrepancy_pp)} pp){/if}</td>
                     <td>{observation.small ? "Small cohort (n < 10)" : "·"}</td>
-                    <td>{observation.source_type ?? "Not reported"}</td>
-                    <td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td>
+                    <td>{#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -1901,8 +1915,11 @@
     }
     th,
     td {
-      padding: 0.3rem 0.25rem;
-      font-size: 0.82rem;
+      padding: 0.2rem 0.15rem;
+      font-size: 0.72rem;
+    }
+    table {
+      font-size: 0.72rem;
     }
   }
 </style>

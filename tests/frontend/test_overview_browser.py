@@ -814,8 +814,9 @@ def test_source_links_use_only_fixed_destinations(
             text: node.textContent,
         }))"""
     )
-    by_text = {entry["text"]: entry for entry in hrefs}
+    by_text = {entry["text"].replace(" (opens in a new tab)", ""): entry for entry in hrefs}
     assert by_text["NCT00611208"]["href"] == "https://clinicaltrials.gov/study/NCT00611208"
+    assert all("(opens in a new tab)" in entry["text"] for entry in hrefs)
     assert by_text["2004-001236-23"]["href"] == (
         "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
     )
