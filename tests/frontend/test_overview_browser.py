@@ -591,7 +591,8 @@ def test_a_filter_change_while_details_pend_shares_the_pending_request(
             window.__detailRequests = 0;
             const original = window.fetch;
             window.fetch = (...args) => {
-                if (String(args[0]).includes('/overview/observations')) window.__detailRequests += 1;
+                if (String(args[0]).includes('/overview/observations'))
+                    window.__detailRequests += 1;
                 return original(...args);
             };
         })();"""
@@ -624,7 +625,8 @@ def test_a_detail_failure_stays_latched_across_a_filter_change(
             window.__detailRequests = 0;
             const original = window.fetch;
             window.fetch = (...args) => {
-                if (String(args[0]).includes('/overview/observations')) window.__detailRequests += 1;
+                if (String(args[0]).includes('/overview/observations'))
+                    window.__detailRequests += 1;
                 return original(...args);
             };
         })();"""
