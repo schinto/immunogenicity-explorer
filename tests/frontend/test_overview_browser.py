@@ -631,18 +631,25 @@ def install_deadline_clock(page: Any) -> None:
     page.add_init_script(
         """(() => {
             window.__stageDeadlines = [];
-            const original = window.setTimeout;
+            window.__stageFetches = [];
+            const originalTimeout = window.setTimeout;
             window.setTimeout = function (callback, delay, ...args) {
                 if (delay === 5000) window.__stageDeadlines.push(Date.now());
-                return original.call(this, callback, delay, ...args);
+                return originalTimeout.call(this, callback, delay, ...args);
+            };
+            const originalFetch = window.fetch;
+            window.fetch = function (input, ...args) {
+                const url = typeof input === "string" ? input : (input && input.url) || "";
+                if (url.includes("/overview/")) window.__stageFetches.push(Date.now());
+                return originalFetch.call(this, input, ...args);
             };
         })();"""
     )
 
 
-def advance_to_deadline_offset(page: Any, offset_ms: int) -> int:
-    """Advance the controlled clock to ``start + offset`` of the latest stage."""
-    start = page.evaluate("() => window.__stageDeadlines.at(-1)")
+def advance_to_fetch_offset(page: Any, offset_ms: int) -> int:
+    """Advance the controlled clock to ``fetch start + offset`` of the latest stage."""
+    start = page.evaluate("() => window.__stageFetches.at(-1)")
     now = page.evaluate("() => Date.now()")
     page.clock.fast_forward(max(0, start + offset_ms - now))
     return start
@@ -1110,11 +1117,11 @@ def test_summary_deadline_aborts_one_request_and_recovers(
     page.wait_for_selector("#loading-overview")
     assert len(requests) == 1
     history_length = page.evaluate("() => history.length")
-    start = advance_to_deadline_offset(page, 4999)
+    start = advance_to_fetch_offset(page, 4980)
     pending_at = page.evaluate("() => Date.now()") - start
     assert page.locator("#loading-overview").count() == 1, "ended before its deadline"
     assert page.locator("#overview-unavailable").count() == 0
-    advance_to_deadline_offset(page, 5000)
+    advance_to_fetch_offset(page, 5000)
     page.wait_for_selector("#overview-unavailable")
     failed_at = page.evaluate("() => Date.now()") - start
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
@@ -1259,11 +1266,11 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     page.wait_for_selector("#loading-observations")
     assert len(detail_requests) == 1
     history_length = page.evaluate("() => history.length")
-    start = advance_to_deadline_offset(page, 4999)
+    start = advance_to_fetch_offset(page, 4980)
     assert page.locator("#loading-observations").count() == 1, "ended before its deadline"
     assert page.locator("#observations-retry").count() == 0
     pending_at = page.evaluate("() => Date.now()") - start
-    advance_to_deadline_offset(page, 5000)
+    advance_to_fetch_offset(page, 5000)
     page.wait_for_selector("#observations-retry")
     failed_at = page.evaluate("() => Date.now()") - start
     assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
