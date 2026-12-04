@@ -1503,6 +1503,7 @@ def test_source_links_use_only_fixed_destinations(
         ("#c4-across-studies-table", "tbody tr"): {
             SOURCE_DESTINATIONS["NCT00611208"],
             SOURCE_DESTINATIONS["2004-001236-23"],
+            SOURCE_DESTINATIONS["10.1002/example(A)+B"],
         },
         ("#c4-contrasts-table", "tbody tr div"): {
             SOURCE_DESTINATIONS["NCT00611208"],

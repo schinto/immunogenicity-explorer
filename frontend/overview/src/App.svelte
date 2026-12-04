@@ -525,16 +525,24 @@
     return new Promise((resolve) => requestAnimationFrame(resolve));
   }
 
+  function afterTask(): Promise<void> {
+    // A zero-delay task runs after the current frame's callbacks, so the next
+    // animation frame has its own distinct timestamp even when a browser would
+    // otherwise batch callbacks scheduled during frame processing.
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   async function firstMeaningfulView() {
     // Two distinct consecutive animation frames, measured from the callbacks
     // themselves, prove that the visible C1/C2 view survived one full frame
     // before the mark and the observation request.
     let first = await nextFrame();
-    let second = await nextFrame();
+    let second = first;
     let guard = 0;
     while (!(second > first) && guard < 4) {
-      first = second;
+      await afterTask();
       second = await nextFrame();
+      if (!(second > first)) first = second;
       guard += 1;
     }
     // The mark carries the exact readiness frames so the public evidence can
