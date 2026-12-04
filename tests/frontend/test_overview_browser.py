@@ -1082,7 +1082,7 @@ def test_empty_summary_version_conflict_reloads_a_genuine_empty_b(
     follow the conflict; only the same-query reload may continue.
     """
     page = open_page(chromium_browser)
-    committed = "baseline=1&route=Intravenous&year=2002"
+    committed = "ada_bin=10-20&baseline=1&hide_small=1"
     empty_a = page.request.get(f"{overview_server}/overview/data?{committed}").json()
     assert empty_a["state"] == "empty", empty_a
     assert empty_a["panels"]["c1"]["cohorts"] == 0, empty_a
@@ -1119,15 +1119,15 @@ def test_empty_summary_version_conflict_reloads_a_genuine_empty_b(
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     wait_details(page)
-    page.select_option("#filter-route", "Intravenous")
-    page.select_option("#filter-year", "2002")
+    page.select_option("#filter-ada-bin", "10-20")
     page.check("#filter-baseline")
+    page.check("#filter-hide-small")
     page.click("#apply-overview-filters")
     page.wait_for_selector("#dataset-updated")
     assert page.locator("#invalid-filters").count() == 0
     assert page.locator("#overview-content").count() == 0
     assert page.locator("#reload-overview").get_attribute("href") == (
-        "/overview?route=Intravenous&year=2002&baseline=1"
+        "/overview?ada_bin=10-20&baseline=1&hide_small=1"
     )
     # No automatic reload or detail request follows the summary conflict.
     page.wait_for_function(
@@ -1419,7 +1419,7 @@ SOURCE_DESTINATIONS = {
 }
 #: Every rendered row/observation unit maps to exactly one expected destination
 #: (or to no link at all) by its trial and arm columns.
-NO_LINK_TRIALS = ("CT1003", "CT1004", "CT1005", "CT1006", "CT1007")
+NO_LINK_TRIALS = ("CT1003", "CT1004", "CT1005")
 
 
 def expected_source_href(text: str) -> str | None:
@@ -1431,6 +1431,8 @@ def expected_source_href(text: str) -> str | None:
         )
     if "CT1002" in text:
         return SOURCE_DESTINATIONS["10.1002/example(A)+B"]
+    if "CT1006" in text or "CT1007" in text:
+        return SOURCE_DESTINATIONS["NCT00611208"]
     if any(trial in text for trial in NO_LINK_TRIALS):
         return None
     raise AssertionError(f"unrecognised source unit: {text}")
@@ -1497,7 +1499,7 @@ def test_source_links_use_only_fixed_destinations(
             SOURCE_DESTINATIONS["2004-001236-23"],
             SOURCE_DESTINATIONS["10.1002/example(A)+B"],
         },
-        ("#baseline-table", "tbody tr"): set(),
+        ("#baseline-table", "tbody tr"): {SOURCE_DESTINATIONS["NCT00611208"]},
         ("#c4-across-studies-table", "tbody tr"): {
             SOURCE_DESTINATIONS["NCT00611208"],
             SOURCE_DESTINATIONS["2004-001236-23"],
@@ -2126,14 +2128,14 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     # present, sized and associated, and the layout still does not overflow.
     empty_page = page.context.new_page()
     empty_page.goto(
-        f"{overview_server}/overview?baseline=1&route=Intravenous&year=2002",
+        f"{overview_server}/overview?ada_bin=10-20&baseline=1&hide_small=1",
         wait_until="load",
     )
     empty_page.wait_for_selector("#overview-empty")
     empty_page.wait_for_selector("#baseline-table-empty")
     assert empty_page.locator("#baseline-table-empty tbody tr").count() == 2
     assert empty_page.locator("#c6-table-empty").count() == 1
-    assert_phone_state(empty_page, ["#empty-reset", "#reset-overview"])
+    assert_phone_state(empty_page, ["#empty-reset", "#reset-overview", "#baseline-table-empty a"])
     assert keyboard_focus_ring_visible(empty_page, "#empty-reset")
     for table_id in ("#baseline-table-empty", "#c6-table-empty"):
         table = empty_page.locator(table_id)
@@ -2217,12 +2219,12 @@ def _fresh_phone_context(playwright: Any, browser: Any) -> Any:
 
 
 def first_view_order_ok(trace: dict[str, Any]) -> bool:
-    """Whether the visible C1/C2 view preceded the consecutive readiness frames.
+    """Whether the visible C1/C2 view preceded its two distinct readiness frames.
 
-    The production view records its mark only after awaiting two animation
-    frames. The recorded snapshot must show actually visible exact C1 values and
-    a populated C2 chart (or visible exact C2 cells), and the two frames
-    immediately before the mark must be consecutive callbacks with distinct
+    The production mark records the exact two animation-frame timestamps it
+    awaited. The visible snapshot must show the exact C1 values and a populated
+    C2 chart (or visible exact C2 cells), and both readiness callbacks must be
+    recorded with visible content, consecutive sequence numbers and increasing
     timestamps. Any pair of unrelated animation frames, a single frame, or
     hidden-but-populated DOM therefore fails the predicate.
     """
@@ -2237,17 +2239,23 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
         return False
     if any(start < trace["mark"] for start in trace["observations"]):
         return False
-    readiness = [frame for frame in trace["frames"] if frame["at"] < trace["mark"]]
-    if len(readiness) < 2:
+    readiness = snapshot.get("readinessFrames")
+    if not isinstance(readiness, list) or len(readiness) != 2:
         return False
-    previous, last = readiness[-2], readiness[-1]
-    if not (previous["visible"] and last["visible"]):
+    first_time, second_time = readiness
+    if not isinstance(first_time, (int, float)) or not isinstance(second_time, (int, float)):
         return False
-    # The two frames awaited by the readiness chain are consecutive callbacks
-    # with distinct frame timestamps.
-    if last["seq"] != previous["seq"] + 1:
+    if second_time <= first_time:
         return False
-    return last["frameTime"] > previous["frameTime"]
+    before_mark = [frame for frame in trace["frames"] if frame["at"] < trace["mark"]]
+    first = next((frame for frame in before_mark if frame["frameTime"] == first_time), None)
+    second = next((frame for frame in before_mark if frame["frameTime"] == second_time), None)
+    if first is None or second is None or first is second:
+        return False
+    if not (first["visible"] and second["visible"]):
+        return False
+    # The readiness chain awaited these two callbacks consecutively.
+    return second["seq"] == first["seq"] + 1
 
 
 def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
@@ -2340,9 +2348,12 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                 const mark = performance.mark.bind(performance);
                 performance.mark = (name, options) => {
                     if (name === 'overview-first-meaningful-view') {
+                        const detail = options && options.detail ? options.detail : null;
                         window.__markSnapshot = {
                             ...window.__viewState(),
                             at: performance.now(),
+                            readinessFrames: detail && Array.isArray(detail.readinessFrames)
+                                ? detail.readinessFrames : null,
                         };
                         window.__overviewEvents.push({type: 'mark', at: performance.now()});
                     }
@@ -2449,26 +2460,38 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         premature["mark"] = trace["values_visible_at"]
         premature["observations"] = [trace["values_visible_at"]]
         assert not first_view_order_ok(premature), premature
-        # Negative control: one outstanding frame only.
+        # Negative control: one outstanding readiness frame only.
         single = dict(trace)
-        single["frames"] = trace["frames"][-1:]
+        readiness = trace["snapshot"]["readinessFrames"]
+        single["snapshot"] = dict(trace["snapshot"], readinessFrames=readiness[:1])
         assert not first_view_order_ok(single), single
         # Negative control: two unrelated nonconsecutive callbacks.
         nonconsecutive = dict(trace)
-        frames = [dict(frame) for frame in trace["frames"]]
-        readiness = [frame for frame in frames if frame["at"] < trace["mark"]]
-        if len(readiness) >= 2:
-            readiness[-2]["seq"] = readiness[-1]["seq"] - 2
-        nonconsecutive["frames"] = frames
+        last_frame = trace["frames"][-1]
+        nonconsecutive["snapshot"] = dict(
+            trace["snapshot"], readinessFrames=[readiness[0], last_frame["frameTime"]]
+        )
         assert not first_view_order_ok(nonconsecutive), nonconsecutive
         # Negative control: unrelated callbacks that share one frame timestamp.
         same_frame = dict(trace)
-        frames = [dict(frame) for frame in trace["frames"]]
-        readiness = [frame for frame in frames if frame["at"] < trace["mark"]]
-        if len(readiness) >= 2:
-            readiness[-1]["frameTime"] = readiness[-2]["frameTime"]
-        same_frame["frames"] = frames
+        same_frame["snapshot"] = dict(
+            trace["snapshot"], readinessFrames=[readiness[0], readiness[0]]
+        )
         assert not first_view_order_ok(same_frame), same_frame
+        # Negative control: an unrelated, not-yet-visible callback in the pair.
+        fake_time = float(readiness[0]) - 1.0
+        unrelated = dict(trace)
+        unrelated["frames"] = trace["frames"] + [
+            {
+                "type": "frame",
+                "at": trace["values_visible_at"],
+                "frameTime": fake_time,
+                "seq": -1,
+                "visible": False,
+            }
+        ]
+        unrelated["snapshot"] = dict(trace["snapshot"], readinessFrames=[fake_time, readiness[1]])
+        assert not first_view_order_ok(unrelated), unrelated
         # Negative control: the exact accepted-looking DOM is hidden, so the
         # visible-snapshot predicate fails through the production state check.
         hidden = page.evaluate(

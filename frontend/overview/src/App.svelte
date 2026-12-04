@@ -521,16 +521,27 @@
     return true;
   }
 
-  function nextFrame(): Promise<void> {
-    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  function nextFrame(): Promise<number> {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
   }
 
   async function firstMeaningfulView() {
-    await nextFrame();
-    await nextFrame();
-    // The mark is recorded only after the visible C1 and C2 content has been
-    // updated and two animation frames have passed.
-    performance.mark("overview-first-meaningful-view");
+    // Two distinct consecutive animation frames, measured from the callbacks
+    // themselves, prove that the visible C1/C2 view survived one full frame
+    // before the mark and the observation request.
+    let first = await nextFrame();
+    let second = await nextFrame();
+    let guard = 0;
+    while (!(second > first) && guard < 4) {
+      first = second;
+      second = await nextFrame();
+      guard += 1;
+    }
+    // The mark carries the exact readiness frames so the public evidence can
+    // tie the two frames to this chain rather than to unrelated callbacks.
+    performance.mark("overview-first-meaningful-view", {
+      detail: { readinessFrames: [first, second] },
+    });
     startObservationsIfNeeded();
   }
 
