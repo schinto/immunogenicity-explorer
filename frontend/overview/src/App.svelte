@@ -235,6 +235,10 @@
   const clickBound = new Set<string>();
   let chartsDirty = false;
   let themeMedia: MediaQueryList | null = null;
+  let c5SegmentLines: { x1: number; y1: number; x2: number; y2: number }[] = [];
+  let c5SegmentPairs: string[] = [];
+  let c5OverlayWidth = 0;
+  let c5OverlayHeight = 0;
 
   function bindChartClick(key: string, handler: (name: string) => void) {
     const chart = charts.get(key);
@@ -374,12 +378,10 @@
       if (response.status === 422) {
         const body = await response.json().catch(() => null);
         if (generation !== summaryGeneration) return;
-        const fields =
-          body && Array.isArray(body.fields)
-            ? body.fields.filter((field: unknown): field is string => typeof field === "string").sort()
-            : [];
-        if (body && fields.length) {
-          invalidFields = fields;
+        // Only the typed invalid-filter contract is a category diagnosis.
+        // Any other 422 body is an untyped failure, never a filter verdict.
+        if (isInvalidFilters(body)) {
+          invalidFields = [...body.fields].sort();
           phase = "invalid";
           return;
         }
@@ -396,6 +398,13 @@
         phase = "unavailable";
         return;
       }
+      // The summary and its observation route must describe the same dataset
+      // version before any version conflict can be classified; a mismatched
+      // pair is a contract failure, not a dataset update.
+      if (!expectedObservationsUrl(body.dataset_version, body.observations_url)) {
+        phase = "unavailable";
+        return;
+      }
       if (pinnedVersion !== null && body.dataset_version !== pinnedVersion) {
         phase = "updated";
         summaryConflict = true;
@@ -403,11 +412,6 @@
         return;
       }
       if (pinnedVersion === null) pinnedVersion = body.dataset_version;
-      // The live summary's observation route must target the pinned version.
-      if (!expectedObservationsUrl(body.dataset_version, body.observations_url)) {
-        phase = "unavailable";
-        return;
-      }
       observationsUrl = body.observations_url;
       observationVersion = body.observation_version;
       summary = body;
@@ -437,6 +441,14 @@
 
   function isRefArray(value: unknown): value is Ref[] {
     return Array.isArray(value) && value.every((ref) => Number.isInteger(ref) && ref > 0);
+  }
+
+  function isInvalidFilters(value: unknown): value is { error: string; fields: string[] } {
+    if (!value || typeof value !== "object") return false;
+    const body = value as { error?: unknown; fields?: unknown };
+    if (body.error !== "invalid_filters") return false;
+    if (!Array.isArray(body.fields) || body.fields.length === 0) return false;
+    return body.fields.every((field) => typeof field === "string" && field !== "");
   }
 
   function isSummary(value: unknown): value is Summary {
@@ -597,6 +609,12 @@
         fail("The observation data did not match its contract.");
         return;
       }
+      // The request URL and the payload must describe the same version before
+      // either can be compared with the summary's version.
+      if (observationParam(observationsUrl) !== requestedVersion) {
+        fail("The observation data did not match its contract.");
+        return;
+      }
       // The body is fully validated before any version classification.
       if (body.dataset_version !== requestedVersion) {
         detailsPhase = "updated";
@@ -610,11 +628,19 @@
       detailVersion = requestedVersion;
       detailTerminal = null;
       detailTerminalVersion = null;
-      if (summary && pinnedVersion === requestedVersion && coversCurrentRefs(decoded)) {
-        detailsPhase = "ready";
+      if (summary && pinnedVersion === requestedVersion) {
+        if (coversCurrentRefs(decoded)) {
+          detailsPhase = "ready";
+          detailsError = "";
+        } else {
+          // A snapshot for the accepted summary that does not cover every
+          // reference is a failed coverage state with an explicit Retry, never
+          // a partial table and never an indefinite loading state.
+          fail("The observation data did not cover the current view.");
+        }
       } else {
-        // The summary is still loading (no references yet) or a newer accepted
-        // summary has not arrived: keep the pending state until reconcile runs.
+        // No accepted summary has arrived yet: keep the pending state until
+        // the accepted summary reconciles the shared snapshot.
         detailsPhase = "loading";
       }
     } catch (error) {
@@ -917,6 +943,9 @@
 
   function retryDetails(event: Event) {
     event.preventDefault();
+    // Repeated rapid activation shares the one explicit retry instead of
+    // aborting it and starting a second request.
+    if (detailPending) return;
     // Retry is the only authorized recovery from a detail failure; it clears
     // the latched terminal state and performs exactly one new request.
     detailTerminal = null;
@@ -992,6 +1021,46 @@
     };
   }
 
+  // Draw the C5 median layer segments between adjacent eligible years only.
+  // ECharts' registered module set has no line chart, so the segments are
+  // rendered as a small SVG overlay using the chart's own pixel projection.
+  // A year without a median (fewer than 10 cohorts) leaves a gap: no segment
+  // is drawn across it, and non-adjacent eligible years never connect.
+  function renderC5Segments(
+    chart: ReturnType<typeof init>,
+    years: { year: string; median_pct: number | null }[],
+  ) {
+    const eligible = years
+      .map((year, index) => ({ index, year }))
+      .filter((entry) => entry.year.median_pct !== null);
+    type YearPoint = { index: number; year: { year: string; median_pct: number | null } };
+    const pairs: [YearPoint, YearPoint][] = [];
+    for (let index = 1; index < eligible.length; index += 1) {
+      if (eligible[index].index === eligible[index - 1].index + 1) {
+        pairs.push([eligible[index - 1], eligible[index]]);
+      }
+    }
+    const lines: { x1: number; y1: number; x2: number; y2: number }[] = [];
+    for (const [from, to] of pairs) {
+      const a = chart.convertToPixel(
+        { seriesIndex: 1 },
+        [from.index, from.year.median_pct],
+      );
+      const b = chart.convertToPixel(
+        { seriesIndex: 1 },
+        [to.index, to.year.median_pct],
+      );
+      if (Array.isArray(a) && Array.isArray(b)) {
+        lines.push({ x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+      }
+    }
+    const node = chartNodes.get("c5-chart");
+    c5OverlayWidth = node?.clientWidth ?? 0;
+    c5OverlayHeight = node?.clientHeight ?? 0;
+    c5SegmentLines = lines;
+    c5SegmentPairs = pairs.map(([from, to]) => `${from.year.year}–${to.year.year}`);
+  }
+
   function renderCharts() {
     if (!summary || !chartsDirty) return;
     chartsDirty = false;
@@ -1047,7 +1116,6 @@
       );
       bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
     }
-
     for (const facet of summary.panels.c3.facets) {
       const chart = chartFor(`c3-chart-${facet.key}`);
       if (!chart) continue;
@@ -1164,10 +1232,9 @@
         },
         true,
       );
-      bindChartClick("c4-difference-chart", (name) => {
-        const match = summary!.panels.c4.contrasts.find((entry) => entry.trial_id === name);
-        if (match) toggleFacet("indication", match.inn);
-      });
+      // The contrast categories are trials, not a filter facet. No chart
+      // control maps them onto an unrelated parameter; the adjacent
+      // accessible contrast table carries the data equivalent.
     }
 
     const c5 = chartFor("c5-chart");
@@ -1226,6 +1293,7 @@
         true,
       );
       bindChartClick("c5-chart", (name) => toggleFacet("year", name));
+      renderC5Segments(c5, years);
     }
 
     const c5Unknown = chartFor("c5-unknown-chart");
@@ -1491,16 +1559,23 @@
           <h2 id="panel-c5-title">C5. Trial start year</h2>
           <p class="tier">descriptive across products</p>
           <p class="caveat">Newer drug-tolerant assays can detect more ADA; changes over calendar time may reflect measurement changes, not a clinical trend.</p>
-          <div class="chart" id="c5-chart" use:chartHost role="img" aria-label="Cohort counts and median rates by trial start year"></div>
+          <div class="chart-overlay-wrap">
+            <div class="chart" id="c5-chart" use:chartHost role="img" aria-label="Cohort counts and median rates by trial start year"></div>
+            <svg class="chart-overlay" width={c5OverlayWidth} height={c5OverlayHeight} data-segments={c5SegmentPairs.join(",")} aria-hidden="true">
+              {#each c5SegmentLines as line}
+                <line x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2}></line>
+              {/each}
+            </svg>
+          </div>
           <p id="c5-sparse-note" class="sparse-note">* zu wenige Kohorten: years with fewer than 10 cohorts have no median point.</p>
           <h3>Unknown year (separate from the time axis)</h3>
           <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
           <table id="c5-table">
             <caption>Cohort counts and median ADA frequency by trial start year</caption>
-            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th></tr></thead>
+            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Filter</th></tr></thead>
             <tbody>
               {#each summary.panels.c5.years as year}
-                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td></tr>
+                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`Filter trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{form.year === year.year ? "Clear" : "Filter"}</button></td></tr>
               {/each}
             </tbody>
           </table>
@@ -1809,6 +1884,25 @@
     height: 260px;
     margin: 0.5rem 0 1rem;
   }
+  .chart-overlay-wrap {
+    position: relative;
+  }
+  .chart-overlay-wrap .chart {
+    margin-bottom: 1rem;
+  }
+  .chart-overlay {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+  }
+  .chart-overlay line {
+    stroke: var(--rate);
+    stroke-width: 2;
+  }
   table {
     width: 100%;
     table-layout: fixed;
@@ -1918,12 +2012,15 @@
     #overview {
       padding: 0.5rem;
     }
+    .panel {
+      padding: 0.5rem;
+    }
     .chart {
       height: 220px;
     }
     th,
     td {
-      padding: 0.2rem 0.15rem;
+      padding: 0.2rem 0;
       font-size: 0.72rem;
     }
     table {
