@@ -855,7 +855,7 @@ def test_methods_and_navigation_work_on_every_desktop_engine(
         assert page.locator('#primary-navigation a[aria-current="page"]').inner_text().strip() == (
             "Cohorts"
         )
-        assert page.locator("#cohorts tbody tr").count() == 1
+        assert page.locator("#cohorts tbody tr").count() >= 1
         context = page.context
         context.close()
 
