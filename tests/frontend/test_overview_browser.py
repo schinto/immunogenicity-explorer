@@ -611,14 +611,16 @@ def keyboard_focus_ring_visible(page: Any, selector: str) -> bool:
 
 
 def assert_deadline_boundary(
-    *, pending_at_ms: int, failed_at_ms: int, deadline_ms: int = 5000, tolerance_ms: int = 25
+    *, pending_at_ms: int, failed_at_ms: int, deadline_ms: int = 5000, tolerance_ms: int = 2
 ) -> None:
     """Require a stage to be pending pre-deadline and fail at its own deadline.
 
     ``pending_at_ms`` is sampled on the frozen clock 20 ms before the deadline;
-    ``failed_at_ms`` is the actual fetch-relative time when the failure state
-    became visible after advancing to the stage timer's exact deadline. A
-    failure before the boundary or one that only appears later is rejected.
+    ``failed_at_ms`` is the actual signal-abort time relative to the stage
+    request start, sampled with ``run_for`` so an early timer keeps its own
+    timestamp. A failure before the boundary or one that only appears later is
+    rejected; the ±2 ms window admits only the boundary itself, not the
+    reviewer's +4,990 ms early-expiry counterexample.
     """
     assert pending_at_ms == deadline_ms - 20, "not sampled just before its own deadline"
     assert deadline_ms - tolerance_ms <= failed_at_ms <= deadline_ms + tolerance_ms, (
@@ -626,25 +628,32 @@ def assert_deadline_boundary(
     )
 
 
-def install_deadline_clock(page: Any, deadline_shift_ms: int = 0) -> None:
+def install_deadline_clock(page: Any, deadline_shift_ms: int = 0, abort_shift_ms: int = 0) -> None:
     """Record the controlled-clock start of every 5 s stage deadline.
 
     The stage timer is created before its request event, so measuring the
     request is too late for a boundary assertion. This init script records the
-    exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation. ``deadline_shift``
-    lets a negative control move only the timer while all other conditions stay
-    valid.
+    exact ``Date.now()`` at ``setTimeout(..., 5000)`` creation, records the
+    ``Date.now()`` of every ``AbortController.abort`` call, and optionally moves
+    the actual timer callback independently of the recorded boundary.
+    ``deadline_shift`` moves the whole stage timer; ``abort_shift`` keeps the
+    recorded 5 s boundary but lets the callback fire early or late, which is the
+    scenario a scheduled-timestamp-only check would miss.
     """
     script = """
         (() => {
             const shift = __SHIFT__;
+            const abortShift = __ABORT_SHIFT__;
             window.__stageDeadlines = [];
+            window.__stageStarts = [];
             window.__stageFetches = [];
+            window.__stageAborts = [];
             const originalTimeout = window.setTimeout;
             window.setTimeout = function (callback, delay, ...args) {
                 if (delay === 5000 || delay === 5000 + shift) {
+                    window.__stageStarts.push(Date.now());
                     window.__stageDeadlines.push(Date.now() + 5000 + shift);
-                    delay = 5000 + shift;
+                    delay = 5000 + shift + abortShift;
                 }
                 return originalTimeout.call(this, callback, delay, ...args);
             };
@@ -654,9 +663,18 @@ def install_deadline_clock(page: Any, deadline_shift_ms: int = 0) -> None:
                 if (url.includes("/overview/")) window.__stageFetches.push(Date.now());
                 return originalFetch.call(this, input, ...args);
             };
+            const originalAbort = AbortController.prototype.abort;
+            AbortController.prototype.abort = function (...args) {
+                window.__stageAborts.push(Date.now());
+                return originalAbort.apply(this, args);
+            };
         })();
         """
-    page.add_init_script(script.replace("__SHIFT__", str(deadline_shift_ms)))
+    page.add_init_script(
+        script.replace("__SHIFT__", str(deadline_shift_ms)).replace(
+            "__ABORT_SHIFT__", str(abort_shift_ms)
+        )
+    )
 
 
 def stage_fetch_start(page: Any) -> int:
@@ -676,12 +694,27 @@ def freeze_stage_before_deadline(page: Any, start: int) -> int:
 
 
 def fail_stage_at_exact_deadline(page: Any, start: int, failure_selector: str) -> int:
-    """Advance to the stage timer's exact deadline and wait for its failure."""
+    """Advance to the stage timer's boundary and sample the real abort time.
+
+    The returned value is the controlled-clock time of the ``abort()`` call that
+    rejected the stage fetch, relative to its request start. It is not the
+    scheduled timer timestamp, so an implementation whose signal aborts early
+    (or accepts a late result) cannot pass by keeping the scheduled time.
+    """
     deadline = page.evaluate("() => window.__stageDeadlines.at(-1)")
+    stage_start = page.evaluate("() => window.__stageStarts.at(-1)")
     assert isinstance(deadline, int), "the stage deadline was never created"
-    page.clock.pause_at(deadline / 1000)
+    assert isinstance(stage_start, int), "the stage start was never recorded"
+    # Advance with run_for so every due timer fires at its own scheduled time.
+    # A jump (pause_at) would report the target time even for an early timer.
+    now = page.evaluate("() => Date.now()")
+    remaining = deadline - now
+    assert remaining > 0, (deadline, now)
+    page.clock.run_for(remaining)
     page.wait_for_selector(failure_selector)
-    return deadline - start
+    aborted = page.evaluate("() => window.__stageAborts.at(-1)")
+    assert isinstance(aborted, int), "the stage signal never aborted at its deadline"
+    return aborted - stage_start
 
 
 def touch_edge_activate(page: Any, selector: str) -> None:
@@ -1235,6 +1268,53 @@ def test_early_and_late_stage_timers_are_rejected(
         with pytest.raises(AssertionError, match="did not fail at its deadline"):
             assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in held_details:
+        route.abort()
+    detail_page.context.close()
+
+
+def test_near_boundary_early_abort_is_rejected(chromium_browser: Any, overview_server: str) -> None:
+    """AC15/AC22: an abort at +4,990 ms cannot pass by keeping a +5,000 ms timer.
+
+    Only the real signal-abort timing moves; the recorded scheduled boundary,
+    the pending pre-deadline sample, the query/history and the summary stay
+    valid, so the ordinary boundary assertion is the one that rejects it.
+    """
+    summary_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    summary_page.clock.install()
+    install_deadline_clock(summary_page, abort_shift_ms=-10)
+    summary_held: list[Any] = []
+    summary_page.route("**/overview/data*", lambda route: summary_held.append(route))
+    summary_page.goto(f"{overview_server}/overview", wait_until="load")
+    summary_page.wait_for_selector("#loading-overview")
+    start = stage_fetch_start(summary_page)
+    pending_at = freeze_stage_before_deadline(summary_page, start)
+    failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
+    assert failed_at == 4990, failed_at
+    with pytest.raises(AssertionError, match="did not fail at its deadline"):
+        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    for route in summary_held:
+        route.abort()
+    summary_page.context.close()
+
+    detail_page = chromium_browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light"
+    ).new_page()
+    detail_page.clock.install()
+    install_deadline_clock(detail_page, abort_shift_ms=-10)
+    detail_held: list[Any] = []
+    detail_page.route("**/overview/observations*", lambda route: detail_held.append(route))
+    detail_page.goto(f"{overview_server}/overview", wait_until="load")
+    detail_page.wait_for_selector("#kpi-cohorts")
+    detail_page.wait_for_selector("#loading-observations")
+    start = stage_fetch_start(detail_page)
+    pending_at = freeze_stage_before_deadline(detail_page, start)
+    failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
+    assert failed_at == 4990, failed_at
+    with pytest.raises(AssertionError, match="did not fail at its deadline"):
+        assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
+    for route in detail_held:
         route.abort()
     detail_page.context.close()
 
@@ -2504,6 +2584,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#kpi-cohorts").inner_text().strip() == str(
         expected_summary["panels"]["c1"]["cohorts"]
     )
+    assert_table_membership(page, overview_server, expected_search)
     assert rendered_bins(expected_search)
     action = page.locator("#c2-table .chart-action").first
     assert action.inner_text().strip() == "Clear"
@@ -2527,6 +2608,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#kpi-cohorts").inner_text().strip() == str(
         restored["panels"]["c1"]["cohorts"]
     )
+    assert_table_membership(page, overview_server, "?modality=Protein")
     assert rendered_bins("?modality=Protein")
     assert page.locator("#c2-table .chart-action").first.inner_text().strip() == "Filter"
 
@@ -2548,6 +2630,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
         f" === {json.dumps(str(unfiltered['panels']['c1']['cohorts']))}"
     )
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    assert_table_membership(page, overview_server, "")
     assert rendered_bins("")
 
     page.locator("#c2-table .chart-action").first.click()
@@ -2564,6 +2647,30 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     assert page.locator("#filter-chips li").count() == 1
     page.locator("#c5-table .chart-action").first.click()
     page.wait_for_function("() => location.search === ''")
+    page.context.close()
+
+
+def test_table_membership_rejects_same_count_substitution(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC14: a same-count wrong-member view fails the membership assertion."""
+    expected = _expected_table_labels(overview_server, "")
+    assert len(expected) >= 2
+    page = open_page(chromium_browser)
+
+    def substitute(route: Any) -> None:
+        response = route.fetch()
+        body = response.json()
+        refs = body["plot_points"]["ref"]
+        # Same number of rows, different membership: duplicate one ref over
+        # another so a count-only check would still pass.
+        refs[0] = refs[1]
+        route.fulfill(response=response, body=json.dumps(body))
+
+    page.route("**/overview/data*", substitute)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    with pytest.raises(AssertionError):
+        assert_table_membership(page, overview_server, "")
     page.context.close()
 
 
@@ -2781,6 +2888,50 @@ def _observation_rows(origin: str, search: str = "") -> dict[int, dict[str, Any]
     return rows
 
 
+def _expected_table_labels(origin: str, search: str = "") -> list[str]:
+    """Independent cohort membership for a query, derived from the wire only.
+
+    The expected labels come from the summary coordinates and the observation
+    dictionary payload, never from the rendered dashboard, so a substitution
+    that keeps the same row count still changes the expectation.
+    """
+    summary = _summary_payload(origin, search)
+    observations = _observation_rows(origin, search)
+    labels = []
+    for ref in summary["plot_points"]["ref"]:
+        observation = observations[ref]
+        labels.append(
+            " · ".join(
+                part
+                for part in (
+                    observation["trial_id"],
+                    observation["arm_id"],
+                    observation["ada_target"],
+                )
+                if part
+            )
+        )
+    return labels
+
+
+def assert_table_membership(page: Any, origin: str, search: str) -> None:
+    """Require the exposed table keys to equal the independent fixture membership."""
+    expected = _expected_table_labels(origin, search)
+    summary = _summary_payload(origin, search)
+    page.wait_for_selector("#observations-table")
+    page.wait_for_function(
+        "(wanted) => document.querySelector('#kpi-cohorts').textContent.trim()"
+        " === wanted.cohorts"
+        " && document.querySelectorAll('#observations-table tbody th').length"
+        " === wanted.rows",
+        arg={"cohorts": str(summary["panels"]["c1"]["cohorts"]), "rows": len(expected)},
+    )
+    rendered = [
+        text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()
+    ]
+    assert rendered == expected, (rendered, expected, search)
+
+
 def _number_text(value: float) -> str:
     """Mirror the view's integer-or-two-decimal number formatting."""
     return str(int(value)) if float(value).is_integer() else f"{value:.2f}"
@@ -2941,13 +3092,17 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
         assert rendered["cells"][3] == wanted["wilson"], rendered
         assert rendered["cells"][4] == wanted["source_rate"], rendered
         assert rendered["cells"][5] == wanted["small"], rendered
-    # Each contrast arm carries its own count, rate and source without an
-    # interval for the difference itself.
-    for contrast in summary["panels"]["c4"]["contrasts"]:
+    # Every expected contrast group is rendered by trial/INN/target, and each
+    # arm carries its complete x/n, rate, Wilson interval and source-rate
+    # comparison. Missing contrast rows are a failure, not a silent skip.
+    contrasts = summary["panels"]["c4"]["contrasts"]
+    assert page.locator("#c4-contrasts-table tbody tr").count() == len(contrasts)
+    for contrast in contrasts:
         row = page.locator(f"#c4-contrasts-table tbody tr[data-trial='{contrast['trial_id']}']")
-        if row.count() == 0:
-            continue
-        cells = row.locator("td").all_inner_texts()
+        assert row.count() == 1, contrast["trial_id"]
+        cells = [text.strip() for text in row.locator("td").all_inner_texts()]
+        assert cells[0] == contrast["inn"], cells
+        assert cells[1] == contrast["ada_target"], cells
         for cell_index, refs in ((2, contrast["sc"]), (3, contrast["iv"])):
             rendered_arms = [
                 " ".join(text.split())
@@ -2957,18 +3112,53 @@ def test_c3_first_response_rates_and_c4_ready_detail_context(
             for ref in refs:
                 observation = observations[ref]
                 cue = " (opens in a new tab)" if observation["source_href"] else ""
+                source_rate = (
+                    "Not reported"
+                    if observation["source_rate_pct"] is None
+                    else f"{observation['source_rate_pct']:.2f}% "
+                    f"({_number_text(observation['discrepancy_pp'])} pp)"
+                )
                 wanted_arms.append(
                     f"{observation['arm_id']} · {observation['x']}/{observation['n']} · "
-                    f"{observation['rate_pct']:.2f}%"
+                    f"{observation['rate_pct']:.2f}% · "
+                    f"{observation['wilson_lo_pct']:.2f}% – "
+                    f"{observation['wilson_hi_pct']:.2f}%"
                     + (" · n < 10" if observation["small"] else "")
-                    + f" · {observation['source_type'] or 'Source not reported'}: "
+                    + f" · Source rate: {source_rate} · "
+                    f"{observation['source_type'] or 'Source not reported'}: "
                     f"{observation['source_identifier'] or 'Not reported'}{cue}"
                 )
-            assert rendered_arms == wanted_arms, rendered_arms
+            assert rendered_arms == wanted_arms, (contrast["trial_id"], rendered_arms)
         assert cells[4] == f"{contrast['sc_median_pct']:.2f}%"
         assert cells[5] == f"{contrast['iv_median_pct']:.2f}%"
         assert cells[6] == _number_text(contrast["difference_pp"])
-        assert "–" not in cells[6], cells[6]
+        # The median and difference are point estimates with no interval.
+        assert "–" not in cells[4] and "–" not in cells[5] and "–" not in cells[6], cells
+
+    # Flagged control: a source-reported rate that differs from the counts must
+    # appear in the rendered contrast arm, not be silently omitted.
+    flagged_ref = contrasts[0]["sc"][0]
+    flagged_observation = observations[flagged_ref]
+
+    def flag_source(body: dict[str, Any]) -> None:
+        index = body["columns"]["source_index"].index(flagged_ref)
+        body["columns"]["source_rate_pct"][index] = 41.5
+        body["columns"]["discrepancy_pp"][index] = 3.25
+
+    flagged_page = open_page(chromium_browser)
+    flagged_page.route(
+        "**/overview/observations*",
+        _served_details_json(overview_server, "", flag_source),
+    )
+    flagged_page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(flagged_page)
+    flagged_row = flagged_page.locator(
+        f"#c4-contrasts-table tbody tr[data-trial='{contrasts[0]['trial_id']}']"
+    )
+    sc_cell = " ".join(flagged_row.locator("td").nth(2).locator("div").first.inner_text().split())
+    assert "Source rate: 41.50% (3.25 pp)" in sc_cell, sc_cell
+    assert flagged_observation["source_rate_pct"] is None  # the baseline is unflagged
+    flagged_page.context.close()
     # C3 ready rows mark small cohorts and expose the flagged source-rate
     # comparison for every observation, flagged or not.
     small_refs = [
@@ -3204,7 +3394,10 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     wait_details(page)
-    exact_initial_rows = page.locator("#observations-table tbody th").all_inner_texts()
+    exact_initial_rows = _expected_table_labels(overview_server, "")
+    assert [
+        text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()
+    ] == (exact_initial_rows), exact_initial_rows
     assert len(exact_initial_rows) == 6, exact_initial_rows
     expand_disclosures(page)
 
@@ -3298,10 +3491,13 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     page.wait_for_function(
         "() => document.querySelectorAll('#observations-table tbody tr').length === 4"
     )
-    exact_filtered_rows = page.locator("#observations-table tbody th").all_inner_texts()
+    exact_filtered_rows = _expected_table_labels(overview_server, "?route=Subcutaneous&scale=log")
     assert page.evaluate("() => location.pathname + location.search") == (
         "/overview?route=Subcutaneous&scale=log"
     )
+    assert [
+        text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()
+    ] == (exact_filtered_rows), exact_filtered_rows
     focus_and_activate(page, "#reset-overview")
     page.wait_for_function("() => location.search === ''")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
@@ -3729,6 +3925,19 @@ def _served_details(origin: str, transform: Any) -> Any:
     return handler
 
 
+def _served_details_json(origin: str, search: str, mutate: Any) -> Any:
+    """Return a route handler that rewrites the parsed observation payload."""
+    text, _first_x, _first_n = _details_text(origin, search)
+    body = json.loads(text)
+    mutate(body)
+    served = json.dumps(body)
+
+    def handler(route: Any) -> None:
+        route.fulfill(status=200, content_type="application/json", body=served)
+
+    return handler
+
+
 def test_unsafe_integer_counts_are_preserved_exactly(
     chromium_browser: Any, overview_server: str
 ) -> None:
@@ -3780,8 +3989,10 @@ def test_unsafe_integer_counts_are_preserved_exactly(
 
     # Invalid integer syntax (a forbidden leading zero) must fail the whole
     # payload closed instead of being normalized into a valid string token.
+    # The exact reviewer counterexample is a large leading-zero token, not a
+    # small one: the grammar check must run before any unsafe-integer rewrite.
     def leading_zero(payload: Any) -> Any:
-        return payload.replace(f'"x":[{first_x},', f'"x":[0{first_x},', 1)
+        return payload.replace(f'"x":[{first_x},', '"x":[09007199254740993,', 1)
 
     page = open_page(chromium_browser)
     page.route("**/overview/observations*", _served_details(overview_server, leading_zero))
@@ -3791,9 +4002,27 @@ def test_unsafe_integer_counts_are_preserved_exactly(
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
     page.context.close()
 
-    # Counts outside 0 <= x <= n fail closed without hiding the valid summary.
+    # A literal JSON object that copies the old marker shape cannot impersonate
+    # the decoder's integer provenance, because provenance is branded with a
+    # Symbol that parsed wire objects cannot carry.
+    def marker_object(payload: Any) -> Any:
+        marker = '{"__ida_unsafe_integer__":"9007199254740993"}'
+        return payload.replace(f'"x":[{first_x},', f'"x":[{marker},', 1)
+
+    page = open_page(chromium_browser)
+    page.route("**/overview/observations*", _served_details(overview_server, marker_object))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#observations-retry")
+    assert page.locator("#observations-table").count() == 0
+    assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+    page.context.close()
+
+    # Counts outside 0 <= x <= n fail closed without hiding the valid summary,
+    # including when both tokens are outside the safe integer range.
     def x_above_n(payload: Any) -> Any:
-        return payload.replace(f'"x":[{first_x},', f'"x":[{int(first_n) + 1},', 1)
+        return payload.replace(f'"x":[{first_x},', '"x":[9007199254740995,', 1).replace(
+            f'"n":[{first_n},', '"n":[9007199254740993,', 1
+        )
 
     page = open_page(chromium_browser)
     page.route("**/overview/observations*", _served_details(overview_server, x_above_n))

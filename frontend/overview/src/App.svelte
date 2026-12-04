@@ -64,7 +64,11 @@
       c7: { exploratory: boolean; chips: Chip[]; reset_url: string; baseline: null | { cohorts: number; observations: Ref[] } };
     };
   };
-  type ExactIntegerToken = { __ida_unsafe_integer__: string };
+  // Exact integer provenance uses a `Symbol` key, so an object that arrives
+  // over the wire can never impersonate an integer token produced by the
+  // decoder below.
+  const EXACT_INTEGER = Symbol("ida-exact-integer");
+  type ExactIntegerToken = { [EXACT_INTEGER]: string };
   type Observation = {
     source_index: number;
     // Exact decimal text of the count tokens. JSON integers outside the JS
@@ -792,14 +796,18 @@
   }
 
   // JSON numbers beyond the JS safe range are not representable as `number`.
-  // Each such integer token is rewritten as a private marker object before
-  // parsing, so the exact digits survive. The marker object cannot originate
-  // from a JSON string, and invalid number syntax is left untouched so the
-  // whole document fails closed instead of being normalized.
-  const UNSAFE_INTEGER_FIELD = "__ida_unsafe_integer__";
+  // Each such integer token is rewritten as a marker object with a per-parse
+  // random key before parsing, so the exact digits survive. JSON grammar is
+  // checked first: a malformed numeric token (for example a leading zero) is
+  // left untouched so JSON.parse rejects the whole document. A parsed value
+  // can only become an integer token when the reviver sees the random marker
+  // key, which the wire cannot guess, and the result is branded with a
+  // Symbol that no parsed object can carry.
   const JSON_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+  const JSON_INTEGER = /^-?(?:0|[1-9]\d*)$/;
+  const MARKER_PREFIX = "__ida_exact_integer_";
 
-  function quoteUnsafeIntegers(text: string): string {
+  function quoteUnsafeIntegers(text: string, marker: string): string {
     let out = "";
     let inString = false;
     let index = 0;
@@ -826,18 +834,20 @@
         let end = index + 1;
         while (end < text.length && /[0-9.eE+-]/.test(text[end])) end += 1;
         const token = text.slice(index, end);
-        if (/^-?\d+$/.test(token)) {
-          const numeric = Number(token);
-          if (!Number.isSafeInteger(numeric)) {
-            out += `{"${UNSAFE_INTEGER_FIELD}":${JSON.stringify(token)}}`;
-            index = end;
-            continue;
-          }
-        } else if (!JSON_NUMBER.test(token)) {
-          // Leave malformed numeric syntax in place; JSON.parse must reject it.
+        if (!JSON_NUMBER.test(token)) {
+          // Malformed numeric syntax: JSON.parse must reject the document, so
+          // never normalize it into a string or marker.
           out += token;
           index = end;
           continue;
+        }
+        if (JSON_INTEGER.test(token)) {
+          const numeric = Number(token);
+          if (!Number.isSafeInteger(numeric)) {
+            out += `{"${marker}":${JSON.stringify(token)}}`;
+            index = end;
+            continue;
+          }
         }
         out += token;
         index = end;
@@ -850,8 +860,20 @@
   }
 
   function parseExactJson(text: string): unknown {
+    const marker = MARKER_PREFIX + Math.random().toString(36).slice(2) + Date.now().toString(36);
     try {
-      return JSON.parse(quoteUnsafeIntegers(text));
+      return JSON.parse(quoteUnsafeIntegers(text, marker), (key, value) => {
+        if (
+          value !== null
+          && typeof value === "object"
+          && !Array.isArray(value)
+          && Object.keys(value).length === 1
+          && typeof (value as Record<string, unknown>)[marker] === "string"
+        ) {
+          return { [EXACT_INTEGER]: (value as Record<string, string>)[marker] };
+        }
+        return value;
+      });
     } catch {
       return null;
     }
@@ -939,12 +961,10 @@
         if (
           cell !== null
           && typeof cell === "object"
-          && !Array.isArray(cell)
-          && Object.keys(cell).length === 1
-          && typeof (cell as ExactIntegerToken)[UNSAFE_INTEGER_FIELD] === "string"
+          && (cell as ExactIntegerToken)[EXACT_INTEGER] !== undefined
         ) {
-          const text = (cell as ExactIntegerToken)[UNSAFE_INTEGER_FIELD];
-          if (/^[0-9]+$/.test(text)) return { text, big: BigInt(text) };
+          const text = (cell as ExactIntegerToken)[EXACT_INTEGER];
+          if (JSON_INTEGER.test(text)) return { text, big: BigInt(text) };
         }
         // A literal JSON string is never an integer cell.
         return null;
@@ -1215,6 +1235,16 @@
   function observationLabel(observation: Observation): string {
     const parts = [observation.trial_id, observation.arm_id, observation.ada_target];
     return parts.filter(Boolean).join(" · ");
+  }
+
+  // Complete context for one C4 contrast arm: count, rate, Wilson interval,
+  // small flag and the flagged source-rate comparison. The contrast median and
+  // difference never receive an interval of their own.
+  function armContext(observation: Observation): string {
+    const sourceRate = observation.source_rate_pct === null
+      ? "Source rate: Not reported"
+      : `Source rate: ${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`;
+    return `${observation.arm_id} · ${countText(observation)} · ${formatPct(observation.rate_pct)} · ${formatPct(observation.wilson_lo_pct)} – ${formatPct(observation.wilson_hi_pct)}${observation.small ? " · n < 10" : ""} · ${sourceRate} · ${observation.source_type ?? "Source not reported"}: `;
   }
 
   function matchesTheme() {
@@ -1872,7 +1902,7 @@
               <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr data-trial={contrast.trial_id}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{observation.arm_id} · {countText(observation)} · {formatPct(observation.rate_pct)}{observation.small ? " · n < 10" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{observation.arm_id} · {countText(observation)} · {formatPct(observation.rate_pct)}{observation.small ? " · n < 10" : ""} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr data-trial={contrast.trial_id}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
                 {/each}
               </tbody>
             </table>
