@@ -443,12 +443,25 @@
     return Array.isArray(value) && value.every((ref) => Number.isInteger(ref) && ref > 0);
   }
 
+  function isDatasetUpdated(value: unknown): boolean {
+    if (!value || typeof value !== "object") return false;
+    return (value as { error?: unknown }).error === "overview_dataset_updated";
+  }
+
   function isInvalidFilters(value: unknown): value is { error: string; fields: string[] } {
     if (!value || typeof value !== "object") return false;
     const body = value as { error?: unknown; fields?: unknown };
     if (body.error !== "invalid_filters") return false;
     if (!Array.isArray(body.fields) || body.fields.length === 0) return false;
     return body.fields.every((field) => typeof field === "string" && field !== "");
+  }
+
+  function isSpellingPair(value: unknown): value is string[] {
+    return (
+      Array.isArray(value) &&
+      value.length === 2 &&
+      value.every((label) => typeof label === "string")
+    );
   }
 
   function isSummary(value: unknown): value is Summary {
@@ -472,21 +485,23 @@
     if (!Array.isArray(candidate.plot_points.small)) return false;
     if (candidate.plot_points.rate_pct.length !== candidate.plot_points.ref.length) return false;
     if (candidate.plot_points.small.length !== candidate.plot_points.ref.length) return false;
+    if (!candidate.plot_points.rate_pct.every((rate) => typeof rate === "number" && Number.isFinite(rate))) return false;
+    if (!candidate.plot_points.small.every((flag) => typeof flag === "boolean")) return false;
     const panels = candidate.panels;
-    if (!panels) return false;
+    if (!panels || typeof panels !== "object") return false;
     const c1 = panels.c1;
     if (!c1 || typeof c1 !== "object") return false;
     for (const key of ["trials", "inns", "cohorts", "patients_analyzed"] as const) {
-      if (!Number.isInteger(c1[key])) return false;
+      if (!Number.isInteger(c1[key]) || (c1[key] as number) < 0) return false;
     }
     if (!isShare(c1.assay_description) || !isShare(c1.nab_data)) return false;
     const c2 = panels.c2;
     if (!c2 || typeof c2 !== "object" || !Array.isArray(c2.bins)) return false;
     if (typeof c2.scale !== "string" || !Number.isInteger(c2.zero_positive)) return false;
-    if (!c2.bins.every((bin) => bin && typeof bin.key === "string" && Number.isInteger(bin.cohorts) && Number.isInteger(bin.small_cohorts) && isRefArray(bin.observations))) return false;
+    if (!c2.bins.every((bin) => bin && typeof bin.key === "string" && bin.key !== "" && Number.isInteger(bin.cohorts) && Number.isInteger(bin.small_cohorts) && isRefArray(bin.observations))) return false;
     const c3 = panels.c3;
     if (!c3 || !Array.isArray(c3.facets)) return false;
-    if (!c3.facets.every((facet) => facet && typeof facet.key === "string" && Array.isArray(facet.groups) && Array.isArray(facet.spelling_variants) && facet.groups.every((group: Group) => group && typeof group.value === "string" && typeof group.label === "string" && Number.isInteger(group.cohorts) && isRefArray(group.observations)))) return false;
+    if (!c3.facets.every((facet) => facet && typeof facet.key === "string" && Array.isArray(facet.groups) && Array.isArray(facet.spelling_variants) && facet.spelling_variants.every(isSpellingPair) && facet.groups.every((group: Group) => group && typeof group.value === "string" && typeof group.label === "string" && Number.isInteger(group.cohorts) && isRefArray(group.observations)))) return false;
     const c4 = panels.c4;
     if (!c4 || typeof c4 !== "object" || !Array.isArray(c4.contrasts)) return false;
     if (!c4.across_studies || !isRefArray(c4.across_studies.sc) || !isRefArray(c4.across_studies.iv)) return false;
@@ -583,6 +598,14 @@
       });
       if (generation !== observationGeneration) return;
       if (response.status === 409) {
+        const body = await response.json().catch(() => null);
+        if (generation !== observationGeneration) return;
+        // Only the typed dataset-update conflict is a reload verdict. Any
+        // other 409 is an ordinary availability failure with explicit Retry.
+        if (!isDatasetUpdated(body)) {
+          fail("The observation data could not be served.");
+          return;
+        }
         detailsPhase = "updated";
         observations = null;
         detailVersion = null;
@@ -1512,7 +1535,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {observation.x}/{observation.n} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)})</li>{/each}</ul></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li>{observationLabel(observation)}: {observation.x}/{observation.n} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}) · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}Load details to see x/n{/if}</td><td><button type="button" class="chart-action" aria-label={`Filter ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{form[facet.key] === group.value ? "Clear" : "Filter"}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -1688,6 +1711,12 @@
           <div id="empty-observations-unavailable" role="alert">
             <p>The separate naive baseline details could not be loaded.</p>
             <button type="button" id="empty-observations-retry" on:click={retryDetails}>Retry observations</button>
+          </div>
+        {:else if detailsPhase === "updated"}
+          <div id="empty-detail-dataset-updated" role="alert">
+            <p>Daten aktualisiert – bitte neu laden</p>
+            <p>The observation data belongs to another dataset version.</p>
+            <a href={window.location.pathname + window.location.search} id="reload-details" on:click={reloadPage}>Reload overview</a>
           </div>
         {/if}
         <table id="c6-table-empty">
@@ -1946,9 +1975,9 @@
     cursor: pointer;
   }
   #overview table a {
-    display: inline-block;
-    width: 100%;
-    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    min-width: 44px;
     max-width: 100%;
     min-height: 44px;
     overflow-wrap: anywhere;
@@ -1957,12 +1986,16 @@
   .why {
     margin-top: 0.5rem;
   }
-  .why summary {
+  .why summary,
+  .group-details > summary {
     min-height: 44px;
     display: flex;
     align-items: center;
     cursor: pointer;
     color: var(--accent);
+  }
+  .group-details > summary {
+    font-weight: 600;
   }
   #c6-source-rows {
     display: grid;
@@ -2010,10 +2043,10 @@
   }
   @media (max-width: 600px) {
     #overview {
-      padding: 0.5rem;
+      padding: 0.25rem;
     }
     .panel {
-      padding: 0.5rem;
+      padding: 0.25rem;
     }
     .chart {
       height: 220px;
@@ -2025,6 +2058,7 @@
     }
     table {
       font-size: 0.72rem;
+      table-layout: auto;
     }
   }
 </style>
