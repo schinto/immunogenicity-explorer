@@ -185,6 +185,10 @@ def _rows() -> list[dict[str, str]]:
                 "Number of Patients analyzed for ADA": "10",
                 "Number of ADA+ patients": "1",
                 "Frequency of ADA+ patients": "10",
+                # A naive row whose source type has no fixed link template:
+                # the identifier stays literal and must never become an anchor.
+                "Trial External Source": "Journal Article",
+                "External Source Identifier": "<b>x</b>",
             }
         ),
         # Excluded exposure and a missing denominator row.
@@ -605,7 +609,9 @@ def keyboard_focus_ring_visible(page: Any, selector: str) -> bool:
 
 def touch_edge_activate(page: Any, selector: str) -> None:
     """Touch the inset edge of a control, not just its center."""
-    box = page.locator(selector).first.bounding_box()
+    locator = page.locator(selector).first
+    locator.scroll_into_view_if_needed()
+    box = locator.bounding_box()
     assert box is not None, selector
     page.touchscreen.tap(box["x"] + 3, box["y"] + 3)
 
@@ -615,6 +621,7 @@ def assert_phone_state(page: Any, controls: Sequence[str]) -> None:
     for selector in controls:
         assert page.locator(selector).count() >= 1, f"{selector} is missing"
         assert page.locator(selector).first.is_visible(), f"{selector} is not visible"
+        assert page.locator(selector).first.is_enabled(), f"{selector} is disabled"
     small = undersized_controls(page, controls)
     assert small == [], small
     offenders = hit_test_offenders(page, controls)
@@ -1410,71 +1417,129 @@ def test_repeated_explicit_retry_never_starts_a_second_request(
 # ---------------------------------------------------------------------------
 
 
+CUE = "(opens in a new tab)"
+NCT_URL = "https://clinicaltrials.gov/study/NCT00611208"
+EU_URL = "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
+DOI_URL = "https://doi.org/10.1002/example%28A%29%2BB"
 SOURCE_DESTINATIONS = {
-    "NCT00611208": "https://clinicaltrials.gov/study/NCT00611208",
-    "2004-001236-23": (
-        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
-    ),
-    "10.1002/example(A)+B": "https://doi.org/10.1002/example%28A%29%2BB",
+    "NCT00611208": NCT_URL,
+    "2004-001236-23": EU_URL,
+    "10.1002/example(A)+B": DOI_URL,
 }
-#: Every rendered row/observation unit maps to exactly one expected destination
-#: (or to no link at all) by its trial and arm columns.
-NO_LINK_TRIALS = ("CT1003", "CT1004", "CT1005")
+
+#: Exact expected source per rendered cohort, keyed by the row's observation
+#: label (`trial · arm · ADA target`). Each value is
+#: `(source_type, identifier, href)`; `href is None` means the identifier is
+#: displayed literally and must not become an anchor.
+OBSERVATION_SOURCES: dict[str, tuple[str | None, str | None, str | None]] = {
+    "CT1001 · A1 · Anti-Alpha Antibodies": ("Clinicaltrials.gov", "NCT00611208", NCT_URL),
+    "CT1002 · A1 · Anti-Alpha Antibodies": (
+        "Journal Article",
+        "10.1002/example(A)+B",
+        DOI_URL,
+    ),
+    "CT1001 · A2 · Anti-Alpha Antibodies": (
+        "EU Clinical Trials Register",
+        "2004-001236-23",
+        EU_URL,
+    ),
+    "CT1003 · A1 · Anti-Alpha Antibodies": (None, None, None),
+    "CT1004 · A1 · Anti-Alpha Antibodies": ("FDA Label", "NCT00611208", None),
+    "CT1005 · A1 · Anti-Alpha Antibodies": ("Journal Article", "<b>x</b>", None),
+    "CT1006 · A1 · Anti-Alpha Antibodies": ("Clinicaltrials.gov", "NCT00611208", NCT_URL),
+    "CT1007 · A1 · Anti-Alpha Antibodies": ("Journal Article", "<b>x</b>", None),
+}
+
+EXPOSED_LABELS = [
+    "CT1001 · A1 · Anti-Alpha Antibodies",
+    "CT1002 · A1 · Anti-Alpha Antibodies",
+    "CT1001 · A2 · Anti-Alpha Antibodies",
+    "CT1003 · A1 · Anti-Alpha Antibodies",
+    "CT1004 · A1 · Anti-Alpha Antibodies",
+    "CT1005 · A1 · Anti-Alpha Antibodies",
+]
+BASELINE_LABELS = [
+    "CT1006 · A1 · Anti-Alpha Antibodies",
+    "CT1007 · A1 · Anti-Alpha Antibodies",
+]
 
 
-def expected_source_href(text: str) -> str | None:
-    if "CT1001" in text:
-        return (
-            SOURCE_DESTINATIONS["2004-001236-23"]
-            if "A2" in text
-            else (SOURCE_DESTINATIONS["NCT00611208"])
-        )
-    if "CT1002" in text:
-        return SOURCE_DESTINATIONS["10.1002/example(A)+B"]
-    if "CT1006" in text or "CT1007" in text:
-        return SOURCE_DESTINATIONS["NCT00611208"]
-    if any(trial in text for trial in NO_LINK_TRIALS):
-        return None
-    raise AssertionError(f"unrecognised source unit: {text}")
+def _anchor_report(node_text: str, anchors: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"text": node_text, "anchors": anchors}
 
 
-def assert_surface_sources(page: Any, surface: str, unit: str) -> set[str]:
-    """Assert exact link/no-link behaviour per row on one rendered surface."""
-    units = page.locator(f"{surface} {unit}").evaluate_all(
-        """(nodes) => nodes.map((node) => {
-            const row = node.closest('tr');
-            const rowHeader = row && row.querySelector('th');
-            return {
-                text: (rowHeader ? rowHeader.textContent + ' ' : '') + node.textContent,
-                anchors: [...node.querySelectorAll('a')].map((anchor) => ({
+def assert_source_cell(entry: dict[str, Any], label: str, surface: str) -> None:
+    """Assert one rendered source cell against the exact expectation for its label.
+
+    The expectation is chosen by the exact cohort label, never by substring, so
+    a link on the wrong arm (SC swapped with IV) cannot satisfy another row.
+    """
+    try:
+        source_type, identifier, href = OBSERVATION_SOURCES[label]
+    except KeyError:  # pragma: no cover - guards fixture drift, not product behaviour
+        raise AssertionError(f"{surface}: unexpected observation row {label!r}") from None
+    anchors = entry["anchors"]
+    text = entry["text"]
+    if href is None:
+        assert anchors == [], f"{surface}: {label} must not link: {anchors}"
+        if identifier is None:
+            assert "Not reported" in text, f"{surface}: {label} missing literal: {text}"
+        else:
+            assert identifier in text, f"{surface}: {label} missing literal: {text}"
+        return
+    assert [anchor["href"] for anchor in anchors] == [href], (
+        f"{surface}: {label} link mismatch: {anchors}"
+    )
+    anchor = anchors[0]
+    assert anchor["target"] == "_blank", f"{surface}: {label} target {anchor['target']}"
+    rel = anchor["rel"] or ""
+    assert "noopener" in rel and "noreferrer" in rel, f"{surface}: {label} rel {rel}"
+    # The visible cue is required on every applicable anchor; only the optional
+    # whitespace before it is normalised.
+    assert re.fullmatch(
+        re.escape(identifier or "") + r"\s*\(opens in a new tab\)", anchor["text"]
+    ), f"{surface}: {label} cue mismatch: {anchor['text']!r}"
+
+
+def _data_rows(page: Any, table: str) -> list[dict[str, Any]]:
+    return page.locator(f"{table} tbody tr").evaluate_all(
+        """(rows) => rows.map((row) => ({
+            header: row.querySelector('th') ? row.querySelector('th').textContent.trim() : '',
+            cells: [...row.querySelectorAll('td')].map((cell) => ({
+                text: cell.textContent,
+                anchors: [...cell.querySelectorAll('a')].map((anchor) => ({
                     href: anchor.getAttribute('href'),
                     target: anchor.target,
                     rel: anchor.rel,
                     text: anchor.textContent,
                 })),
-            };
-        })"""
+            })),
+        }))"""
     )
-    assert units, f"{surface} exposes no {unit} units"
-    found: set[str] = set()
-    for entry in units:
-        expected = expected_source_href(entry["text"])
-        anchors = entry["anchors"]
-        if expected is None:
-            assert anchors == [], f"{surface} unexpectedly links: {entry['text']}"
-            continue
-        assert [anchor["href"] for anchor in anchors] == [expected], (
-            f"{surface} link mismatch: {entry['text']} {anchors}"
-        )
-        anchor = anchors[0]
-        assert anchor["target"] == "_blank"
-        assert "noopener" in (anchor["rel"] or "") and "noreferrer" in (anchor["rel"] or "")
-        text = re.sub(r"\s*\(opens in a new tab\)", "", anchor["text"])
-        assert text == next(k for k, v in SOURCE_DESTINATIONS.items() if v == expected), (
-            f"{surface} cue mismatch: {anchor['text']}"
-        )
-        found.add(expected)
-    return found
+
+
+def _c3_groups(page: Any, facet: str) -> dict[str, list[dict[str, Any]]]:
+    rows = page.locator(f"#c3-table-{facet} tbody tr").evaluate_all(
+        """(rows) => rows.map((row) => ({
+            group: row.querySelector('th') ? row.querySelector('th').textContent.trim() : '',
+            units: [...row.querySelectorAll('li')].map((item) => ({
+                text: item.textContent,
+                anchors: [...item.querySelectorAll('a')].map((anchor) => ({
+                    href: anchor.getAttribute('href'),
+                    target: anchor.target,
+                    rel: anchor.rel,
+                    text: anchor.textContent,
+                })),
+            })),
+        }))"""
+    )
+    return {row["group"]: row["units"] for row in rows}
+
+
+def _unit_label(text: str, surface: str) -> str:
+    label, sep, _ = text.partition(": ")
+    assert sep and label in OBSERVATION_SOURCES, f"{surface}: unknown unit {text!r}"
+    return label
 
 
 def test_source_links_use_only_fixed_destinations(
@@ -1490,62 +1555,123 @@ def test_source_links_use_only_fixed_destinations(
     page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
     wait_details(page)
     expand_disclosures(page)
-    baseline_rows = page.locator("#baseline-table tbody tr").count()
-    assert baseline_rows == 2, baseline_rows
 
-    expectations = {
-        ("#observations-table", "tbody tr"): {
-            SOURCE_DESTINATIONS["NCT00611208"],
-            SOURCE_DESTINATIONS["2004-001236-23"],
-            SOURCE_DESTINATIONS["10.1002/example(A)+B"],
+    # Observations: exact label list and exact source cell per label.
+    observations = _data_rows(page, "#observations-table")
+    assert [row["header"] for row in observations] == EXPOSED_LABELS
+    for row in observations:
+        assert_source_cell(row["cells"][-1], row["header"], "#observations-table")
+
+    # Ready baseline branch: both naive rows, including the nonlinkable one.
+    baseline = _data_rows(page, "#baseline-table")
+    assert [row["header"] for row in baseline] == BASELINE_LABELS
+    for row in baseline:
+        assert_source_cell(row["cells"][-1], row["header"], "#baseline-table")
+
+    # Across-studies: exact per arm and label, so a swapped SC/IV destination
+    # cannot be masked by a set comparison over the whole row or table.
+    across = _data_rows(page, "#c4-across-studies-table")
+    assert [(row["header"], row["cells"][0]["text"].strip()) for row in across] == [
+        ("SC", EXPOSED_LABELS[0]),
+        ("SC", EXPOSED_LABELS[1]),
+        ("SC", EXPOSED_LABELS[4]),
+        ("SC", EXPOSED_LABELS[5]),
+        ("IV", EXPOSED_LABELS[2]),
+        ("IV", EXPOSED_LABELS[3]),
+    ]
+    for row in across:
+        assert_source_cell(
+            row["cells"][-1], row["cells"][0]["text"].strip(), "#c4-across-studies-table"
+        )
+
+    # The known nonempty contrast must render, with SC and IV on their own
+    # sides of the row.
+    assert page.locator("#c4-contrasts-table").count() == 1, "known contrast missing"
+    contrasts = _data_rows(page, "#c4-contrasts-table")
+    assert len(contrasts) == 1, contrasts
+    contrast = contrasts[0]
+    assert contrast["header"] == "CT1001"
+    assert contrast["cells"][0]["text"].strip() == "Alpha"
+    assert contrast["cells"][1]["text"].strip() == "Anti-Alpha Antibodies"
+    assert_source_cell(contrast["cells"][2], EXPOSED_LABELS[0], "#c4-contrasts-table SC")
+    assert_source_cell(contrast["cells"][3], EXPOSED_LABELS[2], "#c4-contrasts-table IV")
+
+    # C3: exact group membership and per-observation source on every facet.
+    expected_groups = {
+        "indication": {"Disease A": EXPOSED_LABELS},
+        "route": {
+            "Intravenous": [EXPOSED_LABELS[2], EXPOSED_LABELS[3]],
+            "Subcutaneous": [
+                EXPOSED_LABELS[0],
+                EXPOSED_LABELS[1],
+                EXPOSED_LABELS[4],
+                EXPOSED_LABELS[5],
+            ],
         },
-        ("#baseline-table", "tbody tr"): {SOURCE_DESTINATIONS["NCT00611208"]},
-        ("#c4-across-studies-table", "tbody tr"): {
-            SOURCE_DESTINATIONS["NCT00611208"],
-            SOURCE_DESTINATIONS["2004-001236-23"],
-            SOURCE_DESTINATIONS["10.1002/example(A)+B"],
-        },
+        "modality": {"Protein": EXPOSED_LABELS},
+        "species": {"Human": EXPOSED_LABELS},
     }
-    for (surface, unit), expected in expectations.items():
-        found = assert_surface_sources(page, surface, unit)
-        assert found == expected, (surface, found, expected)
-    # The within-trial contrast surface is checked on its own when present;
-    # the C4 contract also allows a genuine empty contrast set.
-    contrast_table = page.locator("#c4-contrasts-table")
-    if contrast_table.count():
-        rows = contrast_table.locator("tbody tr")
-        assert rows.count() >= 1, contrast_table.inner_text()
-        for index in range(rows.count()):
-            row = rows.nth(index)
-            hrefs = row.locator("a").evaluate_all(
-                "(nodes) => nodes.map((node) => node.getAttribute('href'))"
-            )
-            assert set(hrefs) == {
-                SOURCE_DESTINATIONS["NCT00611208"],
-                SOURCE_DESTINATIONS["2004-001236-23"],
-            }, (row.inner_text(), hrefs)
-    else:
-        assert page.locator("#c4-no-contrasts").count() == 1
-
-    # The literal no-link sources are present on the main table and in every
-    # C3 context detail table, not pooled into one map.
-    for facet in ("indication", "route", "modality", "species"):
+    for facet, groups in expected_groups.items():
         surface = f"#c3-table-{facet}"
         assert page.locator(surface).count() == 1, surface
-        found = assert_surface_sources(page, surface, "li")
-        assert found == {
-            SOURCE_DESTINATIONS["NCT00611208"],
-            SOURCE_DESTINATIONS["2004-001236-23"],
-            SOURCE_DESTINATIONS["10.1002/example(A)+B"],
-        }, (surface, found)
-        texts = page.locator(f"{surface} li").evaluate_all(
-            "(nodes) => nodes.map((node) => node.textContent)"
-        )
-        for trial in ("CT1003", "CT1004", "CT1005"):
-            matches = [text for text in texts if trial in text]
-            assert matches, f"{surface} does not render {trial}"
-            for text in matches:
-                assert "<b>x</b>" in text or trial != "CT1005", text
+        rendered = _c3_groups(page, facet)
+        assert set(rendered) == set(groups), (facet, sorted(rendered))
+        for group, labels in groups.items():
+            units = rendered[group]
+            assert [_unit_label(unit["text"], surface) for unit in units] == labels, (
+                facet,
+                group,
+            )
+            for unit in units:
+                assert_source_cell(unit, _unit_label(unit["text"], surface), f"{surface} {group}")
+
+    # Empty-view baseline branch: the same exact destinations and the same
+    # nonlinkable row are rendered by `#baseline-table-empty`.
+    empty = open_page(chromium_browser)
+    empty.goto(
+        f"{overview_server}/overview?ada_bin=10-20&baseline=1&hide_small=1",
+        wait_until="load",
+    )
+    empty.wait_for_selector("#overview-empty")
+    empty.wait_for_selector("#baseline-table-empty")
+    empty_rows = _data_rows(empty, "#baseline-table-empty")
+    assert [row["header"] for row in empty_rows] == BASELINE_LABELS
+    for row in empty_rows:
+        assert_source_cell(row["cells"][-1], row["header"], "#baseline-table-empty")
+    empty.context.close()
+
+
+def test_source_probe_rejects_swapped_missing_cue_and_wrong_empty_link() -> None:
+    """Negative controls fail through the same per-row source probe.
+
+    Every other gate value is a valid accepted-looking cell; only the named
+    defect is substituted.
+    """
+    anchor = {
+        "href": NCT_URL,
+        "target": "_blank",
+        "rel": "noopener noreferrer",
+        "text": f"NCT00611208 {CUE}",
+    }
+    valid = _anchor_report(f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor)])
+    assert_source_cell(valid, EXPOSED_LABELS[0], "control")
+
+    swapped = _anchor_report(f"Clinicaltrials.gov: NCT00611208 {CUE}", [dict(anchor, href=EU_URL)])
+    with pytest.raises(AssertionError, match="link mismatch"):
+        assert_source_cell(swapped, EXPOSED_LABELS[0], "control")
+
+    missing_cue = _anchor_report(
+        "Clinicaltrials.gov: NCT00611208", [dict(anchor, text="NCT00611208")]
+    )
+    with pytest.raises(AssertionError, match="cue mismatch"):
+        assert_source_cell(missing_cue, EXPOSED_LABELS[0], "control")
+
+    wrong_empty_link = _anchor_report(f"Journal Article: <b>x</b> {CUE}", [dict(anchor)])
+    with pytest.raises(AssertionError, match="must not link"):
+        assert_source_cell(wrong_empty_link, BASELINE_LABELS[1], "control")
+
+    literal = _anchor_report("Journal Article: <b>x</b>", [])
+    assert_source_cell(literal, BASELINE_LABELS[1], "control")
 
 
 def test_c3_source_fields_and_methods_bibliography_are_fixed(
@@ -2003,14 +2129,15 @@ def test_no_script_notice_carries_no_jinja_dashboard(
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     playwright_instance: Any,
-    chromium_browser: Any,
-    webkit_browser: Any,
+    request: pytest.FixtureRequest,
     overview_server: str,
     profile: str,
     scheme: str,
 ) -> None:
     """AC14: 390 CSS px iPhone/Android, both themes, 44 px controls, no clipping."""
-    engine = chromium_browser if profile == "chromium" else webkit_browser
+    engine = request.getfixturevalue(
+        "chromium_browser" if profile == "chromium" else "webkit_browser"
+    )
     page = phone_page(playwright_instance, engine, profile, scheme)
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
@@ -2083,25 +2210,64 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert undersized_controls(page, PHONE_HIT_AREAS) == []
     assert layout_offenders(page)["intrinsic"] == []
 
-    # Detail-failure and summary-failure recovery states keep the same target.
+    # A real toggle, scale change and Reset, activated by touch or keyboard.
+    toggle = "#c2-table .chart-action"
+    touch_edge_activate(page, toggle)
+    page.wait_for_function("() => location.search.includes('ada_bin=')")
+    assert page.locator("#filter-chips li").count() == 2
+    touch_edge_activate(page, toggle)
+    page.wait_for_function("() => !location.search.includes('ada_bin=')")
+    assert page.locator("#filter-chips li").count() == 1
+    page.select_option("#filter-scale", "log")
+    focus_and_activate(page, "#apply-overview-filters")
+    page.wait_for_function("() => location.search.includes('scale=log')")
+    assert page.locator("#filter-chips li").count() == 1
+    focus_and_activate(page, "#reset-overview")
+    page.wait_for_function("() => location.search === ''")
+    assert page.locator("#filter-chips li").count() == 0
+
+    # Detail-failure and summary-failure recovery: the Retry control is really
+    # activated (touch and keyboard) and recovers, not merely sized.
     detail_failure = page.context.new_page()
     detail_failure.route("**/overview/observations*", lambda route: route.abort("failed"))
     detail_failure.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(detail_failure)
     detail_failure.wait_for_selector("#observations-retry")
     expand_disclosures(detail_failure)
-    assert undersized_controls(detail_failure, PHONE_HIT_AREAS) == []
-    assert hit_test_offenders(detail_failure, PHONE_HIT_AREAS) == []
-    assert layout_offenders(detail_failure)["intrinsic"] == []
+    assert_phone_state(
+        detail_failure,
+        [
+            "#observations-retry",
+            "#apply-overview-filters",
+            "#reset-overview",
+            ".why summary",
+        ],
+    )
+    assert keyboard_focus_ring_visible(detail_failure, "#observations-retry")
+    detail_failure.unroute("**/overview/observations*")
+    touch_edge_activate(detail_failure, "#observations-retry")
+    wait_details(detail_failure)
+    assert detail_failure.locator("#observations-table tbody tr").count() == 6
     detail_failure.close()
 
     summary_failure = page.context.new_page()
     summary_failure.route("**/overview/data*", lambda route: route.abort("failed"))
     summary_failure.goto(f"{overview_server}/overview", wait_until="load")
     summary_failure.wait_for_selector("#overview-unavailable")
-    assert undersized_controls(summary_failure, PHONE_HIT_AREAS) == []
-    assert hit_test_offenders(summary_failure, PHONE_HIT_AREAS) == []
-    assert layout_offenders(summary_failure)["intrinsic"] == []
+    assert_phone_state(
+        summary_failure,
+        [
+            "#summary-retry",
+            "#unavailable-cohort-link",
+            "#unavailable-download-link",
+            "#primary-navigation a",
+        ],
+    )
+    assert keyboard_focus_ring_visible(summary_failure, "#summary-retry")
+    summary_failure.unroute("**/overview/data*")
+    focus_and_activate(summary_failure, "#summary-retry")
+    wait_ready(summary_failure)
+    assert summary_failure.locator("#kpi-trials").inner_text().strip() == "5"
     summary_failure.close()
 
     # Baseline-enabled ready state: the separate naive table and every
@@ -2121,7 +2287,9 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             ".why summary",
             ".group-details > summary",
             "#observations-table a",
+            "#baseline-table a",
             "#c4-across-studies-table a",
+            "#c4-contrasts-table a",
             "#c3-table-indication a",
         ],
     )
@@ -2146,7 +2314,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         wait_until="load",
     )
     empty_page.wait_for_selector("#overview-empty")
-    empty_page.wait_for_selector("#baseline-table-empty")
+    empty_page.wait_for_selector("#baseline-table-empty", state="attached")
     assert empty_page.locator("#baseline-table-empty tbody tr").count() == 2
     assert empty_page.locator("#c6-table-empty").count() == 1
     assert_phone_state(empty_page, ["#empty-reset", "#reset-overview", "#baseline-table-empty a"])
@@ -2155,6 +2323,9 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         table = empty_page.locator(table_id)
         assert table.locator("caption").count() == 1, table_id
         assert table.locator('tbody th[scope="row"]').count() >= 1, table_id
+    focus_and_activate(empty_page, "#empty-reset")
+    wait_ready(empty_page)
+    assert empty_page.locator("#kpi-trials").inner_text().strip() == "5"
     empty_page.close()
 
     # Summary loading state: the controlled request is held open, the loading
@@ -2166,10 +2337,44 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     loading_page.wait_for_selector("#loading-overview")
     assert loading_page.locator("#loading-overview").is_visible()
     assert loading_page.locator("#primary-navigation a").count() == 3
-    assert_phone_state(loading_page, [])
+    assert_phone_state(loading_page, ["#primary-navigation a"])
     assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/"]')
     assert held, "the held summary request was never issued"
+    for route in held:
+        route.abort()
     loading_page.close()
+
+    # Held-open *detail* loading: the summary is accepted, so the whole filter
+    # shell stays usable while the observation request is pending.
+    detail_loading = page.context.new_page()
+    held_details: list[Any] = []
+    detail_loading.route("**/overview/observations*", lambda route: held_details.append(route))
+    detail_loading.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(detail_loading)
+    detail_loading.wait_for_selector("#loading-observations")
+    assert detail_loading.locator("#loading-observations").is_visible()
+    assert_phone_state(
+        detail_loading,
+        [
+            "#primary-navigation a",
+            "#apply-overview-filters",
+            "#reset-overview",
+            "#filter-indication",
+            "#filter-route",
+            "#filter-scale",
+            ".why summary",
+        ],
+    )
+    assert keyboard_focus_ring_visible(detail_loading, "#apply-overview-filters")
+    detail_loading.select_option("#filter-route", "Intravenous")
+    focus_and_activate(detail_loading, "#apply-overview-filters")
+    detail_loading.wait_for_function("() => location.search.includes('route=Intravenous')")
+    assert detail_loading.locator("#filter-chips li").count() == 1
+    assert layout_offenders(detail_loading)["intrinsic"] == []
+    assert held_details, "the held detail request was never issued"
+    for route in held_details:
+        route.abort()
+    detail_loading.close()
 
     # No-script shell on the same 390 CSS px profile: the notice and both
     # fallback links exist, expose real targets and stay inside the viewport.
@@ -2190,6 +2395,55 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert nojs.locator("#cohorts tbody tr").count() >= 1
     nojs_context.close()
     page.context.close()
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+def test_phone_hit_probe_rejects_an_unusable_or_occluded_control(
+    playwright_instance: Any,
+    request: pytest.FixtureRequest,
+    overview_server: str,
+    profile: str,
+) -> None:
+    """AC14 negative control: a shrunken or covered control fails the same probe."""
+    engine = request.getfixturevalue(
+        "chromium_browser" if profile == "chromium" else "webkit_browser"
+    )
+    page = phone_page(playwright_instance, engine, profile, "light")
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    assert undersized_controls(page, ["#apply-overview-filters"]) == []
+    assert hit_test_offenders(page, ["#reset-overview"]) == []
+
+    page.add_style_tag(
+        content=(
+            "#apply-overview-filters { width: 1px !important; height: 1px !important;"
+            " min-width: 0 !important; min-height: 0 !important;"
+            " padding: 0 !important; border: 0 !important; overflow: hidden !important; }"
+        )
+    )
+    assert undersized_controls(page, ["#apply-overview-filters"]) != []
+    page.close()
+
+    occluded = phone_page(playwright_instance, engine, profile, "light")
+    occluded.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(occluded)
+    wait_details(occluded)
+    assert hit_test_offenders(occluded, ["#reset-overview"]) == []
+    occluded.evaluate(
+        """() => {
+            const box = document.querySelector('#reset-overview').getBoundingClientRect();
+            const cover = document.createElement('div');
+            cover.id = 'occluder';
+            cover.style.cssText = `position: fixed; left: ${box.left - 2}px;`
+                + ` top: ${box.top - 2}px; width: ${box.width + 4}px;`
+                + ` height: ${box.height + 4}px; z-index: 99999;`
+                + ' background: rgba(0, 0, 0, 0.01);';
+            document.body.appendChild(cover);
+        }"""
+    )
+    assert hit_test_offenders(occluded, ["#reset-overview"]) != []
+    occluded.close()
 
 
 def test_xn_and_wilson_details_are_complete(chromium_browser: Any, overview_server: str) -> None:
@@ -2232,49 +2486,69 @@ def _fresh_phone_context(playwright: Any, browser: Any) -> Any:
     return browser.new_context(**options)
 
 
-def first_view_order_ok(trace: dict[str, Any]) -> bool:
-    """Whether the visible C1/C2 view preceded its two distinct readiness frames.
+def first_view_order_failure(trace: dict[str, Any]) -> str | None:
+    """Return the first failing clause, or ``None`` for an accepted trace.
 
-    The production mark records the exact two animation-frame timestamps it
-    awaited. The visible snapshot must show the exact C1 values and a populated
-    C2 chart (or visible exact C2 cells), and both readiness callbacks must be
-    recorded with visible content, consecutive sequence numbers and increasing
-    timestamps. Any pair of unrelated animation frames, a single frame, or
-    hidden-but-populated DOM therefore fails the predicate.
+    The production mark carries the two frame timestamps it awaited and each
+    callback is tagged with its readiness phase. The predicate requires those
+    exact tagged callbacks, visible content at both, an independent frame
+    witness in which the two frames are consecutive (no intervening animation
+    frame), and the mark/observation request after them. An unrelated visible
+    callback substituted for either readiness callback, an inserted frame, or
+    hidden-but-populated DOM therefore fails through the same clauses.
     """
     snapshot = trace.get("snapshot")
     if not snapshot or not snapshot.get("ok"):
-        return False
-    if trace["mark"] is None or trace["values_visible_at"] is None:
-        return False
-    if trace["mark"] < trace["values_visible_at"]:
-        return False
-    if not trace["observations"]:
-        return False
-    if any(start < trace["mark"] for start in trace["observations"]):
-        return False
+        return "visible-snapshot"
+    mark = trace.get("mark")
+    if mark is None:
+        return "missing-mark"
+    if not trace.get("observations"):
+        return "missing-observations"
+    if any(start < mark for start in trace["observations"]):
+        return "observations-before-mark"
     readiness = snapshot.get("readinessFrames")
     if not isinstance(readiness, list) or len(readiness) != 2:
-        return False
+        return "readiness-length"
     first_time, second_time = readiness
     if not isinstance(first_time, (int, float)) or not isinstance(second_time, (int, float)):
-        return False
+        return "readiness-types"
     if second_time <= first_time:
-        return False
-    before_mark = [frame for frame in trace["frames"] if frame["at"] < trace["mark"]]
-    first = next((frame for frame in before_mark if frame["frameTime"] == first_time), None)
-    second = next((frame for frame in before_mark if frame["frameTime"] == second_time), None)
-    if first is None or second is None or first is second:
-        return False
-    if not (first["visible"] and second["visible"]):
-        return False
-    if second["seq"] <= first["seq"]:
-        return False
-    # The readiness chain awaited these two distinct frames consecutively: no
-    # other frame timestamp may appear between them (callbacks batched into the
-    # first frame share its timestamp and are not an intervening frame).
-    between = [frame for frame in before_mark if first["seq"] < frame["seq"] < second["seq"]]
-    return not any(frame["frameTime"] != first_time for frame in between)
+        return "readiness-order"
+    if mark < second_time:
+        return "mark-before-second-frame"
+    frames = trace.get("frames") or []
+    firsts = [
+        frame
+        for frame in frames
+        if frame.get("phase") == "ready-first" and frame["frameTime"] == first_time
+    ]
+    seconds = [
+        frame
+        for frame in frames
+        if frame.get("phase") == "ready-second" and frame["frameTime"] == second_time
+    ]
+    if not firsts or not seconds:
+        return "readiness-callback-identity"
+    if not (firsts[-1]["visible"] and seconds[-1]["visible"]):
+        return "readiness-callback-hidden"
+    # No other readiness-phase callback may sit between the accepted frames.
+    if any(
+        frame.get("phase") and first_time < frame["frameTime"] < second_time for frame in frames
+    ):
+        return "intervening-readiness-frame"
+    witness = trace.get("witness") or []
+    if first_time not in witness or second_time not in witness:
+        return "witness-missing-frame"
+    first_index = witness.index(first_time)
+    if first_index + 1 >= len(witness) or witness[first_index + 1] != second_time:
+        return "witness-intervening-frame"
+    return None
+
+
+def first_view_order_ok(trace: dict[str, Any]) -> bool:
+    """Whether the visible C1/C2 view preceded its two *readiness* frames."""
+    return first_view_order_failure(trace) is None
 
 
 def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
@@ -2351,6 +2625,22 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                     };
                 };
                 const raf = window.requestAnimationFrame.bind(window);
+                // An independent frame witness runs on every animation frame,
+                // even frames on which no wrapped callback is scheduled, so an
+                // intervening frame between the readiness callbacks is visible.
+                window.__witness = [];
+                const witness = (time) => {
+                    window.__witness.push(time);
+                    // Sample at the end of the frame's task queue, after every
+                    // frame callback (including chart renderers) and layout,
+                    // so a mid-frame transient cannot decide visibility.
+                    setTimeout(() => {
+                        if (window.__valuesVisibleAt === null && window.__viewState().ok)
+                            window.__valuesVisibleAt = performance.now();
+                    }, 0);
+                    raf(witness);
+                };
+                raf(witness);
                 window.__frameSeq = 0;
                 window.requestAnimationFrame = (callback) => raf((time) => {
                     const seq = ++window.__frameSeq;
@@ -2361,6 +2651,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                         frameTime: time,
                         seq,
                         visible: state.ok,
+                        phase: callback.__overviewPhase || null,
                     });
                     callback(time);
                 });
@@ -2460,6 +2751,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                     values_visible_at: window.__valuesVisibleAt,
                     snapshot: window.__markSnapshot,
                     frames: events.filter((entry) => entry.type === 'frame'),
+                    witness: window.__witness,
                     observations: observations.map((entry) => entry.startTime),
                     observationRequests: events
                         .filter((entry) => entry.type === 'observation-request')
@@ -2477,49 +2769,54 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "values_visible_at": trace["values_visible_at"],
             "readiness": trace["snapshot"].get("readinessFrames"),
             "frames": [
-                (frame["seq"], frame["frameTime"], frame["at"], frame["visible"])
+                (frame["seq"], frame["frameTime"], frame.get("phase"), frame["visible"])
                 for frame in trace["frames"]
             ],
+            "witness_tail": trace["witness"][-8:],
+            "phased": [
+                (frame["seq"], frame["frameTime"], frame.get("phase"))
+                for frame in trace["frames"]
+                if frame.get("phase")
+            ],
         }
-        assert first_view_order_ok(trace), order_evidence
+        readiness_pair = trace["snapshot"].get("readinessFrames") or [None, None]
+        order_evidence["witness_between"] = [
+            time
+            for time in trace["witness"]
+            if readiness_pair[0] is not None and readiness_pair[0] <= time <= readiness_pair[1]
+        ]
+        reason = first_view_order_failure(trace)
+        assert reason is None, (reason, order_evidence)
         # Negative control: a mark that fires before the readiness frames fails
         # the same predicate used for the accepted sample.
         premature = dict(trace)
-        premature["mark"] = trace["values_visible_at"]
-        premature["observations"] = [trace["values_visible_at"]]
-        assert not first_view_order_ok(premature), premature
+        premature["mark"] = readiness_pair[0]
+        premature["observations"] = [readiness_pair[0]]
+        assert first_view_order_failure(premature) == "mark-before-second-frame", premature
         # Negative control: one outstanding readiness frame only.
         single = dict(trace)
         readiness = trace["snapshot"]["readinessFrames"]
         single["snapshot"] = dict(trace["snapshot"], readinessFrames=readiness[:1])
-        assert not first_view_order_ok(single), single
-        # Negative control: two unrelated nonconsecutive callbacks.
-        nonconsecutive = dict(trace)
-        last_frame = trace["frames"][-1]
-        nonconsecutive["snapshot"] = dict(
-            trace["snapshot"], readinessFrames=[readiness[0], last_frame["frameTime"]]
-        )
-        assert not first_view_order_ok(nonconsecutive), nonconsecutive
-        # Negative control: unrelated callbacks that share one frame timestamp.
-        same_frame = dict(trace)
-        same_frame["snapshot"] = dict(
-            trace["snapshot"], readinessFrames=[readiness[0], readiness[0]]
-        )
-        assert not first_view_order_ok(same_frame), same_frame
-        # Negative control: an unrelated, not-yet-visible callback in the pair.
-        fake_time = float(readiness[0]) - 1.0
+        assert first_view_order_failure(single) == "readiness-length", single
+        # Negative control: visible data and ordering stay valid, but each
+        # readiness callback is substituted by a visible unrelated callback.
         unrelated = dict(trace)
-        unrelated["frames"] = trace["frames"] + [
-            {
-                "type": "frame",
-                "at": trace["values_visible_at"],
-                "frameTime": fake_time,
-                "seq": -1,
-                "visible": False,
-            }
+        unrelated["frames"] = [
+            dict(frame, phase=None) if frame.get("phase") else frame for frame in trace["frames"]
         ]
-        unrelated["snapshot"] = dict(trace["snapshot"], readinessFrames=[fake_time, readiness[1]])
-        assert not first_view_order_ok(unrelated), unrelated
+        assert first_view_order_failure(unrelated) == "readiness-callback-identity", unrelated
+        # Negative control: an intervening animation frame between the two
+        # readiness frames, seen only through the independent witness.
+        first_time, second_time = readiness
+        witness = list(trace["witness"])
+        first_index = witness.index(first_time)
+        intervening = dict(trace)
+        intervening["witness"] = (
+            witness[: first_index + 1]
+            + [(first_time + second_time) / 2]
+            + witness[first_index + 1 :]
+        )
+        assert first_view_order_failure(intervening) == "witness-intervening-frame", intervening
         # Negative control: the exact accepted-looking DOM is hidden, so the
         # visible-snapshot predicate fails through the production state check.
         hidden = page.evaluate(
@@ -2549,6 +2846,38 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         return float(trace["mark"])
     finally:
         context.close()
+
+
+def test_failed_readiness_chain_never_marks_or_starts_details(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC22: without two distinct frames the mark and details never start."""
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            // Force every animation frame to report the same timestamp, so no
+            // readiness chain can ever observe two distinct frames.
+            const native = window.requestAnimationFrame.bind(window);
+            window.__forcedFrames = 0;
+            window.requestAnimationFrame = (callback) => native(() => {
+                window.__forcedFrames += 1;
+                callback(1.5);
+            });
+        })();"""
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content")
+    page.wait_for_function("() => window.__forcedFrames >= 8")
+    report = page.evaluate(
+        """() => ({
+            marks: performance.getEntriesByName('overview-first-meaningful-view').length,
+            details: performance.getEntriesByType('resource')
+                .filter((entry) => entry.name.includes('/overview/observations')).length,
+        })"""
+    )
+    assert report["marks"] == 0, report
+    assert report["details"] == 0, report
+    page.context.close()
 
 
 @pytest.mark.parametrize("profile", ["desktop-chromium", "android-chromium"])

@@ -521,8 +521,64 @@
     return true;
   }
 
-  function nextFrame(): Promise<number> {
-    return new Promise((resolve) => requestAnimationFrame(resolve));
+  function nextFrame(phase?: "ready-first" | "ready-second"): Promise<number> {
+    return new Promise((resolve) => {
+      const callback = (time: number) => resolve(time);
+      // The phase tag lets the public first-view evidence bind each accepted
+      // frame to this readiness chain instead of to any unrelated callback
+      // that happens to share an animation frame.
+      if (phase) {
+        (callback as FrameRequestCallback & { __overviewPhase?: string }).__overviewPhase = phase;
+      }
+      requestAnimationFrame(callback);
+    });
+  }
+
+  function isCheckVisible(node: Element): boolean {
+    const check = (node as Element & {
+      checkVisibility?: (options: Record<string, boolean>) => boolean;
+    }).checkVisibility;
+    if (check) {
+      return check.call(node, {
+        checkOpacity: true,
+        checkVisibilityCSS: true,
+      });
+    }
+    const style = getComputedStyle(node);
+    if (style.visibility === "hidden" || style.display === "none") return false;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function viewIsVisible(): boolean {
+    // A valid empty/no-match view has its own exact visible diagnostics and no
+    // C1/C2 section; its separate naive baseline still starts after this.
+    const empty = document.getElementById("overview-empty");
+    if (empty && isCheckVisible(empty)) {
+      const c6 = document.getElementById("c6-table-empty");
+      if (!c6 || !isCheckVisible(c6)) return false;
+      const c6Rows = Array.from(c6.querySelectorAll("tbody tr"));
+      return c6Rows.length > 0 && c6Rows.every(isCheckVisible);
+    }
+    // The readiness chain may only start once the exact accepted C1 values and
+    // a populated C2 chart (or its visible exact table) are actually visible.
+    for (const id of ["kpi-trials", "kpi-inns", "kpi-cohorts", "kpi-patients"]) {
+      const node = document.getElementById(id);
+      if (!node || !(node.textContent ?? "").trim() || !isCheckVisible(node)) return false;
+    }
+    const chart = document.getElementById("c2-chart");
+    if (
+      chart &&
+      isCheckVisible(chart) &&
+      chart.clientWidth > 0 &&
+      chart.querySelector("svg path")
+    ) {
+      return true;
+    }
+    const table = document.getElementById("c2-table");
+    if (!table || !isCheckVisible(table)) return false;
+    const rows = Array.from(table.querySelectorAll("tbody tr"));
+    return rows.length > 0 && rows.every(isCheckVisible);
   }
 
   function afterTask(): Promise<void> {
@@ -533,18 +589,31 @@
   }
 
   async function firstMeaningfulView() {
+    // The readiness chain may only start once the exact accepted C1 values and
+    // a populated C2 chart (or its visible exact table) are actually visible;
+    // nothing here marks or starts details if that never happens.
+    let visibleGuard = 0;
+    while (!viewIsVisible() && visibleGuard < 60) {
+      await afterTask();
+      await nextFrame();
+      visibleGuard += 1;
+    }
+    if (!viewIsVisible()) return;
     // Two distinct consecutive animation frames, measured from the callbacks
-    // themselves, prove that the visible C1/C2 view survived one full frame
-    // before the mark and the observation request.
-    let first = await nextFrame();
-    let second = first;
+    // themselves and after the visible values, prove that the visible C1/C2
+    // view survived one full frame before the mark and the observation request.
+    const first = await nextFrame("ready-first");
+    let second = await nextFrame("ready-second");
     let guard = 0;
     while (!(second > first) && guard < 4) {
       await afterTask();
-      second = await nextFrame();
-      if (!(second > first)) first = second;
+      second = await nextFrame("ready-second");
       guard += 1;
     }
+    // A readiness chain that never observed two distinct frames is not proven:
+    // emit no mark and start no details, so the two-stage fetch can never run
+    // ahead of the visible C1/C2 view.
+    if (!(second > first)) return;
     // The mark carries the exact readiness frames so the public evidence can
     // tie the two frames to this chain rather than to unrelated callbacks.
     performance.mark("overview-first-meaningful-view", {
