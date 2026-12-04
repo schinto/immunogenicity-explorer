@@ -322,7 +322,7 @@ def _pinned_dataset_environment(overview_server: str, monkeypatch: pytest.Monkey
 
 @pytest.fixture(scope="session")
 def chromium_browser(playwright_instance: Any) -> Iterator[Any]:
-    instance = playwright_instance.chromium.launch(channel="chromium")
+    instance = playwright_instance.chromium.launch()
     try:
         yield instance
     finally:
@@ -937,7 +937,6 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
 
 
 def test_xn_and_wilson_details_are_complete(chromium_browser: Any, overview_server: str) -> None:
-    """R4/AC14: detail rows carry exact x/n, two-decimal rate and Wilson bounds."""
     page = open_page(chromium_browser)
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_details(page)
@@ -951,3 +950,82 @@ def test_xn_and_wilson_details_are_complete(chromium_browser: Any, overview_serv
     assert small_rows.count() >= 1
     assert "small cohort" in page.locator("#observations-table").inner_text().lower()
     page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# First-view timing budget
+# ---------------------------------------------------------------------------
+
+FIRST_VIEW_BUDGET_MS = 2500
+FIRST_VIEW_SAMPLES = 20
+
+
+def _nearest_rank_p95(values: Sequence[float]) -> float:
+    """Return the nearest-rank 95th percentile of the recorded samples."""
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, int(len(ordered) * 0.95 + 0.999999) - 1))
+    return ordered[index]
+
+
+def _fresh_phone_context(playwright: Any, browser: Any) -> Any:
+    """Return a fresh 390 x 844 Android Chromium context with no stored cache."""
+    options = dict(playwright.devices[PHONE_DEVICES["chromium"]])
+    options.pop("default_browser_type", None)
+    options["viewport"] = dict(PHONE_VIEWPORT)
+    options["color_scheme"] = "light"
+    return browser.new_context(**options)
+
+
+def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
+    """Measure navigation start to the first meaningful view mark once."""
+    if profile == "desktop-chromium":
+        context = browser.new_context(
+            viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
+        )
+    else:
+        context = _fresh_phone_context(playwright, browser)
+    try:
+        page = context.new_page()
+        page.goto(f"{origin}/overview", wait_until="load")
+        page.wait_for_selector("#overview-content")
+        assert page.locator("#kpi-cohorts").inner_text().strip()
+        assert page.locator("#c2-table tbody tr").count() >= 1
+        assert page.locator("#c2-chart").is_visible()
+        page.wait_for_function(
+            "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
+        )
+        return float(
+            page.evaluate(
+                "() => performance.getEntriesByName('overview-first-meaningful-view')[0].startTime"
+            )
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("profile", ["desktop-chromium", "android-chromium"])
+def test_first_view_p95_stays_within_the_profiles_budget(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str, profile: str
+) -> None:
+    """AC22: 20 fresh-context samples per profile, nearest-rank p95 <= 2.5 s."""
+    # One unrecorded warm navigation; the first cold run is diagnostic only.
+    _measure_first_view(chromium_browser, playwright_instance, overview_server, profile)
+    samples = [
+        _measure_first_view(chromium_browser, playwright_instance, overview_server, profile)
+        for _ in range(FIRST_VIEW_SAMPLES)
+    ]
+    p95 = _nearest_rank_p95(samples)
+    print(
+        "FIRST-VIEW p95 "
+        + json.dumps(
+            {
+                "profile": profile,
+                "samples": len(samples),
+                "p95_ms": round(p95, 1),
+                "max_ms": round(max(samples), 1),
+                "budget_ms": FIRST_VIEW_BUDGET_MS,
+            },
+            sort_keys=True,
+        )
+    )
+    assert p95 <= FIRST_VIEW_BUDGET_MS, f"{profile} first-view p95 {p95:.1f} ms"
