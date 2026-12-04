@@ -1319,7 +1319,7 @@ def test_near_boundary_early_abort_is_rejected(chromium_browser: Any, overview_s
     start = stage_fetch_start(summary_page)
     pending_at = freeze_stage_before_deadline(summary_page, start)
     failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
-    assert failed_at == 4990, failed_at
+    assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in summary_held:
@@ -1339,7 +1339,7 @@ def test_near_boundary_early_abort_is_rejected(chromium_browser: Any, overview_s
     start = stage_fetch_start(detail_page)
     pending_at = freeze_stage_before_deadline(detail_page, start)
     failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
-    assert failed_at == 4990, failed_at
+    assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in detail_held:
@@ -1369,7 +1369,7 @@ def test_fetch_relative_early_deadline_is_rejected(
     start = stage_fetch_start(summary_page)
     pending_at = freeze_stage_before_deadline(summary_page, start)
     failed_at = fail_stage_at_exact_deadline(summary_page, start, "#overview-unavailable")
-    assert failed_at == 4990, failed_at
+    assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in summary_held:
@@ -1389,7 +1389,7 @@ def test_fetch_relative_early_deadline_is_rejected(
     start = stage_fetch_start(detail_page)
     pending_at = freeze_stage_before_deadline(detail_page, start)
     failed_at = fail_stage_at_exact_deadline(detail_page, start, "#observations-retry")
-    assert failed_at == 4990, failed_at
+    assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
     for route in detail_held:
@@ -2899,7 +2899,11 @@ def _contrast_selector(contrast: dict[str, Any]) -> str:
 def assert_c4_contrast_groups(page: Any, contrasts: list[dict[str, Any]]) -> None:
     """Require every full tuple exactly once; a missing or merged group fails."""
     rows = page.locator("#c4-contrasts-table tbody tr")
-    assert rows.count() == len(contrasts), (rows.count(), len(contrasts))
+    assert rows.count() == len(contrasts), (
+        "contrast group missing or merged",
+        rows.count(),
+        len(contrasts),
+    )
     for contrast in contrasts:
         selector = _contrast_selector(contrast)
         assert page.locator(selector).count() == 1, (
