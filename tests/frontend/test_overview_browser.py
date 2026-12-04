@@ -665,6 +665,7 @@ def install_deadline_clock(
             window.__stageStarts = [];
             window.__stageFetches = [];
             window.__stageAborts = [];
+            window.__stageAbortCalls = [];
             const originalTimeout = window.setTimeout;
             window.setTimeout = function (callback, delay, ...args) {
                 if (delay === 5000 || delay === 5000 + shift) {
@@ -703,13 +704,20 @@ def install_deadline_clock(
             };
             const originalAbort = AbortController.prototype.abort;
             AbortController.prototype.abort = function (...args) {
-                // Record only the transition from live to aborted. A later
-                // no-op abort() on the same signal must not replace this time.
-                if (!this.signal.aborted) {
-                    window.__stageAborts.push({ time: Date.now(), signal: this.signal });
+                // Every caller, including the on-time no-op below, goes through
+                // this same public method. Calls and actual transitions are
+                // recorded separately: a signal aborts once, but the wrapper
+                // may legitimately be called again on the dead signal.
+                const time = Date.now();
+                const signal = this.signal;
+                const wasAborted = signal.aborted;
+                window.__stageAbortCalls.push({ time, signal, wasAborted });
+                if (!wasAborted) {
+                    window.__stageAborts.push({ time, signal });
                     if (noopAfter > 0) {
+                        const controller = this;
                         originalTimeout.call(window, () => {
-                            originalAbort.call(this);
+                            AbortController.prototype.abort.call(controller);
                         }, noopAfter);
                     }
                 }
@@ -730,6 +738,32 @@ def stage_fetch_start(page: Any) -> int:
     start = page.evaluate("() => window.__stageFetches.at(-1)?.start")
     assert isinstance(start, int), "the stage request was never issued"
     return start
+
+
+def _abort_calls(page: Any) -> dict[str, Any]:
+    """Count wrapper calls and real transitions on the latest request's signal.
+
+    The on-time no-op is issued through the same public ``abort()`` method, so
+    a recorder that treats every call as an abort would report two transitions
+    here. Only one signal actually transitioned: the early one.
+    """
+    return page.evaluate(
+        """() => {
+            const request = window.__stageFetches.at(-1);
+            if (!request) return {error: 'the stage request was never issued'};
+            const calls = window.__stageAbortCalls.filter(
+                (entry) => entry.signal === request.signal
+            );
+            const transitions = window.__stageAborts.filter(
+                (entry) => entry.signal === request.signal
+            );
+            return {
+                calls: calls.length,
+                transitions: transitions.length,
+                was_aborted: calls.map((entry) => entry.wasAborted),
+            };
+        }"""
+    )
 
 
 def freeze_stage_before_deadline(page: Any, start: int) -> int:
@@ -1429,7 +1463,11 @@ def test_onschedule_noop_abort_cannot_mask_an_early_transition(
     assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
-    assert summary_page.evaluate("() => window.__stageAborts.length") == 1
+    assert _abort_calls(summary_page) == {
+        "calls": 2,
+        "transitions": 1,
+        "was_aborted": [False, True],
+    }
     for route in summary_held:
         route.abort()
     summary_page.context.close()
@@ -1450,7 +1488,11 @@ def test_onschedule_noop_abort_cannot_mask_an_early_transition(
     assert 4985 <= failed_at <= 4990, failed_at
     with pytest.raises(AssertionError, match="did not fail at its deadline"):
         assert_deadline_boundary(pending_at_ms=pending_at, failed_at_ms=failed_at)
-    assert detail_page.evaluate("() => window.__stageAborts.length") == 1
+    assert _abort_calls(detail_page) == {
+        "calls": 2,
+        "transitions": 1,
+        "was_aborted": [False, True],
+    }
     for route in detail_held:
         route.abort()
     detail_page.context.close()
@@ -2860,24 +2902,48 @@ def test_table_membership_rejects_same_count_substitution(
 
     The positive control renders the normal filtered ready summary and details
     and passes the exact membership assertion. The negative control replaces one
-    selected reference of a filtered view with a distinct eligible reference
-    that is not already part of that selection, then re-sorts the summary's three
-    parallel arrays so the wire stays schema-valid and ascending. The row count
-    and the accepted summary stay valid, so only the membership assertion can
-    reject the substituted view. A separate malformed out-of-order summary must
-    fail closed instead of rendering partial details.
+    selected reference of a filtered view with a distinct eligible reference of
+    the same exposure that is not already selected. The replacement keeps its
+    own projected rate/small tuple, every panel ref is updated consistently,
+    and the three parallel arrays stay ascending and aligned. The row count and
+    the accepted summary stay valid, the details reach ready, and only the
+    membership assertion rejects the substituted view. A separate malformed
+    out-of-order summary must fail closed instead of rendering partial details.
     """
     # A filtered query so a distinct eligible reference exists outside the
     # current selection while the shared observation snapshot still covers it.
     search = "?route=Subcutaneous"
     summary = _summary_payload(overview_server, search)
     selected = list(summary["plot_points"]["ref"])
-    full = _summary_payload(overview_server)["plot_points"]["ref"]
-    candidates = [ref for ref in full if ref not in selected]
-    assert candidates, (selected, full)
+    full_summary = _summary_payload(overview_server)
+    full_refs = list(full_summary["plot_points"]["ref"])
+    full_index = {
+        ref: (rate, small)
+        for ref, rate, small in zip(
+            full_refs,
+            full_summary["plot_points"]["rate_pct"],
+            full_summary["plot_points"]["small"],
+            strict=True,
+        )
+    }
+    observations = _observation_rows(overview_server)
+    removed = selected[0]
+    exposure = observations[removed]["exposure"]
+    candidates = [
+        ref
+        for ref in full_refs
+        if ref not in selected and observations[ref]["exposure"] == exposure
+    ]
+    assert candidates, (selected, full_refs)
     replacement = candidates[0]
     expected = _expected_table_labels(overview_server, search)
     assert len(expected) == len(selected) >= 2
+    expected_refs = sorted([ref for ref in selected if ref != removed] + [replacement])
+    assert len(expected_refs) == len(selected)
+    assert len(set(expected_refs)) == len(expected_refs)
+    removed_label = _observation_label(observations[removed])
+    replacement_label = _observation_label(observations[replacement])
+    assert removed_label != replacement_label
 
     positive = open_page(chromium_browser)
     positive.goto(f"{overview_server}/overview{search}", wait_until="load")
@@ -2885,16 +2951,40 @@ def test_table_membership_rejects_same_count_substitution(
     assert_table_membership(positive, overview_server, search)
     positive.context.close()
 
+    captured: dict[str, Any] = {}
+
     def substitute_member(route: Any) -> None:
         def mutate(body: dict[str, Any]) -> None:
             points = body["plot_points"]
             triples = list(zip(points["ref"], points["rate_pct"], points["small"], strict=True))
-            # Keep every member distinct and keep the count unchanged.
-            triples[0] = (replacement, *triples[0][1:])
+            # Keep every member distinct, the count unchanged, and give the
+            # replacement its own real projected tuple rather than the removed
+            # member's values.
+            triples = [triple for triple in triples if triple[0] != removed]
+            triples.append((replacement, *full_index[replacement]))
             triples.sort(key=lambda triple: triple[0])
             points["ref"] = [triple[0] for triple in triples]
             points["rate_pct"] = [triple[1] for triple in triples]
             points["small"] = [triple[2] for triple in triples]
+
+            def swap(sequence: list[int]) -> None:
+                for position, value in enumerate(sequence):
+                    if value == removed:
+                        sequence[position] = replacement
+
+            for panel_bin in body["panels"]["c2"]["bins"]:
+                swap(panel_bin["observations"])
+            for facet in body["panels"]["c3"]["facets"]:
+                for group in facet["groups"]:
+                    swap(group["observations"])
+            for arm in ("sc", "iv"):
+                swap(body["panels"]["c4"]["across_studies"][arm])
+            for contrast in body["panels"]["c4"]["contrasts"]:
+                swap(contrast["sc"])
+                swap(contrast["iv"])
+            for year in body["panels"]["c5"]["years"]:
+                swap(year["observations"])
+            captured["body"] = json.loads(json.dumps(body))
 
         _mutated_summary(route, mutate)
 
@@ -2905,12 +2995,40 @@ def test_table_membership_rejects_same_count_substitution(
     assert page.locator("#kpi-cohorts").inner_text().strip() == str(
         summary["panels"]["c1"]["cohorts"]
     )
+    served = captured["body"]
+    served_points = served["plot_points"]
+    assert served_points["ref"] == expected_refs, served_points["ref"]
+    assert served_points["ref"] == sorted(served_points["ref"])
+    assert len(served_points["rate_pct"]) == len(served_points["ref"])
+    assert len(served_points["small"]) == len(served_points["ref"])
+    for ref, rate, small in zip(
+        served_points["ref"],
+        served_points["rate_pct"],
+        served_points["small"],
+        strict=True,
+    ):
+        assert (rate, small) == full_index[ref], (ref, rate, small)
+    members = set(served_points["ref"])
+    for panel_bin in served["panels"]["c2"]["bins"]:
+        assert set(panel_bin["observations"]) <= members
+    for facet in served["panels"]["c3"]["facets"]:
+        for group in facet["groups"]:
+            assert set(group["observations"]) <= members
+    for arm in ("sc", "iv"):
+        assert set(served["panels"]["c4"]["across_studies"][arm]) <= members
+    for contrast in served["panels"]["c4"]["contrasts"]:
+        assert set(contrast["sc"]) <= members and set(contrast["iv"]) <= members
+    for year in served["panels"]["c5"]["years"]:
+        assert set(year["observations"]) <= members
+
     rendered = [
         text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()
     ]
     assert len(rendered) == len(expected), (rendered, expected)
-    assert rendered != expected, "the substitution did not change the member set"
-    assert rendered[0] != expected[0]
+    assert len(set(rendered)) == len(rendered), rendered
+    assert set(rendered) != set(expected), "the substitution did not change the member set"
+    assert removed_label not in rendered, rendered
+    assert replacement_label in rendered, rendered
     with pytest.raises(AssertionError, match="table membership mismatch"):
         assert_table_membership(page, overview_server, search)
     page.context.close()
@@ -2939,25 +3057,38 @@ def test_table_membership_rejects_same_count_substitution(
 def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
     chromium_browser: Any, overview_server: str
 ) -> None:
-    """AC13/AC14: two groups sharing a trial stay distinct by INN and target.
+    """AC13/AC14: two valid groups in one trial stay distinct on every surface.
 
-    Both groups use their own real, matching SC/IV observation arms; only the
-    trial id is shared. The difference chart must plot each group on its own
-    full-tuple coordinate, and the contrast table must render both complete arm
-    rows. The isolated negative removes exactly one of these shared-trial groups
-    and the same group assertion rejects it.
+    Both groups are real observation rows relabelled into one shared trial with
+    their own matching SC/IV arms. The chart assertion reads the categories and
+    point coordinates back from the *applied* ECharts option, so plotting by
+    trial id (both groups share it) or by a colliding label fails. The same
+    integrated chart-and-table assertion rejects a dropped group.
     """
     summary = _summary_payload(overview_server)
-    assert summary["panels"]["c4"]["contrasts"], summary["panels"]["c4"]
-    base = summary["panels"]["c4"]["contrasts"][0]
-    rows = _observation_rows(overview_server)
+    base = json.loads(json.dumps(summary["panels"]["c4"]["contrasts"][0]))
+    payload = _observation_payload(overview_server)
+    rows = _payload_rows(payload)
     rate = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["rate_pct"], strict=True))
     small = dict(zip(summary["plot_points"]["ref"], summary["plot_points"]["small"], strict=True))
     across = summary["panels"]["c4"]["across_studies"]
     sc_ref = next(ref for ref in across["sc"] if rows[ref]["inn"] == "Beta")
     iv_ref = next(ref for ref in across["iv"] if rows[ref]["inn"] == "Beta")
+    trial = base["trial_id"]
+
+    def relabel_group(body: dict[str, Any]) -> None:
+        # The two Beta rows come from different fixture trials; move both into
+        # the shared trial and give each its own matching arm id. Counts, rates,
+        # Wilson bounds and sources stay the rows' own real values.
+        _set_payload_text(body, sc_ref, "trial_id", trial)
+        _set_payload_text(body, sc_ref, "arm_id", f"{trial}_B1_001")
+        _set_payload_text(body, iv_ref, "trial_id", trial)
+        _set_payload_text(body, iv_ref, "arm_id", f"{trial}_B2_001")
+
+    relabel_group(payload)
+    rows = _payload_rows(payload)
     twin = {
-        "trial_id": base["trial_id"],  # share the trial with the first group
+        "trial_id": trial,  # same trial as the first group
         "inn": "Beta",
         "ada_target": base["ada_target"],
         "sc": [sc_ref],
@@ -2968,64 +3099,82 @@ def test_c4_groups_are_keyed_by_full_trial_inn_target_tuple(
         "all_small": small[sc_ref] or small[iv_ref],
     }
     assert twin["sc"] != base["sc"] and twin["iv"] != base["iv"]
+    assert rows[sc_ref]["trial_id"] == rows[iv_ref]["trial_id"] == trial
+    assert rows[sc_ref]["inn"] == rows[iv_ref]["inn"] == "Beta"
+    assert {base["inn"], twin["inn"]} == {base["inn"], "Beta"}
+    assert base["inn"] != twin["inn"]
     mutated = [base, twin]
+
+    def open_with(contrasts: list[dict[str, Any]], relabel: bool) -> Any:
+        page = open_page(chromium_browser)
+
+        def summary_handler(route: Any) -> None:
+            def mutate(body: dict[str, Any]) -> None:
+                body["panels"]["c4"]["contrasts"] = json.loads(json.dumps(contrasts))
+
+            _mutated_summary(route, mutate)
+
+        page.route("**/overview/data*", summary_handler)
+        if relabel:
+            page.route(
+                "**/overview/observations*",
+                lambda route: _mutated_details(route, relabel_group),
+            )
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        return page
+
+    page = open_with(mutated, relabel=True)
+    wait_details(page)
+    assert_c4_groups_and_plot(page, mutated, rows)
+
+    # The same integrated assertion rejects a dropped group.
+    page.context.close()
+    dropped = open_with([base], relabel=True)
+    wait_details(dropped)
+    with pytest.raises(AssertionError, match="contrast group missing or merged"):
+        assert_c4_groups_and_plot(dropped, mutated, rows)
+    dropped.context.close()
+
+    # A separator inside a tuple part must not merge two distinct groups: the
+    # readable labels coincide while the applied categories still differ.
+    collision = [
+        {**base, "inn": "Alpha · Beta", "ada_target": "Anti-X"},
+        {**twin, "inn": "Alpha", "ada_target": "Beta · Anti-X"},
+    ]
     labels = [
         f"{contrast['trial_id']} · {contrast['inn']} · {contrast['ada_target']}"
-        for contrast in mutated
+        for contrast in collision
     ]
-    assert labels[0] != labels[1], labels
+    assert labels[0] == labels[1], labels
+    collide_page = open_with(collision, relabel=False)
+    wait_ready(collide_page)
+    categories, points = _applied_difference_plot(collide_page)
+    assert len(set(categories)) == 2, categories
+    assert {point["label"] for point in points} == {labels[0]}
+    assert_c4_difference_plot(categories, points, collision)
 
-    def duplicate_group(route: Any) -> None:
-        def mutate(body: dict[str, Any]) -> None:
-            body["panels"]["c4"]["contrasts"] = json.loads(json.dumps(mutated))
-
-        _mutated_summary(route, mutate)
-
-    page = open_page(chromium_browser)
-    page.route("**/overview/data*", duplicate_group)
-    page.goto(f"{overview_server}/overview", wait_until="load")
-    wait_details(page)
-    assert_c4_contrast_groups(page, mutated)
-    page.wait_for_function(
-        "() => document.querySelector('#c4-difference-chart')?.dataset.differenceCoordinates"
-    )
-    coordinates = json.loads(
-        page.locator("#c4-difference-chart").get_attribute("data-difference-coordinates") or "[]"
-    )
-    assert coordinates == [
-        {
-            "label": labels[index],
-            "trial_id": contrast["trial_id"],
-            "inn": contrast["inn"],
-            "ada_target": contrast["ada_target"],
-            "difference": contrast["difference_pp"],
-        }
-        for index, contrast in enumerate(mutated)
-    ], coordinates
-    assert len({point["label"] for point in coordinates}) == 2
-    for contrast in mutated:
-        row = page.locator(_contrast_selector(contrast))
-        assert row.count() == 1
-        text = row.inner_text()
-        for ref in (*contrast["sc"], *contrast["iv"]):
-            assert rows[ref]["arm_id"] in text, (rows[ref]["arm_id"], text)
-            assert f"{rows[ref]['x']}/{rows[ref]['n']}" in text, text
-        assert row.locator("th").inner_text().strip() == contrast["trial_id"]
-    page.context.close()
-
-    def drop_group(route: Any) -> None:
-        def mutate(body: dict[str, Any]) -> None:
-            body["panels"]["c4"]["contrasts"] = json.loads(json.dumps([base]))
-
-        _mutated_summary(route, mutate)
-
-    page = open_page(chromium_browser)
-    page.route("**/overview/data*", drop_group)
-    page.goto(f"{overview_server}/overview", wait_until="load")
-    wait_ready(page)
-    with pytest.raises(AssertionError, match="contrast group missing or merged"):
-        assert_c4_contrast_groups(page, mutated)
-    page.context.close()
+    # Trial-only categories collapse both shared-trial groups; the same
+    # assertion must reject the regression.
+    collapsed_categories = [contrast["trial_id"] for contrast in mutated]
+    with pytest.raises(AssertionError, match="duplicate category"):
+        assert_c4_difference_plot(
+            collapsed_categories,
+            [
+                {
+                    "category": collapsed_categories[index],
+                    "label": (
+                        f"{contrast['trial_id']} · {contrast['inn']} · {contrast['ada_target']}"
+                    ),
+                    "trial_id": contrast["trial_id"],
+                    "inn": contrast["inn"],
+                    "ada_target": contrast["ada_target"],
+                    "difference": contrast["difference_pp"],
+                }
+                for index, contrast in enumerate(mutated)
+            ],
+            mutated,
+        )
+    collide_page.context.close()
 
 
 def test_c4_contrast_chart_does_not_send_an_inn_as_a_filter(
@@ -3207,6 +3356,98 @@ def assert_c4_contrast_groups(page: Any, contrasts: list[dict[str, Any]]) -> Non
         )
 
 
+def _applied_difference_plot(page: Any) -> tuple[list[str], list[dict[str, Any]]]:
+    """Read the categories and coordinates the ECharts instance actually kept."""
+    page.wait_for_function(
+        "() => document.querySelector('#c4-difference-chart')?.dataset.differenceCategories"
+    )
+    host = page.locator("#c4-difference-chart")
+    categories = json.loads(host.get_attribute("data-difference-categories") or "[]")
+    points = json.loads(host.get_attribute("data-difference-coordinates") or "[]")
+    return categories, points
+
+
+def assert_c4_difference_plot(
+    categories: list[str], points: list[dict[str, Any]], contrasts: list[dict[str, Any]]
+) -> None:
+    """Require every group on its own applied category and point coordinate.
+
+    Two groups that share a trial therefore need distinct categories, and a
+    category list derived from the trial id (or from a colliding label) is
+    rejected. The point list is the applied series data, so plotting the
+    difference against the wrong key fails here too.
+    """
+    assert len(categories) == len(contrasts), ("category count", categories, len(contrasts))
+    assert len(set(categories)) == len(categories), ("duplicate category", categories)
+    assert len(points) == len(categories), ("point count", len(points), len(categories))
+    assert [point["category"] for point in points] == categories, (points, categories)
+    for index, contrast in enumerate(contrasts):
+        point = points[index]
+        label = f"{contrast['trial_id']} · {contrast['inn']} · {contrast['ada_target']}"
+        assert point["label"] == label, ("point label", point, label)
+        assert point["trial_id"] == contrast["trial_id"], (point, contrast)
+        assert point["inn"] == contrast["inn"], (point, contrast)
+        assert point["ada_target"] == contrast["ada_target"], (point, contrast)
+        assert point["difference"] == contrast["difference_pp"], (point, contrast)
+
+
+def _assert_arm_cell(cell: Any, observation: dict[str, Any], other_arm_ids: list[str]) -> None:
+    """Require one contrast cell to carry that arm's own complete context."""
+    text = cell.inner_text()
+    assert observation["arm_id"] in text, (observation["arm_id"], text)
+    assert f"{observation['x']}/{observation['n']}" in text, text
+    assert f"{observation['rate_pct']:.2f}%" in text, text
+    assert (
+        f"95% Wilson {observation['wilson_lo_pct']:.2f}% – {observation['wilson_hi_pct']:.2f}%"
+    ) in text, text
+    if observation["small"]:
+        assert "n < 10" in text, text
+    source_rate = observation["source_rate_pct"]
+    if source_rate is None:
+        assert "Source rate: Not reported" in text, text
+    else:
+        assert f"Source rate: {source_rate:.2f}% (" in text, text
+        assert f"{_number_text(observation['discrepancy_pp'])} pp" in text, text
+    assert (observation["source_type"] or "Source not reported") in text, text
+    assert (observation["source_identifier"] or "Not reported") in text, text
+    anchors = cell.locator("a")
+    if observation["source_href"]:
+        assert anchors.count() == 1, (observation["source_href"], text)
+        assert anchors.get_attribute("href") == observation["source_href"]
+        assert anchors.get_attribute("target") == "_blank"
+        assert "noopener" in (anchors.get_attribute("rel") or "")
+    else:
+        assert anchors.count() == 0, (observation["source_identifier"], text)
+    for other in other_arm_ids:
+        assert other not in text, (other, text)
+
+
+def assert_c4_groups_and_plot(
+    page: Any, contrasts: list[dict[str, Any]], observations: dict[int, dict[str, Any]]
+) -> None:
+    """Integrated table + applied-chart assertion for every contrast group."""
+    assert_c4_contrast_groups(page, contrasts)
+    for contrast in contrasts:
+        row = page.locator(_contrast_selector(contrast))
+        assert row.count() == 1, ("contrast group missing or merged", contrast)
+        assert row.locator("th").inner_text().strip() == contrast["trial_id"]
+        cells = row.locator("td")
+        assert cells.nth(0).inner_text().strip() == contrast["inn"]
+        assert cells.nth(1).inner_text().strip() == contrast["ada_target"]
+        sc_cell = cells.nth(2)
+        iv_cell = cells.nth(3)
+        iv_ids = [observations[ref]["arm_id"] for ref in contrast["iv"]]
+        sc_ids = [observations[ref]["arm_id"] for ref in contrast["sc"]]
+        assert contrast["sc"], contrast
+        assert contrast["iv"], contrast
+        for ref in contrast["sc"]:
+            _assert_arm_cell(sc_cell, observations[ref], iv_ids)
+        for ref in contrast["iv"]:
+            _assert_arm_cell(iv_cell, observations[ref], sc_ids)
+    categories, points = _applied_difference_plot(page)
+    assert_c4_difference_plot(categories, points, contrasts)
+
+
 def assert_c4_rendered_series(series: list[dict[str, Any]], expected: list[dict[str, Any]]) -> None:
     """Require the rendered ECharts series to carry every exact route/small point."""
     by_series = {}
@@ -3337,11 +3578,15 @@ def test_c4_chart_and_summary_table_map_routes_while_details_are_pending_and_fai
         page.context.close()
 
 
-def _observation_rows(origin: str, search: str = "") -> dict[int, dict[str, Any]]:
-    """Decode the real observation payload into rows keyed by source index."""
+def _observation_payload(origin: str, search: str = "") -> dict[str, Any]:
+    """Fetch the raw observation snapshot served for a query."""
     summary = _summary_payload(origin, search)
     with urllib.request.urlopen(origin + summary["observations_url"], timeout=10) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _payload_rows(payload: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Decode observation columns into rows keyed by source index."""
     rows = {}
     for index in range(payload["rows"]):
         row: dict[str, Any] = {}
@@ -3355,6 +3600,33 @@ def _observation_rows(origin: str, search: str = "") -> dict[int, dict[str, Any]
     return rows
 
 
+def _set_payload_text(payload: dict[str, Any], ref: int, field: str, value: str) -> None:
+    """Replace one textual observation cell, keeping the dictionary coherent."""
+    index = payload["columns"]["source_index"].index(ref)
+    dictionary = payload["dictionaries"][field]
+    if value not in dictionary:
+        dictionary.append(value)
+    payload["columns"][field][index] = dictionary.index(value)
+
+
+def _observation_rows(origin: str, search: str = "") -> dict[int, dict[str, Any]]:
+    """Decode the real observation payload into rows keyed by source index."""
+    return _payload_rows(_observation_payload(origin, search))
+
+
+def _observation_label(observation: dict[str, Any]) -> str:
+    """Render one observation's membership label exactly like the table row."""
+    return " · ".join(
+        part
+        for part in (
+            observation["trial_id"],
+            observation["arm_id"],
+            observation["ada_target"],
+        )
+        if part
+    )
+
+
 def _expected_table_labels(origin: str, search: str = "") -> list[str]:
     """Independent cohort membership for a query, derived from the wire only.
 
@@ -3364,21 +3636,7 @@ def _expected_table_labels(origin: str, search: str = "") -> list[str]:
     """
     summary = _summary_payload(origin, search)
     observations = _observation_rows(origin, search)
-    labels = []
-    for ref in summary["plot_points"]["ref"]:
-        observation = observations[ref]
-        labels.append(
-            " · ".join(
-                part
-                for part in (
-                    observation["trial_id"],
-                    observation["arm_id"],
-                    observation["ada_target"],
-                )
-                if part
-            )
-        )
-    return labels
+    return [_observation_label(observations[ref]) for ref in summary["plot_points"]["ref"]]
 
 
 def assert_table_membership(page: Any, origin: str, search: str) -> None:

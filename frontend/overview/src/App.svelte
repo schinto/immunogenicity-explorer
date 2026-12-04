@@ -1582,17 +1582,19 @@
 
     const c4Diff = chartFor("c4-difference-chart");
     if (c4Diff) {
-      // Each contrast is one full trial/INN/ADA-target tuple. Using the trial
-      // alone would merge two valid groups that share a trial onto one ECharts
-      // category ordinal and overplot equal differences, so the plotted
-      // category and coordinate carry the unambiguous full-tuple label.
-      const diffRows = summary.panels.c4.contrasts.map((contrast) => ({
+      // Each contrast is one full trial/INN/ADA-target tuple. Two valid groups
+      // can share a trial, and their readable labels can even coincide when a
+      // tuple part contains the separator, so the ECharts category is a
+      // collision-free ordinal key. The readable label is presentation only.
+      const diffRows = summary.panels.c4.contrasts.map((contrast, index) => ({
+        key: `c4-${index}`,
         label: `${contrast.trial_id} · ${contrast.inn} · ${contrast.ada_target}`,
         trial_id: contrast.trial_id,
         inn: contrast.inn,
         ada_target: contrast.ada_target,
         difference: contrast.difference_pp,
       }));
+      const diffByKey = new Map(diffRows.map((row) => [row.key, row]));
       c4Diff.setOption(
         {
           animation: false,
@@ -1608,15 +1610,18 @@
           },
           yAxis: {
             type: "category",
-            data: diffRows.map((row) => row.label),
-            axisLabel: { color: colors.secondary },
+            data: diffRows.map((row) => row.key),
+            axisLabel: {
+              color: colors.secondary,
+              formatter: (value: string) => diffByKey.get(value)?.label ?? value,
+            },
           },
           series: [
             {
               type: "scatter",
               symbolSize: 8,
               data: diffRows.map((row) => ({
-                value: [row.difference, row.label],
+                value: [row.difference, row.key],
                 name: row.label,
               })),
               itemStyle: { color: colors.rate },
@@ -1625,8 +1630,47 @@
         },
         true,
       );
+      // Publish the *applied* option, not the input rows: the categories and
+      // point coordinates are read back from ECharts after setOption, so a
+      // regression that plots by trial id (or by a colliding label) is visible
+      // here instead of only in an independent copy of the payload.
+      const applied = c4Diff.getOption() as {
+        yAxis?: { data?: Array<string | number> } | Array<{ data?: Array<string | number> }>;
+        series?:
+          | { data?: Array<{ value?: Array<string | number> } | Array<string | number>> }
+          | Array<{ data?: Array<{ value?: Array<string | number> } | Array<string | number>> }>;
+      };
+      const axisOption = applied.yAxis;
+      const axes = Array.isArray(axisOption) ? axisOption : axisOption ? [axisOption] : [];
+      const categories = (axes[0]?.data ?? []).map((value) => String(value));
+      const categorySet = new Set(categories);
+      const seriesOption = applied.series;
+      const appliedSeries = Array.isArray(seriesOption)
+        ? seriesOption
+        : seriesOption
+          ? [seriesOption]
+          : [];
+      const plotted = (appliedSeries[0]?.data ?? [])
+        .map((item) => {
+          const value = Array.isArray(item) ? item : (item.value ?? []);
+          const key = String(value[1]);
+          const row = diffByKey.get(key);
+          if (!row || !categorySet.has(key)) return null;
+          return {
+            category: key,
+            label: row.label,
+            trial_id: row.trial_id,
+            inn: row.inn,
+            ada_target: row.ada_target,
+            difference: Number(value[0]),
+          };
+        })
+        .filter((point): point is NonNullable<typeof point> => point !== null);
       const diffHost = chartNodes.get("c4-difference-chart");
-      if (diffHost) diffHost.dataset.differenceCoordinates = JSON.stringify(diffRows);
+      if (diffHost) {
+        diffHost.dataset.differenceCategories = JSON.stringify(categories);
+        diffHost.dataset.differenceCoordinates = JSON.stringify(plotted);
+      }
       // The contrast categories are trials, not a filter facet. No chart
       // control maps them onto an unrelated parameter; the adjacent
       // accessible contrast table carries the data equivalent.
