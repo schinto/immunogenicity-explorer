@@ -11,8 +11,8 @@
 //    so attributed plus unattributed reconstructs the emitted total.
 // 3. Verify the build-output module inventory against the approved ECharts
 //    registration.
-// 4. Compare the actual emitted bytes with the spec 004 revision 4 early caps:
-//    560 KiB decoded JavaScript and 200 KiB build-gzip JavaScript, plus the
+// 4. Compare the actual emitted bytes with the spec 004 revision 4 final caps:
+//    640 KiB decoded JavaScript and 224 KiB build-gzip JavaScript, plus the
 //    48 KiB CSS cap. Gzip is measured with `node:zlib` `gzipSync` at level 6,
 //    separately per file, exactly like the build gate. This script exits
 //    non-zero when a cap is exceeded or the registration is wrong. It never
@@ -29,8 +29,8 @@ import { gzipSync } from "node:zlib";
 import { ENTRY_KEY, inventory } from "./inventory.mjs";
 import { registrationProblems } from "./registration.mjs";
 
-const LIMIT_BYTES = 560 * 1024;
-const GZIP_LIMIT_BYTES = 200 * 1024;
+const LIMIT_BYTES = 640 * 1024;
+const GZIP_LIMIT_BYTES = 224 * 1024;
 const CSS_LIMIT_BYTES = 48 * 1024;
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");

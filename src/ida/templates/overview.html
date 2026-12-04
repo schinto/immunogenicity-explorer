@@ -1,5 +1,8 @@
 {% extends "base.html" %}
 {% block content %}
+{# The image build replaces this token with the manifest-selected stylesheet;
+   without a built bundle the whole link is removed rather than left broken. #}
+<link id="overview-styles" rel="stylesheet" href="/assets/overview/__OVERVIEW_CSS_FILE__">
 <h1>Overview</h1>
 <p id="context-notice">{{ context_notice_text }}</p>
 <div id="overview-dashboard" data-overview-shell="js-first"></div>

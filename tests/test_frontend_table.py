@@ -467,9 +467,18 @@ def test_ac3_every_root_state_marks_cohorts_as_the_current_page(
         navigation = re.search(r'<nav\b[^>]*aria-label="Primary"[^>]*>(.*?)</nav>', html, re.S)
         assert navigation is not None, "the primary navigation is missing"
         links = re.findall(r"<a\b([^>]*)>", navigation.group(1))
-        assert len(links) == 1
-        assert tag_attributes(links[0]).get("aria-current") == "page"
-        assert tag_attributes(links[0]).get("href") == "/"
+        # Spec 004 revision 4 extends the shared primary navigation; the
+        # Cohorts destination must still be the single current page here.
+        assert len(links) == 3
+        assert [tag_attributes(link).get("href") for link in links] == [
+            "/",
+            "/overview",
+            "/about/methods",
+        ]
+        cohorts = [link for link in links if tag_attributes(link).get("href") == "/"]
+        assert len(cohorts) == 1
+        assert tag_attributes(cohorts[0]).get("aria-current") == "page"
+        assert [tag_attributes(link).get("aria-current") for link in links] == ["page", None, None]
 
 
 @pytest.mark.parametrize(

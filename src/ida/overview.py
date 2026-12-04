@@ -990,11 +990,11 @@ OVERVIEW_URL_PREFIX = "/assets/overview"
 #: The stable manifest entry key of the overview dashboard.
 OVERVIEW_ENTRY_KEY = "src/main.ts"
 
-#: The owner-approved early decoded production JavaScript cap, including lazy chunks.
-OVERVIEW_JS_BUDGET = 560 * 1024
+#: The owner-approved final decoded production JavaScript cap, including lazy chunks.
+OVERVIEW_JS_BUDGET = 640 * 1024
 
-#: The owner-approved early build-gzip production JavaScript cap (spec 004 revision 4).
-OVERVIEW_JS_GZIP_BUDGET = 200 * 1024
+#: The owner-approved final build-gzip production JavaScript cap (spec 004 revision 4).
+OVERVIEW_JS_GZIP_BUDGET = 224 * 1024
 
 #: The owner-approved decoded production CSS cap on the overview.
 OVERVIEW_CSS_BUDGET = 48 * 1024

@@ -14,6 +14,8 @@
 <p id="site-name">Immunogenicity Explorer</p>
 <nav id="primary-navigation" aria-label="Primary">
 <a href="/"{% if request.url.path == "/" %} aria-current="page"{% endif %}>Cohorts</a>
+<a href="/overview"{% if request.url.path == "/overview" %} aria-current="page"{% endif %}>Overview</a>
+<a href="/about/methods"{% if request.url.path == "/about/methods" %} aria-current="page"{% endif %}>Methods</a>
 </nav>
 </div>
 </header>
