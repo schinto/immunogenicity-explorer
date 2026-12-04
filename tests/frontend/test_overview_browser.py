@@ -1505,14 +1505,20 @@ def test_source_links_use_only_fixed_destinations(
             SOURCE_DESTINATIONS["2004-001236-23"],
             SOURCE_DESTINATIONS["10.1002/example(A)+B"],
         },
-        ("#c4-contrasts-table", "tr div"): {
-            SOURCE_DESTINATIONS["NCT00611208"],
-            SOURCE_DESTINATIONS["2004-001236-23"],
-        },
     }
     for (surface, unit), expected in expectations.items():
         found = assert_surface_sources(page, surface, unit)
         assert found == expected, (surface, found, expected)
+    # The within-trial contrast surface is checked on its own when present;
+    # the C4 contract also allows a genuine empty contrast set.
+    if page.locator("#c4-contrasts-table").count():
+        found = assert_surface_sources(page, "#c4-contrasts-table", "tr div")
+        assert found == {
+            SOURCE_DESTINATIONS["NCT00611208"],
+            SOURCE_DESTINATIONS["2004-001236-23"],
+        }, found
+    else:
+        assert page.locator("#c4-no-contrasts").count() == 1
 
     # The literal no-link sources are present on the main table and in every
     # C3 context detail table, not pooled into one map.
@@ -2255,8 +2261,15 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
         return False
     if not (first["visible"] and second["visible"]):
         return False
-    # The readiness chain awaited these two callbacks consecutively.
-    return second["seq"] == first["seq"] + 1
+    if second["seq"] <= first["seq"]:
+        return False
+    # The readiness chain awaited these two distinct frames consecutively: no
+    # other frame timestamp may appear between them (callbacks batched into the
+    # first frame share its timestamp and are not an intervening frame).
+    between = [frame for frame in before_mark if first["seq"] < frame["seq"] < second["seq"]]
+    if any(frame["frameTime"] != first_time for frame in between):
+        return False
+    return True
 
 
 def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
