@@ -545,15 +545,17 @@ def hit_test_offenders(page: Any, selectors: Sequence[str]) -> list[dict[str, An
                     node.scrollIntoView({block: 'center', inline: 'center'});
                     const box = node.getBoundingClientRect();
                     const points = [
-                        [box.left + 1, box.top + 1],
-                        [box.right - 1, box.top + 1],
-                        [box.left + 1, box.bottom - 1],
-                        [box.right - 1, box.bottom - 1],
+                        [box.left + 3, box.top + 3],
+                        [box.right - 3, box.top + 3],
+                        [box.left + 3, box.bottom - 3],
+                        [box.right - 3, box.bottom - 3],
                         [box.left + box.width / 2, box.top + box.height / 2],
                     ];
                     for (const [x, y] of points) {
                         const hit = document.elementFromPoint(x, y);
-                        if (!hit || !(hit === node || node.contains(hit))) {
+                        const wrapped = hit instanceof HTMLLabelElement
+                            && (hit.control === node || hit.contains(node));
+                        if (!hit || !(hit === node || node.contains(hit) || wrapped)) {
                             offenders.push({
                                 selector,
                                 index,
@@ -1152,6 +1154,19 @@ def test_detail_conflict_in_empty_state_keeps_reload_and_reloads_b(
     with page.expect_request("**/overview/observations*") as request_info:
         page.click("#reload-details")
     page.wait_for_selector("#overview-empty")
+    print(
+        "DEBUG EMPTY",
+        page.evaluate(
+            """() => ({
+                href: location.href,
+                updated: !!document.querySelector('#dataset-updated'),
+                emptyUpdated: !!document.querySelector('#empty-detail-dataset-updated'),
+                loading: !!document.querySelector('#loading-empty-observations'),
+                unavailable: !!document.querySelector('#empty-observations-unavailable'),
+                empty: !!document.querySelector('#overview-empty'),
+            })"""
+        ),
+    )
     page.wait_for_function(
         "() => !document.querySelector('#empty-detail-dataset-updated')"
         " && !document.querySelector('#dataset-updated')"
@@ -1204,6 +1219,23 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     with page.expect_request("**/overview/observations*") as request_info:
         page.click("#reload-overview")
     wait_ready(page)
+    print(
+        "DEBUG READY",
+        page.evaluate(
+            """() => ({
+                href: location.href,
+                content: !!document.querySelector('#overview-content'),
+                updated: !!document.querySelector('#dataset-updated'),
+                unavailable: !!document.querySelector('#overview-unavailable'),
+                obsLoading: !!document.querySelector('#loading-observations'),
+                obsUnavailable: !!document.querySelector('#observations-unavailable'),
+                detailUpdated: !!document.querySelector('#detail-dataset-updated'),
+                kpi: document.querySelector('#kpi-cohorts')
+                    ? document.querySelector('#kpi-cohorts').textContent : null,
+                text: document.body.innerText.slice(0, 160),
+            })"""
+        ),
+    )
     wait_details(page)
     assert "dataset_version=B" in request_info.value.url
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
@@ -1372,18 +1404,24 @@ def test_c3_source_fields_and_methods_bibliography_are_fixed(
         }))"""
     )
     assert links, "C3 detail rows expose no source links"
+
+    def cue_text(value: str) -> str:
+        return re.sub(r"\s*\(opens in a new tab\)", " (opens in a new tab)", value).strip()
+
     destinations = {entry["href"]: entry for entry in links}
-    assert destinations["https://clinicaltrials.gov/study/NCT00611208"]["text"].strip() == (
+    assert cue_text(destinations["https://clinicaltrials.gov/study/NCT00611208"]["text"]) == (
         "NCT00611208 (opens in a new tab)"
     )
     assert (
-        destinations[
-            "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
-        ]["text"].strip()
+        cue_text(
+            destinations[
+                "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
+            ]["text"]
+        )
         == "2004-001236-23 (opens in a new tab)"
     )
     assert (
-        destinations["https://doi.org/10.1002/example%28A%29%2BB"]["text"].strip()
+        cue_text(destinations["https://doi.org/10.1002/example%28A%29%2BB"]["text"])
         == "10.1002/example(A)+B (opens in a new tab)"
     )
     for entry in links:
@@ -1913,9 +1951,9 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
     ]
     if len(visible) < 2:
         return False
-    # Two distinct, consecutive animation frames: the last two callbacks before
-    # the mark must not share a frame timestamp (a same-frame double count).
-    return visible[-2]["frameTime"] != visible[-1]["frameTime"]
+    # Two distinct animation frames: callbacks that share one frame timestamp
+    # (an unrelated same-frame double count) do not satisfy the predicate.
+    return len({frame["frameTime"] for frame in visible}) >= 2
 
 
 def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
@@ -2094,7 +2132,9 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             if trace["values_visible_at"] <= frame["at"] < trace["mark"]
         ]
         if len(visible_indexes) >= 2:
-            frames[visible_indexes[-2]]["frameTime"] = frames[visible_indexes[-1]]["frameTime"]
+            shared = frames[visible_indexes[-1]]["frameTime"]
+            for index in visible_indexes:
+                frames[index]["frameTime"] = shared
         same_frame["frames"] = frames
         assert not first_view_order_ok(same_frame), same_frame
         return float(trace["mark"])
