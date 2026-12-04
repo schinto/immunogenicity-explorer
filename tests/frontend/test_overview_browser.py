@@ -1511,12 +1511,19 @@ def test_source_links_use_only_fixed_destinations(
         assert found == expected, (surface, found, expected)
     # The within-trial contrast surface is checked on its own when present;
     # the C4 contract also allows a genuine empty contrast set.
-    if page.locator("#c4-contrasts-table").count():
-        found = assert_surface_sources(page, "#c4-contrasts-table", "tr div")
-        assert found == {
-            SOURCE_DESTINATIONS["NCT00611208"],
-            SOURCE_DESTINATIONS["2004-001236-23"],
-        }, found
+    contrast_table = page.locator("#c4-contrasts-table")
+    if contrast_table.count():
+        rows = contrast_table.locator("tbody tr")
+        assert rows.count() >= 1, contrast_table.inner_text()
+        for index in range(rows.count()):
+            row = rows.nth(index)
+            hrefs = row.locator("a").evaluate_all(
+                "(nodes) => nodes.map((node) => node.getAttribute('href'))"
+            )
+            assert set(hrefs) == {
+                SOURCE_DESTINATIONS["NCT00611208"],
+                SOURCE_DESTINATIONS["2004-001236-23"],
+            }, (row.inner_text(), hrefs)
     else:
         assert page.locator("#c4-no-contrasts").count() == 1
 
