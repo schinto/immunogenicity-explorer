@@ -2355,8 +2355,8 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
             "#filter-indication",
             "#filter-route",
             "#filter-scale",
-            "#filter-baseline",
-            "#filter-hide-small",
+            'label[for="filter-baseline"]',
+            'label[for="filter-hide-small"]',
             "#baseline-table-empty a",
         ],
     )
