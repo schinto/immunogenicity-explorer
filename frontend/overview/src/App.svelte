@@ -848,6 +848,14 @@
             index = end;
             continue;
           }
+        } else if (Number.isInteger(Number(token))) {
+          // A non-integer literal that rounds to an integer (a long fraction
+          // that collapses under IEEE-754, or an underflowing exponent) must
+          // not reach a count column as a plain integer. Rewrite it with its
+          // exact text so count decoding can reject it as a non-integer token.
+          out += `{"${marker}":${JSON.stringify(token)}}`;
+          index = end;
+          continue;
         }
         out += token;
         index = end;
@@ -971,11 +979,31 @@
       };
       const numeric = (name: string): number | null => {
         const cell = payload.columns[name][index];
+        if (
+          cell !== null
+          && typeof cell === "object"
+          && (cell as ExactIntegerToken)[EXACT_INTEGER] !== undefined
+        ) {
+          const text = (cell as ExactIntegerToken)[EXACT_INTEGER];
+          if (!JSON_NUMBER.test(text)) return null;
+          const value = Number(text);
+          return Number.isFinite(value) ? value : null;
+        }
         return typeof cell === "number" && Number.isFinite(cell) ? cell : null;
       };
       const optionalNumber = (name: string): number | null | undefined => {
         const cell = payload.columns[name][index];
         if (cell === null) return null;
+        if (
+          cell !== null
+          && typeof cell === "object"
+          && (cell as ExactIntegerToken)[EXACT_INTEGER] !== undefined
+        ) {
+          const text = (cell as ExactIntegerToken)[EXACT_INTEGER];
+          if (!JSON_NUMBER.test(text)) return undefined;
+          const value = Number(text);
+          return Number.isFinite(value) ? value : undefined;
+        }
         if (typeof cell === "number" && Number.isFinite(cell)) return cell;
         return undefined;
       };
@@ -1244,7 +1272,7 @@
     const sourceRate = observation.source_rate_pct === null
       ? "Source rate: Not reported"
       : `Source rate: ${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`;
-    return `${observation.arm_id} · ${countText(observation)} · ${formatPct(observation.rate_pct)} · ${formatPct(observation.wilson_lo_pct)} – ${formatPct(observation.wilson_hi_pct)}${observation.small ? " · n < 10" : ""} · ${sourceRate} · ${observation.source_type ?? "Source not reported"}: `;
+    return `${observation.arm_id} · ${countText(observation)} · ${formatPct(observation.rate_pct)} · 95% Wilson ${formatPct(observation.wilson_lo_pct)} – ${formatPct(observation.wilson_hi_pct)}${observation.small ? " · n < 10" : ""} · ${sourceRate} · ${observation.source_type ?? "Source not reported"}: `;
   }
 
   function matchesTheme() {
@@ -1902,7 +1930,7 @@
               <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr data-trial={contrast.trial_id}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr data-trial={contrast.trial_id} data-inn={contrast.inn} data-ada-target={contrast.ada_target}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
                 {/each}
               </tbody>
             </table>
