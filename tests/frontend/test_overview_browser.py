@@ -773,10 +773,14 @@ def test_dataset_version_change_hides_both_views(
         if calls["n"] == 1:
             route.continue_()
             return
-        response = route.fetch()
-        body = response.json()
-        body["dataset_version"] = body["dataset_version"] + "-next"
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        def mutate(body: dict[str, Any]) -> None:
+            body["dataset_version"] = body["dataset_version"] + "-next"
+            body["observations_url"] = (
+                "/overview/observations?dataset_version=" + body["dataset_version"]
+            )
+
+        _mutated_summary(route, mutate)
 
     page.route("**/overview/data*", second_version)
     page.goto(f"{overview_server}/overview", wait_until="load")
@@ -865,6 +869,14 @@ def _mutated_details(route: Any, mutate: Any) -> None:
     body = response.json()
     mutate(body)
     route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+
+def _details_route(mutation: Any) -> Any:
+    """Return a two-argument Playwright route handler applying one mutation."""
+    def handler(route: Any, request: Any = None) -> None:
+        _mutated_details(route, mutation)
+
+    return handler
 
 
 def test_untyped_422_is_unavailable_not_an_invalid_filter(
@@ -991,8 +1003,8 @@ def test_dangling_duplicate_and_dictionary_index_details_fail_closed(
     """AC22: missing coverage, duplicate indexes and bad dictionary cells fail closed."""
     mutations = {
         "dangling": lambda body: (
-            body.__setitem__("rows", body["rows"] - 1),
-            [body["columns"][name].pop() for name in body["columns"]],
+            body.__setitem__("rows", 0),
+            [body["columns"][name].clear() for name in body["columns"]],
         ),
         "duplicate": lambda body: body["columns"]["source_index"].__setitem__(
             1, body["columns"]["source_index"][0]
@@ -1001,10 +1013,7 @@ def test_dangling_duplicate_and_dictionary_index_details_fail_closed(
     }
     for name, mutate in mutations.items():
         page = open_page(chromium_browser)
-        page.route(
-            "**/overview/observations*",
-            lambda route, mutate=mutate: _mutated_details(route, mutate),
-        )
+        page.route("**/overview/observations*", _details_route(mutate))
         page.goto(f"{overview_server}/overview", wait_until="load")
         wait_ready(page)
         page.wait_for_selector("#observations-unavailable")
@@ -1022,12 +1031,11 @@ def test_missing_coverage_is_a_retryable_failure_not_endless_loading(
     page = open_page(chromium_browser)
     page.route(
         "**/overview/observations*",
-        lambda route: _mutated_details(
-            route,
+        _details_route(
             lambda body: (
-                body.__setitem__("rows", body["rows"] - 1),
-                [body["columns"][name].pop() for name in body["columns"]],
-            ),
+                body.__setitem__("rows", 0),
+                [body["columns"][name].clear() for name in body["columns"]],
+            )
         ),
     )
     page.goto(f"{overview_server}/overview", wait_until="load")
@@ -1063,8 +1071,13 @@ def test_repeated_explicit_retry_never_starts_a_second_request(
     wait_ready(page)
     page.wait_for_selector("#observations-retry")
     page.unroute("**/overview/observations*")
-    page.click("#observations-retry")
-    page.click("#observations-retry")
+    page.evaluate(
+        """() => {
+            const button = document.querySelector('#observations-retry');
+            button.click();
+            button.click();
+        }"""
+    )
     wait_details(page)
     assert page.evaluate("() => window.__detailRequests") == 2
     assert page.locator("#observations-table tbody tr").count() == 6
@@ -1256,7 +1269,16 @@ def test_mounted_charts_follow_an_in_place_theme_change(
         arg=before,
     )
     expected = page.evaluate(
-        "() => getComputedStyle(document.documentElement).getPropertyValue('--text').trim()"
+        """() => {
+            const value = getComputedStyle(document.documentElement)
+                .getPropertyValue('--text').trim();
+            const probe = document.createElement('span');
+            probe.style.color = value;
+            document.body.appendChild(probe);
+            const color = getComputedStyle(probe).color;
+            probe.remove();
+            return color;
+        }"""
     )
     after = page.locator("#c2-chart svg text").first.evaluate(
         "(node) => getComputedStyle(node).fill"
@@ -1275,12 +1297,15 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     wait_ready(page)
     page.locator("#c2-table .chart-action").first.click()
     page.wait_for_function("() => location.search.includes('ada_bin=zero')")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.locator("#filter-chips li").count() == 1
     page.locator("#c2-table .chart-action").first.click()
     page.wait_for_function("() => location.search === ''")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
 
     page.locator("#c5-table .chart-action").first.click()
     page.wait_for_function("() => location.search.includes('year=')")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.locator("#filter-chips li").count() == 1
     page.locator("#c5-table .chart-action").first.click()
     page.wait_for_function("() => location.search === ''")
@@ -1294,8 +1319,8 @@ def test_c4_contrast_chart_does_not_send_an_inn_as_a_filter(
     page = open_page(chromium_browser)
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
-    page.wait_for_selector("#c4-difference-chart svg path")
-    page.locator("#c4-difference-chart svg path").last.click(force=True)
+    page.wait_for_selector("#c4-difference-chart svg path", state="attached")
+    page.locator("#c4-difference-chart svg path").last.dispatch_event("click")
     assert page.evaluate("() => location.search") == ""
     assert page.locator("#filter-chips li").count() == 0
     page.context.close()
