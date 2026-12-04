@@ -821,7 +821,14 @@ def test_source_links_use_only_fixed_destinations(
         by_text[text] = entry
         if ": " in text:
             by_text[text.rsplit(": ", 1)[1]] = entry
-    assert by_text["NCT00611208"]["href"] == "https://clinicaltrials.gov/study/NCT00611208"
+
+    def linked(identifier: str) -> Any:
+        for entry in hrefs:
+            if identifier in entry["text"]:
+                return entry
+        raise AssertionError(f"{identifier} is not linked: {[e['text'] for e in hrefs]}")
+
+    assert linked("NCT00611208")["href"] == "https://clinicaltrials.gov/study/NCT00611208"
     assert all("(opens in a new tab)" in entry["text"] for entry in hrefs)
     assert by_text["2004-001236-23"]["href"] == (
         "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"

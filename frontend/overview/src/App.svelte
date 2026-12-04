@@ -1851,6 +1851,10 @@
     border-radius: 0.35rem;
     cursor: pointer;
   }
+  #overview table a {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
   .why {
     margin-top: 0.5rem;
   }
