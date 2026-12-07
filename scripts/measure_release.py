@@ -2529,6 +2529,33 @@ def _check(check_id: str, status: str, **detail: Any) -> dict[str, Any]:
     return {"id": check_id, "status": status, **detail}
 
 
+def _representative_candidates(vocabulary: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Single-facet values in deterministic order, route/indication first.
+
+    The route/indication preference is kept because it selects a clinically
+    meaningful filtered view.  When neither yields a strictly narrower ready
+    view, every remaining canonical vocabulary facet is considered in frozen
+    parameter order (modality, species, randomized, year), so a valid year view
+    is not missed merely because the preferred facets are too wide.
+    """
+    candidates: list[tuple[str, str]] = []
+    for facet in ("route", "indication"):
+        values = vocabulary.get(facet)
+        if isinstance(values, list):
+            candidates.extend(
+                (facet, value) for value in values if isinstance(value, str) and value
+            )
+    for facet in FACET_PARAMS:
+        if facet in {"route", "indication"}:
+            continue
+        values = vocabulary.get(facet)
+        if isinstance(values, list):
+            candidates.extend(
+                (facet, value) for value in values if isinstance(value, str) and value
+            )
+    return candidates
+
+
 def _representative_query(
     transport: HttpTransport,
     vocabulary: Mapping[str, Any],
@@ -2537,19 +2564,33 @@ def _representative_query(
     timeout: float,
     expected_version: str | None,
 ) -> tuple[dict[str, str], dict[str, Any]] | None:
-    """Pick a valid nonempty filtered view narrower than the default, or None."""
-    default_cohorts = None
+    """Pick a valid nonempty filtered view strictly narrower than the default.
+
+    A candidate must be a canonical single-facet query whose own identity and
+    gzip responses pass the unchanged summary validation at the expected
+    dataset version, whose state is ready, and whose C1 cohort population is
+    positive and strictly smaller than the accepted default.  No unfiltered or
+    empty substitute is ever returned.
+    """
+    default_cohorts: int | None = None
     panels = default_payload.get("panels")
     if isinstance(panels, Mapping):
         c1 = panels.get("c1")
         if isinstance(c1, Mapping):
-            default_cohorts = c1.get("cohorts")
-    candidates = [("route", value) for value in vocabulary.get("route", [])] + [
-        ("indication", value) for value in vocabulary.get("indication", [])
-    ]
-    for name, value in candidates:
+            value = c1.get("cohorts")
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                default_cohorts = value
+    if default_cohorts is None:
+        return None
+    seen: set[str] = set()
+    for name, value in _representative_candidates(vocabulary):
+        params = {name: value}
+        query = canonical_query(params)
+        if query in seen:
+            continue
+        seen.add(query)
         record = validate_summary_measurement(
-            measure_query(transport, {name: value}, timeout=timeout), expected_version
+            measure_query(transport, params, timeout=timeout), expected_version
         )
         if not record["ok"]:
             continue
@@ -2559,8 +2600,12 @@ def _representative_query(
         panels = payload.get("panels")
         c1 = panels.get("c1") if isinstance(panels, Mapping) else None
         cohorts = c1.get("cohorts") if isinstance(c1, Mapping) else None
-        if default_cohorts is None or cohorts != default_cohorts:
-            return {name: value}, record
+        if (
+            isinstance(cohorts, int)
+            and not isinstance(cohorts, bool)
+            and 0 < cohorts < default_cohorts
+        ):
+            return params, record
     return None
 
 
@@ -2754,13 +2799,22 @@ def build_report(
         transport, vocabulary, default_payload, timeout=timeout, expected_version=meta_version
     )
     if representative is None:
+        default_count = None
+        panels = default_payload.get("panels")
+        c1 = panels.get("c1") if isinstance(panels, Mapping) else None
+        if isinstance(c1, Mapping):
+            value = c1.get("cohorts")
+            if isinstance(value, int) and not isinstance(value, bool):
+                default_count = value
         report["checks"].append(
             _check(
                 "representative-query",
                 "incomplete",
                 detail=(
-                    "no valid narrower ready filtered view was found in the snapshot "
-                    "vocabulary; no unfiltered fallback is substituted"
+                    "no canonical single-facet view (route, indication, modality, "
+                    "species, randomized, year) is ready, nonempty and strictly "
+                    f"narrower than the default C1 population ({default_count}); "
+                    "no unfiltered fallback is substituted"
                 ),
             )
         )
