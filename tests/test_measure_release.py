@@ -279,6 +279,11 @@ def test_cli_help_documents_the_unprivileged_operator_invocation() -> None:
     assert "docker run" in text
 
 
+def test_absent_content_encoding_means_identity() -> None:
+    assert measure.observed_encoding({}) == "identity"
+    assert measure.observed_encoding({"content-encoding": "GZip"}) == "gzip"
+
+
 def test_gzip_worst_case_bound_counts_stored_block_framing() -> None:
     small = measure.gzip_worst_case_bound(100)
     large = measure.gzip_worst_case_bound(70_000)
@@ -690,11 +695,13 @@ def test_browser_series_uses_20_fresh_contexts_per_profile_and_reports_assets(
         playwright_module=FakePlaywrightModule(),
     )
     assert browser_result["status"] == "pass"
+    assert browser_result["build_gzip"]["substituted_for_network_bytes"] is False
     assert set(browser_result["profiles"]) == {"desktop-chromium", "android-chromium"}
     assert browser_result["pin_discrepancy"] is False
     assert browser_result["runner"]["playwright"] == "1.48.0"
     for profile in browser_result["profiles"].values():
         assert profile["sample_count"] == 20
+        assert profile["fresh_contexts"] == 21  # cold diagnostic plus 20 measured
         assert profile["cold_diagnostic"]["counted"] is False
         assert profile["p95_ms"] <= measure.FIRST_VIEW_GATE_MS
         asset = profile["samples"][0]["assets"][0]

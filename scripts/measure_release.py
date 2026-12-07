@@ -1448,6 +1448,7 @@ def run_browser_series(
                         "cold_diagnostic": {**cold, "counted": False},
                         "samples": measured,
                         "sample_count": len(measured),
+                        "fresh_contexts": len(measured) + 1,
                         "failures": failures,
                         "p95_ms": round(p95, 3),
                         "max_ms": round(max(durations), 3),
