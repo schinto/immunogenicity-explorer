@@ -6352,6 +6352,7 @@ def test_observations_pager_shows_exact_25_25_1_without_extra_requests(
 
     assert_rows(FIFTY_ONE_REFS[:25])
     assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+    assert "Exposed cohort details" in page.locator("#panel-details").inner_text()
     assert page.locator("#observations-prev").is_disabled()
     assert not page.locator("#observations-next").is_disabled()
     history_length = page.evaluate("() => history.length")
@@ -6390,6 +6391,7 @@ def test_observations_pager_shows_exact_25_25_1_without_extra_requests(
     )
     assert_rows(FIFTY_ONE_REFS[:25])
     assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+    assert "Exposed cohort details" in page.locator("#panel-details").inner_text()
 
     # Paging is local: no extra summary or observation request and no history.
     assert len([url for url in starts if "/overview/data" in url]) == 1
