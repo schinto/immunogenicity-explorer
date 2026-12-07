@@ -2030,11 +2030,13 @@ def test_noncanonical_query_or_missing_source_row_fails_closed_and_retries(
             if "/overview/observations" in request.url:
                 sink.append(request.url)
 
+        def malformed(route: Any, request: Any = None, mutate: Any = mutate) -> None:
+            # The pinned runner passes (route, request); bind the mutation
+            # explicitly so it is not shadowed by the request argument.
+            _mutated_summary(route, mutate)
+
         page.on("request", record)
-        page.route(
-            "**/overview/data*",
-            lambda route, mutate=mutate: _mutated_summary(route, mutate),
-        )
+        page.route("**/overview/data*", malformed)
         page.goto(f"{overview_server}/overview?route=Intravenous", wait_until="load")
         page.wait_for_selector("#overview-unavailable")
         assert page.evaluate("() => location.search") == "?route=Intravenous"
