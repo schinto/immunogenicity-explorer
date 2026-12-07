@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 5 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-07 |
 
 Revision 5 updates Overview presentation and interaction on top of [frozen revision 4](https://github.com/schinto/immunogenicity-explorer/blob/bf9698b09c4be2b8b2a97f9b38e0f25e38ad151e/specs/004-overview-dashboard/spec.md). It retains the JS-first dashboard, both existing data projections and versions, pinned stack and performance budgets. This revision does not by itself authorize implementation or release.
 
