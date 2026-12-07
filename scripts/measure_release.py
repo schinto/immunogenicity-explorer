@@ -2556,21 +2556,61 @@ def _representative_candidates(vocabulary: Mapping[str, Any]) -> list[tuple[str,
     return candidates
 
 
-def _representative_query(
+@dataclass
+class _RepresentativeSelection:
+    """Outcome of the representative-view search with a truthful diagnostic."""
+
+    params: dict[str, str] | None
+    record: dict[str, Any] | None
+    detail: str
+
+
+def _representative_miss_detail(
+    default_cohorts: int,
+    validation_failures: Sequence[str],
+    non_qualifying: Sequence[str],
+) -> str:
+    """Explain why no view qualified, distinguishing why each candidate missed."""
+    parts: list[str] = []
+    if validation_failures:
+        shown = ", ".join(validation_failures[:3])
+        if len(validation_failures) > 3:
+            shown += ", ..."
+        parts.append(
+            f"{len(validation_failures)} canonical single-facet candidate(s) failed "
+            f"identity/gzip validation at the expected dataset version: {shown}"
+        )
+    if non_qualifying:
+        shown = ", ".join(non_qualifying[:3])
+        if len(non_qualifying) > 3:
+            shown += ", ..."
+        parts.append(
+            f"{len(non_qualifying)} validated candidate(s) were not a ready, nonempty, "
+            f"strictly narrower view than the default C1 population ({default_cohorts}): "
+            f"{shown}"
+        )
+    if not parts:
+        parts.append("no canonical single-facet candidate exists in the vocabulary")
+    return "; ".join(parts) + "; no unfiltered fallback is substituted"
+
+
+def _select_representative_query(
     transport: HttpTransport,
     vocabulary: Mapping[str, Any],
     default_payload: Mapping[str, Any],
     *,
     timeout: float,
     expected_version: str | None,
-) -> tuple[dict[str, str], dict[str, Any]] | None:
+) -> _RepresentativeSelection:
     """Pick a valid nonempty filtered view strictly narrower than the default.
 
     A candidate must be a canonical single-facet query whose own identity and
     gzip responses pass the unchanged summary validation at the expected
     dataset version, whose state is ready, and whose C1 cohort population is
     positive and strictly smaller than the accepted default.  No unfiltered or
-    empty substitute is ever returned.
+    empty substitute is ever returned.  The miss diagnostic distinguishes
+    candidates rejected by validation from valid views that were empty or not
+    strictly narrower.
     """
     default_cohorts: int | None = None
     panels = default_payload.get("panels")
@@ -2581,8 +2621,15 @@ def _representative_query(
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 default_cohorts = value
     if default_cohorts is None:
-        return None
+        return _RepresentativeSelection(
+            None,
+            None,
+            "the accepted default summary has no positive C1 cohort population; "
+            "no unfiltered fallback is substituted",
+        )
     seen: set[str] = set()
+    validation_failures: list[str] = []
+    non_qualifying: list[str] = []
     for name, value in _representative_candidates(vocabulary):
         params = {name: value}
         query = canonical_query(params)
@@ -2593,9 +2640,11 @@ def _representative_query(
             measure_query(transport, params, timeout=timeout), expected_version
         )
         if not record["ok"]:
+            validation_failures.append(query)
             continue
         payload = record["identity"].get("payload")
         if not isinstance(payload, Mapping) or payload.get("state") != "ready":
+            non_qualifying.append(query)
             continue
         panels = payload.get("panels")
         c1 = panels.get("c1") if isinstance(panels, Mapping) else None
@@ -2605,8 +2654,34 @@ def _representative_query(
             and not isinstance(cohorts, bool)
             and 0 < cohorts < default_cohorts
         ):
-            return params, record
-    return None
+            return _RepresentativeSelection(params, record, "")
+        non_qualifying.append(query)
+    return _RepresentativeSelection(
+        None,
+        None,
+        _representative_miss_detail(default_cohorts, validation_failures, non_qualifying),
+    )
+
+
+def _representative_query(
+    transport: HttpTransport,
+    vocabulary: Mapping[str, Any],
+    default_payload: Mapping[str, Any],
+    *,
+    timeout: float,
+    expected_version: str | None,
+) -> tuple[dict[str, str], dict[str, Any]] | None:
+    """Backwards-compatible wrapper returning only a successful selection."""
+    selection = _select_representative_query(
+        transport,
+        vocabulary,
+        default_payload,
+        timeout=timeout,
+        expected_version=expected_version,
+    )
+    if selection.params is None or selection.record is None:
+        return None
+    return selection.params, selection.record
 
 
 def build_report(
@@ -2786,74 +2861,103 @@ def build_report(
     report["checks"].append(
         _check("default-summary", "fail" if default_errors else "pass", errors=default_errors)
     )
-    if not isinstance(default_payload, Mapping):
-        report["checks"].append(
-            _check("representative-query", "incomplete", detail="default summary unavailable")
-        )
-        report["status"] = _overall(report["checks"])
-        return report
-    vocabulary = default_payload.get("vocabulary")
+    vocabulary = default_payload.get("vocabulary") if isinstance(default_payload, Mapping) else None
     if not isinstance(vocabulary, Mapping):
         vocabulary = {}
-    representative = _representative_query(
-        transport, vocabulary, default_payload, timeout=timeout, expected_version=meta_version
-    )
-    if representative is None:
-        default_count = None
-        panels = default_payload.get("panels")
-        c1 = panels.get("c1") if isinstance(panels, Mapping) else None
-        if isinstance(c1, Mapping):
-            value = c1.get("cohorts")
-            if isinstance(value, int) and not isinstance(value, bool):
-                default_count = value
+    # The representative series may only be selected and timed against an
+    # accepted default pair at a known expected dataset version.  A rejected
+    # default keeps its failure status, but no passing representative series is
+    # fabricated on top of it.
+    prerequisite_errors: list[str] = []
+    if default_errors:
+        prerequisite_errors.append(
+            "the default summary failed identity/gzip validation at the expected "
+            "dataset version: " + ", ".join(default_errors)
+        )
+    if not meta_version:
+        prerequisite_errors.append(
+            "the expected dataset version is unavailable from GET /api/v2/meta"
+        )
+    if prerequisite_errors:
         report["checks"].append(
             _check(
                 "representative-query",
                 "incomplete",
                 detail=(
-                    "no canonical single-facet view (route, indication, modality, "
-                    "species, randomized, year) is ready, nonempty and strictly "
-                    f"narrower than the default C1 population ({default_count}); "
-                    "no unfiltered fallback is substituted"
+                    "cannot select a representative filtered view because "
+                    + "; ".join(prerequisite_errors)
+                    + "; no unfiltered fallback is substituted"
                 ),
             )
         )
+    elif not isinstance(default_payload, Mapping):
+        report["checks"].append(
+            _check("representative-query", "incomplete", detail="default summary unavailable")
+        )
+        report["status"] = _overall(report["checks"])
+        return report
     else:
-        representative_params, representative_record = representative
-        representative_path = query_path("/overview/data", representative_params)
-        representative_series = run_series(
-            "overview-representative",
+        selection = _select_representative_query(
             transport,
-            representative_path,
-            gate_ms=OVERVIEW_GATE_MS,
-            samples=args.samples,
+            vocabulary,
+            default_payload,
             timeout=timeout,
-            gate_note=f"representative filtered query: {canonical_query(representative_params)}",
+            expected_version=meta_version,
         )
-        series.append(representative_series)
-        report["api"]["representative_query"] = canonical_query(representative_params)
-        report["checks"].append(
-            _check(
-                "timing:overview-representative",
-                representative_series["status"],
-                p95_ms=representative_series["p95_ms"],
-                gate_ms=representative_series["gate_ms"],
-                query=canonical_query(representative_params),
-                sample_count=representative_series["sample_count"],
-                failures=len(representative_series["failures"]),
-                warmup_ok=all(warmup["ok"] for warmup in representative_series["warmups"]),
-                errors=representative_series["errors"],
+        if selection.params is None or selection.record is None:
+            default_count = None
+            panels = default_payload.get("panels")
+            c1 = panels.get("c1") if isinstance(panels, Mapping) else None
+            if isinstance(c1, Mapping):
+                value = c1.get("cohorts")
+                if isinstance(value, int) and not isinstance(value, bool):
+                    default_count = value
+            report["checks"].append(
+                _check(
+                    "representative-query",
+                    "incomplete",
+                    default_cohorts=default_count,
+                    detail=selection.detail,
+                )
             )
-        )
-        report["checks"].append(
-            summary_size_check(
-                "representative",
-                representative_params,
-                representative_record["identity"],
-                representative_record["gzip"],
-                meta_version,
+        else:
+            representative_params, representative_record = selection.params, selection.record
+            representative_path = query_path("/overview/data", representative_params)
+            representative_series = run_series(
+                "overview-representative",
+                transport,
+                representative_path,
+                gate_ms=OVERVIEW_GATE_MS,
+                samples=args.samples,
+                timeout=timeout,
+                gate_note=(
+                    f"representative filtered query: {canonical_query(representative_params)}"
+                ),
             )
-        )
+            series.append(representative_series)
+            report["api"]["representative_query"] = canonical_query(representative_params)
+            report["checks"].append(
+                _check(
+                    "timing:overview-representative",
+                    representative_series["status"],
+                    p95_ms=representative_series["p95_ms"],
+                    gate_ms=representative_series["gate_ms"],
+                    query=canonical_query(representative_params),
+                    sample_count=representative_series["sample_count"],
+                    failures=len(representative_series["failures"]),
+                    warmup_ok=all(warmup["ok"] for warmup in representative_series["warmups"]),
+                    errors=representative_series["errors"],
+                )
+            )
+            report["checks"].append(
+                summary_size_check(
+                    "representative",
+                    representative_params,
+                    representative_record["identity"],
+                    representative_record["gzip"],
+                    meta_version,
+                )
+            )
 
     # Owner-approved sampled size gate: no exhaustive sweep, no heuristic ceiling.
     coverage = sampled_size_gate(
@@ -3081,7 +3185,9 @@ def build_report(
     # Browser evidence.  It is mandatory for a release run; a missing runner is
     # incomplete, never a silent pass.
     try:
-        expected = expected_first_view(default_payload)
+        expected = expected_first_view(
+            default_payload if isinstance(default_payload, Mapping) else {}
+        )
     except ValueError as error:
         report["checks"].append(_check("browser-first-view", "incomplete", errors=[str(error)]))
         report["status"] = _overall(report["checks"])

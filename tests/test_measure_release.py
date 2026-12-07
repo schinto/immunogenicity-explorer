@@ -1880,6 +1880,68 @@ def test_missing_narrower_filtered_view_is_none_not_an_unfiltered_fallback() -> 
     assert representative is None
 
 
+def test_selector_rejects_a_larger_ready_candidate_and_keeps_searching() -> None:
+    """A pair-validated ready view larger than the default must not be selected.
+
+    Regression for a ``!=`` comparison: the preferred route view is ready and
+    pair-validated but has more cohorts than the accepted default, so the
+    search must continue and pick the genuinely narrower later candidate.
+    """
+
+    def mutator(params: dict[str, str], payload: dict[str, Any]) -> None:
+        if params == {"route": "Intravenous"}:
+            payload["panels"]["c1"]["cohorts"] = 9
+        elif params == {"year": "2026"}:
+            payload["panels"]["c1"]["cohorts"] = 3
+
+    transport = FixtureTransport(summary_mutator=mutator)
+    default = json.loads(json.dumps(summary_payload({})))
+    assert default["panels"]["c1"]["cohorts"] == 6
+
+    larger = measure.validate_summary_measurement(
+        measure.measure_query(transport, {"route": "Intravenous"}, timeout=5.0), VERSION
+    )
+    assert larger["ok"], larger["errors"]
+    assert larger["identity"]["payload"]["panels"]["c1"]["cohorts"] == 9
+
+    selection = measure._select_representative_query(
+        transport, VOCABULARY, default, timeout=5.0, expected_version=VERSION
+    )
+    assert selection.params == {"year": "2026"}
+    assert selection.record is not None
+    assert selection.record["identity"]["payload"]["panels"]["c1"]["cohorts"] == 3
+
+
+def test_no_selection_diagnostic_distinguishes_rejected_from_non_narrower() -> None:
+    """The miss reason must not claim 'non-narrower' when candidates were rejected."""
+    default = json.loads(json.dumps(summary_payload({})))
+    candidates = {
+        measure.canonical_query({name: value})
+        for name, value in measure._representative_candidates(VOCABULARY)
+    }
+    rejected = measure._select_representative_query(
+        FixtureTransport(stale_version_for=frozenset(candidates)),
+        VOCABULARY,
+        default,
+        timeout=5.0,
+        expected_version=VERSION,
+    )
+    assert rejected.params is None
+    assert "failed identity/gzip validation" in rejected.detail
+    assert "not a ready, nonempty" not in rejected.detail
+
+    non_narrower = measure._select_representative_query(
+        FixtureTransport(no_narrower=True),
+        VOCABULARY,
+        default,
+        timeout=5.0,
+        expected_version=VERSION,
+    )
+    assert non_narrower.params is None
+    assert "not a ready, nonempty" in non_narrower.detail
+    assert "failed identity/gzip validation" not in non_narrower.detail
+
+
 @contextmanager
 def _real_overview_origin(
     monkeypatch: pytest.MonkeyPatch, directory: Path, rows: list[dict[str, str]]
@@ -2068,16 +2130,46 @@ def test_no_qualifying_view_fails_closed_at_the_report_boundary(
             is None
         )
 
-        args = args_for(tmp_path, "--samples", "20", "--random-queries", "5")
+        args = args_for(tmp_path, "--samples", "20", "--random-queries", "2000")
         report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
         assert report["status"]["status"] == "incomplete", report["status"]
         assert report["status"]["exit_code"] == 2
-        assert "representative-query" in report["status"]["incomplete_checks"]
+        # Run the full protocol so the representative query is the sole reason
+        # for the incomplete result, not a deliberately under-sampled run.
+        assert report["status"]["failed_checks"] == []
+        assert report["status"]["incomplete_checks"] == ["representative-query"]
         check = next(c for c in report["checks"] if c["id"] == "representative-query")
         assert check["status"] == "incomplete"
         assert "no unfiltered fallback" in check["detail"]
         assert "representative_query" not in report["api"]
+        assert len(report["api"]["series"]) == 3
         assert "timing:overview-representative" not in {item["id"] for item in report["checks"]}
+
+
+def test_rejected_default_voids_the_representative_series_and_stays_incomplete(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default that fails pair validation cannot back a passing representative."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    transport = FixtureTransport(stale_version_for=frozenset({""}))
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    # The overall result stays the genuine failure of the rejected default.
+    assert report["status"]["status"] == "fail", report["status"]
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "fail"
+    assert any("dataset-version" in error for error in default_check["errors"])
+
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert "failed identity/gzip validation" in check["detail"]
+    assert "no unfiltered fallback" in check["detail"]
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "summary-size:representative" not in ids
 
 
 # ---------------------------------------------------------------------------
