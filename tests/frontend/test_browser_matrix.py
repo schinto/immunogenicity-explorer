@@ -1013,14 +1013,20 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
         assert page.locator("#cohorts tbody tr").count() == 50
         return
     if mode == "doi":
-        page.route(
+        # AC19: the source link opens a new tab, so the activation lands in a
+        # popup. The context route keeps that popup offline, exactly like the
+        # existing overview source-link tests.
+        page.context.route(
             "https://doi.org/**",
             lambda route: route.fulfill(
                 status=200, content_type="text/html", body="<title>DOI</title>"
             ),
         )
-        page.locator(selector).first.tap(position=corner)
-        page.wait_for_url(f"https://doi.org/{DOI_TEXT}")
+        with page.expect_popup() as popup_info:
+            page.locator(selector).first.tap(position=corner)
+        popup = popup_info.value
+        popup.wait_for_url(f"https://doi.org/{DOI_TEXT}")
+        assert popup.url == f"https://doi.org/{DOI_TEXT}"
         return
 
     # Navigation link: a new document must load the bare cohort root. A marker

@@ -392,6 +392,40 @@ def test_ac1_unavailable_page_carries_notice_attribution_and_linked_doi() -> Non
     assert_notice_and_attribution(response.text)
 
 
+#: The visible new-tab cue, worded exactly as in the Methods bibliography.
+NEW_TAB_CUE = "(opens in a new tab)"
+
+
+def test_ac19_footer_doi_link_follows_the_external_link_contract(
+    root_client: TestClient,
+) -> None:
+    """The footer DOI link is the fixed resolver, opens a new tab and says so."""
+    html = without_comments(root_client.get("/").text)
+    footer = re.search(r'<footer id="footer">(.*?)</footer>', html, re.S)
+    assert footer is not None, "the page has no footer with id 'footer'"
+    inner = footer.group(1)
+
+    anchors = [
+        (tag_attributes(raw), text)
+        for raw, text in re.findall(r"<a\b([^>]*)>(.*?)</a>", inner, re.S)
+        if text.strip() == DOI
+    ]
+    assert len(anchors) == 1, "the footer links the DOI exactly once"
+    attributes, _ = anchors[0]
+    assert attributes["href"] == DOI_URL
+    assert attributes["target"] == "_blank"
+    assert attributes["rel"] == "noopener noreferrer"
+
+    anchor = (
+        f'<a class="doi-link" href="{DOI_URL}" target="_blank" rel="noopener noreferrer">{DOI}</a>'
+    )
+    assert anchor in inner, "the footer keeps the fixed destination and visible identifier"
+    assert f'{anchor}<span class="methods-new-tab"> {NEW_TAB_CUE}</span>' in inner, (
+        "the new-tab wording must follow the DOI link"
+    )
+    assert NEW_TAB_CUE in footer_text(html)
+
+
 def test_ac1_notice_sits_between_the_filters_and_the_results(root_client: TestClient) -> None:
     """A populated root page shows the notice before any cohort row."""
     response = root_client.get("/")
