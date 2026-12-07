@@ -12,7 +12,7 @@
 //
 // Node and zlib versions and the build-output module inventory are recorded in
 // `bundle-metrics.json` next to the manifest. The script exits non-zero when
-// either the 560 KiB decoded cap or the 200 KiB build-gzip cap is exceeded, or
+// either the 640 KiB decoded cap or the 224 KiB build-gzip cap is exceeded, or
 // when a required module registration is missing. It never raises a cap.
 //
 // `measureBundle()` is exported so the regression suite can execute the real
@@ -30,8 +30,8 @@ import { inventory } from "./inventory.mjs";
 import { REQUIRED_INSTALLERS } from "./registration.mjs";
 
 export const DEFAULT_CAPS = Object.freeze({
-  decodedJsBytes: 560 * 1024,
-  gzipJsBytes: 200 * 1024,
+  decodedJsBytes: 640 * 1024,
+  gzipJsBytes: 224 * 1024,
   decodedCssBytes: 48 * 1024,
 });
 

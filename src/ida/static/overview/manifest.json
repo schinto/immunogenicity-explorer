@@ -1,0 +1,11 @@
+{
+  "src/main.ts": {
+    "file": "entry-C_0GdEon.js",
+    "name": "main",
+    "src": "src/main.ts",
+    "isEntry": true,
+    "css": [
+      "assets/main-BrMU9hSv.css"
+    ]
+  }
+}

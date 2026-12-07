@@ -8,8 +8,8 @@ manifest-selected entry and every reachable chunk under
 `ida/static/overview/`, and the existing `/assets` mount must serve exactly
 those bytes same-origin with the expected media types and no HTML fallback.
 
-Spec 004 revision 4 sets the early production bundle gate at 560 KiB
-(573,440 bytes) decoded JavaScript and 200 KiB (204,800 bytes) gzip
+Spec 004 revision 4 sets the final production bundle gate at 640 KiB
+(655,360 bytes) decoded JavaScript and 224 KiB (229,376 bytes) gzip
 JavaScript, with the 48 KiB decoded CSS cap unchanged. The decoded total is
 summed from the installed files; the gzip total is measured by the pinned
 build Node's `node:zlib` `gzipSync` at level 6 and shipped next to the bundle
@@ -120,8 +120,8 @@ def test_the_manifest_resolves_the_content_addressed_entry() -> None:
     assert entry_file != "main.js"
     assert any(entry["file"] == entry_file and not entry["lazy"] for entry in bundle["chunks"])
     assert bundle["decoded_js_bytes"] > 0
-    assert bundle["budget_bytes"] == OVERVIEW_JS_BUDGET == 560 * 1024
-    assert bundle["gzip_budget_bytes"] == OVERVIEW_JS_GZIP_BUDGET == 200 * 1024
+    assert bundle["budget_bytes"] == OVERVIEW_JS_BUDGET == 640 * 1024
+    assert bundle["gzip_budget_bytes"] == OVERVIEW_JS_GZIP_BUDGET == 224 * 1024
     assert bundle["css_budget_bytes"] == OVERVIEW_CSS_BUDGET == 48 * 1024
 
 
@@ -157,6 +157,20 @@ def test_the_referenced_css_is_served_as_css_when_emitted() -> None:
         assert response.status_code == 200
         assert response.headers["content-type"].split(";")[0].strip().lower() == "text/css"
         assert response.content == path.read_bytes()
+
+
+def test_the_shared_stylesheet_counts_toward_the_css_budget() -> None:
+    """AC15: the 48 KiB CSS cap covers the shared shell stylesheet plus Vite CSS."""
+    bundle = overview_bundle()
+    shared = fetch("/assets/explorer.css")
+    shared_body = shared.content
+
+    assert shared.status_code == 200
+    assert shared.headers["content-type"].split(";")[0].strip().lower() == "text/css"
+    total_css = bundle["decoded_css_bytes"] + len(shared_body)
+    assert total_css <= OVERVIEW_CSS_BUDGET, (
+        f"shared plus overview CSS is {total_css} bytes, cap is {OVERVIEW_CSS_BUDGET}"
+    )
 
 
 def test_the_overview_entry_is_served_nonempty_and_not_an_html_fallback() -> None:
@@ -310,15 +324,15 @@ def test_the_installed_metrics_describe_exactly_the_installed_files() -> None:
     assert metrics["gzipJsBytes"] == sum(entry["gzipBytes"] for entry in metrics["files"])
 
 
-def test_the_installed_bundle_passes_both_early_caps() -> None:
-    """AC15: the installed artifact is within 560 KiB decoded and 200 KiB gzip."""
+def test_the_installed_bundle_passes_both_final_caps() -> None:
+    """AC15: the installed artifact is within 640 KiB decoded and 224 KiB gzip."""
     metrics = overview_build_metrics()
     decoded = metrics["decodedJsBytes"]
     gzipped = metrics["gzipJsBytes"]
 
     assert metrics["caps"] == {
-        "decodedJsBytes": 560 * 1024,
-        "gzipJsBytes": 200 * 1024,
+        "decodedJsBytes": 640 * 1024,
+        "gzipJsBytes": 224 * 1024,
         "decodedCssBytes": 48 * 1024,
     }
     assert decoded <= OVERVIEW_JS_BUDGET, (
@@ -363,8 +377,8 @@ def _metrics_fixture(tmp_path: Path, **overrides: object) -> dict:
         "gzipJsBytes": 42,
         "decodedCssBytes": 0,
         "caps": {
-            "decodedJsBytes": 560 * 1024,
-            "gzipJsBytes": 200 * 1024,
+            "decodedJsBytes": 640 * 1024,
+            "gzipJsBytes": 224 * 1024,
             "decodedCssBytes": 48 * 1024,
         },
         "modules": list(APPROVED_INSTALLERS),
@@ -390,7 +404,7 @@ def test_build_metrics_accepts_a_consistent_installed_artifact(tmp_path: Path) -
     [
         {"decodedJsBytes": 7},
         {"gzipJsBytes": 43},
-        {"caps": {"decodedJsBytes": 640 * 1024}},
+        {"caps": {"decodedJsBytes": 641 * 1024}},
         {"files": []},
     ],
 )
@@ -426,8 +440,8 @@ def test_the_image_gate_enforces_both_early_caps_with_node_gzip() -> None:
     assert "gzipSync" in metrics_script
     assert "level: 6" in metrics_script
     assert "process.versions.zlib" in metrics_script
-    assert "560 * 1024" in metrics_script
-    assert "200 * 1024" in metrics_script
+    assert "640 * 1024" in metrics_script
+    assert "224 * 1024" in metrics_script
 
 
 def test_the_build_stage_runs_the_behavioral_gate_suite() -> None:

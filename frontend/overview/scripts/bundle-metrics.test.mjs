@@ -115,10 +115,10 @@ test("measures eager, shared and lazy chunks once with exact level-6 gzip bytes"
 
 test("fails when only the decoded JavaScript cap is exceeded", () => {
   const directory = temporaryDirectory();
-  // Highly repetitive data: 600 KiB decoded, but only a few hundred gzip bytes.
-  const data = Buffer.from("overview-gate-fixture\n".repeat(600 * 1024 / 21));
-  assert.ok(data.length > 560 * 1024);
-  assert.ok(gzipSync(data, { level: 6 }).length < 200 * 1024);
+  // Highly repetitive data: 700 KiB decoded, but only a few hundred gzip bytes.
+  const data = Buffer.from("overview-gate-fixture\n".repeat(700 * 1024 / 21));
+  assert.ok(data.length > 640 * 1024);
+  assert.ok(gzipSync(data, { level: 6 }).length < 224 * 1024);
   writeFixture(
     directory,
     { [ENTRY_KEY]: { file: "entry.js", imports: [], dynamicImports: [] } },
@@ -128,16 +128,16 @@ test("fails when only the decoded JavaScript cap is exceeded", () => {
   const result = runGate(directory);
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /decoded JavaScript is \d+ bytes, cap is 573440/);
+  assert.match(result.stderr, /decoded JavaScript is \d+ bytes, cap is 655360/);
   assert.doesNotMatch(result.stderr, /gzip JavaScript is/);
 });
 
 test("fails when only the build-gzip JavaScript cap is exceeded", () => {
   const directory = temporaryDirectory();
-  // Incompressible data under the decoded cap but over the 200 KiB gzip cap.
+  // Incompressible data under the decoded cap but over the 224 KiB gzip cap.
   const data = randomBytes(300 * 1024);
-  assert.ok(data.length < 560 * 1024);
-  assert.ok(gzipSync(data, { level: 6 }).length > 200 * 1024);
+  assert.ok(data.length < 640 * 1024);
+  assert.ok(gzipSync(data, { level: 6 }).length > 224 * 1024);
   writeFixture(
     directory,
     { [ENTRY_KEY]: { file: "entry.js", imports: [], dynamicImports: [] } },
@@ -147,7 +147,7 @@ test("fails when only the build-gzip JavaScript cap is exceeded", () => {
   const result = runGate(directory);
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /gzip JavaScript is \d+ bytes, cap is 204800/);
+  assert.match(result.stderr, /gzip JavaScript is \d+ bytes, cap is 229376/);
   assert.doesNotMatch(result.stderr, /decoded JavaScript is/);
 });
 
