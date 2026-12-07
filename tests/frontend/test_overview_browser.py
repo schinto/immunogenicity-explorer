@@ -1593,6 +1593,53 @@ def test_empty_state_keeps_diagnostics_and_has_no_summary_retry(
     assert page.locator("#empty-panels table tbody tr").count() >= 1
 
 
+def test_empty_baseline_count_paints_from_the_summary_before_details(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22: the accepted C7 baseline count does not wait for observations.
+
+    The genuine `?baseline=1&ada_bin=10-20&year=2001` summary is empty with two
+    naive baseline references. The labeled count must be visible while the
+    detail request is held and must survive a detail failure, while the baseline
+    rows stay gated until valid observations arrive.
+    """
+    query = "baseline=1&ada_bin=10-20&year=2001"
+    expected = "Therapeutic-naive baseline: 2 cohorts (kept separate)"
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", lambda route: held.append(route))
+    page.goto(f"{overview_server}/overview?{query}", wait_until="load")
+    page.wait_for_selector("#overview-empty")
+    page.wait_for_selector("#loading-empty-observations")
+    assert page.locator("#baseline-count-empty").is_visible()
+    assert page.locator("#baseline-count-empty").inner_text().strip() == expected
+    assert page.locator("#baseline-table-empty").count() == 0
+    assert held, "the observation request was not intercepted"
+    held[0].continue_()
+    page.wait_for_selector("#baseline-table-empty")
+    assert page.locator("#baseline-count-empty").inner_text().strip() == expected
+    assert page.locator("#baseline-table-empty tbody tr").count() == 2
+    page.close()
+
+    failing = open_page(chromium_browser)
+    failing.route(
+        "**/overview/observations*",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"error":"overview_unavailable"}',
+        ),
+    )
+    failing.goto(f"{overview_server}/overview?{query}", wait_until="load")
+    failing.wait_for_selector("#overview-empty")
+    failing.wait_for_selector("#empty-observations-unavailable")
+    assert failing.locator("#baseline-count-empty").is_visible()
+    assert failing.locator("#baseline-count-empty").inner_text().strip() == expected
+    assert failing.locator("#baseline-table-empty").count() == 0
+    failing.unroute("**/overview/observations*")
+    failing.close()
+
+
 def test_dataset_version_change_hides_both_views(
     chromium_browser: Any, overview_server: str
 ) -> None:
@@ -1955,6 +2002,57 @@ def test_nested_malformed_summary_is_unavailable_and_retries_the_same_request(
     assert request_info.value.url.endswith("/overview/data")
     wait_ready(page)
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
+
+
+def test_noncanonical_query_or_missing_source_row_fails_closed_and_retries(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC15/AC17/AC22: a malformed real summary never commits or fetches details.
+
+    Both mutations are applied to the genuine 200 `?route=Intravenous` response:
+    the canonical query object becomes an array, and only the `missing_ada_n`
+    source-row counter is removed. Neither may render a partial or stale view,
+    start an observation request, or lose the requested filter; the ordinary
+    same-query Retry must recover the full accepted view.
+    """
+
+    def replace_query(body: dict[str, Any]) -> None:
+        body["query"] = []
+
+    def drop_source_row(body: dict[str, Any]) -> None:
+        del body["panels"]["c6"]["source_rows"]["missing_ada_n"]
+
+    for mutate in (replace_query, drop_source_row):
+        page = open_page(chromium_browser)
+        observation_requests: list[str] = []
+
+        def record(request: Any, sink: list[str] = observation_requests) -> None:
+            if "/overview/observations" in request.url:
+                sink.append(request.url)
+
+        page.on("request", record)
+        page.route(
+            "**/overview/data*",
+            lambda route, mutate=mutate: _mutated_summary(route, mutate),
+        )
+        page.goto(f"{overview_server}/overview?route=Intravenous", wait_until="load")
+        page.wait_for_selector("#overview-unavailable")
+        assert page.evaluate("() => location.search") == "?route=Intravenous"
+        assert page.locator("#filter-route").input_value() == "Intravenous"
+        assert page.locator("#overview-content").count() == 0
+        assert page.locator("#dataset-updated").count() == 0
+        assert page.locator("#loading-overview").count() == 0
+        assert observation_requests == []
+        page.unroute("**/overview/data*")
+        with page.expect_request("**/overview/data*") as request_info:
+            page.click("#summary-retry")
+        assert request_info.value.url.endswith("/overview/data?route=Intravenous")
+        wait_ready(page)
+        assert page.locator("#filter-route").input_value() == "Intravenous"
+        assert page.locator("#c6-source-rows div").count() == 5
+        wait_details(page)
+        assert page.locator("#observations-table tbody tr").count() == 2
+        page.close()
 
 
 def test_untyped_409_is_unavailable_not_a_dataset_update(

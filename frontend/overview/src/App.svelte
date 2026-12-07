@@ -168,6 +168,13 @@
     investigated_without_effect: "Investigated without effect",
     inconclusive: "Inconclusive",
   };
+  const DIAGNOSTIC_KEYS = [
+    "missing_ada_n",
+    "excluded_exposure",
+    "null_cohort_key",
+    "discrepancy_over_0_5_through_2_pp",
+    "discrepancy_over_2_pp",
+  ] as const;
   const SOURCE_ROWS: Record<string, string> = {
     missing_ada_n: "Source rows without an ADA denominator",
     excluded_exposure: "Source rows with excluded exposure status",
@@ -479,6 +486,31 @@
     );
   }
 
+  // The canonical query object carries only the frozen parameter names with
+  // nonempty string values and no defaults. An array or any other wire shape is
+  // not a query object even though it is typeof "object".
+  function isCanonicalQuery(value: unknown): value is Record<string, string> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    return Object.entries(value as Record<string, unknown>).every(
+      ([name, entry]) =>
+        (PARAM_ORDER as readonly string[]).includes(name) &&
+        typeof entry === "string" &&
+        entry !== "" &&
+        entry !== DEFAULTS[name],
+    );
+  }
+
+  // Source-row diagnostics are a fixed five-key object. A missing counter is a
+  // partial C6 response, not an acceptable summary.
+  function isSourceRows(value: unknown): value is Record<string, number> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(value);
+    if (keys.length !== DIAGNOSTIC_KEYS.length) return false;
+    return DIAGNOSTIC_KEYS.every((key) =>
+      Number.isInteger((value as Record<string, unknown>)[key]),
+    );
+  }
+
   function isSummary(value: unknown): value is Summary {
     if (!value || typeof value !== "object") return false;
     const candidate = value as Partial<Summary>;
@@ -488,7 +520,7 @@
     if (typeof candidate.observations_url !== "string") return false;
     if (!observationsRouteMatches(candidate.observations_url)) return false;
     if (candidate.state !== "ready" && candidate.state !== "empty") return false;
-    if (!candidate.query || typeof candidate.query !== "object") return false;
+    if (!isCanonicalQuery(candidate.query)) return false;
     if (!candidate.vocabulary || typeof candidate.vocabulary !== "object") return false;
     for (const facet of FACETS) {
       const values = candidate.vocabulary[facet];
@@ -534,9 +566,8 @@
     if (!c5 || !Array.isArray(c5.years)) return false;
     if (!c5.years.every((year) => year && typeof year.year === "string" && Number.isInteger(year.cohorts) && (typeof year.median_pct === "number" || year.median_pct === null) && isRefArray(year.observations))) return false;
     const c6 = panels.c6;
-    if (!c6 || !Array.isArray(c6.completeness) || !c6.source_rows || typeof c6.source_rows !== "object") return false;
+    if (!c6 || !Array.isArray(c6.completeness) || !isSourceRows(c6.source_rows)) return false;
     if (!c6.completeness.every((field) => field && typeof field.key === "string" && isShare(field.share) && Array.isArray(field.states) && field.states.every((state: GapState) => state && typeof state.key === "string" && Number.isInteger(state.cohorts)))) return false;
-    if (!Object.values(c6.source_rows).every((count) => Number.isInteger(count))) return false;
     const c7 = panels.c7;
     if (!c7 || typeof c7 !== "object" || typeof c7.exploratory !== "boolean" || !Array.isArray(c7.chips) || typeof c7.reset_url !== "string") return false;
     if (!c7.chips.every((chip) => chip && typeof chip.param === "string" && typeof chip.value === "string" && typeof chip.label === "string")) return false;
@@ -2130,6 +2161,9 @@
     {:else if phase === "empty"}
       <section id="empty-panels" aria-label="Empty view diagnostics">
         <p>No matching exposed cohorts. Applicable diagnostics and any baseline remain visible.</p>
+        {#if summary.panels.c7.baseline}
+          <p id="baseline-count-empty">Therapeutic-naive baseline: {summary.panels.c7.baseline.cohorts} cohorts (kept separate)</p>
+        {/if}
         {#if detailsPhase === "ready" && summary.panels.c7.baseline}
           <h3>Therapeutic-naive baseline</h3>
           <p>The therapeutic-naive baseline has {summary.panels.c7.baseline.cohorts} cohorts and is kept separate from exposed values.</p>
