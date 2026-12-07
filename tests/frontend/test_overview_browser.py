@@ -3826,6 +3826,12 @@ def test_c5_year_disclosures_carry_scoped_status_and_shared_recovery(
     failed.locator(f".c5-year-details[data-year='{year}'] > summary").click()
     failed.wait_for_selector(f"#{page_id}-unavailable")
     assert failed.locator(f"#{page_id}-retry").is_visible()
+    unavailable_note = failed.locator(
+        f".c5-year-details[data-year='{year}'] .c5-plot-note"
+    ).inner_text()
+    assert "unavailable" in unavailable_note.lower(), unavailable_note
+    assert "load" not in unavailable_note.lower(), unavailable_note
+    assert failed.locator(f"#{page_id}-details .c5-rate-values li").count() > 0
     failed.unroute("**/overview/observations*")
     failed.locator(f"#{page_id}-retry").click()
     failed.wait_for_selector(f"#{page_id}-details .c5-rate-values a")
@@ -3851,6 +3857,12 @@ def test_c5_year_disclosures_carry_scoped_status_and_shared_recovery(
     versioned.wait_for_selector(f"#{page_id}-details")
     versioned.locator(f".c5-year-details[data-year='{year}'] > summary").click()
     versioned.wait_for_selector(f"#{page_id}-updated")
+    updated_note = versioned.locator(
+        f".c5-year-details[data-year='{year}'] .c5-plot-note"
+    ).inner_text()
+    assert "version" in updated_note.lower(), updated_note
+    assert "load" not in updated_note.lower(), updated_note
+    assert versioned.locator(f"#{page_id}-details .c5-rate-values li").count() > 0
     reload_link = versioned.locator(f"#{page_id}-reload")
     assert reload_link.is_visible()
     assert "reload" in reload_link.inner_text().lower()
@@ -5632,27 +5644,8 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
     return first_view_order_failure(trace) is None
 
 
-def _measure_first_view(
-    browser: Any,
-    playwright: Any,
-    origin: str,
-    profile: str,
-    *,
-    force_fallback: bool = False,
-    expect_fallback: bool = False,
-    search: str = "",
-) -> float:
-    """Measure navigation start to the first meaningful view mark once."""
-    if profile == "desktop-chromium":
-        context = browser.new_context(
-            viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
-        )
-    else:
-        context = _fresh_phone_context(playwright, browser)
-    try:
-        page = context.new_page()
-        page.add_init_script(
-            """(() => {
+#: Init script that exposes the public first-view predicate for tests.
+FIRST_VIEW_PROBE_SCRIPT = """(() => {
                 window.__overviewEvents = [];
                 window.__markSnapshot = null;
                 window.__valuesVisibleAt = null;
@@ -5752,27 +5745,47 @@ def _measure_first_view(
                                     && entry.key === expectedBins[index].label
                                     && String(entry.cohorts) === expectedBins[index].count);
                             if (geometryOk) {
+                                const chartRect = chart.getBoundingClientRect();
                                 const bars = [...svg.querySelectorAll('path')]
                                     .filter((node) => markVisible(node)
                                         && /z/i.test(node.getAttribute('d') || '')
                                         && (node.getAttribute('fill') || '')
                                             .toLowerCase() !== 'none')
                                     .map((node) => {
-                                        const box = node.getBBox();
-                                        return {x: box.x, y: box.y,
-                                            width: box.width, height: box.height};
+                                        const rect = node.getBoundingClientRect();
+                                        return {
+                                            left: rect.left - chartRect.left,
+                                            right: rect.right - chartRect.left,
+                                            top: rect.top - chartRect.top,
+                                            bottom: rect.bottom - chartRect.top,
+                                            width: rect.width,
+                                            height: rect.height,
+                                        };
                                     });
                                 const used = new Set();
                                 let matched = 0;
                                 for (const entry of geometry) {
-                                    if (String(entry.cohorts) === '0'
-                                        || typeof entry.x !== 'number'
+                                    if (typeof entry.x !== 'number'
                                         || typeof entry.y !== 'number') continue;
+                                    if (String(entry.cohorts) === '0') {
+                                        // A positive rendered mark on an
+                                        // accepted-zero bin is not evidence.
+                                        if (bars.some((bar) => bar.height > 2
+                                            && Math.abs((bar.left + bar.right) / 2
+                                                - entry.x) <= 2.5)) {
+                                            geometryOk = false;
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     const match = bars.findIndex((bar, index) =>
-                                        !used.has(index) && bar.width > 0 && bar.height >= 0
-                                        && Math.abs(bar.y - entry.y) <= 2
-                                        && entry.x >= bar.x - 2
-                                        && entry.x <= bar.x + bar.width + 2);
+                                        !used.has(index) && bar.width > 0
+                                        && bar.height >= 0
+                                        && Math.abs((bar.left + bar.right) / 2
+                                            - entry.x) <= 2.5
+                                        && Math.abs(bar.top - entry.y) <= 2.5
+                                        && (typeof entry.base !== 'number'
+                                            || Math.abs(bar.bottom - entry.base) <= 2.5));
                                     if (match < 0) { geometryOk = false; break; }
                                     used.add(match);
                                     matched += 1;
@@ -5884,7 +5897,28 @@ def _measure_first_view(
                     return promise;
                 };
             })();"""
+
+
+def _measure_first_view(
+    browser: Any,
+    playwright: Any,
+    origin: str,
+    profile: str,
+    *,
+    force_fallback: bool = False,
+    expect_fallback: bool = False,
+    search: str = "",
+) -> float:
+    """Measure navigation start to the first meaningful view mark once."""
+    if profile == "desktop-chromium":
+        context = browser.new_context(
+            viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
         )
+    else:
+        context = _fresh_phone_context(playwright, browser)
+    try:
+        page = context.new_page()
+        page.add_init_script(FIRST_VIEW_PROBE_SCRIPT)
         if force_fallback:
             page.add_init_script(
                 """(() => {
@@ -6108,7 +6142,65 @@ def _measure_first_view(
                 tall.setAttribute('d', small);
                 const wrongCount = window.__viewState();
                 tall.setAttribute('d', tallOriginal);
-                return {restored, bars: bars.length, repeated, wrongCount};
+                // Independent position-only control: translate one positive
+                // bar horizontally by 38 CSS px. Path data, class labels and
+                // the accepted bin metadata stay exact.
+                const positiveBars = bars.filter(
+                    (node) => node.getBoundingClientRect().height > 2
+                );
+                let wrongPosition = null;
+                let wrongHeight = null;
+                let zeroBinMark = null;
+                let zeroBinApplicable = false;
+                if (positiveBars.length) {
+                    const moved = positiveBars[positiveBars.length - 1];
+                    const movedOriginal = moved.getAttribute('transform');
+                    moved.setAttribute(
+                        'transform',
+                        (movedOriginal ? movedOriginal + ' ' : '') + 'translate(38 0)'
+                    );
+                    wrongPosition = window.__viewState();
+                    if (movedOriginal === null) moved.removeAttribute('transform');
+                    else moved.setAttribute('transform', movedOriginal);
+                    // Independent height-only control: scale the same bar
+                    // vertically about its top edge. Position and extent stay
+                    // put, the rendered height halves.
+                    moved.style.transformBox = 'fill-box';
+                    moved.style.transformOrigin = 'top';
+                    moved.style.transform = 'scaleY(0.5)';
+                    wrongHeight = window.__viewState();
+                    moved.style.transform = '';
+                    moved.style.transformBox = '';
+                    moved.style.transformOrigin = '';
+                    // An unexpected positive mark on an accepted-zero bin.
+                    let geometryEntries = [];
+                    try {
+                        geometryEntries = JSON.parse(chart.dataset.c2Geometry || '[]');
+                    } catch (error) {
+                        geometryEntries = [];
+                    }
+                    const zeroEntry = geometryEntries.find(
+                        (entry) => String(entry.cohorts) === '0'
+                            && typeof entry.x === 'number'
+                    );
+                    if (zeroEntry) {
+                        zeroBinApplicable = true;
+                        const chartRect = chart.getBoundingClientRect();
+                        const source = positiveBars[0];
+                        const sourceRect = source.getBoundingClientRect();
+                        const centre = sourceRect.left + sourceRect.width / 2
+                            - chartRect.left;
+                        const clone = source.cloneNode(true);
+                        clone.setAttribute(
+                            'transform', 'translate(' + (zeroEntry.x - centre) + ' 0)'
+                        );
+                        source.parentNode.appendChild(clone);
+                        zeroBinMark = window.__viewState();
+                        clone.remove();
+                    }
+                }
+                return {restored, bars: bars.length, repeated, wrongCount,
+                    wrongPosition, wrongHeight, zeroBinMark, zeroBinApplicable};
             }"""
         )
         if not expect_fallback:
@@ -6116,6 +6208,20 @@ def _measure_first_view(
             assert geometry_controls["restored"]["ok"] is True, geometry_controls["restored"]
             assert geometry_controls["repeated"]["ok"] is False, geometry_controls["repeated"]
             assert geometry_controls["wrongCount"]["ok"] is False, geometry_controls["wrongCount"]
+            # Position-only, height-only and an unexpected positive mark on an
+            # accepted-zero bin are independent rejects with the exact labels
+            # and metadata still in place.
+            assert geometry_controls["wrongPosition"] is not None, geometry_controls
+            assert geometry_controls["wrongPosition"]["ok"] is False, geometry_controls[
+                "wrongPosition"
+            ]
+            assert geometry_controls["wrongHeight"] is not None, geometry_controls
+            assert geometry_controls["wrongHeight"]["ok"] is False, geometry_controls["wrongHeight"]
+            if geometry_controls["zeroBinApplicable"]:
+                assert geometry_controls["zeroBinMark"] is not None, geometry_controls
+                assert geometry_controls["zeroBinMark"]["ok"] is False, geometry_controls[
+                    "zeroBinMark"
+                ]
         # Negative control: only axes remain. The visible class labels survive
         # but no drawn bar does, so the populated-chart predicate fails.
         axes_only = page.evaluate(
@@ -6533,6 +6639,175 @@ def test_wrong_count_c2_bar_geometry_never_marks_or_starts_details(
     ], report
     assert "zero" in report["labels"] and "90-100" in report["labels"], report
     page.context.close()
+
+
+C2_GEOMETRY_PROBE_SCRIPT = """(() => {
+  const mode = '__MODE__';
+  window.__mutationReport = null;
+  window.__observationRequests = 0;
+  const fetchOriginal = window.fetch;
+  window.fetch = (...args) => {
+    if (String(args[0]).includes('/overview/observations'))
+      window.__observationRequests += 1;
+    return fetchOriginal(...args);
+  };
+  window.__frames = 0;
+  const tick = () => { window.__frames += 1; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  let applied = false;
+  const snapshot = (bar) => {
+    const rect = bar.getBoundingClientRect();
+    return {left: rect.left, top: rect.top, width: rect.width, height: rect.height};
+  };
+  const attempt = () => {
+    if (applied) return;
+    const chart = document.querySelector('#c2-chart');
+    if (!chart || !chart.dataset.c2Geometry) return;
+    const svg = chart.querySelector('svg');
+    if (!svg) return;
+    const bars = [...svg.querySelectorAll('path')].filter((node) => {
+      const d = node.getAttribute('d') || '';
+      return /z/i.test(d) && (node.getAttribute('fill') || '').toLowerCase() !== 'none';
+    });
+    if (!bars.length) return;
+    const positive = bars.filter((bar) => bar.getBoundingClientRect().height > 2);
+    let report = null;
+    if (mode === 'control') {
+      report = {mode};
+    } else if (mode === 'position') {
+      if (!positive.length) return;
+      const bar = positive[positive.length - 1];
+      const before = snapshot(bar);
+      const original = bar.getAttribute('transform');
+      bar.setAttribute('transform',
+        (original ? original + ' ' : '') + 'translate(38 0)');
+      report = {mode, before, after: snapshot(bar)};
+    } else if (mode === 'height') {
+      if (!positive.length) return;
+      const bar = positive[0];
+      const before = snapshot(bar);
+      bar.style.transformBox = 'fill-box';
+      bar.style.transformOrigin = 'top';
+      bar.style.transform = 'scaleY(0.5)';
+      report = {mode, before, after: snapshot(bar)};
+    } else if (mode === 'zero') {
+      const geometry = JSON.parse(chart.dataset.c2Geometry || '[]');
+      const zero = geometry.find((entry) => String(entry.cohorts) === '0'
+        && typeof entry.x === 'number');
+      if (!zero || !positive.length) return;
+      const chartRect = chart.getBoundingClientRect();
+      const source = positive[0];
+      const rect = source.getBoundingClientRect();
+      const centre = rect.left + rect.width / 2 - chartRect.left;
+      const clone = source.cloneNode(true);
+      clone.setAttribute('transform', 'translate(' + (zero.x - centre) + ' 0)');
+      source.parentNode.appendChild(clone);
+      const after = clone.getBoundingClientRect();
+      report = {mode, zeroX: zero.x,
+        markLeft: after.left - chartRect.left,
+        markCentre: after.left + after.width / 2 - chartRect.left,
+        markHeight: after.height};
+    }
+    if (!report) return;
+    applied = true;
+    window.__mutationReport = report;
+  };
+  new MutationObserver(attempt).observe(document, {
+    childList: true, subtree: true, attributes: true,
+  });
+  window.__tryMutation = attempt;
+})();"""
+
+
+def _run_c2_geometry_probe(browser: Any, origin: str, mode: str) -> dict[str, Any]:
+    """Apply one C2 chart mutation before readiness and report the outcome."""
+    context = browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
+    )
+    page = context.new_page()
+    page.add_init_script(FIRST_VIEW_PROBE_SCRIPT)
+    page.add_init_script(C2_GEOMETRY_PROBE_SCRIPT.replace("__MODE__", mode))
+    try:
+        page.goto(f"{origin}/overview", wait_until="load")
+        page.wait_for_selector("#overview-content")
+        page.wait_for_function("() => window.__mutationReport !== null", timeout=15000)
+        page.evaluate("() => window.__tryMutation()")
+        page.wait_for_function("() => window.__frames >= 120", timeout=20000)
+        return page.evaluate(
+            """() => {
+                const chart = document.querySelector('#c2-chart');
+                return {
+                    report: window.__mutationReport,
+                    marks: performance.getEntriesByName(
+                        'overview-first-meaningful-view').length,
+                    observations: window.__observationRequests,
+                    state: window.__viewState(),
+                    bins: JSON.parse((chart && chart.dataset.c2Bins) || '[]'),
+                    labels: chart ? [...chart.querySelectorAll('svg text')]
+                        .map((node) => (node.textContent || '').trim()) : [],
+                };
+            }"""
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("mode", ["position", "height", "zero"])
+def test_rendered_c2_geometry_rejects_displacement_height_and_zero_marks(
+    chromium_browser: Any, overview_server: str, mode: str
+) -> None:
+    """AC22: the runtime mark/request and the public first-view predicate both
+    compare each accepted bin with the *rendered* chart-relative bar position.
+
+    The untouched control marks and requests once. A bar translated 38 CSS px,
+    a bar whose height is halved about its top edge, and an unexpected positive
+    mark on an accepted-zero bin each keep the path, labels and accepted bin
+    metadata intact yet must neither mark nor start the detail request, and the
+    public predicate must report the accepted chart as not populated.
+    """
+    control = _run_c2_geometry_probe(chromium_browser, overview_server, "control")
+    assert control["marks"] == 1, control
+    assert control["observations"] == 1, control
+    assert control["state"]["ok"] is True, control["state"]
+    assert control["state"]["chartPopulated"] is True, control["state"]
+
+    mutated = _run_c2_geometry_probe(chromium_browser, overview_server, mode)
+    report = mutated["report"]
+    assert report["mode"] == mode, report
+    if mode == "position":
+        shift = report["after"]["left"] - report["before"]["left"]
+        assert abs(shift - 38) <= 1.5, report
+    elif mode == "height":
+        assert abs(report["after"]["top"] - report["before"]["top"]) <= 1.5, report
+        assert report["after"]["height"] <= report["before"]["height"] * 0.75, report
+        assert (
+            abs(
+                (report["after"]["left"] + report["after"]["width"] / 2)
+                - (report["before"]["left"] + report["before"]["width"] / 2)
+            )
+            <= 1.5
+        ), report
+    else:
+        assert abs(report["markCentre"] - report["zeroX"]) <= 2.5, report
+        assert report["markHeight"] > 2, report
+    assert mutated["marks"] == 0, mutated
+    assert mutated["observations"] == 0, mutated
+    assert mutated["state"]["ok"] is False, mutated["state"]
+    assert mutated["state"]["chartPopulated"] is False, mutated["state"]
+    assert [entry["cohorts"] for entry in mutated["bins"]] == [
+        1,
+        0,
+        1,
+        2,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+    ], mutated["bins"]
+    assert "zero" in mutated["labels"] and "90-100" in mutated["labels"], mutated["labels"]
 
 
 def test_log_scale_first_view_accepts_zero_and_minimum_bins(

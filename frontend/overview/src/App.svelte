@@ -690,30 +690,47 @@
     return c2EvidenceVisible();
   }
 
-  type C2BarPixel = { key: string; cohorts: number; x: number | null; y: number | null };
+  type C2BarPixel = {
+    key: string;
+    cohorts: number;
+    x: number | null;
+    y: number | null;
+    base: number | null;
+  };
 
   function c2BarPixels(instance: ReturnType<typeof init>, bins: Bin[]): C2BarPixel[] {
-    // The exact pixel position of each accepted bin's top edge, derived from
-    // the live chart coordinate system. A bin with no drawable value (a zero
-    // count on a log axis) has no position. This is the geometry the rendered
-    // bars must actually match, so labels and metadata alone never qualify.
+    // The exact chart-relative pixel position of each accepted bin's centre,
+    // top edge and baseline, derived from the live chart coordinate system. A
+    // bin with no drawable value (a zero count on a log axis) has no position.
+    // This is the geometry the rendered bars must actually match, so labels
+    // and metadata alone never qualify.
     const log = summary?.panels.c2.scale === "log";
+    const axisMin = log ? 1 : 0;
     return bins.map((bin, index) => {
-      if (log && bin.cohorts === 0) return { key: bin.key, cohorts: bin.cohorts, x: null, y: null };
-      const point = instance.convertToPixel({ seriesIndex: 0 }, [index, bin.cohorts]);
-      if (!Array.isArray(point) || point.length < 2) {
-        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null };
+      if (log && bin.cohorts === 0) {
+        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null, base: null };
       }
-      return { key: bin.key, cohorts: bin.cohorts, x: point[0], y: point[1] };
+      const point = instance.convertToPixel({ seriesIndex: 0 }, [index, bin.cohorts]);
+      const baseline = instance.convertToPixel({ seriesIndex: 0 }, [index, axisMin]);
+      if (!Array.isArray(point) || point.length < 2) {
+        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null, base: null };
+      }
+      const base =
+        Array.isArray(baseline) && baseline.length >= 2 && Number.isFinite(baseline[1])
+          ? baseline[1]
+          : null;
+      return { key: bin.key, cohorts: bin.cohorts, x: point[0], y: point[1], base };
     });
   }
 
   function chartShowsC2Bins(chart: HTMLElement, bins: Bin[]): boolean {
     // The chart is evidence only when its SVG is itself visible, carries every
     // exact accepted class label as visible text, and every non-zero accepted
-    // bin has its own visible bar whose rendered geometry matches that bin's
-    // exact palette position and value. Repeated or displaced rectangles,
-    // hidden marks and metadata alone never qualify.
+    // bin has its own visible bar whose *rendered* position and extent match
+    // that bin's exact palette coordinate and value. Rendered client geometry
+    // (chart-relative bounding rectangles) is used, so a translated, copied,
+    // rescaled or otherwise displaced mark cannot prove its bin; hidden marks
+    // and metadata alone never qualify.
     const svg = chart.querySelector("svg");
     if (!svg || !isCheckVisible(svg)) return false;
     const visibleText = Array.from(svg.querySelectorAll("text"))
@@ -722,6 +739,7 @@
     if (!bins.every((bin) => visibleText.includes(bin.key))) return false;
     const instance = charts.get("c2-chart");
     if (!instance) return false;
+    const chartRect = chart.getBoundingClientRect();
     const pixels = c2BarPixels(instance, bins);
     const bars = Array.from(svg.querySelectorAll("path"))
       .filter((node) => {
@@ -731,24 +749,43 @@
         return /z/i.test(d) && fill !== "none";
       })
       .map((node) => {
-        const box = node.getBBox();
-        return { x: box.x, y: box.y, width: box.width, height: box.height };
+        const rect = node.getBoundingClientRect();
+        return {
+          left: rect.left - chartRect.left,
+          right: rect.right - chartRect.left,
+          top: rect.top - chartRect.top,
+          bottom: rect.bottom - chartRect.top,
+          width: rect.width,
+          height: rect.height,
+        };
       });
-    const tolerance = 2;
+    const tolerance = 2.5;
     const used = new Set<number>();
     for (let index = 0; index < bins.length; index++) {
       const pixel = pixels[index];
       const px = pixel.x;
       const py = pixel.y;
-      if (px === null || py === null || bins[index].cohorts <= 0) continue;
+      const base = pixel.base;
+      if (px === null || py === null) continue;
+      if (bins[index].cohorts <= 0) {
+        // An accepted-zero bin must not carry a positive rendered mark of its
+        // own; a zero-height bar at the baseline is legitimate.
+        const positiveMark = bars.some(
+          (bar) =>
+            bar.height > 2 &&
+            Math.abs((bar.left + bar.right) / 2 - px) <= tolerance,
+        );
+        if (positiveMark) return false;
+        continue;
+      }
       const match = bars.findIndex(
         (bar, barIndex) =>
           !used.has(barIndex) &&
           bar.width > 0 &&
           bar.height >= 0 &&
-          Math.abs(bar.y - py) <= tolerance &&
-          px >= bar.x - tolerance &&
-          px <= bar.x + bar.width + tolerance,
+          Math.abs((bar.left + bar.right) / 2 - px) <= tolerance &&
+          Math.abs(bar.top - py) <= tolerance &&
+          (base === null || Math.abs(bar.bottom - base) <= tolerance),
       );
       if (match < 0) return false;
       used.add(match);
@@ -2408,7 +2445,17 @@
                         {#if detailsPhase === "ready"}
                           <ul class="c5-rate-values">{#each observationsFor(year.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul>
                         {:else}
-                          <p class="c5-plot-note">Plotted cohort coordinates while observation details load; x/n, intervals and sources follow with those details.</p>
+                          <p class="c5-plot-note">
+                            {#if detailsPhase === "loading"}
+                              Plotted cohort coordinates while observation details load; x/n, intervals and sources follow with those details.
+                            {:else if detailsPhase === "unavailable"}
+                              Plotted cohort coordinates; the observation details are unavailable.
+                            {:else if detailsPhase === "updated"}
+                              Plotted cohort coordinates; the observation details belong to another dataset version.
+                            {:else}
+                              Plotted cohort coordinates; x/n, intervals and sources appear with the observation details.
+                            {/if}
+                          </p>
                           <ul class="c5-rate-values">{#each groupRates(year.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul>
                         {/if}
                       {/if}
