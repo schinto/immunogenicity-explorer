@@ -24,6 +24,8 @@ import importlib.util
 import json
 import sys
 import urllib.error
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1874,6 +1876,371 @@ def test_missing_narrower_filtered_view_is_none_not_an_unfiltered_fallback() -> 
         transport, VOCABULARY, default, timeout=5.0, expected_version=VERSION
     )
     assert representative is None
+
+
+def test_selector_rejects_a_larger_ready_candidate_and_keeps_searching() -> None:
+    """A pair-validated ready view larger than the default must not be selected.
+
+    Regression for a ``!=`` comparison: the preferred route view is ready and
+    pair-validated but has more cohorts than the accepted default, so the
+    search must continue and pick the genuinely narrower later candidate.
+    """
+
+    def mutator(params: dict[str, str], payload: dict[str, Any]) -> None:
+        if params == {"route": "Intravenous"}:
+            payload["panels"]["c1"]["cohorts"] = 9
+        elif params == {"year": "2026"}:
+            payload["panels"]["c1"]["cohorts"] = 3
+
+    transport = FixtureTransport(summary_mutator=mutator)
+    default = json.loads(json.dumps(summary_payload({})))
+    assert default["panels"]["c1"]["cohorts"] == 6
+
+    larger = measure.validate_summary_measurement(
+        measure.measure_query(transport, {"route": "Intravenous"}, timeout=5.0), VERSION
+    )
+    assert larger["ok"], larger["errors"]
+    assert larger["identity"]["payload"]["panels"]["c1"]["cohorts"] == 9
+
+    selection = measure._select_representative_query(
+        transport, VOCABULARY, default, timeout=5.0, expected_version=VERSION
+    )
+    assert selection.params == {"year": "2026"}
+    assert selection.record is not None
+    assert selection.record["identity"]["payload"]["panels"]["c1"]["cohorts"] == 3
+
+
+def test_no_selection_diagnostic_distinguishes_rejected_from_non_narrower() -> None:
+    """The miss reason must not claim 'non-narrower' when candidates were rejected."""
+    default = json.loads(json.dumps(summary_payload({})))
+    candidates = {
+        measure.canonical_query({name: value})
+        for name, value in measure._representative_candidates(VOCABULARY)
+    }
+    rejected = measure._select_representative_query(
+        FixtureTransport(stale_version_for=frozenset(candidates)),
+        VOCABULARY,
+        default,
+        timeout=5.0,
+        expected_version=VERSION,
+    )
+    assert rejected.params is None
+    assert "failed identity/gzip validation" in rejected.detail
+    assert "not a ready, nonempty" not in rejected.detail
+
+    non_narrower = measure._select_representative_query(
+        FixtureTransport(no_narrower=True),
+        VOCABULARY,
+        default,
+        timeout=5.0,
+        expected_version=VERSION,
+    )
+    assert non_narrower.params is None
+    assert "not a ready, nonempty" in non_narrower.detail
+    assert "failed identity/gzip validation" not in non_narrower.detail
+
+
+FRONTEND_CONFTEST = Path(__file__).resolve().parents[1] / "tests" / "frontend" / "conftest.py"
+
+
+def _frontend_live_server_fixture() -> Any:
+    """Load the shared pytest-managed loopback fixture from `tests/frontend`.
+
+    The fixture module is loaded by file path so this suite reuses the existing
+    server startup, teardown and dependency-override handling without editing
+    it or importing any browser plugin.  No response body is patched.
+    """
+    spec = importlib.util.spec_from_file_location("measure_frontend_conftest", FRONTEND_CONFTEST)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.live_server._get_wrapped_function()
+
+
+@contextmanager
+def _real_overview_origin(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, rows: list[dict[str, str]]
+) -> Iterator[str]:
+    """Serve the actual FastAPI app on loopback with the public overview fixture.
+
+    The data files are the public `tests/test_overview.py` fixture, written and
+    pinned exactly as that suite does, and the loopback server is the shared
+    `tests/frontend/conftest.py` `live_server` fixture.  Nothing patches
+    response bodies: the release tool talks to genuine FastAPI responses over
+    `UrllibTransport`.
+    """
+    import test_overview as public
+
+    import ida.api_v2 as api_v2
+
+    directory.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("IDA_DATA_DIR", str(directory))
+    public._write_dataset(directory, clinical=rows)
+    public._pin_manifest(monkeypatch, directory)
+    api_v2.reset_v2_cache()
+    server = _frontend_live_server_fixture()()
+    try:
+        origin = next(server)
+        yield origin
+    finally:
+        server.close()
+        api_v2.reset_v2_cache()
+
+
+def _default_summary(transport: Any) -> tuple[dict[str, Any], str]:
+    identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
+    assert measure.summary_pair_errors({}, identity, gzip_record, "1.0.0") == []
+    payload = identity["payload"]
+    assert isinstance(payload, dict)
+    return payload, payload["dataset_version"]
+
+
+def test_public_overview_fixture_needs_the_year_view_the_preferred_facets_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comment 151: the real fixture has no narrower route/indication view.
+
+    The default C1 population is 11, every ready route/indication view keeps all
+    11, and only ``year`` is strictly narrower (1999 -> 10, 2026 -> 1).  The
+    selector must find that valid candidate using the real, unchanged
+    identity/gzip validation -- not return None as the pinned tool does.
+    """
+    import test_overview as public
+
+    with _real_overview_origin(monkeypatch, tmp_path / "overview-data", public._rows()) as origin:
+        transport = measure.UrllibTransport(origin)
+        payload, version = _default_summary(transport)
+        default_cohorts = payload["panels"]["c1"]["cohorts"]
+        assert default_cohorts == 11
+        vocabulary = payload["vocabulary"]
+
+        ready_counts: dict[tuple[str, str], int] = {}
+        preferred = [("route", value) for value in vocabulary["route"]] + [
+            ("indication", value) for value in vocabulary["indication"]
+        ]
+        for name, value in preferred:
+            record = measure.validate_summary_measurement(
+                measure.measure_query(transport, {name: value}, timeout=5.0), version
+            )
+            assert record["ok"], record["errors"]
+            candidate = record["identity"]["payload"]
+            if candidate["state"] == "ready":
+                ready_counts[(name, value)] = candidate["panels"]["c1"]["cohorts"]
+        assert ready_counts, "the fixture must exercise ready preferred views"
+        assert set(ready_counts.values()) == {default_cohorts}
+
+        # The remaining vocabulary genuinely contains ready, strictly narrower views.
+        for year, expected in (("1999", 10), ("2026", 1)):
+            record = measure.validate_summary_measurement(
+                measure.measure_query(transport, {"year": year}, timeout=5.0), version
+            )
+            assert record["ok"], record["errors"]
+            candidate = record["identity"]["payload"]
+            assert candidate["state"] == "ready"
+            assert candidate["panels"]["c1"]["cohorts"] == expected
+
+        representative = measure._representative_query(
+            transport, vocabulary, payload, timeout=5.0, expected_version=version
+        )
+        assert representative is not None
+        params, record = representative
+        assert set(params) == {"year"}, params
+        assert params["year"] in {"1999", "2026"}
+        selected = record["identity"]["payload"]
+        assert selected["state"] == "ready"
+        assert 0 < selected["panels"]["c1"]["cohorts"] < default_cohorts
+        # Re-measure the selection through the unchanged pair validator.
+        recheck = measure.validate_summary_measurement(
+            measure.measure_query(transport, params, timeout=5.0), version
+        )
+        assert recheck["ok"], recheck["errors"]
+
+
+class _RecordingTransport(measure.UrllibTransport):
+    """The real loopback transport, recording every request it makes."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(base_url)
+        self.calls: list[tuple[str, str]] = []
+
+    def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> Any:
+        self.calls.append((path, encoding))
+        return super().get(path, encoding=encoding, timeout=timeout)
+
+
+def test_report_uses_the_selected_narrower_year_for_the_fourth_timing_series(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    """The report must time the actual selected query with all 20 samples."""
+    import test_overview as public
+
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    with _real_overview_origin(monkeypatch, tmp_path / "overview-data", public._rows()) as origin:
+        transport = _RecordingTransport(origin)
+        args = args_for(tmp_path, "--samples", "20", "--random-queries", "5")
+        report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+        series = report["api"]["series"]
+        assert series[3]["name"] == "overview-representative"
+        representative = series[3]
+        selected = report["api"]["representative_query"]
+        params = dict(parse_qsl(selected, keep_blank_values=True))
+        assert set(params) == {"year"}, params
+        assert params["year"] in {"1999", "2026"}
+        assert representative["path"] == measure.query_path("/overview/data", params)
+
+        assert representative["sample_count"] == measure.SAMPLES == 20
+        assert len(representative["samples"]) == 20
+        assert len(representative["warmups"]) == measure.WARMUPS
+        assert representative["status"] == "pass", representative["errors"]
+        assert representative["failures"] == []
+        assert representative["errors"] == []
+        assert all(record["ok"] for record in representative["samples"])
+
+        checks = {check["id"]: check for check in report["checks"]}
+        assert checks["timing:overview-representative"]["status"] == "pass"
+        assert checks["timing:overview-representative"]["query"] == selected
+        assert checks["timing:overview-representative"]["sample_count"] == 20
+        assert checks["summary-size:representative"]["status"] == "pass"
+        assert checks["summary-size:representative"]["errors"] == []
+        assert checks["summary-size:representative"]["query"] == selected
+
+        # The fourth series really requested this path many times, in both
+        # encodings, rather than merely attempting one extra query.
+        encodings = [
+            encoding for path, encoding in transport.calls if path == representative["path"]
+        ]
+        assert encodings.count("gzip") >= measure.WARMUPS + measure.SAMPLES
+        assert "identity" in encodings and "gzip" in encodings
+
+
+def test_no_qualifying_view_fails_closed_at_the_report_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    """With one value per facet no view is narrower: exit 2, no series, no PASS."""
+    import test_overview as public
+
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    rows = [dict(row) for row in public._rows()]
+    for row in rows:
+        row["Trial Start Date"] = "1999-05-01"
+
+    with _real_overview_origin(monkeypatch, tmp_path / "uniform-data", rows) as origin:
+        transport = measure.UrllibTransport(origin)
+        payload, version = _default_summary(transport)
+        vocabulary = payload["vocabulary"]
+        assert (
+            measure._representative_query(
+                transport, vocabulary, payload, timeout=5.0, expected_version=version
+            )
+            is None
+        )
+
+        args = args_for(tmp_path, "--samples", "20", "--random-queries", "2000")
+        report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+        assert report["status"]["status"] == "incomplete", report["status"]
+        assert report["status"]["exit_code"] == 2
+        # Run the full protocol so the representative query is the sole reason
+        # for the incomplete result, not a deliberately under-sampled run.
+        assert report["status"]["failed_checks"] == []
+        assert report["status"]["incomplete_checks"] == ["representative-query"]
+        check = next(c for c in report["checks"] if c["id"] == "representative-query")
+        assert check["status"] == "incomplete"
+        assert "no unfiltered fallback" in check["detail"]
+        assert "representative_query" not in report["api"]
+        assert len(report["api"]["series"]) == 3
+        assert "timing:overview-representative" not in {item["id"] for item in report["checks"]}
+
+
+def test_rejected_default_voids_the_representative_series_and_stays_incomplete(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default that fails pair validation cannot back a passing representative."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    transport = FixtureTransport(stale_version_for=frozenset({""}))
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    # The overall result stays the genuine failure of the rejected default.
+    assert report["status"]["status"] == "fail", report["status"]
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "fail"
+    assert any("dataset-version" in error for error in default_check["errors"])
+
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert "failed identity/gzip validation" in check["detail"]
+    assert "no unfiltered fallback" in check["detail"]
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "summary-size:representative" not in ids
+
+
+class _UnavailableSummaryTransport(FixtureTransport):
+    """The controlled fixture transport with `/overview/data` answering 503."""
+
+    def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> Any:
+        if urlsplit(path).path == "/overview/data":
+            self.calls.append((path, encoding))
+            return measure.HttpResult(503, {}, b"")
+        return super().get(path, encoding=encoding, timeout=timeout)
+
+
+def test_absent_default_payload_keeps_the_early_report_boundary(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 503 default must finalize the report, not start later sizing checks."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    transport = _UnavailableSummaryTransport()
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    assert report["status"]["status"] == "fail", report["status"]
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "fail"
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert check["detail"] == "default summary unavailable"
+    # The report returns at the original boundary: no coverage, sizing or
+    # reconciliation evidence is produced with an empty vocabulary.
+    assert report["checks"][-1]["id"] == "representative-query"
+    assert report["coverage"] == {}
+    assert report["sizes"] == {}
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "query-coverage-and-bounds" not in ids
+    requested = {urlsplit(path).path for path, _ in transport.calls}
+    assert "/overview/observations" not in requested
+
+
+def test_unavailable_meta_version_blocks_the_representative_series(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accepted default without a metadata version cannot be narrowed."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    meta = meta_payload()
+    del meta["dataset_version"]
+    transport = FixtureTransport(meta=meta)
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "pass", default_check["errors"]
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert "the expected dataset version is unavailable from GET /api/v2/meta" in check["detail"]
+    assert "no unfiltered fallback" in check["detail"]
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "summary-size:representative" not in ids
 
 
 # ---------------------------------------------------------------------------
