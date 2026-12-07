@@ -420,6 +420,14 @@
         phase = "unavailable";
         return;
       }
+      // The canonical query echoed by the response must describe the request
+      // that produced it. Comparing the semantic parameters ignores key order,
+      // URL encoding and default values that canonicalise away; any other echo
+      // would render a filter that contradicts the requested URL.
+      if (!queryMatchesRequest(search, body.query)) {
+        phase = "unavailable";
+        return;
+      }
       // The summary and its observation route must describe the same dataset
       // version before any version conflict can be classified; a mismatched
       // pair is a contract failure, not a dataset update.
@@ -498,6 +506,23 @@
         entry !== "" &&
         entry !== DEFAULTS[name],
     );
+  }
+
+  // Semantic equivalence between the requested address and the response's
+  // canonical query. Both sides are reduced to the frozen parameter names with
+  // nonempty, non-default decoded values, so equivalent key order and encoding
+  // pass while a missing, extra or altered parameter fails.
+  function queryMatchesRequest(search: string, query: Record<string, string>): boolean {
+    const params = new URLSearchParams(search);
+    const expected: Record<string, string> = {};
+    for (const name of PARAM_ORDER) {
+      const value = params.get(name) ?? "";
+      if (!value || value === DEFAULTS[name]) continue;
+      expected[name] = value;
+    }
+    const names = Object.keys(query);
+    if (names.length !== Object.keys(expected).length) return false;
+    return names.every((name) => expected[name] === query[name]);
   }
 
   // Source-row diagnostics are a fixed five-key object. A missing counter is a

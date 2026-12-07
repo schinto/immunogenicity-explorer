@@ -2056,6 +2056,75 @@ def test_noncanonical_query_or_missing_source_row_fails_closed_and_retries(
         page.close()
 
 
+def test_mismatched_canonical_query_echo_fails_closed_and_retries_the_request(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC15/AC17/AC22: the response query must describe the request.
+
+    Both one-field mutations start from the genuine 200 `?route=Intravenous`
+    response: an emptied query object and a query naming a different route.
+    Neither may commit a summary, show a filter that contradicts the URL, or
+    start an observation request; the ordinary same-query Retry recovers.
+    """
+
+    def empty_query(body: dict[str, Any]) -> None:
+        body["query"] = {}
+
+    def other_route(body: dict[str, Any]) -> None:
+        body["query"] = {"route": "Subcutaneous"}
+
+    for mutate in (empty_query, other_route):
+        page = open_page(chromium_browser)
+        observation_requests: list[str] = []
+
+        def record(request: Any, sink: list[str] = observation_requests) -> None:
+            if "/overview/observations" in request.url:
+                sink.append(request.url)
+
+        def mismatched(route: Any, request: Any = None, mutate: Any = mutate) -> None:
+            _mutated_summary(route, mutate)
+
+        page.on("request", record)
+        page.route("**/overview/data*", mismatched)
+        page.goto(f"{overview_server}/overview?route=Intravenous", wait_until="load")
+        page.wait_for_selector("#overview-unavailable")
+        assert page.evaluate("() => location.search") == "?route=Intravenous"
+        assert page.locator("#overview-content").count() == 0
+        assert page.locator("#filter-route").count() == 0
+        assert page.locator("#dataset-updated").count() == 0
+        assert page.locator("#loading-overview").count() == 0
+        assert observation_requests == []
+        page.unroute("**/overview/data*")
+        with page.expect_request("**/overview/data*") as request_info:
+            page.click("#summary-retry")
+        assert request_info.value.url.endswith("/overview/data?route=Intravenous")
+        wait_ready(page)
+        assert page.locator("#filter-route").input_value() == "Intravenous"
+        assert page.locator("#c6-source-rows div").count() == 5
+        wait_details(page)
+        assert page.locator("#observations-table tbody tr").count() == 2
+        page.close()
+
+
+def test_equivalent_encoding_and_default_parameters_keep_the_query(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC13/AC22: a default-valued or reordered request is still accepted.
+
+    `scale=linear` is the default and is canonicalised away in the response
+    query, and the parameter order differs from the canonical order. The
+    semantic comparison must accept this request unchanged.
+    """
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview?scale=linear&route=Intravenous", wait_until="load")
+    wait_ready(page)
+    assert page.evaluate("() => location.search") == "?scale=linear&route=Intravenous"
+    assert page.locator("#filter-route").input_value() == "Intravenous"
+    assert page.locator("#c6-source-rows div").count() == 5
+    wait_details(page)
+    assert page.locator("#observations-table tbody tr").count() == 2
+
+
 def test_untyped_409_is_unavailable_not_a_dataset_update(
     chromium_browser: Any, overview_server: str
 ) -> None:
