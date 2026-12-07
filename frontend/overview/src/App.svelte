@@ -690,23 +690,70 @@
     return c2EvidenceVisible();
   }
 
+  type C2BarPixel = { key: string; cohorts: number; x: number | null; y: number | null };
+
+  function c2BarPixels(instance: ReturnType<typeof init>, bins: Bin[]): C2BarPixel[] {
+    // The exact pixel position of each accepted bin's top edge, derived from
+    // the live chart coordinate system. A bin with no drawable value (a zero
+    // count on a log axis) has no position. This is the geometry the rendered
+    // bars must actually match, so labels and metadata alone never qualify.
+    const log = summary?.panels.c2.scale === "log";
+    return bins.map((bin, index) => {
+      if (log && bin.cohorts === 0) return { key: bin.key, cohorts: bin.cohorts, x: null, y: null };
+      const point = instance.convertToPixel({ seriesIndex: 0 }, [index, bin.cohorts]);
+      if (!Array.isArray(point) || point.length < 2) {
+        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null };
+      }
+      return { key: bin.key, cohorts: bin.cohorts, x: point[0], y: point[1] };
+    });
+  }
+
   function chartShowsC2Bins(chart: HTMLElement, bins: Bin[]): boolean {
     // The chart is evidence only when its SVG is itself visible, carries every
-    // exact accepted class label as visible text, and has a drawn bar path for
-    // every non-zero class. Metadata alone is never enough.
+    // exact accepted class label as visible text, and every non-zero accepted
+    // bin has its own visible bar whose rendered geometry matches that bin's
+    // exact palette position and value. Repeated or displaced rectangles,
+    // hidden marks and metadata alone never qualify.
     const svg = chart.querySelector("svg");
     if (!svg || !isCheckVisible(svg)) return false;
     const visibleText = Array.from(svg.querySelectorAll("text"))
       .filter(isCheckVisible)
       .map((node) => (node.textContent ?? "").trim());
     if (!bins.every((bin) => visibleText.includes(bin.key))) return false;
-    const bars = Array.from(svg.querySelectorAll("path")).filter((node) => {
-      if (!isCheckVisible(node)) return false;
-      const d = node.getAttribute("d") ?? "";
-      const fill = (node.getAttribute("fill") ?? "").toLowerCase();
-      return /z/i.test(d) && fill !== "none";
-    });
-    return bars.length >= bins.filter((bin) => bin.cohorts > 0).length;
+    const instance = charts.get("c2-chart");
+    if (!instance) return false;
+    const pixels = c2BarPixels(instance, bins);
+    const bars = Array.from(svg.querySelectorAll("path"))
+      .filter((node) => {
+        if (!isCheckVisible(node)) return false;
+        const d = node.getAttribute("d") ?? "";
+        const fill = (node.getAttribute("fill") ?? "").toLowerCase();
+        return /z/i.test(d) && fill !== "none";
+      })
+      .map((node) => {
+        const box = node.getBBox();
+        return { x: box.x, y: box.y, width: box.width, height: box.height };
+      });
+    const tolerance = 2;
+    const used = new Set<number>();
+    for (let index = 0; index < bins.length; index++) {
+      const pixel = pixels[index];
+      const px = pixel.x;
+      const py = pixel.y;
+      if (px === null || py === null || bins[index].cohorts <= 0) continue;
+      const match = bars.findIndex(
+        (bar, barIndex) =>
+          !used.has(barIndex) &&
+          bar.width > 0 &&
+          bar.height >= 0 &&
+          Math.abs(bar.y - py) <= tolerance &&
+          px >= bar.x - tolerance &&
+          px <= bar.x + bar.width + tolerance,
+      );
+      if (match < 0) return false;
+      used.add(match);
+    }
+    return true;
   }
 
   function c2EvidenceVisible(): boolean {
@@ -1597,6 +1644,13 @@
             c2Node.dataset.c2Bins = JSON.stringify(
               summary.panels.c2.bins.map((bin) => ({ key: bin.key, cohorts: bin.cohorts })),
             );
+            // Public geometry evidence: the exact rendered top edge and centre
+            // of every drawable accepted bin at the moment of render. The
+            // first-view predicate compares the visible SVG bar boxes against
+            // it, so wrong positions or counts cannot pass on labels alone.
+            c2Node.dataset.c2Geometry = JSON.stringify(
+              c2BarPixels(c2, summary.panels.c2.bins),
+            );
           }
           bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
         }
@@ -1610,6 +1664,7 @@
         if (c2Node) {
           delete c2Node.dataset.c2State;
           delete c2Node.dataset.c2Bins;
+          delete c2Node.dataset.c2Geometry;
           c2Node.replaceChildren();
         }
       }
@@ -2179,6 +2234,23 @@
             <details class="chart-data" id={`c3-${facet.key}-data`} open={c3DataOpen[facet.key] ?? false} on:toggle={(event) => (c3DataOpen = { ...c3DataOpen, [facet.key]: event.currentTarget.open })}>
               <summary>View C3 {CONTEXT_LABELS[facet.key]} data</summary>
               {#if c3DataOpen[facet.key] ?? false}
+            <div class="detail-scope-status">
+              {#if detailsPhase === "ready"}
+                <p id={`c3-${facet.key}-status`} role="status">{CONTEXT_LABELS[facet.key]} observation details ready.</p>
+              {:else if detailsPhase === "loading"}
+                <p id={`c3-${facet.key}-status`} role="status">Loading {CONTEXT_LABELS[facet.key]} observation details</p>
+              {:else if detailsPhase === "unavailable"}
+                <div id={`c3-${facet.key}-unavailable`} role="alert">
+                  <p>{CONTEXT_LABELS[facet.key]} observation details unavailable</p>
+                  <button type="button" id={`c3-${facet.key}-retry`} on:click={retryDetails}>Retry observations</button>
+                </div>
+              {:else if detailsPhase === "updated"}
+                <div id={`c3-${facet.key}-updated`} role="alert">
+                  <p>The observation data belongs to another dataset version.</p>
+                  <a href={window.location.pathname + window.location.search} id={`c3-${facet.key}-reload`} on:click={reloadPage}>Reload overview</a>
+                </div>
+              {/if}
+            </div>
             <table id={`c3-table-${facet.key}`}>
               <caption>{CONTEXT_LABELS[facet.key]} categories and cohort counts</caption>
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
@@ -2313,9 +2385,26 @@
                   <td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td>
                   <td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td>
                   <td>
-                    <details class="c5-year-details" data-year={year.year} open={c5YearOpen[year.year] ?? false} on:toggle={(event) => toggleC5Year(year.year, event.currentTarget.open)}>
+                    <details class="c5-year-details" id={`c5-year-${year.year}-details`} data-year={year.year} open={c5YearOpen[year.year] ?? false} on:toggle={(event) => toggleC5Year(year.year, event.currentTarget.open)}>
                       <summary>{yearLabel(year.year)} cohort ADA frequencies</summary>
                       {#if c5YearOpen[year.year] ?? false}
+                        <div class="detail-scope-status">
+                          {#if detailsPhase === "ready"}
+                            <p id={`c5-year-${year.year}-status`} role="status">{yearLabel(year.year)} observation details ready.</p>
+                          {:else if detailsPhase === "loading"}
+                            <p id={`c5-year-${year.year}-status`} role="status">Loading {yearLabel(year.year)} observation details</p>
+                          {:else if detailsPhase === "unavailable"}
+                            <div id={`c5-year-${year.year}-unavailable`} role="alert">
+                              <p>{yearLabel(year.year)} observation details unavailable</p>
+                              <button type="button" id={`c5-year-${year.year}-retry`} on:click={retryDetails}>Retry observations</button>
+                            </div>
+                          {:else if detailsPhase === "updated"}
+                            <div id={`c5-year-${year.year}-updated`} role="alert">
+                              <p>The observation data belongs to another dataset version.</p>
+                              <a href={window.location.pathname + window.location.search} id={`c5-year-${year.year}-reload`} on:click={reloadPage}>Reload overview</a>
+                            </div>
+                          {/if}
+                        </div>
                         {#if detailsPhase === "ready"}
                           <ul class="c5-rate-values">{#each observationsFor(year.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul>
                         {:else}
