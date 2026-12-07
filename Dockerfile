@@ -40,9 +40,11 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 WORKDIR /build
 COPY pyproject.toml uv.lock ./
-RUN pip install --no-cache-dir --require-hashes \
-        --hash=sha256:d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19 \
-        "uv==0.13.9" \
+RUN cat > /tmp/uv-requirements.txt <<'EOF'
+uv==0.13.9 \
+    --hash=sha256:d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19
+EOF
+RUN pip install --no-cache-dir --require-hashes -r /tmp/uv-requirements.txt \
     && uv export --locked --no-dev --no-emit-project \
         --format requirements.txt --output-file requirements.txt \
     && test -s requirements.txt
