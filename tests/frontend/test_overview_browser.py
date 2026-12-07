@@ -384,13 +384,41 @@ def phone_page(playwright: Any, engine: Any, name: str, scheme: str = "light") -
     return context.new_page()
 
 
+def open_chart_data(page: Any, *ids: str) -> None:
+    """Open the named native chart-data disclosures (all when none is named).
+
+    The disclosure rows are mounted only while open, so a caller reading table
+    content has to open the disclosure through its summary, exactly as a user
+    would. A synthetic click fires the native toggle that Svelte binds to.
+    """
+    if ids:
+        nodes = [page.locator(f"#{node_id}") for node_id in ids]
+    else:
+        nodes = [
+            page.locator("details.chart-data").nth(index)
+            for index in range(page.locator("details.chart-data").count())
+        ]
+    for node in nodes:
+        node.evaluate(
+            """(node) => {
+                if (!node || node.tagName !== 'DETAILS' || node.open) return;
+                const summary = node.querySelector(':scope > summary');
+                if (summary) summary.click();
+            }"""
+        )
+
+
 def wait_ready(page: Any) -> None:
     page.wait_for_selector("#overview-content", state="attached")
     page.wait_for_selector("#kpi-cohorts")
+    open_chart_data(page)
+    page.wait_for_selector("#c2-table", state="attached")
 
 
 def wait_details(page: Any) -> None:
     page.wait_for_selector("#observations-table")
+    open_chart_data(page)
+    page.wait_for_selector("#c2-table", state="attached")
 
 
 def collectors(page: Any) -> dict[str, list[str]]:
@@ -528,29 +556,46 @@ PHONE_HIT_AREAS = PHONE_CONTROLS + (
 
 
 def expand_disclosures(page: Any) -> None:
-    """Open every disclosure so its controls take part in hit testing."""
-    page.evaluate(
-        """() => {
-            for (const node of document.querySelectorAll('details.why, details.group-details'))
-                node.open = true;
-        }"""
-    )
+    """Open every disclosure so its controls take part in hit testing.
+
+    Each disclosure is toggled in its own protocol round trip, so a state
+    update from one toggle is flushed before the next, and a rapid synthetic
+    burst cannot leave only the last of several keyed disclosures open.
+    """
+    selector = "details.why, details.group-details, details.chart-data, details.c5-year-details"
+    for index in range(page.locator(selector).count()):
+        node = page.locator(selector).nth(index)
+        node.evaluate(
+            """(node) => {
+                if (node.open) return;
+                const summary = node.querySelector(':scope > summary');
+                if (summary) summary.click();
+                else node.open = true;
+            }"""
+        )
 
 
 def hit_test_offenders(page: Any, selectors: Sequence[str]) -> list[dict[str, Any]]:
     """Return controls whose center or inset edge is not the control itself."""
     return page.evaluate(
-        """(selectors) => {
+        """async (selectors) => {
             const offenders = [];
             const describe = (node) => node
                 ? node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') : null;
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
             for (const selector of selectors) {
                 const nodes = [...document.querySelectorAll(selector)];
-                nodes.forEach((node, index) => {
-                    if (!(node instanceof HTMLElement)) return;
+                for (const [index, node] of nodes.entries()) {
+                    if (!(node instanceof HTMLElement)) continue;
                     const rect = node.getBoundingClientRect();
-                    if (rect.width === 0 || rect.height === 0) return;
-                    node.scrollIntoView({block: 'center', inline: 'center'});
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    // Scroll explicitly and wait one frame: native scrollIntoView
+                    // animates under the stylesheet's smooth scrolling, which
+                    // would otherwise leave the point outside the viewport.
+                    const top = window.scrollY + rect.top
+                        - window.innerHeight / 2 + rect.height / 2;
+                    window.scrollTo({top, left: 0, behavior: 'instant'});
+                    await frame();
                     const box = node.getBoundingClientRect();
                     const points = [
                         [box.left + 3, box.top + 3],
@@ -573,7 +618,7 @@ def hit_test_offenders(page: Any, selectors: Sequence[str]) -> list[dict[str, An
                             break;
                         }
                     }
-                });
+                }
             }
             return offenders;
         }""",
@@ -1616,6 +1661,8 @@ def test_empty_baseline_count_paints_from_the_summary_before_details(
     assert page.locator("#baseline-table-empty").count() == 0
     assert held, "the observation request was not intercepted"
     held[0].continue_()
+    page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(page, "baseline-data-empty")
     page.wait_for_selector("#baseline-table-empty")
     assert page.locator("#baseline-count-empty").inner_text().strip() == expected
     assert page.locator("#baseline-table-empty tbody tr").count() == 2
@@ -1735,6 +1782,7 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     assert page.evaluate("() => location.search") == "?route=Subcutaneous"
     assert page.evaluate("() => history.length") == history_length
     # The accepted summary stays fully usable; no partial detail table appears.
+    open_chart_data(page)
     assert page.locator("#kpi-cohorts").inner_text().strip() == "4"
     assert page.locator("#c2-table tbody tr").count() == 11
     assert page.locator("#c4-across-studies-summary-table").count() == 1
@@ -1964,6 +2012,8 @@ def test_empty_summary_version_conflict_reloads_a_genuine_empty_b(
     with page.expect_navigation():
         page.click("#reload-overview")
     page.wait_for_selector("#overview-empty")
+    page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(page, "baseline-data-empty")
     page.wait_for_selector("#baseline-table-empty")
     assert counts == {"data": 3, "details": 2}, counts
     assert "dataset_version=B" in page.evaluate(
@@ -2578,6 +2628,8 @@ def test_source_links_use_only_fixed_destinations(
         wait_until="load",
     )
     empty.wait_for_selector("#overview-empty")
+    empty.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(empty, "baseline-data-empty")
     empty.wait_for_selector("#baseline-table-empty")
     empty_rows = _data_rows(empty, "#baseline-table-empty")
     assert [row["header"] for row in empty_rows] == BASELINE_LABELS
@@ -3415,18 +3467,67 @@ def test_c5_renders_the_server_projected_frequency_distribution(
             for ref in ref_list
         ]
 
+    # While observations are pending each year disclosure carries the plotted
+    # coordinates only; a closed year mounts no individual values.
     page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     for year in summary["panels"]["c5"]["years"]:
-        row = page.locator(
-            "#c5-table tbody tr",
-            has_text=("Unknown year" if year["year"] == "~missing" else year["year"]),
-        ).first
-        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
+        row = (
+            page.locator("#c5-table tbody tr")
+            .filter(
+                has=page.locator(
+                    "th", has_text="Unknown year" if year["year"] == "~missing" else year["year"]
+                )
+            )
+            .first
+        )
+        year_details = row.locator(".c5-year-details")
+        assert year_details.locator(".c5-rate-values li").count() == 0
+        year_details.locator(":scope > summary").click()
+        page.wait_for_selector("#c5-table .c5-year-details[open] .c5-rate-values")
+        rendered = [
+            item.strip() for item in year_details.locator(".c5-rate-values li").all_inner_texts()
+        ]
         assert rendered == expected_rates(year["observations"]), (year, rendered)
     assert page.locator("#c5-table").inner_text().count("Unknown year") >= 1
     page.context.close()
+
+    # Once observations are ready the same year disclosure carries the complete
+    # R4/source detail instead, still only for the year the user opened.
+    ready_page = open_page(chromium_browser)
+    ready_page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(ready_page)
+    observations = _observation_rows(overview_server)
+    for year in summary["panels"]["c5"]["years"]:
+        row = (
+            ready_page.locator("#c5-table tbody tr")
+            .filter(
+                has=ready_page.locator(
+                    "th", has_text="Unknown year" if year["year"] == "~missing" else year["year"]
+                )
+            )
+            .first
+        )
+        row.locator(".c5-year-details > summary").click()
+        items = row.locator(".c5-rate-values li")
+        items.first.wait_for()
+        assert [int(item.get_attribute("data-ref")) for item in items.all()] == year[
+            "observations"
+        ], year
+        for item, ref in zip(items.all(), year["observations"], strict=True):
+            observation = observations[ref]
+            text = item.inner_text()
+            assert f"{observation['x']}/{observation['n']}" in text, (text, observation)
+            assert f"{observation['rate_pct']:.2f}%" in text, (text, observation)
+            assert f"{observation['wilson_lo_pct']:.2f}%" in text, (text, observation)
+            assert (observation["source_type"] or "Source not reported") in text, (
+                text,
+                observation,
+            )
+    ready_page.context.close()
 
     split = [refs[0], refs[1]]
     other = [refs[2], refs[3]]
@@ -3443,16 +3544,19 @@ def test_c5_renders_the_server_projected_frequency_distribution(
     mutated = open_page(chromium_browser)
     mutated.route("**/overview/data*", patch_c5)
     mutated.goto(f"{overview_server}/overview", wait_until="load")
-    wait_ready(mutated)
+    wait_details(mutated)
     rows = mutated.locator("#c5-table tbody tr")
     assert rows.count() == 2
     for index, ref_list in enumerate((split, other)):
         row = rows.nth(index)
         assert row.locator("th").inner_text().strip() == ("2001" if index == 0 else "2002")
         assert row.locator("td").nth(0).inner_text().strip() == "10"
-        assert row.locator("td").nth(2).inner_text().strip() == "30.00%"
-        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
-        assert rendered == expected_rates(ref_list), (index, rendered)
+        assert row.locator("td").nth(1).inner_text().strip() == "30.00%"
+        assert row.locator("td").nth(2).inner_text().strip() == ""
+        row.locator(".c5-year-details > summary").click()
+        items = row.locator(".c5-rate-values li")
+        items.first.wait_for()
+        assert [int(item.get_attribute("data-ref")) for item in items.all()] == ref_list
     assert expected_rates(split) != expected_rates(other)
     mutated.context.close()
 
@@ -4506,6 +4610,8 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         wait_until="load",
     )
     empty_page.wait_for_selector("#overview-empty")
+    empty_page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(empty_page, "baseline-data-empty")
     empty_page.wait_for_selector("#baseline-table-empty", state="attached")
     assert empty_page.locator("#baseline-table-empty tbody tr").count() == 2
     assert empty_page.locator("#c6-table-empty").count() == 1
@@ -5118,6 +5224,13 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                     '50-60', '60-70', '70-80', '80-90', '90-100',
                 ];
                 const expectedCounts = [1, 0, 1, 2, 0, 0, 1, 0, 0, 0, 1];
+                const expectedBins = expectedLabels.map(
+                    (key, index) => ({label: key, count: String(expectedCounts[index])})
+                );
+                const binsMatch = (entries) => entries.length === expectedBins.length
+                    && entries.every((entry, index) => entry.visible
+                        && entry.label === expectedBins[index].label
+                        && entry.count === expectedBins[index].count);
                 window.__viewState = () => {
                     const kpis = {};
                     let kpisOk = true;
@@ -5127,32 +5240,45 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                         kpis[key] = text;
                         if (!visible(node) || text !== exactKpis[key]) kpisOk = false;
                     }
-                    const rows = [...document.querySelectorAll('#c2-table tbody tr')]
-                        .map((row) => {
-                            const th = row.querySelector('th');
-                            const td = row.querySelector('td');
-                            return {
-                                label: th ? th.textContent.trim() : '',
-                                count: td ? td.textContent.trim() : '',
-                                visible: visible(row) && visible(th) && visible(td),
-                            };
-                        });
-                    const rowsOk = rows.length === expectedLabels.length
-                        && rows.every((row, index) => row.label === expectedLabels[index]
-                            && row.count === String(expectedCounts[index]) && row.visible);
+                    // Exact accepted C2 bin evidence: a populated chart's
+                    // scoped data hook, or the visible compact fallback list.
                     const chart = document.querySelector('#c2-chart');
                     const svg = chart ? chart.querySelector('svg') : null;
-                    const chartPopulated = !!(chart && visible(chart)
-                        && chart.clientWidth > 0 && svg && svg.querySelector('path'));
-                    const table = document.querySelector('#c2-table');
-                    const tableVisible = !!(table && visible(table)
-                        && rows.every((row) => row.visible));
+                    let evidence = [];
+                    let chartPopulated = false;
+                    if (chart && visible(chart) && chart.clientWidth > 0 && svg
+                        && svg.querySelector('path') && chart.dataset.c2State === 'ready') {
+                        try {
+                            evidence = JSON.parse(chart.dataset.c2Bins || '[]')
+                                .map((entry) => ({
+                                    label: String(entry.key),
+                                    count: String(entry.cohorts),
+                                    visible: visible(chart),
+                                }));
+                        } catch (error) {
+                            evidence = [];
+                        }
+                        chartPopulated = binsMatch(evidence);
+                    }
+                    let fallbackVisible = false;
+                    if (!chartPopulated) {
+                        const fallback = document.querySelector('#c2-fallback');
+                        if (fallback && visible(fallback)) {
+                            evidence = [...fallback.querySelectorAll('[data-c2-bin]')]
+                                .map((node) => ({
+                                    label: node.getAttribute('data-c2-bin'),
+                                    count: node.getAttribute('data-c2-count'),
+                                    visible: visible(node),
+                                }));
+                            fallbackVisible = binsMatch(evidence);
+                        }
+                    }
                     return {
-                        ok: kpisOk && rowsOk && (chartPopulated || tableVisible),
+                        ok: kpisOk && (chartPopulated || fallbackVisible),
                         kpis,
-                        rows,
+                        bins: evidence,
                         chartPopulated,
-                        tableVisible,
+                        fallbackVisible,
                     };
                 };
                 const raf = window.requestAnimationFrame.bind(window);
@@ -5248,7 +5374,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "cohorts": "6",
             "patients": "85",
         }, snapshot
-        assert [row["label"] for row in snapshot["rows"]] == [
+        assert [row["label"] for row in snapshot["bins"]] == [
             "zero",
             "0-10",
             "10-20",
@@ -5261,7 +5387,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "80-90",
             "90-100",
         ], snapshot
-        assert [row["count"] for row in snapshot["rows"]] == [
+        assert [row["count"] for row in snapshot["bins"]] == [
             "1",
             "0",
             "1",
@@ -5274,8 +5400,9 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "0",
             "1",
         ], snapshot
+        assert all(row["visible"] for row in snapshot["bins"]), snapshot
         assert snapshot["ok"] is True, snapshot
-        assert snapshot["chartPopulated"] or snapshot["tableVisible"], snapshot
+        assert snapshot["chartPopulated"] or snapshot["fallbackVisible"], snapshot
         trace = page.evaluate(
             """() => {
                 const mark = performance.getEntriesByName('overview-first-meaningful-view')[0];
@@ -5378,7 +5505,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         hidden = page.evaluate(
             """() => {
                 for (const id of ['#kpi-trials', '#kpi-inns', '#kpi-cohorts',
-                    '#kpi-patients', '#c2-chart', '#c2-table'])
+                    '#kpi-patients', '#c2-chart'])
                     document.querySelector(id).style.visibility = 'hidden';
                 return window.__viewState();
             }"""
@@ -5390,10 +5517,9 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         empty_chart = page.evaluate(
             """() => {
                 for (const id of ['#kpi-trials', '#kpi-inns', '#kpi-cohorts',
-                    '#kpi-patients', '#c2-chart', '#c2-table'])
+                    '#kpi-patients', '#c2-chart'])
                     document.querySelector(id).style.visibility = '';
                 document.querySelectorAll('#c2-chart svg path').forEach((node) => node.remove());
-                document.querySelector('#c2-table').style.visibility = 'hidden';
                 return window.__viewState();
             }"""
         )
@@ -5558,3 +5684,294 @@ def test_first_view_p95_stays_within_the_profiles_budget(
     # is also emitted as a warning summary line that the pinned CI log keeps.
     warnings.warn("FIRST-VIEW p95 " + json.dumps(evidence, sort_keys=True), stacklevel=1)
     assert p95 <= FIRST_VIEW_BUDGET_MS, f"{profile} first-view p95 {p95:.1f} ms"
+
+
+# ---------------------------------------------------------------------------
+# Spec 004 revision 5, slice 1: disclosures, C2 fallback and cohort paging
+# ---------------------------------------------------------------------------
+
+
+def _fifty_one_summary_body(summary: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite one summary body to expose exactly the 51 controlled references."""
+    refs = list(range(1, 52))
+    summary["state"] = "ready"
+    summary["plot_points"] = {
+        "ref": refs,
+        "rate_pct": [float(10 + (ref % 41)) for ref in refs],
+        "small": [False for _ in refs],
+    }
+    for bin_entry in summary["panels"]["c2"]["bins"]:
+        bin_entry["observations"] = []
+    for facet in summary["panels"]["c3"]["facets"]:
+        for group in facet["groups"]:
+            group["observations"] = []
+    summary["panels"]["c4"]["across_studies"] = {"sc": [], "iv": []}
+    summary["panels"]["c4"]["contrasts"] = []
+    summary["panels"]["c4"]["matched_trials"] = 0
+    summary["panels"]["c4"]["matched_inns"] = 0
+    summary["panels"]["c4"]["excluded_conflicting_arms"] = 0
+    summary["panels"]["c5"]["years"] = []
+    summary["panels"]["c7"]["baseline"] = None
+    summary["panels"]["c1"]["cohorts"] = len(refs)
+    return summary
+
+
+def _fifty_one_observations(origin: str) -> dict[str, Any]:
+    """Return one exposed observation row per controlled reference."""
+    observations = _observation_payload(origin)
+    refs = list(range(1, 52))
+    columns = observations["columns"]
+    names = list(columns)
+    first = {name: columns[name][0] for name in names}
+    for name in names:
+        columns[name] = []
+    exposure_dictionary = observations["dictionaries"]["exposure"]
+    exposed = exposure_dictionary.index("exposed")
+    for ref in refs:
+        for name in names:
+            if name == "source_index":
+                columns[name].append(ref)
+            elif name == "exposure":
+                columns[name].append(exposed)
+            else:
+                columns[name].append(first[name])
+    observations["rows"] = len(refs)
+    return observations
+
+
+def _install_fifty_one_routes(page: Any, origin: str) -> None:
+    served_observations = json.dumps(_fifty_one_observations(origin))
+
+    def summary_handler(route: Any) -> None:
+        # Rewrite the real response for this exact request so the canonical
+        # query echo keeps matching a changed query in the reset scenario.
+        response = route.fetch()
+        body = _fifty_one_summary_body(response.json())
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    def observations_handler(route: Any) -> None:
+        route.fulfill(status=200, content_type="application/json", body=served_observations)
+
+    page.route("**/overview/data*", summary_handler)
+    page.route("**/overview/observations*", observations_handler)
+
+
+def test_chart_data_disclosures_start_closed_and_reveal_tables(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: chart-data disclosures start closed and mount no hidden rows."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    # Every chart-data disclosure is closed and therefore hosts no rows at all.
+    assert page.locator("details.chart-data[open]").count() == 0
+    assert page.locator("#c2-table").count() == 0
+    assert page.locator("#panel-c3 table").count() == 0
+    assert page.locator("#c4-data table").count() == 0
+    assert page.locator("#c5-table").count() == 0
+    assert page.locator("#c2-data button").count() == 0
+    assert page.locator("#c5-table").count() == 0
+    # The chart itself is the visible evidence while the disclosure is closed.
+    assert page.locator("#c2-chart[data-c2-bins]").count() == 1
+
+    # Keyboard activation opens the native disclosure and mounts its exact rows.
+    page.locator("#c2-data > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#c2-table")
+    assert page.locator("#c2-data").get_attribute("open") is not None
+    assert page.locator("#c2-table caption").count() == 1
+    assert page.locator('#c2-table thead th[scope="col"]').count() == 4
+    assert page.locator("#c2-table tbody tr").count() == 11
+    assert page.locator("#c2-table tbody th[scope='row']").count() == 11
+
+    # Closing it again removes the rows, not just their visibility.
+    page.locator("#c2-data > summary").click()
+    page.wait_for_selector("#c2-table", state="detached")
+    assert page.locator("#c2-table").count() == 0
+    page.context.close()
+
+
+def test_chart_data_disclosure_opens_by_touch(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: a native chart-data disclosure is reachable by touch on a phone."""
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    assert page.locator("#c2-table").count() == 0
+    touch_edge_activate(page, "#c2-data > summary")
+    page.wait_for_selector("#c2-table")
+    assert page.locator("#c2-data").get_attribute("open") is not None
+    assert page.locator("#c2-table tbody tr").count() == 11
+    page.context.close()
+
+
+def test_c2_chart_failure_shows_exact_visible_bin_list_without_disclosure(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22/AC23: a failed C2 chart falls back to exact visible bin evidence."""
+    summary = _summary_payload(overview_server)
+    bins = summary["panels"]["c2"]["bins"]
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            const native = Node.prototype.appendChild;
+            Node.prototype.appendChild = function (child) {
+                if (this instanceof Element && this.closest
+                    && this.closest('#c2-chart')) {
+                    throw new Error('forced C2 chart initialisation failure');
+                }
+                return native.call(this, child);
+            };
+        })();"""
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    fallback = page.locator("#c2-fallback")
+    fallback.wait_for()
+    items = fallback.locator("li")
+    assert items.count() == len(bins)
+    assert [item.get_attribute("data-c2-bin") for item in items.all()] == [
+        bin_entry["key"] for bin_entry in bins
+    ]
+    assert [item.get_attribute("data-c2-count") for item in items.all()] == [
+        str(bin_entry["cohorts"]) for bin_entry in bins
+    ]
+    assert all(item.is_visible() for item in items.all())
+    # No chart-shaped or hidden table evidence is left behind.
+    assert page.locator("#c2-chart svg").count() == 0
+    assert page.locator("#c2-chart[data-c2-state]").count() == 0
+    assert page.locator("#c2-data[open]").count() == 0
+    assert page.locator("#c2-table").count() == 0
+    # The inherited two-stage mark and detail request still start from the
+    # visible fallback, with no disclosure interaction.
+    page.wait_for_function(
+        "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
+    )
+    page.wait_for_selector("#observations-table")
+    page.context.close()
+
+
+def test_observations_pager_shows_exact_25_25_1_without_extra_requests(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: the exposed table pages 25/25/1 locally with announcement and focus."""
+    page = open_page(chromium_browser)
+    starts: list[str] = []
+    page.on("request", lambda request: starts.append(request.url))
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(page)
+    page.wait_for_selector("#observations-pager")
+    status = page.locator("#observations-page-status")
+
+    def refs_on_page() -> list[int]:
+        return [
+            int(item.get_attribute("data-ref"))
+            for item in page.locator("#observations-table tbody tr").all()
+        ]
+
+    assert refs_on_page() == list(range(1, 26))
+    assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+    assert page.locator("#observations-prev").is_disabled()
+    assert not page.locator("#observations-next").is_disabled()
+    history_length = page.evaluate("() => history.length")
+    data_requests = [url for url in starts if "/overview/data" in url]
+    detail_requests = [url for url in starts if "/overview/observations" in url]
+    assert len(data_requests) == 1
+    assert len(detail_requests) == 1
+
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert refs_on_page() == list(range(26, 51))
+    assert status.inner_text() == "Showing cohorts 26–50 of 51. Page 2 of 3."
+    assert page.evaluate("() => document.activeElement.id") == "observations-page-status"
+    assert not page.locator("#observations-prev").is_disabled()
+
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 1"
+    )
+    assert refs_on_page() == [51]
+    assert status.inner_text() == "Showing cohorts 51–51 of 51. Page 3 of 3."
+    assert page.locator("#observations-next").is_disabled()
+    assert not page.locator("#observations-prev").is_disabled()
+
+    # Paging is local: no extra summary or observation request and no history.
+    assert len([url for url in starts if "/overview/data" in url]) == 1
+    assert len([url for url in starts if "/overview/observations" in url]) == 1
+    assert page.evaluate("() => history.length") == history_length
+    page.context.close()
+
+
+def test_observation_page_reset_only_for_committed_navigation(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: anchor-only movement and drafts retain the page; query changes reset."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(page)
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Anchor-only address movement does not commit a new query: the page is
+    # retained. (The anchor does not traverse history, so no popstate fires.)
+    page.evaluate("() => history.pushState(history.state, '', '#panel-c5')")
+    assert page.evaluate("() => window.location.hash") == "#panel-c5"
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # A draft filter edit is not committed either.
+    page.select_option("#filter-scale", "log")
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Applying a changed query commits it and starts again on page one.
+    page.click("#apply-overview-filters")
+    page.wait_for_function(
+        "() => new URLSearchParams(window.location.search).get('scale') === 'log'"
+    )
+    wait_details(page)
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Paging again, then traversing query history, resets to the first page.
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+    page.go_back()
+    wait_details(page)
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # A reload returns to the first page as well.
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    page.reload(wait_until="load")
+    wait_details(page)
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+    page.context.close()
+
+
+def test_one_page_hides_the_pager_but_keeps_the_status(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: a single local page has no pager controls and an exact status."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(page)
+    assert page.locator("#observations-pager").count() == 0
+    status = page.locator("#observations-page-status").inner_text()
+    assert status == "Showing cohorts 1–6 of 6. Page 1 of 1."
+    assert page.locator("#observations-table tbody tr").count() == 6
+    page.context.close()
