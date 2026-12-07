@@ -1,26 +1,34 @@
 """Tests for the reusable release measurement CLI (Spec 004 revision 4, AC22).
 
-The release tool is exercised with a controlled, in-process HTTP fixture that
+The release tool is exercised with a controlled, in-process HTTP origin that
 serves the public two-stage payload shapes in both identity and gzip coding, and
-with a fake Playwright runner that produces the exact AC22 readiness trace.  No
-network, browser binary, container or background process is used here; the
-installed-image and browser jobs exercise the real application separately.
+with a fake Playwright runner that produces the AC22 readiness trace.  No
+external network, browser binary, container or background process is used here;
+the installed-image and browser jobs exercise the real application separately.
+
+Round-1 review regressions are explicit: exhaustive coverage instead of a
+heuristic ceiling, validated canonical echoes and datasets, a complete measured
+set for the maxima, pinned provenance and snapshot reconciliation, corrupt gzip
+handling, valid warm-ups and final-byte deadlines, a genuine mark-start gate with
+asset evidence, a 20-sample browser requirement, and honest tester/app runtime
+provenance.
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
 import importlib.util
 import json
-import re
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
-VERSION = "IDC-1.0.0-fixture"
+VERSION = "1.0.0"
 SUMMARY_CAP = 160 * 1024
 SUMMARY_GZIP_CAP = 32 * 1024
 
@@ -38,15 +46,18 @@ spec.loader.exec_module(measure)
 
 
 VOCABULARY = {
-    "indication": ["Disease A", "Disease B"],
+    "indication": ["Disease A"],
     "route": ["Intravenous", "Subcutaneous"],
     "modality": ["Protein"],
     "species": ["Human"],
-    "randomized": ["No", "Yes"],
-    "year": ["1999", "2026"],
+    "randomized": ["Yes"],
+    "year": ["2026"],
 }
 
-#: The controlled rows combine as: A/IV, A/SC, B/IV exist; B/SC is a no-match.
+#: A second indication gives a genuine no-match pair for coverage tests.
+NO_MATCH_VOCABULARY = {**VOCABULARY, "indication": ["Disease A", "Disease B"]}
+
+#: The controlled rows combine as A/IV, A/SC, B/IV exist; B/SC is a no-match.
 VALID_FACET_PAIRS = {
     ("Disease A", "Intravenous"),
     ("Disease A", "Subcutaneous"),
@@ -54,7 +65,7 @@ VALID_FACET_PAIRS = {
 }
 
 
-def _bins(cohorts: int = 6) -> list[dict[str, Any]]:
+def _bins(cohorts: int) -> list[dict[str, Any]]:
     counts = [1, 0, 1, 2, 0, 0, 1, 0, 0, 0, 1]
     return [
         {"key": key, "cohorts": counts[index], "small_cohorts": 0, "observations": []}
@@ -66,17 +77,43 @@ def _refs(count: int) -> list[int]:
     return list(range(1, count + 1))
 
 
+def _padding_text(length: int) -> str:
+    """Deterministic high-entropy text so padding also survives gzip."""
+    chunks: list[str] = []
+    total = 0
+    counter = 0
+    while total < length:
+        chunk = hashlib.sha256(str(counter).encode("ascii")).hexdigest()
+        chunks.append(chunk)
+        total += len(chunk)
+        counter += 1
+    return "".join(chunks)[:length]
+
+
+def payload_chips(params: dict[str, str]) -> list[dict[str, str]]:
+    chips = []
+    for name in measure.PARAM_ORDER:
+        if name == "scale" or not params.get(name):
+            continue
+        chips.append({"param": name, "value": params[name], "label": f"{name}: {params[name]}"})
+    return chips
+
+
 def summary_payload(
-    params: dict[str, str], *, padding: int = 0, empty: bool = False
+    params: dict[str, str],
+    *,
+    padding: int = 0,
+    empty: bool = False,
+    version: str = VERSION,
 ) -> dict[str, Any]:
     cohorts = 0 if empty else (4 if params.get("route") == "Intravenous" else 6)
     baseline = params.get("baseline") == "1"
-    payload: dict[str, Any] = {
+    return {
         "view_version": 2,
-        "dataset_version": VERSION,
+        "dataset_version": version,
         "observation_version": 1,
-        "observations_url": f"/overview/observations?dataset_version={VERSION}",
-        "query": {name: value for name, value in params.items() if value},
+        "observations_url": f"/overview/observations?dataset_version={version}",
+        "query": measure.canonical_echo(params),
         "state": "empty" if empty else "ready",
         "vocabulary": VOCABULARY,
         "plot_points": {
@@ -90,7 +127,11 @@ def summary_payload(
                 "inns": 0 if empty else 3,
                 "cohorts": cohorts,
                 "patients_analyzed": 0 if empty else 85,
-                "assay_description": {"available": 0, "eligible": cohorts, "percent": None},
+                "assay_description": {
+                    "available": 0,
+                    "eligible": cohorts,
+                    "percent": None,
+                },
                 "nab_data": {"available": 0, "eligible": cohorts, "percent": None},
             },
             "c2": {
@@ -108,48 +149,67 @@ def summary_payload(
                 "reset_url": "/overview",
                 "baseline": {"cohorts": 2, "observations": [101, 102]} if baseline else None,
             },
-            "padding": "x" * padding,
+            "padding": _padding_text(padding),
         },
     }
-    return payload
 
 
-def payload_chips(params: dict[str, str]) -> list[dict[str, str]]:
-    chips = []
-    for name in measure.PARAM_ORDER:
-        if name == "scale" or name not in params:
-            continue
-        chips.append(measure._chip(name, params[name]))
-    return chips
+def _text_dictionary_column(values: list[str | None]) -> tuple[list[str], list[int | None]]:
+    dictionary = sorted({value for value in values if value is not None})
+    index = {value: position for position, value in enumerate(dictionary)}
+    cells = [None if value is None else index[value] for value in values]
+    return dictionary, cells
 
 
-def observations_payload(*, rows: int = 3) -> dict[str, Any]:
-    columns = {}
-    for column in measure.OBSERVATION_COLUMNS:
-        if column in {"x", "n", "source_index"}:
-            columns[column] = list(range(1, rows + 1))
-        elif column == "small":
-            columns[column] = [False] * rows
-        elif column in {"rate_pct", "wilson_lo_pct", "wilson_hi_pct"}:
-            columns[column] = [12.5] * rows
-        else:
-            columns[column] = [0] * rows
+def observations_payload(*, rows: int = 3, version: str = VERSION) -> dict[str, Any]:
+    exposures = ["exposed", "naive", "exposed"]
+    text_values: dict[str, list[str | None]] = {
+        "trial_id": ["T1"] * rows,
+        "arm_id": [str(index + 1) for index in range(rows)],
+        "ada_target": ["ADA"] * rows,
+        "inn": ["Drug A"] * rows,
+        "source_type": ["Clinicaltrials.gov"] * rows,
+        "source_identifier": [f"NCT{index + 1}" for index in range(rows)],
+        "source_href": [f"https://example.org/{index + 1}" for index in range(rows)],
+        "exposure": [exposures[index % 3] for index in range(rows)],
+    }
+    dictionaries: dict[str, list[str]] = {}
+    columns: dict[str, list[Any]] = {}
+    for name, values in text_values.items():
+        dictionaries[name], columns[name] = _text_dictionary_column(values)
+    columns.update(
+        {
+            "source_index": list(range(1, rows + 1)),
+            "x": [1] * rows,
+            "n": [10] * rows,
+            "rate_pct": [10.0] * rows,
+            "wilson_lo_pct": [1.0] * rows,
+            "wilson_hi_pct": [20.0] * rows,
+            "source_rate_pct": [None] * rows,
+            "discrepancy_pp": [None] * rows,
+            "small": [False] * rows,
+        }
+    )
     return {
         "observation_version": 1,
-        "dataset_version": VERSION,
+        "dataset_version": version,
         "rows": rows,
-        "dictionaries": {},
-        "columns": columns,
+        "dictionaries": dictionaries,
+        "columns": {name: columns[name] for name in measure.OBSERVATION_COLUMNS},
     }
 
 
-def meta_payload() -> dict[str, Any]:
+def meta_payload(
+    *,
+    source_commit: str = measure.TRUSTED_SOURCE_COMMIT,
+    dataset_version: str = VERSION,
+) -> dict[str, Any]:
     return {
         "contract_version": 1,
-        "dataset_version": VERSION,
-        "source_commit": "f5a381206c37585b1fd2f120d9b188c86360534a",
-        "license": "CC BY 4.0",
-        "doi": "10.3389/fimmu.2026.1816949",
+        "dataset_version": dataset_version,
+        "source_commit": source_commit,
+        "license": measure.TRUSTED_LICENSE,
+        "doi": measure.TRUSTED_DOI,
         "clinical_context_notice": "Rates are not comparable without context.",
         "controlled_values": {},
         "column_definitions": {},
@@ -157,8 +217,22 @@ def meta_payload() -> dict[str, Any]:
     }
 
 
-def cohorts_payload() -> dict[str, Any]:
-    return {"contract_version": 1, "dataset_version": VERSION, "total_rows": 3, "items": []}
+def cohorts_payload(*, total_rows: int = 3) -> dict[str, Any]:
+    items = [
+        {
+            "source_index": index + 1,
+            "clinical": {},
+            "therapeutic": None,
+            "derived": {},
+        }
+        for index in range(total_rows)
+    ]
+    return {
+        "contract_version": 1,
+        "dataset_version": VERSION,
+        "total_rows": total_rows,
+        "items": items,
+    }
 
 
 class FixtureTransport(measure.HttpTransport):
@@ -169,16 +243,56 @@ class FixtureTransport(measure.HttpTransport):
         *,
         wrong_encoding: bool = False,
         summary_padding: int = 0,
+        default_padding: int = 0,
+        maximize_query: str | None = None,
+        maximize_padding: int = 0,
         observations_rows: int = 3,
         fail_single_query: str | None = None,
-        elapsed_ms: float = 1.0,
+        elapsed_ms: float = 2.0,
+        no_narrower: bool = False,
+        serve_default_for: frozenset[str] = frozenset(),
+        stale_version_for: frozenset[str] = frozenset(),
+        differ_encodings: bool = False,
+        corrupt_gzip: bool = False,
+        meta: dict[str, Any] | None = None,
+        cohorts: dict[str, Any] | None = None,
+        observations: dict[str, Any] | None = None,
     ) -> None:
         self.wrong_encoding = wrong_encoding
         self.summary_padding = summary_padding
+        self.default_padding = default_padding
+        self.maximize_query = maximize_query
+        self.maximize_padding = maximize_padding
         self.observations_rows = observations_rows
         self.fail_single_query = fail_single_query
         self.elapsed_ms = elapsed_ms
+        self.no_narrower = no_narrower
+        self.serve_default_for = serve_default_for
+        self.stale_version_for = stale_version_for
+        self.differ_encodings = differ_encodings
+        self.corrupt_gzip = corrupt_gzip
+        self.meta = meta or meta_payload()
+        self.cohorts = cohorts or cohorts_payload()
+        self.observations = observations
         self.calls: list[tuple[str, str]] = []
+
+    def _summary(self, params: dict[str, str]) -> dict[str, Any]:
+        query = measure.canonical_query(params)
+        if query in self.serve_default_for:
+            return summary_payload({})
+        empty = False
+        if "indication" in params and "route" in params:
+            empty = (params["indication"], params["route"]) not in VALID_FACET_PAIRS
+        padding = self.summary_padding
+        if not params:
+            padding += self.default_padding
+        if self.maximize_query is not None and query == self.maximize_query:
+            padding += self.maximize_padding
+        version = VERSION if query not in self.stale_version_for else "0099.9.9"
+        payload = summary_payload(params, padding=padding, empty=empty, version=version)
+        if self.no_narrower:
+            payload["panels"]["c1"]["cohorts"] = 6
+        return payload
 
     def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> measure.HttpResult:
         self.calls.append((path, encoding))
@@ -188,26 +302,29 @@ class FixtureTransport(measure.HttpTransport):
         if (
             self.fail_single_query
             and base == "/overview/data"
-            and self.fail_single_query in parts.query
+            and params.get("ada_bin") == self.fail_single_query
         ):
             return measure.HttpResult(None, elapsed_ms=timeout * 1000 + 1, error="TimeoutError")
         if base == "/api/v2/meta":
-            payload: object = meta_payload()
+            payload: object = self.meta
         elif base == "/api/v2/cohorts":
-            payload = cohorts_payload()
+            payload = self.cohorts
         elif base == "/overview/observations":
             if params.get("dataset_version") != VERSION:
                 return measure.HttpResult(409, {}, b'{"error":"overview_dataset_updated"}')
-            payload = observations_payload(rows=self.observations_rows)
+            payload = self.observations or observations_payload(rows=self.observations_rows)
         elif base == "/overview/data":
-            empty = False
-            if "indication" in params and "route" in params:
-                empty = (params["indication"], params["route"]) not in VALID_FACET_PAIRS
-            payload = summary_payload(params, padding=self.summary_padding, empty=empty)
+            payload = self._summary(params)
         else:
             return measure.HttpResult(404, {}, b"")
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if encoding == "gzip":
+            if self.corrupt_gzip:
+                return measure.HttpResult(
+                    200, {"content-encoding": "gzip"}, b"\x1f\x8b\x08\x00broken", self.elapsed_ms
+                )
+            if self.differ_encodings:
+                body = body + b" "
             encoded = gzip.compress(body, compresslevel=6, mtime=0)
             headers = {"content-encoding": "gzip"}
             if self.wrong_encoding:
@@ -220,20 +337,6 @@ class FixtureTransport(measure.HttpTransport):
         else:
             encoded = body
         return measure.HttpResult(200, headers, encoded, self.elapsed_ms)
-
-
-class TimeoutTransport(measure.HttpTransport):
-    """Fail one sample and return otherwise valid identity bodies."""
-
-    def __init__(self, fail_on: int) -> None:
-        self.calls = 0
-        self.fail_on = fail_on
-
-    def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> measure.HttpResult:
-        self.calls += 1
-        if self.calls == self.fail_on:
-            return measure.HttpResult(None, elapsed_ms=timeout * 1000 + 1, error="TimeoutError")
-        return FixtureTransport().get(path, encoding=encoding, timeout=timeout)
 
 
 def args_for(tmp_path: Path, *extra: str) -> Any:
@@ -251,30 +354,39 @@ def args_for(tmp_path: Path, *extra: str) -> Any:
     return measure.build_parser().parse_args(argv)
 
 
+@pytest.fixture
+def release_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(measure.os, "getuid", lambda: 65534)
+    monkeypatch.setattr(measure.os, "getgid", lambda: 65534)
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
 
 
 def test_nearest_rank_p95_is_the_nearest_rank_not_an_interpolation() -> None:
-    samples = list(range(1, 21))
-    assert measure.nearest_rank_p95(samples) == 19
+    assert measure.nearest_rank_p95(list(range(1, 21))) == 19
     assert measure.nearest_rank_p95([50.0]) == 50.0
-    # A single failed sample is retained in the raw sample list; the series
-    # fails through its failure record even though the numeric p95 stays low.
-    with_failure = [*samples[:-1], 9000.0]
+    with_failure = [*range(1, 20), 9000.0]
     assert measure.nearest_rank_p95(with_failure) == 19.0
     assert 9000.0 in with_failure
 
 
-def test_cli_help_documents_the_unprivileged_operator_invocation() -> None:
+def test_cli_help_documents_a_runnable_private_unprivileged_invocation() -> None:
     text = measure.build_parser().format_help()
     assert "--base-url" in text and "--output" in text
     assert "--cold-instance" in text
     assert "65534:65534" in text
-    assert "512m" in text and "0.5" in text
     assert "app-only" in text
-    assert "read-only" in text or "read_only" in text
+    assert "--tmpfs /tmp" in text and "TMPDIR=/tmp" in text
+    assert "--tmpfs /report" in text
+    assert "512 MB" in text and "0.5 CPU" in text
+    assert "--memory-mb" in text and "--cpus" in text
+    assert "--tester-memory-mb" in text and "--tester-cpus" in text
+    # Separate tester limits, not the app limits applied to the tester.
+    assert "--memory 2g --cpus 2" in text
+    assert "<sha>" not in text
     assert "Exit 0 = all gates pass, 1 = a gate fails, 2 = evidence is incomplete." in text
     assert "docker run" in text
 
@@ -284,58 +396,172 @@ def test_absent_content_encoding_means_identity() -> None:
     assert measure.observed_encoding({"content-encoding": "GZip"}) == "gzip"
 
 
-def test_gzip_worst_case_bound_counts_stored_block_framing() -> None:
-    small = measure.gzip_worst_case_bound(100)
-    large = measure.gzip_worst_case_bound(70_000)
-    assert small == 10 + 100 + 5 + 8
-    assert large == 10 + 70_000 + 10 + 8
+def test_canonical_domain_enumerates_every_value_and_omission() -> None:
+    options = measure.canonical_options(VOCABULARY)
+    assert options["indication"] == VOCABULARY["indication"]
+    assert options["ada_bin"] == list(measure.ADA_BINS)
+    domain = list(measure.iter_canonical_domain(options))
+    assert len(domain) == measure.canonical_domain_count(options)
+    assert domain[0] == {}  # omission first, including the empty default query
+    assert {"ada_bin": "zero"} in domain
 
 
 # ---------------------------------------------------------------------------
-# Representation and size gates
+# Payload validation
 # ---------------------------------------------------------------------------
 
 
-def test_identity_and_gzip_representations_are_verified_and_measured() -> None:
-    transport = FixtureTransport()
-    identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
-    gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
-    assert identity["ok"] and gzip_record["ok"]
-    assert identity["observed_content_encoding"] == "identity"
-    assert gzip_record["observed_content_encoding"] == "gzip"
-    assert identity["decoded_bytes"] == gzip_record["decoded_bytes"]
-    assert gzip_record["body_bytes"] < gzip_record["decoded_bytes"]
-    assert measure.inspect_summary(identity["payload"]) == []
-
-
-def test_wrong_encoding_fails_the_size_check() -> None:
-    transport = FixtureTransport(wrong_encoding=True)
-    identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
-    gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
-    assert not identity["ok"]
-    assert any(error.startswith("wrong-encoding") for error in identity["errors"])
-    assert not gzip_record["ok"]
-    check = measure.summary_size_check("default", {}, identity, gzip_record, VERSION)
-    assert check["status"] == "fail"
-
-
-def test_missing_required_summary_fields_fail() -> None:
+def test_missing_summary_fields_fail() -> None:
     payload = summary_payload({})
     payload.pop("vocabulary")
     payload["panels"].pop("c2")
     errors = measure.inspect_summary(payload)
     assert "summary:vocabulary" in errors
     assert "summary:panels:c2" in errors
-    observations = observations_payload()
-    observations["columns"].pop("wilson_lo_pct")
-    observations["rows"] = 4
-    observation_errors = measure.inspect_observations(observations)
-    assert "observations:column:wilson_lo_pct" in observation_errors
-    assert "observations:length:x" in observation_errors
 
 
-def test_summary_caps_fail_on_measured_overflow() -> None:
-    transport = FixtureTransport(summary_padding=SUMMARY_CAP + 100)
+def test_valid_observation_snapshot_passes_and_corrupt_shapes_fail() -> None:
+    payload = observations_payload()
+    assert measure.inspect_observations(payload) == []
+
+    empty_dictionaries = observations_payload()
+    empty_dictionaries["dictionaries"] = {}
+    assert any(
+        error.startswith("observations:column:")
+        for error in measure.inspect_observations(empty_dictionaries)
+    )
+
+    out_of_range = observations_payload()
+    out_of_range["columns"]["trial_id"] = [9, 0, 0]
+    assert "observations:dictionary-index:trial_id" in measure.inspect_observations(out_of_range)
+
+    unsorted_dictionary = observations_payload()
+    unsorted_dictionary["dictionaries"]["arm_id"] = ["3", "2", "1"]
+    assert "observations:dictionary-order:arm_id" in measure.inspect_observations(
+        unsorted_dictionary
+    )
+
+    bad_exposure = observations_payload()
+    bad_exposure["dictionaries"]["exposure"] = ["exposed", "something"]
+    assert "observations:exposure-value" in measure.inspect_observations(bad_exposure)
+
+    wrong_length = observations_payload()
+    wrong_length["rows"] = 4
+    assert "observations:length:source_index" in measure.inspect_observations(wrong_length)
+
+    null_identity = observations_payload()
+    null_identity["columns"]["trial_id"] = [None, 0, 0]
+    assert "observations:null-not-allowed:trial_id" in measure.inspect_observations(null_identity)
+
+    bad_counts = observations_payload()
+    bad_counts["columns"]["x"] = [100] * 3
+    assert "observations:counts:x-greater-than-n" in measure.inspect_observations(bad_counts)
+
+
+# ---------------------------------------------------------------------------
+# Representations
+# ---------------------------------------------------------------------------
+
+
+def test_identity_and_gzip_representations_are_verified_and_equal() -> None:
+    transport = FixtureTransport()
+    identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
+    assert identity["ok"] and gzip_record["ok"]
+    assert identity["observed_content_encoding"] == "identity"
+    assert gzip_record["observed_content_encoding"] == "gzip"
+    assert identity["decoded_sha256"] == gzip_record["decoded_sha256"]
+    assert gzip_record["body_bytes"] < gzip_record["decoded_bytes"]
+
+
+def test_wrong_encoding_and_corrupt_gzip_are_structured_failures() -> None:
+    wrong = FixtureTransport(wrong_encoding=True)
+    identity = measure.fetch_json(wrong, "/overview/data", encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(wrong, "/overview/data", encoding="gzip", timeout=5.0)
+    assert not identity["ok"] and not gzip_record["ok"]
+    assert any(error.startswith("wrong-encoding") for error in identity["errors"])
+    assert measure.summary_size_check("default", {}, identity, gzip_record, VERSION)["status"] == (
+        "fail"
+    )
+
+    corrupt = measure.fetch_json(
+        FixtureTransport(corrupt_gzip=True), "/overview/data", encoding="gzip", timeout=5.0
+    )
+    assert corrupt["ok"] is False
+    assert any(error.startswith("decompression:") for error in corrupt["errors"])
+
+
+def test_encodings_with_different_decoded_payloads_fail() -> None:
+    transport = FixtureTransport(differ_encodings=True)
+    identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
+    check = measure.summary_size_check("default", {}, identity, gzip_record, VERSION)
+    assert check["status"] == "fail"
+    assert "encodings-differ" in check["errors"]
+
+
+# ---------------------------------------------------------------------------
+# Provenance and snapshot reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_meta_must_match_the_trusted_pin() -> None:
+    good = measure.fetch_json(FixtureTransport(), "/api/v2/meta", encoding="identity", timeout=5.0)
+    assert measure.meta_provenance_check(good)["status"] == "pass"
+
+    untrusted = measure.fetch_json(
+        FixtureTransport(meta=meta_payload(source_commit="0" * 40)),
+        "/api/v2/meta",
+        encoding="identity",
+        timeout=5.0,
+    )
+    check = measure.meta_provenance_check(untrusted)
+    assert check["status"] == "fail"
+    assert any("source_commit:untrusted" in error for error in check["errors"])
+
+
+def test_snapshot_totals_and_gzip_transport_are_reconciled() -> None:
+    transport = FixtureTransport()
+    meta = measure.fetch_json(transport, "/api/v2/meta", encoding="identity", timeout=5.0)
+    identity = measure.fetch_json(transport, "/api/v2/cohorts", encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(transport, "/api/v2/cohorts", encoding="gzip", timeout=5.0)
+    assert measure.snapshot_transport_check(meta, identity, gzip_record)["status"] == "pass"
+
+    broken_payload = cohorts_payload(total_rows=3)
+    broken_payload["total_rows"] = 2
+    broken = FixtureTransport(cohorts=broken_payload)
+    bad_identity = measure.fetch_json(broken, "/api/v2/cohorts", encoding="identity", timeout=5.0)
+    bad_gzip = measure.fetch_json(broken, "/api/v2/cohorts", encoding="gzip", timeout=5.0)
+    check = measure.snapshot_transport_check(meta, bad_identity, bad_gzip)
+    assert check["status"] == "fail"
+    assert any("total_rows-mismatch" in error for error in check["errors"])
+
+
+def test_observation_snapshot_has_its_own_caps_and_validates_dictionaries() -> None:
+    transport = FixtureTransport()
+    path = f"/overview/observations?dataset_version={VERSION}"
+    identity = measure.fetch_json(transport, path, encoding="identity", timeout=5.0)
+    gzip_record = measure.fetch_json(transport, path, encoding="gzip", timeout=5.0)
+    assert measure.observations_size_check(identity, gzip_record, VERSION)["status"] == "pass"
+
+    invalid = FixtureTransport(
+        observations={
+            "observation_version": 1,
+            "dataset_version": VERSION,
+            "rows": 3,
+            "dictionaries": {},
+            "columns": {},
+        }
+    )
+    invalid_identity = measure.fetch_json(invalid, path, encoding="identity", timeout=5.0)
+    invalid_gzip = measure.fetch_json(invalid, path, encoding="gzip", timeout=5.0)
+    assert measure.observations_size_check(invalid_identity, invalid_gzip, VERSION)["status"] == (
+        "fail"
+    )
+
+
+def test_summary_and_observation_over_cap_measurements_fail() -> None:
+    transport = FixtureTransport(summary_padding=SUMMARY_CAP + 10)
     identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
     gzip_record = measure.fetch_json(transport, "/overview/data", encoding="gzip", timeout=5.0)
     check = measure.summary_size_check("default", {}, identity, gzip_record, VERSION)
@@ -343,127 +569,283 @@ def test_summary_caps_fail_on_measured_overflow() -> None:
     assert any("decoded-over-cap" in error for error in check["errors"])
 
 
-def test_observation_snapshot_has_its_own_independent_caps() -> None:
-    transport = FixtureTransport(observations_rows=3)
-    path = f"/overview/observations?dataset_version={VERSION}"
-    identity = measure.fetch_json(transport, path, encoding="identity", timeout=5.0)
-    gzip_record = measure.fetch_json(transport, path, encoding="gzip", timeout=5.0)
-    assert measure.observations_size_check(identity, gzip_record, VERSION)["status"] == "pass"
-    payload = observations_payload(rows=50_000)
-    assert "observations:rows" not in measure.inspect_observations(payload)
+# ---------------------------------------------------------------------------
+# Canonical echo and measured-set maxima
+# ---------------------------------------------------------------------------
 
 
-def test_stable_dataset_version_is_checked_across_stages() -> None:
+def test_query_echo_mismatch_fails_even_for_a_valid_default_body() -> None:
+    # The review probe: the default body served for ada_bin=zero would pass a
+    # length-only check; the canonical echo check rejects it.
+    transport = FixtureTransport(serve_default_for=frozenset({"ada_bin=zero"}))
+    record = measure.validate_summary_measurement(
+        measure.measure_query(transport, {"ada_bin": "zero"}, timeout=5.0), VERSION
+    )
+    assert record["ok"] is False
+    assert any("query-echo-mismatch" in error for error in record["errors"])
+
+
+def test_stale_dataset_version_fails() -> None:
+    transport = FixtureTransport(stale_version_for=frozenset({"baseline=1"}))
+    record = measure.validate_summary_measurement(
+        measure.measure_query(transport, {"baseline": "1"}, timeout=5.0), VERSION
+    )
+    assert record["ok"] is False
+    assert any("dataset-version" in error for error in record["errors"])
+
+
+def test_exhaustive_sweep_covers_no_match_and_includes_default_in_maxima() -> None:
+    transport = FixtureTransport(default_padding=1000)
+    coverage = measure.coverage_sweep(
+        transport, NO_MATCH_VOCABULARY, timeout=5.0, expected_version=VERSION
+    )
+    assert coverage["status"] == "pass", coverage["errors"]
+    assert coverage["coverage"]["exhaustive"] is True
+    assert coverage["coverage"]["measured_queries"] == coverage["domain"]["canonical_queries"]
+    assert coverage["coverage"]["empty_state_queries"] >= 1
+    assert coverage["coverage"]["omissions"] == []
+    queries = {record["query"] for record in coverage["measured"]}
+    assert "" in queries  # the empty-string default query is measured
+    assert "indication=Disease+B&route=Subcutaneous" in queries  # a no-match pair
+    # The default is the largest identity body and it is part of the measured set.
+    assert coverage["maxima"]["identity"]["query"] == ""
+    assert coverage["maxima"]["identity"]["decoded_bytes"] >= 1000
+
+
+def test_mandated_combination_can_drive_the_measured_maximum() -> None:
+    combination = measure.canonical_query({"route": "Intravenous", "baseline": "1", "scale": "log"})
+    transport = FixtureTransport(maximize_query=combination, maximize_padding=4000)
+    options = measure.canonical_options(VOCABULARY)
+    measured = [
+        measure.validate_summary_measurement(
+            measure.measure_query(transport, params, timeout=5.0), VERSION
+        )
+        for params in (
+            {},
+            {"route": "Subcutaneous"},
+            {"route": "Intravenous", "baseline": "1", "scale": "log"},
+        )
+    ]
+    coverage = measure.summarize_coverage(
+        measured, options, measure.canonical_domain_count(options)
+    )
+    assert coverage["status"] == "pass", coverage["errors"]
+    assert coverage["maxima"]["identity"]["query"] == combination
+    assert coverage["maxima"]["gzip"]["query"] == combination
+    assert combination in {record["query"] for record in coverage["measured"]}
+
+
+def test_partial_or_larger_domain_is_incomplete_never_a_pass() -> None:
+    options = measure.canonical_options(VOCABULARY)
+    count = measure.canonical_domain_count(options)
+    coverage = measure.coverage_sweep(
+        FixtureTransport(),
+        VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        max_queries=count - 1,
+    )
+    assert coverage["status"] == "incomplete"
+    assert coverage["domain"]["canonical_queries"] == count
+    assert coverage["maxima"] == {}
+    assert any("domain-not-exhaustively-measured" in error for error in coverage["errors"])
+    assert coverage["coverage"]["exhaustive"] is False
+
+
+def test_invalid_canonical_response_fails_the_whole_sweep() -> None:
+    transport = FixtureTransport(fail_single_query="zero")
+    options = measure.canonical_options(VOCABULARY)
+    measured = [
+        measure.validate_summary_measurement(
+            measure.measure_query(transport, params, timeout=5.0), VERSION
+        )
+        for params in ({}, {"ada_bin": "zero"}, {"route": "Intravenous"})
+    ]
+    coverage = measure.summarize_coverage(
+        measured, options, measure.canonical_domain_count(options)
+    )
+    assert coverage["status"] == "fail"
+    assert any("invalid-canonical-responses" in error for error in coverage["errors"])
+
+
+def test_verify_maximum_rechecks_echo_version_and_bytes() -> None:
     transport = FixtureTransport()
-    meta = measure.fetch_json(transport, "/api/v2/meta", encoding="identity", timeout=5.0)
-    cohorts = measure.fetch_json(transport, "/api/v2/cohorts", encoding="gzip", timeout=5.0)
-    assert measure.meta_provenance_check(meta)["status"] == "pass"
-    assert measure.snapshot_transport_check(meta, cohorts)["status"] == "pass"
+    record = measure.validate_summary_measurement(
+        measure.measure_query(transport, {"route": "Intravenous"}, timeout=5.0), VERSION
+    )
+    maximum = {
+        "query": "route=Intravenous",
+        "decoded_bytes": record["identity"]["decoded_bytes"],
+        "gzip_bytes": record["gzip"]["body_bytes"],
+    }
+    assert (
+        measure.verify_maximum(
+            transport, maximum, "identity", timeout=5.0, expected_version=VERSION
+        )["status"]
+        == "pass"
+    )
+    wrong_size = dict(maximum, decoded_bytes=1)
+    failed = measure.verify_maximum(
+        transport, wrong_size, "identity", timeout=5.0, expected_version=VERSION
+    )
+    assert failed["status"] == "fail"
+    # A stale echo on the recheck fails even when the byte count matches.
+    stale = FixtureTransport(serve_default_for=frozenset({"route=Intravenous"}))
+    stale_record = measure.verify_maximum(
+        stale, maximum, "identity", timeout=5.0, expected_version=VERSION
+    )
+    assert stale_record["status"] == "fail"
+    assert any("query-echo-mismatch" in error for error in stale_record["errors"])
 
 
 # ---------------------------------------------------------------------------
-# API timing series and failure handling
+# API timing series
 # ---------------------------------------------------------------------------
 
 
-def test_timing_series_takes_20_warm_samples_and_p95() -> None:
-    transport = FixtureTransport(elapsed_ms=2.0)
-    series = measure.run_series("api-meta", transport, "/api/v2/meta", gate_ms=400.0, timeout=5.0)
+def test_timing_series_takes_20_valid_warm_samples_and_p95() -> None:
+    series = measure.run_series(
+        "api-meta",
+        FixtureTransport(elapsed_ms=2.0),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        timeout=5.0,
+    )
     assert series["sample_count"] == 20
     assert len(series["warmups"]) == 1
     assert series["p95_ms"] == 2.0
     assert series["status"] == "pass"
-    assert series["cold"]["available"] is False
+    assert series["cold"]["copied_into_series"] is False
 
 
-def test_timeout_is_a_failed_sample_not_a_dropped_one() -> None:
-    transport = TimeoutTransport(fail_on=5)
+def test_failed_warmup_cannot_produce_a_passing_series() -> None:
+    transport = FixtureTransport(elapsed_ms=6000.0)
     series = measure.run_series("api-meta", transport, "/api/v2/meta", gate_ms=400.0, timeout=5.0)
-    assert series["sample_count"] == 20
-    assert len(series["failures"]) == 1
-    assert series["failures"][0]["error"] == "TimeoutError"
-    assert series["status"] == "fail"
+    assert "warmup-failed" in series["errors"]
+    assert series["status"] == "incomplete"
 
 
-def test_cold_evidence_is_only_labelled_when_a_fresh_instance_is_declared(
-    tmp_path: Path,
-) -> None:
-    args = args_for(tmp_path, "--cold-instance")
-    report = measure.build_report(
-        args, FixtureTransport(), playwright_module=FakePlaywrightModule()
+def test_timing_rejects_wrong_encoding_and_final_byte_deadline() -> None:
+    # A wrong coding on the warm-up is an untrusted series, not a silent pass.
+    warmup_wrong = measure.run_series(
+        "api-meta",
+        FixtureTransport(wrong_encoding=True),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        timeout=5.0,
     )
-    cold = report["api"]["cold"]
-    assert cold["available"] is True
-    assert cold["observation"]["cold"] is True
-    assert cold["observation"]["warmup"] is False
+    assert warmup_wrong["status"] == "incomplete"
+    assert "warmup-failed" in warmup_wrong["errors"]
 
-    warm_args = args_for(tmp_path)
-    warm_report = measure.build_report(
-        warm_args, FixtureTransport(), playwright_module=FakePlaywrightModule()
+    class _WrongAfterWarmup(FixtureTransport):
+        def __init__(self) -> None:
+            super().__init__(wrong_encoding=True)
+            self.seen = 0
+
+        def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> Any:
+            self.seen += 1
+            if self.seen == 1:
+                return FixtureTransport().get(path, encoding=encoding, timeout=timeout)
+            return super().get(path, encoding=encoding, timeout=timeout)
+
+    wrong = measure.run_series(
+        "api-meta",
+        _WrongAfterWarmup(),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        timeout=5.0,
     )
-    warm = warm_report["api"]["cold"]
-    assert warm["available"] is False
-    assert warm["observation"] is None
-    assert "never labelled cold" in warm["reason"]
-    assert warm_report["status"]["status"] == "pass"
+    assert wrong["status"] == "fail"
+    assert wrong["failures"]
+    assert all("wrong-encoding" in sample["errors"][0] for sample in wrong["failures"])
+    assert all(sample["warmup"] is False for sample in wrong["failures"])
+
+    slow = measure.run_series(
+        "api-meta",
+        FixtureTransport(elapsed_ms=6000.0),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        timeout=5.0,
+    )
+    assert slow["status"] == "incomplete"
+    assert all("timeout" in sample["errors"] for sample in slow["failures"])
+
+
+def test_fewer_than_20_samples_is_incomplete() -> None:
+    series = measure.run_series(
+        "api-meta",
+        FixtureTransport(),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        samples=1,
+        timeout=5.0,
+    )
+    assert series["status"] == "incomplete"
+    assert any(error.startswith("insufficient-samples") for error in series["errors"])
 
 
 # ---------------------------------------------------------------------------
-# Query coverage and conservative bounds
+# Transport boundary: redirects and cross-origin
 # ---------------------------------------------------------------------------
 
 
-def test_canonical_domain_enumerates_every_value_omission_and_no_match() -> None:
-    options = measure.canonical_options(VOCABULARY)
-    assert options["indication"] == VOCABULARY["indication"]
-    assert options["ada_bin"] == list(measure.ADA_BINS)
-    assert options["baseline"] == ["1"]
-    expected = 1
-    for name in measure.PARAM_ORDER:
-        expected *= len(options[name]) + 1
-    assert measure.canonical_domain_count(options) == expected
+class _OpenerResponse:
+    status = 200
+    headers = {"Content-Encoding": "gzip", "Content-Length": "3"}
 
-    coverage = measure.coverage_sweep(FixtureTransport(), VOCABULARY, timeout=5.0)
-    assert coverage["status"] == "pass"
-    assert coverage["domain"]["canonical_queries"] == expected
-    assert coverage["coverage"]["single_parameter_measured"] == sum(
-        len(options[name]) for name in measure.PARAM_ORDER
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def read(self) -> bytes:
+        return b"abc"
+
+    def geturl(self) -> str:
+        return self.url
+
+    def __enter__(self) -> _OpenerResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+class _FakeOpener:
+    def __init__(self, *, url: str = "http://127.0.0.1:8000/ok", http_error: Any = None) -> None:
+        self.url = url
+        self.http_error = http_error
+
+    def open(self, request: Any, timeout: float) -> _OpenerResponse:
+        if self.http_error is not None:
+            raise self.http_error
+        return _OpenerResponse(self.url)
+
+
+def test_redirect_handler_refuses_to_follow_and_cross_origin_is_rejected() -> None:
+    handler = measure._NoRedirect()
+    assert handler.redirect_request(None, None, 302, "Found", {}, "http://elsewhere/") is None
+
+    redirect_error = urllib.error.HTTPError(
+        "http://127.0.0.1:8000/x", 302, "Found", {"Location": "http://elsewhere/"}, None
     )
-    assert coverage["coverage"]["no_match_measured"] >= 1
-    assert ["indication", "route"] in coverage["coverage"]["no_match_pairs"]
-    assert coverage["bounds"]["decoded"] >= coverage["bounds"]["inputs"]["default_decoded"]
-    assert coverage["bounds"]["gzip"] >= coverage["bounds"]["inputs"]["default_gzip"]
+    result = measure.UrllibTransport(
+        "http://127.0.0.1:8000", opener=_FakeOpener(http_error=redirect_error)
+    ).get("/x", encoding="gzip", timeout=5.0)
+    assert result.status == 302 and not result.ok
 
+    crossed = measure.UrllibTransport(
+        "http://127.0.0.1:8000", opener=_FakeOpener(url="https://evil.example/x")
+    ).get("/x", encoding="gzip", timeout=5.0)
+    assert not crossed.ok
+    assert crossed.error and crossed.error.startswith("cross-origin-redirect")
 
-def test_missing_vocabulary_makes_coverage_incomplete_not_pass() -> None:
-    vocabulary = dict(VOCABULARY)
-    vocabulary.pop("route")
-    coverage = measure.coverage_sweep(FixtureTransport(), vocabulary, timeout=5.0)
-    assert coverage["status"] == "incomplete"
-    assert "missing or empty vocabulary facet: route" in coverage["errors"]
-
-
-def test_a_failed_single_parameter_measurement_never_passes_the_sweep() -> None:
-    transport = FixtureTransport(fail_single_query="ada_bin=zero")
-    coverage = measure.coverage_sweep(transport, VOCABULARY, timeout=5.0)
-    assert coverage["status"] == "incomplete"
-    assert any(error.startswith("unmeasured-single-parameter") for error in coverage["errors"])
-
-
-def test_unestablished_or_exceeded_bounds_block_acceptance() -> None:
-    # The measured default stays under 160 KiB but the conservative bound does not.
-    transport = FixtureTransport(summary_padding=159_000)
-    coverage = measure.coverage_sweep(transport, VOCABULARY, timeout=5.0)
-    assert coverage["status"] == "incomplete"
-    assert any("decoded-bound-over-cap" in error for error in coverage["errors"])
-    measured_overflow = measure.coverage_sweep(
-        FixtureTransport(summary_padding=SUMMARY_CAP + 10), VOCABULARY, timeout=5.0
+    refused = measure.UrllibTransport("http://127.0.0.1:8000").get(
+        "http://evil.example/x", encoding="gzip", timeout=5.0
     )
-    assert measured_overflow["status"] == "fail"
+    assert not refused.ok and refused.error and refused.error.startswith("refused cross-origin")
 
 
 # ---------------------------------------------------------------------------
-# Browser readiness predicate (AC22)
+# First-view trace predicate
 # ---------------------------------------------------------------------------
 
 
@@ -485,6 +867,7 @@ def _valid_trace() -> dict[str, Any]:
             "readinessFrames": [10.0, 10.1],
         },
         "mark": 10.2,
+        "mark_start": 10.2,
         "observations": [11.0],
         "frames": [
             {"phase": "ready-first", "frameTime": 10.0, "visible": True, "executedAt": 10.0},
@@ -504,26 +887,13 @@ def test_valid_first_view_trace_is_accepted() -> None:
         (lambda trace: trace.update(mark=10.05), "mark-before-second-frame"),
         (lambda trace: trace.update(observations=[10.0]), "observation-request-before-mark"),
         (lambda trace: trace.pop("mark"), "missing-mark"),
-        (
-            lambda trace: trace["snapshot"].update(ok=False),
-            "visible-content",
-        ),
-        (
-            lambda trace: trace["snapshot"]["kpis"].update(cohorts="0"),
-            "kpi-values",
-        ),
-        (
-            lambda trace: trace["snapshot"]["rows"][3].update(count="99"),
-            "bin-counts",
-        ),
-        (
-            lambda trace: trace["frames"][0].update(visible=False),
-            "readiness-callback-hidden",
-        ),
-        (
-            lambda trace: trace["frames"][1].update(executedAt=20.0),
-            "readiness-execution-order",
-        ),
+        (lambda trace: trace.update(mark_start=0.5), "mark-start-mismatch"),
+        (lambda trace: trace.update(mark_start=None), "missing-mark-start"),
+        (lambda trace: trace["snapshot"].update(ok=False), "visible-content"),
+        (lambda trace: trace["snapshot"]["kpis"].update(cohorts="0"), "kpi-values"),
+        (lambda trace: trace["snapshot"]["rows"][3].update(count="99"), "bin-counts"),
+        (lambda trace: trace["frames"][0].update(visible=False), "readiness-callback-hidden"),
+        (lambda trace: trace["frames"][1].update(executedAt=20.0), "readiness-execution-order"),
         (lambda trace: trace.update(witness=[10.0, 10.5, 10.1]), "witness-intervening-frame"),
     ],
 )
@@ -541,13 +911,21 @@ def test_invalid_timing_mark_and_readiness_traces_fail(mutate: Any, clause: str)
 class FakePlaywrightModule:
     """Bundled-runner stand-in exposing the sync_playwright shape."""
 
+    def __init__(self, *, config: dict[str, Any] | None = None, launch_error: bool = False):
+        self.config = config or {}
+        self.launch_error = launch_error
+
     def sync_playwright(self) -> Any:
-        return _PlaywrightContext()
+        return _PlaywrightContext(self.config, self.launch_error)
 
 
 class _PlaywrightContext:
+    def __init__(self, config: dict[str, Any], launch_error: bool) -> None:
+        self.config = config
+        self.launch_error = launch_error
+
     def __enter__(self) -> Any:
-        return _FakePlaywright()
+        return _FakePlaywright(self.config, self.launch_error)
 
     def __exit__(self, *exc: object) -> None:
         return None
@@ -558,23 +936,26 @@ class _FakePlaywright:
         "Pixel 7": {"has_touch": True, "is_mobile": True, "default_browser_type": "chromium"}
     }
 
-    def __init__(self) -> None:
-        self.chromium = _FakeChromium()
+    def __init__(self, config: dict[str, Any], launch_error: bool) -> None:
+        self.chromium = _FakeChromium(config, launch_error)
 
 
 class _FakeChromium:
-    def __init__(self) -> None:
-        self.launches = 0
+    def __init__(self, config: dict[str, Any], launch_error: bool) -> None:
+        self.config = config
+        self.launch_error = launch_error
 
     def launch(self) -> Any:
-        self.launches += 1
-        return _FakeBrowser()
+        if self.launch_error:
+            raise RuntimeError("browser launch failed")
+        return _FakeBrowser(self.config)
 
 
 class _FakeBrowser:
     version = "Chromium 145.0.7632.6"
 
-    def __init__(self) -> None:
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config
         self.contexts: list[dict[str, Any]] = []
         self.sample_index = 0
 
@@ -601,7 +982,7 @@ class _FakeContext:
 class _FakePage:
     def __init__(self, context: _FakeContext) -> None:
         self.context = context
-        self.init_script = ""
+        self.origin = ""
         self.handlers: dict[str, list[Any]] = {}
 
     def add_init_script(self, script: str) -> None:
@@ -610,24 +991,42 @@ class _FakePage:
     def on(self, event: str, callback: Any) -> None:
         self.handlers.setdefault(event, []).append(callback)
 
+    @property
+    def config(self) -> dict[str, Any]:
+        return self.context.browser.config
+
     def goto(self, url: str, wait_until: str) -> None:
         origin = urlsplit(url)
         self.origin = f"{origin.scheme}://{origin.netloc}"
+        index = self.context.browser.sample_index
+        self.context.browser.sample_index += 1
+        fail_on = self.config.get("fail_on_sample")
+        if fail_on is not None and index == fail_on:
+            raise RuntimeError("navigation crashed")
+        js_url = f"{self.origin}/assets/overview/entry-abc.js"
         for callback in self.handlers.get("request", []):
             callback(_FakeRequest(f"{self.origin}/overview"))
             callback(_FakeRequest(f"{self.origin}/api/v2/meta"))
-        for callback in self.handlers.get("response", []):
-            callback(_FakeResponse(f"{self.origin}/assets/overview/entry-abc.js", "gzip"))
-            callback(_FakeResponse(f"{self.origin}/assets/overview/entry-abc.js", "gzip"))
+            if self.config.get("assets", True):
+                callback(_FakeRequest(js_url))
+        if self.config.get("assets", True):
+            for callback in self.handlers.get("response", []):
+                callback(
+                    _FakeResponse(
+                        js_url,
+                        status=200,
+                        encoding=self.config.get("encoding", "gzip"),
+                    )
+                )
 
     def wait_for_function(self, expression: str, timeout: int) -> None:
         return None
 
     def evaluate(self, expression: str) -> dict[str, Any]:
-        match = re.search(r"__releaseExpected = (.*?);\n", self.init_script, re.S)
-        expected = json.loads(match.group(1))
-        timing = 100.0 + self.context.browser.sample_index
-        self.context.browser.sample_index += 1
+        expected = json.loads(
+            self.init_script.split("__releaseExpected = ", 1)[1].split(";\n", 1)[0]
+        )
+        assets = self.config.get("assets", True)
         return {
             "events": [
                 {
@@ -661,16 +1060,20 @@ class _FakePage:
                 ],
                 "readinessFrames": [10.0, 10.1],
             },
-            "markStart": timing,
-            "resources": [
-                {
-                    "name": f"{self.origin}/assets/overview/entry-abc.js",
-                    "initiatorType": "script",
-                    "encodedBodySize": 182_850,
-                    "decodedBodySize": 534_806,
-                    "transferSize": 183_100,
-                }
-            ],
+            "markStart": self.config.get("mark_start", 10.2),
+            "resources": (
+                [
+                    {
+                        "name": f"{self.origin}/assets/overview/entry-abc.js",
+                        "initiatorType": "script",
+                        "encodedBodySize": 182_850,
+                        "decodedBodySize": 534_806,
+                        "transferSize": 183_100,
+                    }
+                ]
+                if assets
+                else []
+            ),
         }
 
 
@@ -680,111 +1083,253 @@ class _FakeRequest:
 
 
 class _FakeResponse:
-    def __init__(self, url: str, encoding: str) -> None:
+    def __init__(self, url: str, *, status: int = 200, encoding: str | None = "gzip") -> None:
         self.url = url
-        self.headers = {"content-encoding": encoding}
+        self.status = status
+        self.headers = {"content-encoding": encoding} if encoding else {}
 
 
 def test_browser_series_uses_20_fresh_contexts_per_profile_and_reports_assets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    browser_result = measure.run_browser_series(
-        "http://127.0.0.1:8000",
-        EXPECTED,
-        playwright_module=FakePlaywrightModule(),
-    )
-    assert browser_result["status"] == "pass"
-    assert browser_result["build_gzip"]["substituted_for_network_bytes"] is False
-    assert set(browser_result["profiles"]) == {"desktop-chromium", "android-chromium"}
-    assert browser_result["pin_discrepancy"] is False
-    assert browser_result["runner"]["playwright"] == "1.48.0"
-    for profile in browser_result["profiles"].values():
+    fake = FakePlaywrightModule()
+    result = measure.run_browser_series("http://127.0.0.1:8000", EXPECTED, playwright_module=fake)
+    assert result["status"] == "pass", result
+    assert result["build_gzip"]["substituted_for_network_bytes"] is False
+    assert result["build_gzip"]["collected_by_this_tool"] is False
+    assert set(result["profiles"]) == {"desktop-chromium", "android-chromium"}
+    assert result["pin_discrepancy"] is False
+    assert result["runner"]["playwright"] == "1.48.0"
+    for profile in result["profiles"].values():
         assert profile["sample_count"] == 20
-        assert profile["fresh_contexts"] == 21  # cold diagnostic plus 20 measured
-        assert profile["cold_diagnostic"]["counted"] is False
+        assert profile["fresh_contexts"] == 21
+        assert profile["browser_warmup"]["counted"] is False
+        assert "not cold-server evidence" in profile["browser_warmup"]["note"]
         assert profile["p95_ms"] <= measure.FIRST_VIEW_GATE_MS
         asset = profile["samples"][0]["assets"][0]
         assert asset["content_encoding"] == "gzip"
         assert asset["encoded_body_bytes"] == 182_850
-        assert asset["decoded_body_bytes"] == 534_806
+        assert asset["observed_status"] == 200
 
-    # Contexts are fresh and untouched: no forced encoding or network/CPU
-    # emulation, and the android viewport is exactly 390 CSS px.
-    fake_browser = _FakeBrowser()
-    measure._new_context(fake_browser, _FakePlaywright(), "android-chromium")
+    contexts = fake  # keep the runner object alive for clarity
+    assert contexts is not None
+
+
+def test_browser_contexts_are_fresh_and_android_is_390_css_px() -> None:
+    fake_browser = _FakeBrowser({})
+    measure._new_context(fake_browser, _FakePlaywright({}, False), "android-chromium")
     options = fake_browser.contexts[-1]
     assert options["viewport"] == {"width": 390, "height": 844}
     assert options["java_script_enabled"] is True
     assert not {"extra_http_headers", "offline", "bypass_csp"} & set(options)
 
 
-def test_browser_runner_absence_is_incomplete_and_pin_discrepancy_is_recorded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        measure,
-        "run_browser_series",
-        lambda *args, **kwargs: {
-            "status": "incomplete",
-            "errors": ["playwright-unavailable"],
-            "runner": {},
-            "pin_discrepancy": False,
-            "profiles": {},
-        },
+def test_backdated_mark_start_and_missing_asset_evidence_fail_a_sample() -> None:
+    for config, clause in (
+        ({"mark_start": 0.5}, "mark-start-mismatch"),
+        ({"assets": False}, "missing-asset-evidence"),
+    ):
+        result = measure.run_browser_series(
+            "http://127.0.0.1:8000",
+            EXPECTED,
+            samples=1,
+            playwright_module=FakePlaywrightModule(config=config),
+        )
+        sample = next(iter(result["profiles"].values()))["samples"][0]
+        assert sample["ok"] is False
+        assert sample["failure"] == clause
+
+
+def test_unobserved_asset_response_is_distinguished_from_identity() -> None:
+    class _UnobservedPage(_FakePage):
+        def goto(self, url: str, wait_until: str) -> None:
+            origin = urlsplit(url)
+            self.origin = f"{origin.scheme}://{origin.netloc}"
+            for callback in self.handlers.get("request", []):
+                callback(_FakeRequest(f"{self.origin}/assets/overview/entry-abc.js"))
+            # A resource entry exists, but no response was ever observed.
+
+    class _UnobservedContext(_FakeContext):
+        def new_page(self) -> Any:
+            return _UnobservedPage(self)
+
+    class _UnobservedBrowser(_FakeBrowser):
+        def new_context(self, **options: Any) -> Any:
+            self.contexts.append(options)
+            return _UnobservedContext(self)
+
+    class _UnobservedChromium:
+        def launch(self) -> Any:
+            return _UnobservedBrowser({})
+
+    class _Module:
+        def sync_playwright(self) -> Any:
+            return _Ctx()
+
+    class _Ctx:
+        def __enter__(self) -> Any:
+            class _P:
+                devices = {"Pixel 7": {"default_browser_type": "chromium"}}
+                chromium = _UnobservedChromium()
+
+            return _P()
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    sample = measure.measure_browser_sample(
+        _UnobservedBrowser({}),
+        _FakePlaywright({}, False),
+        "http://127.0.0.1:8000",
+        EXPECTED,
+        "desktop-chromium",
     )
-    unavailable = measure.run_browser_series("http://127.0.0.1:8000", EXPECTED)
-    assert unavailable["status"] == "incomplete"
-    assert "playwright-unavailable" in unavailable["errors"]
+    assert sample["failure"] == "unobserved-asset-response"
+    assert sample["unobserved_assets"]
 
-    monkeypatch.undo()
-    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    discrepancy = measure.run_browser_series(
-        "http://127.0.0.1:8000", EXPECTED, playwright_module=FakePlaywrightModule()
+    # An observed response without Content-Encoding is identity, not missing.
+    identity_result = measure.run_browser_series(
+        "http://127.0.0.1:8000",
+        EXPECTED,
+        playwright_module=FakePlaywrightModule(config={"encoding": None}),
     )
-    assert discrepancy["expected"] == "1.48.0"
-    assert discrepancy["ci_matrix"] == "1.58.0"
+    assert identity_result["status"] == "pass"
+    asset = identity_result["profiles"]["desktop-chromium"]["samples"][0]["assets"][0]
+    assert asset["content_encoding"] == "identity"
+    assert asset["encoding_observed"] is True
 
 
-class _SlowContext(_PlaywrightContext):
-    def __enter__(self) -> Any:
-        playwright = _FakePlaywright()
-        original = playwright.chromium.launch
+def test_fewer_than_20_browser_samples_is_incomplete_not_green() -> None:
+    monkeypatch_version = "1.48.0"
+    import importlib.metadata
 
-        def launch() -> Any:
-            browser = original()
-            browser.sample_index = 2600
-            return browser
-
-        playwright.chromium.launch = launch  # type: ignore[method-assign]
-        return playwright
-
-
-class SlowModule(FakePlaywrightModule):
-    def sync_playwright(self) -> Any:
-        return _SlowContext()
-
-
-def test_actual_runner_158_flags_the_release_pin_discrepancy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.58.0")
-    result = measure.run_browser_series(
-        "http://127.0.0.1:8000", EXPECTED, playwright_module=FakePlaywrightModule()
-    )
-    assert result["runner"]["playwright"] == "1.58.0"
-    assert result["pin_discrepancy"] is True
-
-
-def test_p95_budget_violation_is_a_failed_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    result = measure.run_browser_series(
-        "http://127.0.0.1:8000", EXPECTED, playwright_module=SlowModule()
-    )
-    assert result["status"] == "fail"
+    original = importlib.metadata.version
+    try:
+        importlib.metadata.version = lambda name: monkeypatch_version  # type: ignore[assignment]
+        result = measure.run_browser_series(
+            "http://127.0.0.1:8000",
+            EXPECTED,
+            samples=1,
+            playwright_module=FakePlaywrightModule(),
+        )
+    finally:
+        importlib.metadata.version = original  # type: ignore[assignment]
+    assert result["status"] == "incomplete"
     assert all(
-        profile["p95_ms"] > measure.FIRST_VIEW_GATE_MS for profile in result["profiles"].values()
+        any(error.startswith("insufficient-browser-samples") for error in profile["errors"])
+        for profile in result["profiles"].values()
     )
+    assert all(profile["status"] != "pass" for profile in result["profiles"].values())
+
+
+def test_browser_sample_failures_are_preserved_and_runner_errors_are_incomplete() -> None:
+    result = measure.run_browser_series(
+        "http://127.0.0.1:8000",
+        EXPECTED,
+        playwright_module=FakePlaywrightModule(config={"fail_on_sample": 3}),
+    )
+    profile = result["profiles"]["desktop-chromium"]
+    assert profile["sample_count"] == 20
+    assert len(profile["failures"]) == 1
+    assert profile["failures"][0]["failure"] == "browser-error:RuntimeError"
+    assert profile["status"] == "fail"
+
+    crashed = measure.run_browser_series(
+        "http://127.0.0.1:8000",
+        EXPECTED,
+        playwright_module=FakePlaywrightModule(launch_error=True),
+    )
+    assert crashed["status"] == "incomplete"
+    assert any(error.startswith("browser-run:") for error in crashed["errors"])
+
+
+# ---------------------------------------------------------------------------
+# Runtime provenance
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_rejects_nonconforming_app_bounds_and_foreign_uid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = args_for(Path("/tmp"), "--memory-mb", "999", "--cpus", "8")
+    runtime = measure.runtime_evidence(args)
+    errors = measure.runtime_conformance(runtime)
+    assert any(error.startswith("app-memory-declaration") for error in errors)
+    assert any(error.startswith("app-cpu-declaration") for error in errors)
+
+    monkeypatch.setattr(measure.os, "getuid", lambda: 10000)
+    monkeypatch.setattr(measure.os, "getgid", lambda: 10000)
+    foreign = measure.runtime_evidence(args_for(Path("/tmp")))
+    assert foreign["observed_uid_gid"] == [10000, 10000]
+    assert any(
+        error.startswith("runtime-uid-gid") for error in measure.runtime_conformance(foreign)
+    )
+
+
+def test_runtime_evidence_keeps_tester_and_app_bounds_separate() -> None:
+    runtime = measure.runtime_evidence(args_for(Path("/tmp")))
+    assert runtime["app_bounds"]["source"] == "operator-supplied declaration"
+    assert runtime["app_bounds"]["verified_in_process"] is False
+    assert runtime["tester_bounds"]["source"] == "measured from this process's cgroup"
+    assert runtime["tester_bounds"]["note"] == "tester limits are not the app's limits"
+    assert runtime["smoke"]["status"] == "not-requested"
+
+
+def test_container_smoke_launches_a_browser_and_writes_a_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        captured["command"] = command
+
+        class _Completed:
+            returncode = 0
+            stdout = '{"smoke":"pass"}'
+            stderr = ""
+
+        return _Completed()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    args = args_for(Path("/tmp"), "--runtime-smoke-image", "sf-accept-tester:2")
+    runtime = measure.runtime_evidence(args)
+    command = captured["command"]
+    assert runtime["smoke"]["status"] == "pass"
+    assert "--smoke" in command
+    assert "--help" not in command
+    assert "--tmpfs" in command and "/tmp:rw,exec,size=1g" in command
+    assert "--memory" in command and "2048m" in command
+    assert "--read-only" in command and "65534:65534" in command
+
+
+def test_container_smoke_unavailable_records_the_exact_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("docker: no such file or directory")
+
+    monkeypatch.setattr("subprocess.run", missing)
+    runtime = measure.runtime_evidence(
+        args_for(Path("/tmp"), "--runtime-smoke-image", "sf-accept-tester:2")
+    )
+    assert runtime["smoke"]["status"] == "incomplete"
+    assert "no such file" in runtime["smoke"]["blocker"]
+    assert runtime["smoke"]["command"][:3] == ["docker", "run", "--rm"]
+
+
+# ---------------------------------------------------------------------------
+# Representative query
+# ---------------------------------------------------------------------------
+
+
+def test_missing_narrower_filtered_view_is_none_not_an_unfiltered_fallback() -> None:
+    transport = FixtureTransport(no_narrower=True)
+    default = json.loads(json.dumps(summary_payload({})))
+    representative = measure._representative_query(
+        transport, VOCABULARY, default, timeout=5.0, expected_version=VERSION
+    )
+    assert representative is None
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +1338,7 @@ def test_p95_budget_violation_is_a_failed_check(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_public_fixture_success_reports_every_gate_and_exits_zero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     args = args_for(tmp_path, "--cold-instance", "--samples", "20")
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
@@ -817,6 +1362,7 @@ def test_public_fixture_success_reports_every_gate_and_exits_zero(
         "observation-size",
         "a-snapshot-transport",
         "stable-dataset-version",
+        "runtime-provenance",
         "browser-first-view",
         "browser-first-view:desktop-chromium",
         "browser-first-view:android-chromium",
@@ -824,55 +1370,80 @@ def test_public_fixture_success_reports_every_gate_and_exits_zero(
     } <= ids
     assert report["api"]["representative_query"] == "route=Intravenous"
     assert report["inputs"]["dataset"]["identity_source"] == "measured from GET /api/v2/meta"
+    assert report["inputs"]["dataset"]["source_commit"] == measure.TRUSTED_SOURCE_COMMIT
     assert report["inputs"]["image"]["source"] == "operator-supplied"
     assert report["browser"]["runner"]["chromium"] == "Chromium 145.0.7632.6"
     assert report["runtime"]["invocation"]["user"] == "65534:65534"
-    assert report["runtime"]["pin_discrepancy_note"]
+    assert report["coverage"]["coverage"]["exhaustive"] is True
+    assert (
+        report["coverage"]["coverage"]["measured_queries"]
+        == (report["coverage"]["domain"]["canonical_queries"])
+    )
+    # The single cold diagnostic lives at report level, not copied per series.
+    assert report["api"]["cold"]["observation"]["cold"] is True
+    assert all(item["cold"]["copied_into_series"] is False for item in series_checks(report))
 
 
-def test_missing_coverage_never_passes_and_exit_is_nonzero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def series_checks(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return report["api"]["series"]
+
+
+def test_larger_domain_makes_the_report_incomplete(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # One single-parameter value cannot be measured, so the sweep is partial.
-    transport = FixtureTransport(fail_single_query="ada_bin=zero")
-    args = args_for(tmp_path)
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    report = measure.build_report(
+        args, FixtureTransport(), playwright_module=FakePlaywrightModule()
+    )
     assert report["status"]["status"] == "incomplete"
     assert "query-coverage-and-bounds" in report["status"]["incomplete_checks"]
     assert report["status"]["exit_code"] == 2
 
 
-def test_main_writes_the_report_and_returns_the_overall_exit_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_missing_representative_view_and_too_few_samples_are_incomplete(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    args = args_for(tmp_path, "--max-sweep-queries", "10", "--samples", "1")
+    report = measure.build_report(
+        args, FixtureTransport(no_narrower=True), playwright_module=FakePlaywrightModule()
+    )
+    assert report["status"]["status"] == "incomplete"
+    assert "representative-query" in report["status"]["incomplete_checks"]
+    assert "timing:overview-default" in report["status"]["incomplete_checks"]
+    assert "browser-first-view:desktop-chromium" in report["status"]["incomplete_checks"]
+    assert "timing:overview-representative" not in {check["id"] for check in report["checks"]}
+
+
+def test_untrusted_dataset_pin_fails_the_report(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    transport = FixtureTransport(meta=meta_payload(source_commit="1" * 40))
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+    assert report["status"]["status"] == "fail"
+    assert "dataset-provenance" in report["status"]["failed_checks"]
+
+
+def test_wrong_encoding_fails_the_report(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    report = measure.build_report(
+        args, FixtureTransport(wrong_encoding=True), playwright_module=FakePlaywrightModule()
+    )
+    assert report["status"]["status"] == "fail"
+    assert report["status"]["exit_code"] == 1
+
+
+def test_main_writes_the_report_without_raw_payloads_and_returns_the_exit_code(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(measure, "UrllibTransport", lambda base: FixtureTransport())
-    monkeypatch.setattr(
-        measure,
-        "run_browser_series",
-        lambda *args, **kwargs: {
-            "status": "pass",
-            "errors": [],
-            "runner": {"playwright": "1.48.0"},
-            "pin_discrepancy": False,
-            "profiles": {
-                "desktop-chromium": {
-                    "status": "pass",
-                    "p95_ms": 100.0,
-                    "sample_count": 20,
-                    "failures": [],
-                    "cold_diagnostic": {},
-                },
-                "android-chromium": {
-                    "status": "pass",
-                    "p95_ms": 100.0,
-                    "sample_count": 20,
-                    "failures": [],
-                    "cold_diagnostic": {},
-                },
-            },
-        },
-    )
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
     output = tmp_path / "report.json"
     code = measure.main(
         [
@@ -881,90 +1452,17 @@ def test_main_writes_the_report_and_returns_the_overall_exit_code(
             "--output",
             str(output),
             "--cold-instance",
+            "--max-sweep-queries",
+            "50",
             "--image",
             "immunogenicity-explorer:release",
             "--commit",
             "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
         ]
     )
-    assert code == 0
+    # A tiny sweep budget makes coverage incomplete, which is a non-zero exit.
+    assert code == 2
     written = json.loads(output.read_text(encoding="utf-8"))
-    assert written["status"]["exit_code"] == 0
     assert written["schema"] == "ida-release-measurement/1"
+    assert written["status"]["exit_code"] == 2
     assert '"payload"' not in output.read_text(encoding="utf-8")
-
-
-def test_main_nonzero_exit_on_wrong_encoding_or_over_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        measure, "UrllibTransport", lambda base: FixtureTransport(wrong_encoding=True)
-    )
-    monkeypatch.setattr(
-        measure,
-        "run_browser_series",
-        lambda *args, **kwargs: {"status": "pass", "profiles": {}, "errors": []},
-    )
-    output = tmp_path / "report.json"
-    code = measure.main(
-        [
-            "--base-url",
-            "http://127.0.0.1:8000",
-            "--output",
-            str(output),
-            "--cold-instance",
-            "--image",
-            "immunogenicity-explorer:release",
-            "--commit",
-            "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
-        ]
-    )
-    assert code == 1
-    written = json.loads(output.read_text(encoding="utf-8"))
-    assert written["status"]["status"] == "fail"
-    assert written["status"]["exit_code"] == 1
-
-
-def test_container_smoke_unavailable_records_the_exact_blocker(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    args = measure.build_parser().parse_args(
-        [
-            "--base-url",
-            "http://127.0.0.1:8000",
-            "--output",
-            "/tmp/x.json",
-            "--runtime-smoke-image",
-            "sf-accept-tester:2",
-        ]
-    )
-
-    def missing(*args: Any, **kwargs: Any) -> Any:
-        raise FileNotFoundError("docker: no such file or directory")
-
-    monkeypatch.setattr("subprocess.run", missing)
-    runtime = measure.runtime_evidence(args)
-    assert runtime["smoke"]["status"] == "incomplete"
-    assert "no such file" in runtime["smoke"]["blocker"]
-    assert runtime["smoke"]["command"][:3] == ["docker", "run", "--rm"]
-
-
-def test_provenance_labels_declared_bounds_without_calling_them_measured() -> None:
-    bounds = measure.host_bounds_evidence(512.0, 0.5)
-    assert bounds["declared"] == {"memory_mb": 512.0, "cpus": 0.5}
-    assert bounds["source"] in {"operator-supplied", "verified"}
-    assert bounds["memory_source"].startswith(("verified", "declared"))
-    runtime = measure.runtime_evidence(
-        measure.build_parser().parse_args(
-            [
-                "--base-url",
-                "http://127.0.0.1:8000",
-                "--output",
-                "/tmp/x.json",
-            ]
-        )
-    )
-    assert runtime["smoke"]["status"] == "not-requested"
-    assert runtime["declared_limits"] == {"memory_mb": 512, "cpus": 0.5}
-    assert runtime["ci_playwright"] == "1.58.0"
-    assert runtime["playwright_bundle"] == "1.48.0"
