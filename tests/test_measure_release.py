@@ -23,8 +23,6 @@ import hashlib
 import importlib.util
 import json
 import sys
-import threading
-import time
 import urllib.error
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -1942,6 +1940,24 @@ def test_no_selection_diagnostic_distinguishes_rejected_from_non_narrower() -> N
     assert "failed identity/gzip validation" not in non_narrower.detail
 
 
+FRONTEND_CONFTEST = Path(__file__).resolve().parents[1] / "tests" / "frontend" / "conftest.py"
+
+
+def _frontend_live_server_fixture() -> Any:
+    """Load the shared pytest-managed loopback fixture from `tests/frontend`.
+
+    The fixture module is loaded by file path so this suite reuses the existing
+    server startup, teardown and dependency-override handling without editing
+    it or importing any browser plugin.  No response body is patched.
+    """
+    spec = importlib.util.spec_from_file_location("measure_frontend_conftest", FRONTEND_CONFTEST)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.live_server._get_wrapped_function()
+
+
 @contextmanager
 def _real_overview_origin(
     monkeypatch: pytest.MonkeyPatch, directory: Path, rows: list[dict[str, str]]
@@ -1949,34 +1965,26 @@ def _real_overview_origin(
     """Serve the actual FastAPI app on loopback with the public overview fixture.
 
     The data files are the public `tests/test_overview.py` fixture, written and
-    pinned exactly as that suite does.  Nothing patches response bodies: the
-    release tool talks to genuine FastAPI responses over `UrllibTransport`.
+    pinned exactly as that suite does, and the loopback server is the shared
+    `tests/frontend/conftest.py` `live_server` fixture.  Nothing patches
+    response bodies: the release tool talks to genuine FastAPI responses over
+    `UrllibTransport`.
     """
     import test_overview as public
-    import uvicorn
 
     import ida.api_v2 as api_v2
-    from ida.app import app
 
     directory.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("IDA_DATA_DIR", str(directory))
     public._write_dataset(directory, clinical=rows)
     public._pin_manifest(monkeypatch, directory)
     api_v2.reset_v2_cache()
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 30
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.started, "the loopback application did not start"
-    port = server.servers[0].sockets[0].getsockname()[1]
+    server = _frontend_live_server_fixture()()
     try:
-        yield f"http://127.0.0.1:{port}"
+        origin = next(server)
+        yield origin
     finally:
-        server.should_exit = True
-        thread.join(timeout=30)
+        server.close()
         api_v2.reset_v2_cache()
 
 
@@ -2164,6 +2172,69 @@ def test_rejected_default_voids_the_representative_series_and_stays_incomplete(
     check = next(c for c in report["checks"] if c["id"] == "representative-query")
     assert check["status"] == "incomplete"
     assert "failed identity/gzip validation" in check["detail"]
+    assert "no unfiltered fallback" in check["detail"]
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "summary-size:representative" not in ids
+
+
+class _UnavailableSummaryTransport(FixtureTransport):
+    """The controlled fixture transport with `/overview/data` answering 503."""
+
+    def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> Any:
+        if urlsplit(path).path == "/overview/data":
+            self.calls.append((path, encoding))
+            return measure.HttpResult(503, {}, b"")
+        return super().get(path, encoding=encoding, timeout=timeout)
+
+
+def test_absent_default_payload_keeps_the_early_report_boundary(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 503 default must finalize the report, not start later sizing checks."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    transport = _UnavailableSummaryTransport()
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    assert report["status"]["status"] == "fail", report["status"]
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "fail"
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert check["detail"] == "default summary unavailable"
+    # The report returns at the original boundary: no coverage, sizing or
+    # reconciliation evidence is produced with an empty vocabulary.
+    assert report["checks"][-1]["id"] == "representative-query"
+    assert report["coverage"] == {}
+    assert report["sizes"] == {}
+    assert "representative_query" not in report["api"]
+    assert len(report["api"]["series"]) == 3
+    ids = {item["id"] for item in report["checks"]}
+    assert "timing:overview-representative" not in ids
+    assert "query-coverage-and-bounds" not in ids
+    requested = {urlsplit(path).path for path, _ in transport.calls}
+    assert "/overview/observations" not in requested
+
+
+def test_unavailable_meta_version_blocks_the_representative_series(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accepted default without a metadata version cannot be narrowed."""
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    meta = meta_payload()
+    del meta["dataset_version"]
+    transport = FixtureTransport(meta=meta)
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
+
+    default_check = next(c for c in report["checks"] if c["id"] == "default-summary")
+    assert default_check["status"] == "pass", default_check["errors"]
+    check = next(c for c in report["checks"] if c["id"] == "representative-query")
+    assert check["status"] == "incomplete"
+    assert "the expected dataset version is unavailable from GET /api/v2/meta" in check["detail"]
     assert "no unfiltered fallback" in check["detail"]
     assert "representative_query" not in report["api"]
     assert len(report["api"]["series"]) == 3

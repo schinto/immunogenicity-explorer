@@ -2864,6 +2864,15 @@ def build_report(
     vocabulary = default_payload.get("vocabulary") if isinstance(default_payload, Mapping) else None
     if not isinstance(vocabulary, Mapping):
         vocabulary = {}
+    # Without a usable default payload there is nothing to narrow and nothing to
+    # reconcile; finalize at the original boundary instead of starting the later
+    # sizing and coverage checks against an empty vocabulary.
+    if not isinstance(default_payload, Mapping):
+        report["checks"].append(
+            _check("representative-query", "incomplete", detail="default summary unavailable")
+        )
+        report["status"] = _overall(report["checks"])
+        return report
     # The representative series may only be selected and timed against an
     # accepted default pair at a known expected dataset version.  A rejected
     # default keeps its failure status, but no passing representative series is
@@ -2890,12 +2899,6 @@ def build_report(
                 ),
             )
         )
-    elif not isinstance(default_payload, Mapping):
-        report["checks"].append(
-            _check("representative-query", "incomplete", detail="default summary unavailable")
-        )
-        report["status"] = _overall(report["checks"])
-        return report
     else:
         selection = _select_representative_query(
             transport,
