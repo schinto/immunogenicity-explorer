@@ -144,7 +144,23 @@ def summary_payload(
             "c3": {"facets": []},
             "c4": {"across_studies": {"sc": [], "iv": []}, "contrasts": []},
             "c5": {"years": []},
-            "c6": {"completeness": [], "source_rows": {"missing_ada_n": 0}},
+            "c6": {
+                "completeness": [
+                    {
+                        "key": field,
+                        "share": {
+                            "available": 0,
+                            "eligible": cohorts,
+                            "percent": None if cohorts == 0 else 0.0,
+                        },
+                        "states": [
+                            {"key": state, "cohorts": 0} for state in measure.GAP_STATES[field]
+                        ],
+                    }
+                    for field in measure.GAP_FIELDS
+                ],
+                "source_rows": {key: 0 for key in measure.DIAGNOSTIC_KEYS},
+            },
             "c7": {
                 "exploratory": bool(payload_chips(params)),
                 "chips": payload_chips(params),
@@ -369,6 +385,7 @@ class FixtureTransport(measure.HttpTransport):
         meta: dict[str, Any] | None = None,
         cohorts: dict[str, Any] | None = None,
         observations: dict[str, Any] | None = None,
+        summary_mutator: Any = None,
     ) -> None:
         self.wrong_encoding = wrong_encoding
         self.summary_padding = summary_padding
@@ -386,6 +403,7 @@ class FixtureTransport(measure.HttpTransport):
         self.meta = meta or meta_payload()
         self.cohorts = cohorts or cohorts_payload()
         self.observations = observations
+        self.summary_mutator = summary_mutator
         self.calls: list[tuple[str, str]] = []
 
     def _summary(self, params: dict[str, str]) -> dict[str, Any]:
@@ -404,6 +422,8 @@ class FixtureTransport(measure.HttpTransport):
         payload = summary_payload(params, padding=padding, empty=empty, version=version)
         if self.no_narrower:
             payload["panels"]["c1"]["cohorts"] = 6
+        if self.summary_mutator is not None:
+            self.summary_mutator(params, payload)
         return payload
 
     def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> measure.HttpResult:
@@ -537,6 +557,49 @@ def test_missing_summary_fields_fail() -> None:
     errors = measure.inspect_summary(payload)
     assert "summary:vocabulary" in errors
     assert "summary:panels:c2" in errors
+
+
+def test_sampled_payload_requires_complete_c6_diagnostics() -> None:
+    """A non-default sampled 200 with missing/malformed C6 fields is rejected."""
+
+    def missing_c6(params: dict[str, str], payload: dict[str, Any]) -> None:
+        if params.get("route") == "Intravenous":
+            payload["panels"]["c6"] = {}
+
+    def malformed_c6(params: dict[str, str], payload: dict[str, Any]) -> None:
+        if params.get("route") == "Intravenous":
+            payload["panels"]["c6"] = {
+                "completeness": [
+                    {
+                        "key": "assay_description",
+                        "share": {},
+                        "states": [{"key": "reported", "cohorts": "many"}],
+                    }
+                ],
+                "source_rows": {"missing_ada_n": "zero"},
+            }
+
+    for mutator in (missing_c6, malformed_c6):
+        record = measure.validate_summary_measurement(
+            measure.measure_query(
+                FixtureTransport(summary_mutator=mutator),
+                {"route": "Intravenous"},
+                timeout=5.0,
+            ),
+            VERSION,
+        )
+        assert record["ok"] is False
+        assert any("summary:panels:c6" in error for error in record["errors"]), record["errors"]
+
+    gate = measure.sampled_size_gate(
+        FixtureTransport(summary_mutator=missing_c6),
+        VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        random_samples=5,
+    )
+    assert gate["status"] == "fail"
+    assert any("invalid-sampled-responses" in error for error in gate["errors"])
 
 
 def test_valid_observation_snapshot_passes_and_corrupt_shapes_fail() -> None:
@@ -725,6 +788,127 @@ def test_detail_snapshot_reconciles_against_complete_A_and_metadata() -> None:
     mismatched["columns"]["n"] = [11, 10, 20]
     errors = measure.reconcile_detail_snapshot(meta, cohorts, mismatched)
     assert any("detail-value:n:1" in error for error in errors)
+
+    # A selected row must keep a valid list cohort key.
+    null_selected = cohorts_payload()
+    null_selected["items"][0]["derived"]["cohort_key"] = None
+    errors = measure.reconcile_detail_snapshot(meta, null_selected, observations)
+    assert any("cohort-key:1" in error for error in errors)
+
+
+def test_real_overview_fixture_payloads_reconcile_with_legal_nulls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The actual FastAPI app's fixture payloads must pass with contract nulls.
+
+    The public overview fixture has a selected row with a blank INN and selected
+    rows with an absent source link, plus a retained diagnostic row whose
+    ``cohort_key`` is null.  All are contract-valid and must reconcile.
+    """
+    import test_overview as public
+    from fastapi.testclient import TestClient
+
+    import ida.api_v2 as api_v2
+    from ida.app import app
+
+    directory = tmp_path / "overview-data"
+    directory.mkdir()
+    monkeypatch.setenv("IDA_DATA_DIR", str(directory))
+    public._write_dataset(directory, clinical=public._rows())
+    public._pin_manifest(monkeypatch, directory)
+    api_v2.reset_v2_cache()
+    client = TestClient(app)
+    headers = {"Accept-Encoding": "identity"}
+    try:
+        meta = client.get("/api/v2/meta", headers=headers).json()
+        cohorts = client.get("/api/v2/cohorts", headers=headers).json()
+        observations = client.get(
+            "/overview/observations?dataset_version=1.0.0", headers=headers
+        ).json()
+        summary = client.get("/overview/data", headers=headers).json()
+    finally:
+        api_v2.reset_v2_cache()
+
+    assert measure.inspect_cohorts(cohorts) == []
+    assert measure.inspect_observations(observations) == []
+    assert measure.inspect_summary(summary) == []
+    assert measure.reconcile_detail_snapshot(meta, cohorts, observations) == []
+    # The fixture really carries the legal nulls the review exercised.
+    assert (
+        any(
+            item["derived"]["selected_timepoint"] and item["derived"]["cohort_key"] is None
+            for item in cohorts["items"]
+        )
+        is False
+    )
+    assert any(item["derived"]["cohort_key"] is None for item in cohorts["items"])
+
+
+def test_malformed_referenced_dictionaries_are_structured_and_persisted(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed referenced dictionary fails structurally and the JSON is written."""
+    for column in ("trial_id", "inn"):
+        observations = observations_payload()
+        observations["dictionaries"][column] = [{}]
+        # The index still resolves, but the referenced entry is malformed.
+        errors = measure.reconcile_detail_snapshot(meta_payload(), cohorts_payload(), observations)
+        assert any("dictionary-type" in error or "dictionary-index" in error for error in errors), (
+            errors
+        )
+
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+
+    def fake_browser(base_url: str, expected: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "pass",
+            "errors": [],
+            "runner": {"playwright": "1.48.0", "chromium": "Chromium fake"},
+            "pin_discrepancy": False,
+            "build_gzip": {},
+            "profiles": {
+                profile: {
+                    "status": "pass",
+                    "p95_ms": 1.0,
+                    "sample_count": 20,
+                    "failures": [],
+                    "errors": [],
+                }
+                for profile in measure.BROWSER_PROFILES
+            },
+        }
+
+    monkeypatch.setattr(measure, "run_browser_series", fake_browser)
+    for column in ("trial_id", "inn"):
+        malformed = observations_payload()
+        malformed["dictionaries"][column] = [{}]
+        monkeypatch.setattr(
+            measure,
+            "UrllibTransport",
+            lambda base, payload=malformed: FixtureTransport(observations=payload),
+        )
+        output = tmp_path / f"malformed-{column}-report.json"
+        code = measure.main(
+            [
+                "--base-url",
+                "http://127.0.0.1:8000",
+                "--output",
+                str(output),
+                "--random-queries",
+                "5",
+                "--image",
+                "immunogenicity-explorer:release",
+                "--commit",
+                "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
+            ]
+        )
+        assert code == 1
+        written = json.loads(output.read_text(encoding="utf-8"))
+        checks = {check["id"]: check for check in written["checks"]}
+        assert checks["observation-membership"]["status"] == "fail"
+        assert any(
+            "dictionary-type" in error for error in checks["observation-membership"]["errors"]
+        )
 
 
 def test_summary_and_observation_over_cap_measurements_fail() -> None:
@@ -1128,24 +1312,123 @@ def test_invalid_timing_mark_and_readiness_traces_fail(mutate: Any, clause: str)
 
 
 # ---------------------------------------------------------------------------
-# AC22 readiness hook contract
+# AC22 readiness hook contract (behavioral execution)
 # ---------------------------------------------------------------------------
 
 
-def test_ready_script_reads_the_shipped_overview_phase_hook() -> None:
-    """The injected frame wrapper must read the property the app actually sets.
+_NODE_ENV = r"""
+const EXPECTED = __EXPECTED__;
+const mode = process.argv[2] || "valid";
+const marks = [];
+let clock = 0;
+const nodes = {};
+function node(text) {
+  return {
+    textContent: text,
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({width: 10, height: 10}),
+    querySelector: () => node(text),
+  };
+}
+for (const [id, value] of Object.entries(EXPECTED.kpis)) nodes["#kpi-" + id] = node(value);
+const rows = EXPECTED.bins.map(([label, count]) => {
+  const row = node("");
+  row.querySelector = (sel) => node(sel === "th" ? label : String(count));
+  return row;
+});
+const table = node("");
+table.querySelectorAll = () => rows;
+nodes["#c2-table"] = table;
+globalThis.window = globalThis;
+globalThis.__releaseExpected = EXPECTED;
+globalThis.document = {
+  querySelector: (sel) => (sel === "#c2-chart" ? null : nodes[sel] || null),
+  querySelectorAll: (sel) => (sel === "#c2-table tbody tr" ? rows : []),
+};
+globalThis.getComputedStyle = () => ({visibility: "visible", display: "block", opacity: "1"});
+globalThis.performance = {now: () => clock, mark: (name) => marks.push({name, startTime: clock})};
+globalThis.fetch = () => Promise.resolve({ok: true});
+let rafQueue = [];
+globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+"""
 
-    ``frontend/overview/src/App.svelte`` tags its readiness callbacks with
-    ``__overviewPhase``; reading ``__releasePhase`` would return null for a
-    genuine navigation and fail ``readiness-callback-identity``.
+
+_NODE_DRIVER = r"""
+function flush() { const cb = rafQueue.shift(); cb(clock); }
+function schedule(cb, phase) {
+  if (mode === "wrong-phase" && phase) cb.__releasePhase = phase;
+  else if (phase) cb.__overviewPhase = phase;
+  window.requestAnimationFrame(cb);
+}
+clock = 10.0;
+schedule(() => {}, "ready-first");
+flush(); flush();
+clock = 10.1;
+schedule(() => {}, "ready-second");
+flush(); flush();
+clock = 10.15;
+if (mode === "request-before-mark") {
+  globalThis.fetch("/overview/observations?dataset_version=1.0.0");
+}
+clock = 10.2;
+performance.mark("overview-first-meaningful-view", {detail: {readinessFrames: [10.0, 10.1]}});
+globalThis.fetch("/overview/observations?dataset_version=1.0.0");
+const events = globalThis.__releaseEvents;
+console.log(JSON.stringify({
+  snapshot: globalThis.__releaseSnapshot,
+  mark: (events.find((e) => e.type === "mark") || {}).at,
+  mark_start: marks.length ? marks[0].startTime : null,
+  observations: events.filter((e) => e.type === "observation-request").map((e) => e.at),
+  frames: events.filter((e) => e.type === "frame"),
+  witness: globalThis.__releaseFrames.filter((f) => f.type === "witness").map((f) => f.frameTime),
+}));
+"""
+
+
+def _execute_injected_hook(tmp_path: Path, mode: str) -> dict[str, Any]:
+    """Run the real injected hook in Node with tagged callbacks and a clock."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node, "Node.js is required to exercise the injected browser hook"
+    expected_json = json.dumps(EXPECTED)
+    script = (
+        _NODE_ENV.replace("__EXPECTED__", expected_json)
+        + measure._READY_SCRIPT.replace("__EXPECTED__", expected_json)
+        + _NODE_DRIVER
+    )
+    path = tmp_path / "overview-hook.js"
+    path.write_text(script, encoding="utf-8")
+    completed = subprocess.run(
+        [node, str(path), mode], capture_output=True, text=True, check=True, timeout=30
+    )
+    return json.loads(completed.stdout)
+
+
+def test_ready_script_reads_the_shipped_overview_phase_hook(tmp_path: Path) -> None:
+    """Behaviorally execute the injected hook with the app's ``__overviewPhase`` tags.
+
+    The genuine hook is evaluated in a deterministic JavaScript harness; the
+    tagged readiness callbacks and the real mark/observation ordering are then
+    checked by ``first_view_failure``.  A negative control with the wrong phase
+    property and one with the observation request before the mark must both
+    fail, so the regression cannot pass merely because a string is present.
     """
-    assert "callback.__overviewPhase" in measure._READY_SCRIPT
-    assert "__releasePhase" not in measure._READY_SCRIPT
-    app = (
-        Path(__file__).resolve().parents[1] / "frontend" / "overview" / "src" / "App.svelte"
-    ).read_text(encoding="utf-8")
-    assert "__overviewPhase" in app
-    assert "__releasePhase" not in app
+    valid = _execute_injected_hook(tmp_path, "valid")
+    assert measure.first_view_failure(valid, EXPECTED) is None
+    assert [frame["phase"] for frame in valid["frames"]] == ["ready-first", "ready-second"]
+    assert valid["witness"] == [10.0, 10.1]
+    assert valid["mark"] == 10.2
+    assert valid["observations"][0] == 10.2
+
+    wrong_phase = _execute_injected_hook(tmp_path, "wrong-phase")
+    assert measure.first_view_failure(wrong_phase, EXPECTED) == "readiness-callback-identity"
+
+    early_request = _execute_injected_hook(tmp_path, "request-before-mark")
+    assert measure.first_view_failure(early_request, EXPECTED) == (
+        "observation-request-before-mark"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +1868,7 @@ def test_missing_narrower_filtered_view_is_none_not_an_unfiltered_fallback() -> 
 def test_public_fixture_success_reports_every_gate_and_exits_zero(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    args = args_for(tmp_path, "--cold-instance", "--samples", "20", "--random-queries", "30")
+    args = args_for(tmp_path, "--cold-instance", "--samples", "20", "--random-queries", "2000")
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
     report = measure.build_report(
         args, FixtureTransport(), playwright_module=FakePlaywrightModule()
@@ -1694,6 +1977,72 @@ def test_missing_representative_view_and_too_few_samples_are_incomplete(
     assert "timing:overview-representative" not in {check["id"] for check in report["checks"]}
 
 
+def test_release_protocol_requires_exact_counts_and_reduced_mode_cannot_pass(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exactly 20 samples per series/profile and 2,000 fixed-seed draws."""
+    assert measure.SAMPLES == 20
+    assert measure.RANDOM_SAMPLES == 2000
+    assert measure.SAMPLE_SEED == 0x5EED_004
+    parsed = measure.build_parser().parse_args(
+        [
+            "--base-url",
+            "http://127.0.0.1:8000",
+            "--output",
+            str(tmp_path / "x.json"),
+        ]
+    )
+    assert parsed.samples == 20
+    assert parsed.random_queries == 2000
+
+    for samples, status in ((19, "incomplete"), (20, "pass"), (21, "incomplete")):
+        series = measure.run_series(
+            "api-meta",
+            FixtureTransport(),
+            "/api/v2/meta",
+            gate_ms=400.0,
+            samples=samples,
+            timeout=5.0,
+        )
+        assert series["status"] == status
+    over = measure.run_series(
+        "api-meta",
+        FixtureTransport(),
+        "/api/v2/meta",
+        gate_ms=400.0,
+        samples=21,
+        timeout=5.0,
+    )
+    assert any(error.startswith("unexpected-samples") for error in over["errors"])
+
+    asserted_browser = measure.run_browser_series(
+        "http://127.0.0.1:8000",
+        EXPECTED,
+        samples=21,
+        playwright_module=FakePlaywrightModule(),
+    )
+    assert asserted_browser["status"] == "incomplete"
+    assert all(
+        any(error.startswith("unexpected-browser-samples") for error in profile["errors"])
+        for profile in asserted_browser["profiles"].values()
+    )
+
+    # The exact review reproduction: one random draw and 21 samples must not pass.
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    report = measure.build_report(
+        args_for(tmp_path, "--random-queries", "1", "--samples", "21"),
+        FixtureTransport(),
+        playwright_module=FakePlaywrightModule(),
+    )
+    assert report["status"]["status"] == "incomplete"
+    assert report["status"]["exit_code"] == 2
+    assert "release-protocol" in report["status"]["incomplete_checks"]
+    protocol = next(check for check in report["checks"] if check["id"] == "release-protocol")
+    assert any("sample-count" in error for error in protocol["errors"])
+    assert any("random-query-count" in error for error in protocol["errors"])
+    assert report["coverage"]["release_protocol"]["conforms"] is False
+
+
 def test_untrusted_dataset_pin_fails_the_report(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1752,7 +2101,7 @@ def test_main_writes_the_report_without_raw_payloads_and_returns_the_exit_code(
             str(output),
             "--cold-instance",
             "--random-queries",
-            "5",
+            "2000",
             "--image",
             "immunogenicity-explorer:release",
             "--commit",

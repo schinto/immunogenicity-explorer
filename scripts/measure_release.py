@@ -248,6 +248,41 @@ OBSERVATION_COLUMNS = (
     "small",
 )
 PANEL_KEYS = ("c1", "c2", "c3", "c4", "c5", "c6", "c7")
+GAP_FIELDS = (
+    "assay_description",
+    "assay_sensitivity",
+    "nab",
+    "titers",
+    "pk_impact",
+    "efficacy_impact",
+    "hypersensitivity",
+)
+GAP_STATES: dict[str, tuple[str, ...]] = {
+    "assay_description": ("reported", "not_tested", "not_reported"),
+    "assay_sensitivity": ("reported", "not_tested", "not_reported"),
+    "nab": ("reported", "zero_positive", "not_tested", "not_reported"),
+    "titers": ("reported", "not_tested", "not_reported"),
+    "pk_impact": (
+        "documented",
+        "investigated_without_effect",
+        "inconclusive",
+        "not_reported",
+    ),
+    "efficacy_impact": (
+        "documented",
+        "investigated_without_effect",
+        "inconclusive",
+        "not_reported",
+    ),
+    "hypersensitivity": ("reported", "not_tested", "not_reported"),
+}
+DIAGNOSTIC_KEYS = (
+    "missing_ada_n",
+    "excluded_exposure",
+    "null_cohort_key",
+    "discrepancy_over_0_5_through_2_pp",
+    "discrepancy_over_2_pp",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +493,71 @@ def _load_json(body: bytes) -> object:
     return json.loads(body.decode("utf-8"))
 
 
+def _inspect_share(value: object) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(value, dict):
+        return ["share:not-an-object"]
+    available = _safe_int(value.get("available"))
+    eligible = _safe_int(value.get("eligible"))
+    if available is None or available < 0:
+        errors.append("share:available")
+    if eligible is None or eligible < 0:
+        errors.append("share:eligible")
+    if available is not None and eligible is not None and available > eligible:
+        errors.append("share:available-greater-than-eligible")
+    percent = value.get("percent")
+    if percent is not None and not _is_number(percent):
+        errors.append("share:percent")
+    return errors
+
+
+def _inspect_c6(value: object) -> list[str]:
+    """Validate the complete C6 diagnostics contract, including empty states."""
+    errors: list[str] = []
+    if not isinstance(value, dict):
+        return ["c6:not-an-object"]
+    completeness = value.get("completeness")
+    if not isinstance(completeness, list):
+        errors.append("c6:completeness")
+    else:
+        keys = [entry.get("key") for entry in completeness if isinstance(entry, dict)]
+        if len(completeness) != len(GAP_FIELDS) or keys != list(GAP_FIELDS):
+            errors.append("c6:completeness-keys")
+        for position, entry in enumerate(completeness):
+            if not isinstance(entry, dict):
+                errors.append(f"c6:completeness:{position}:not-an-object")
+                continue
+            field = entry.get("key")
+            if field not in GAP_STATES:
+                errors.append(f"c6:completeness:{position}:key")
+                continue
+            errors.extend(f"c6:{field}:{error}" for error in _inspect_share(entry.get("share")))
+            states = entry.get("states")
+            expected_states = GAP_STATES[field]
+            if not isinstance(states, list):
+                errors.append(f"c6:{field}:states")
+                continue
+            state_keys = [state.get("key") for state in states if isinstance(state, dict)]
+            if len(states) != len(expected_states) or state_keys != list(expected_states):
+                errors.append(f"c6:{field}:state-keys")
+            for state in states:
+                if not isinstance(state, dict):
+                    errors.append(f"c6:{field}:state-not-an-object")
+                    continue
+                cohorts = _safe_int(state.get("cohorts"))
+                if cohorts is None or cohorts < 0:
+                    errors.append(f"c6:{field}:state-cohorts")
+    source_rows = value.get("source_rows")
+    if not isinstance(source_rows, dict):
+        errors.append("c6:source_rows")
+    else:
+        for key in DIAGNOSTIC_KEYS:
+            count = _safe_int(source_rows.get(key))
+            if count is None or count < 0:
+                errors.append(f"c6:source_rows:{key}")
+    return errors
+
+
 def inspect_summary(payload: object) -> list[str]:
     """Return contract violations for a first-view summary object."""
     errors: list[str] = []
@@ -506,6 +606,7 @@ def inspect_summary(payload: object) -> list[str]:
         for key in PANEL_KEYS:
             if not isinstance(panels.get(key), dict):
                 errors.append(f"summary:panels:{key}")
+        errors.extend(f"summary:panels:{error}" for error in _inspect_c6(panels.get("c6")))
         c1 = panels.get("c1")
         if isinstance(c1, dict):
             cohorts = c1.get("cohorts")
@@ -875,7 +976,11 @@ def inspect_cohorts(payload: object) -> list[str]:
             errors.append(f"cohorts:item:{index}:derived:selected_timepoint")
         if derived.get("exposure") not in {"exposed", "naive", "excluded"}:
             errors.append(f"cohorts:item:{index}:derived:exposure")
-        if not isinstance(derived.get("cohort_key"), list):
+        # A retains diagnostic not-selected rows with a null cohort key; a
+        # selected row must still carry a list key (checked by reconciliation).
+        if derived.get("cohort_key") is not None and not isinstance(
+            derived.get("cohort_key"), list
+        ):
             errors.append(f"cohorts:item:{index}:derived:cohort_key")
         for key in ("ada_x", "ada_n"):
             if derived.get(key) is not None and _safe_int(derived.get(key)) is None:
@@ -934,7 +1039,12 @@ def _close_number(value: object, expected: object, *, tolerance: float = 1e-9) -
 
 
 def _text_at(observations: Mapping[str, Any], column: str, row: int) -> object:
-    """Resolve one dictionary-indexed text cell to its text value."""
+    """Resolve one dictionary-indexed text cell to its text value.
+
+    A JSON null cell is a legal null for a nullable text column and resolves to
+    ``None``.  A missing column, an invalid index or a non-string dictionary
+    entry resolves to the ``MISSING`` sentinel, never to an unhashable value.
+    """
     dictionaries = observations.get("dictionaries")
     columns = observations.get("columns")
     if not isinstance(dictionaries, Mapping) or not isinstance(columns, Mapping):
@@ -943,10 +1053,43 @@ def _text_at(observations: Mapping[str, Any], column: str, row: int) -> object:
     cells = columns.get(column)
     if not isinstance(dictionary, list) or not isinstance(cells, list) or row >= len(cells):
         return MISSING
-    index = _safe_int(cells[row])
+    cell = cells[row]
+    if cell is None:
+        return None
+    index = _safe_int(cell)
     if index is None or index < 0 or index >= len(dictionary):
         return MISSING
-    return dictionary[index]
+    value = dictionary[index]
+    return value if isinstance(value, str) else MISSING
+
+
+def _referenced_text_errors(observations: Mapping[str, Any]) -> list[str]:
+    """Validate every referenced text dictionary before any hashing/aggregation."""
+    errors: list[str] = []
+    dictionaries = observations.get("dictionaries")
+    columns = observations.get("columns")
+    if not isinstance(dictionaries, Mapping) or not isinstance(columns, Mapping):
+        return ["reconcile:detail-dictionaries"]
+    for column in OBSERVATION_TEXT_COLUMNS:
+        dictionary = dictionaries.get(column)
+        cells = columns.get(column)
+        if not isinstance(dictionary, list):
+            errors.append(f"reconcile:detail-dictionary:{column}")
+            continue
+        if not all(isinstance(value, str) for value in dictionary):
+            errors.append(f"reconcile:detail-dictionary-type:{column}")
+            continue
+        if not isinstance(cells, list):
+            errors.append(f"reconcile:detail-cells:{column}")
+            continue
+        for cell in cells:
+            if cell is None:
+                continue
+            index = _safe_int(cell)
+            if index is None or index < 0 or index >= len(dictionary):
+                errors.append(f"reconcile:detail-dictionary-index:{column}")
+                break
+    return errors
 
 
 def _cell_at(observations: Mapping[str, Any], column: str, row: int) -> object:
@@ -981,6 +1124,12 @@ def reconcile_detail_snapshot(
         return ["reconcile:cohorts-not-an-object"]
     if not isinstance(observations_payload, Mapping):
         return ["reconcile:observations-not-an-object"]
+
+    # Validate referenced dictionaries before any hashing or aggregation; a
+    # malformed entry becomes a structured failure instead of raising.
+    dictionary_errors = _referenced_text_errors(observations_payload)
+    if dictionary_errors:
+        return dictionary_errors
 
     counts = meta_payload.get("counts")
     if not isinstance(counts, Mapping):
@@ -1208,11 +1357,12 @@ def run_series(
         series["p95_ms"] = round(nearest_rank_p95(durations), 3)
         series["max_ms"] = round(max(durations), 3)
         series["sample_count"] = len(durations)
-    if samples < SAMPLES:
-        series["errors"].append(f"insufficient-samples:{samples}<{SAMPLES}")
-    if "warmup-failed" in series["errors"] or any(
-        error.startswith("insufficient-samples") for error in series["errors"]
-    ):
+    if samples != SAMPLES:
+        if samples < SAMPLES:
+            series["errors"].append(f"insufficient-samples:{samples}<{SAMPLES}")
+        else:
+            series["errors"].append(f"unexpected-samples:{samples}>{SAMPLES}")
+    if "warmup-failed" in series["errors"] or samples != SAMPLES:
         series["status"] = "incomplete"
     elif series["failures"] or (series["p95_ms"] is not None and series["p95_ms"] > gate_ms):
         series["status"] = "fail"
@@ -1531,6 +1681,11 @@ def sampled_size_gate(
         ),
         "all_query_bound_established": False,
         "frozen_all_query_compliance": "not established",
+        "release_protocol": {
+            "required_random_samples": RANDOM_SAMPLES,
+            "requested_random_samples": random_samples,
+            "conforms": random_samples == RANDOM_SAMPLES,
+        },
         "selection": selection,
         "coverage": {
             "sampled": True,
@@ -2133,9 +2288,13 @@ def run_browser_series(
                         profile_errors.append(
                             f"insufficient-browser-samples:{len(measured)}<{SAMPLES}"
                         )
+                    elif len(measured) > SAMPLES:
+                        profile_errors.append(
+                            f"unexpected-browser-samples:{len(measured)}>{SAMPLES}"
+                        )
                     if failures:
                         profile_errors.append(f"failed-browser-samples:{len(failures)}")
-                    if len(measured) < SAMPLES or p95 is None:
+                    if len(measured) != SAMPLES or p95 is None:
                         status = "incomplete"
                     elif profile_errors or p95 > FIRST_VIEW_GATE_MS:
                         status = "fail"
@@ -2167,7 +2326,7 @@ def run_browser_series(
     except Exception as error:  # noqa: BLE001 - recorded as an evidence blocker
         result["errors"].append(f"browser-run:{type(error).__name__}")
         return result
-    if samples < SAMPLES:
+    if samples != SAMPLES:
         result["status"] = "incomplete"
     elif any(profile["status"] == "fail" for profile in result["profiles"].values()):
         result["status"] = "fail"
@@ -2453,6 +2612,26 @@ def build_report(
                 if args.image and args.commit
                 else "the operator did not supply the image and commit identity"
             ),
+        )
+    )
+
+    # The release protocol is exact: 20 measured samples per series/profile and
+    # 2,000 fixed-seed random canonical draws.  A reduced invocation stays
+    # useful for diagnosis but can never produce a passing release report.
+    protocol_errors: list[str] = []
+    if args.samples != SAMPLES:
+        protocol_errors.append(f"sample-count:{args.samples}!={SAMPLES}")
+    if args.random_queries != RANDOM_SAMPLES:
+        protocol_errors.append(f"random-query-count:{args.random_queries}!={RANDOM_SAMPLES}")
+    report["checks"].append(
+        _check(
+            "release-protocol",
+            "incomplete" if protocol_errors else "pass",
+            required_samples=SAMPLES,
+            required_random_queries=RANDOM_SAMPLES,
+            requested_samples=args.samples,
+            requested_random_queries=args.random_queries,
+            errors=protocol_errors,
         )
     )
 
