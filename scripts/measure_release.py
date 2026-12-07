@@ -27,14 +27,19 @@ What one run does
   32 KiB gzip and the complete observation snapshot <= 320 KiB decoded /
   80 KiB gzip.  A gzip-encoded ``GET /api/v2/cohorts`` snapshot over 2 MiB is
   reported independently (Spec 002 transport gate).
-* Query-space coverage: the finite canonical domain is enumerated from the
-  unfiltered snapshot vocabulary plus every static option and omission, and
-  *every* canonical query is measured in both encodings when the domain fits
-  ``--max-sweep-queries``.  Maxima therefore come from the complete measured
-  set, not from a heuristic ceiling.  If the domain is larger than the guarded
-  budget the coverage check is ``incomplete`` with the exact domain size: the
-  tool never invents a conservative bound it cannot validate against the
-  shipped serializer, compressor and data.
+* Sampled size gate (owner decision for this release decision, not exhaustive
+  proof): the four frozen sample queries, every single-option value and its
+  omission, all canonical ``baseline`` x ``scale`` combinations, 2,000 random
+  valid canonical queries from a fixed recorded seed, and the full versioned
+  observation snapshot are measured over HTTP in identity and gzip on this
+  image.  The report records the reproducible selection, coverage classes with
+  their unique cases and overlaps, the exact maxima and their queries per
+  endpoint and encoding, the frozen cap, the owner threshold (80% of the frozen
+  cap, floored, never rounded upward) and the headroom.  A maximum above the
+  owner threshold is not releasable and returns to the owner.  The report says
+  explicitly that PASS is a pass of this sampled size gate and that the frozen
+  all-query bound was **not** established; it never asserts full Spec 004 size
+  compliance.  No exhaustive sweep and no heuristic ceiling is produced.
 * Browser first-view timing on the real default ``/overview`` with the pinned
   Chromium, desktop (1440 x 900) and Android (390 x 844) profiles, 20 fresh
   contexts per profile, AC22 readiness (visible exact C1/C2, two frames, mark
@@ -52,17 +57,20 @@ What one run does
   operator declaration and are never presented as measured.  A release run also
   requires UID/GID 65534:65534 and conforming declared app bounds.
 
-Operator invocation (read-only script mount, writable report directory,
-writable browser temp, unprivileged UID/GID 65534, app-only private network, no
-internet, no package installation, complete pinned data, one client):::
+Operator invocation (read-only script mount, persistent writable report
+directory, writable browser temp, unprivileged UID/GID 65534, app-only private
+network, no internet, no package installation, complete pinned data, one
+client):::
 
+    mkdir -p release-evidence
+    chown 65534:65534 release-evidence  # writable by the tester UID/GID
     docker run --rm \\
       --user 65534:65534 \\
       --network app-only \\
       --read-only \\
       --tmpfs /tmp:rw,exec,size=1g \\
       -e TMPDIR=/tmp \\
-      --tmpfs /report:rw,size=64m \\
+      -v "$PWD/release-evidence:/report:rw" \\
       --memory 2g --cpus 2 \\
       -v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro" \\
       sf-accept-tester:2 \\
@@ -70,8 +78,12 @@ internet, no package installation, complete pinned data, one client):::
         --base-url http://app:8000 \\
         --output /report/release-evidence.json \\
         --image immunogenicity-explorer:release \\
-        --commit "$(git rev-parse HEAD)" \\
+        --commit 0123456789abcdef0123456789abcdef01234567 \\
         --cold-instance
+
+``/report`` is a persistent bind mount, never container tmpfs and never removed
+with the container, so the JSON report survives the run for the owner.  The
+script mount stays read-only and the network stays app-only.
 
 The measured app runs separately with 512 MB memory and 0.5 CPU and the
 complete pinned IDC data; those are declared with ``--memory-mb`` and
@@ -99,6 +111,8 @@ import json
 import math
 import os
 import platform
+import random
+import re
 import sys
 import time
 import urllib.error
@@ -137,8 +151,20 @@ TRUSTED_DOI = "10.3389/fimmu.2026.1816949"
 SAMPLES = 20
 WARMUPS = 1
 REQUEST_TIMEOUT_S = 5.0
-MAX_SWEEP_QUERIES = 50_000
 MARK_TOLERANCE_MS = 2.0
+
+#: Owner decision for this release decision (PR #51, review run 170): a sampled
+#: size gate, not exhaustive proof.  The seed and count are recorded verbatim in
+#: the report so the selection is reproducible.  There is deliberately no
+#: exhaustive sweep and no heuristic ceiling.
+SAMPLE_SEED = 0x5EED_004
+RANDOM_SAMPLES = 2000
+#: ``<= 80% of the frozen cap`` floored, never rounded upward.
+OWNER_THRESHOLD_RATIO = 0.8
+OWNER_OVERVIEW_DECODED_THRESHOLD = int(SUMMARY_DECODED_CAP * OWNER_THRESHOLD_RATIO)
+OWNER_OVERVIEW_GZIP_THRESHOLD = int(SUMMARY_GZIP_CAP * OWNER_THRESHOLD_RATIO)
+OWNER_OBSERVATIONS_DECODED_THRESHOLD = int(OBSERVATIONS_DECODED_CAP * OWNER_THRESHOLD_RATIO)
+OWNER_OBSERVATIONS_GZIP_THRESHOLD = int(OBSERVATIONS_GZIP_CAP * OWNER_THRESHOLD_RATIO)
 
 #: Frozen vocabulary and options (spec 004, Query contract).
 FACET_PARAMS = ("indication", "route", "modality", "species", "randomized", "year")
@@ -568,7 +594,10 @@ def _inspect_text_column(column: str, dictionary: object, cells: object) -> list
         errors.append(f"observations:column:{column}")
         return errors
     if not all(isinstance(value, str) for value in dictionary):
+        # Malformed dictionaries are reported structurally and never sorted:
+        # sorting mixed or unhashable JSON entries would raise instead.
         errors.append(f"observations:dictionary-type:{column}")
+        return errors
     if dictionary != sorted(set(dictionary)):
         errors.append(f"observations:dictionary-order:{column}")
     if not isinstance(cells, list):
@@ -830,12 +859,264 @@ def inspect_cohorts(payload: object) -> list[str]:
             continue
         if _safe_int(item.get("source_index")) is None:
             errors.append(f"cohorts:item:{index}:source_index")
-        if not isinstance(item.get("clinical"), dict):
+        clinical = item.get("clinical")
+        if not isinstance(clinical, dict):
             errors.append(f"cohorts:item:{index}:clinical")
         if item.get("therapeutic") is not None and not isinstance(item.get("therapeutic"), dict):
             errors.append(f"cohorts:item:{index}:therapeutic")
-        if not isinstance(item.get("derived"), dict):
+        derived = item.get("derived")
+        if not isinstance(derived, dict):
             errors.append(f"cohorts:item:{index}:derived")
+            continue
+        for key in ("selected_timepoint", "exposure", "ada_x", "ada_n", "cohort_key"):
+            if key not in derived:
+                errors.append(f"cohorts:item:{index}:derived:{key}")
+        if not isinstance(derived.get("selected_timepoint"), bool):
+            errors.append(f"cohorts:item:{index}:derived:selected_timepoint")
+        if derived.get("exposure") not in {"exposed", "naive", "excluded"}:
+            errors.append(f"cohorts:item:{index}:derived:exposure")
+        if not isinstance(derived.get("cohort_key"), list):
+            errors.append(f"cohorts:item:{index}:derived:cohort_key")
+        for key in ("ada_x", "ada_n"):
+            if derived.get(key) is not None and _safe_int(derived.get(key)) is None:
+                errors.append(f"cohorts:item:{index}:derived:{key}")
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Complete A / detail reconciliation
+# ---------------------------------------------------------------------------
+
+_NCT = re.compile(r"NCT[0-9]{8}")
+_EUDRACT = re.compile(r"[0-9]{4}-[0-9]{6}-[0-9]{2}")
+_DOI = re.compile(r"10\.[0-9]{4,9}/[-A-Za-z0-9._;()/+:]+")
+_NCT_SOURCE = "Clinicaltrials.gov"
+_EUDRACT_SOURCE = "EU Clinical Trials Register"
+_DOI_SOURCE = "Journal Article"
+
+
+def _linkable_doi(identifier: str) -> bool:
+    if not _DOI.fullmatch(identifier):
+        return False
+    return all(segment not in {"", ".", ".."} for segment in identifier.split("/"))
+
+
+def _projected_source(clinical: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Mirror the shipped source projection for reconciliation only."""
+    raw_type = clinical.get("Trial External Source")
+    raw_identifier = clinical.get("External Source Identifier")
+    source_type = raw_type if isinstance(raw_type, str) and raw_type.strip() else None
+    identifier = (
+        raw_identifier if isinstance(raw_identifier, str) and raw_identifier.strip() else None
+    )
+    href = None
+    if source_type is not None and identifier is not None:
+        if source_type == _NCT_SOURCE and _NCT.fullmatch(identifier):
+            href = f"https://clinicaltrials.gov/study/{identifier}"
+        elif source_type == _EUDRACT_SOURCE and _EUDRACT.fullmatch(identifier):
+            href = "https://www.clinicaltrialsregister.eu/ctr-search/search?query=" + quote(
+                identifier, safe=""
+            )
+        elif source_type == _DOI_SOURCE and _linkable_doi(identifier):
+            href = "https://doi.org/" + "/".join(
+                quote(segment, safe="") for segment in identifier.split("/")
+            )
+    return source_type, identifier, href
+
+
+def _close_number(value: object, expected: object, *, tolerance: float = 1e-9) -> bool:
+    if value is None and expected is None:
+        return True
+    if not _is_number(value) or not _is_number(expected):
+        return False
+    scale = max(1.0, abs(float(expected)))
+    return abs(float(value) - float(expected)) <= tolerance * scale
+
+
+def _text_at(observations: Mapping[str, Any], column: str, row: int) -> object:
+    """Resolve one dictionary-indexed text cell to its text value."""
+    dictionaries = observations.get("dictionaries")
+    columns = observations.get("columns")
+    if not isinstance(dictionaries, Mapping) or not isinstance(columns, Mapping):
+        return MISSING
+    dictionary = dictionaries.get(column)
+    cells = columns.get(column)
+    if not isinstance(dictionary, list) or not isinstance(cells, list) or row >= len(cells):
+        return MISSING
+    index = _safe_int(cells[row])
+    if index is None or index < 0 or index >= len(dictionary):
+        return MISSING
+    return dictionary[index]
+
+
+def _cell_at(observations: Mapping[str, Any], column: str, row: int) -> object:
+    columns = observations.get("columns")
+    if not isinstance(columns, Mapping):
+        return MISSING
+    cells = columns.get(column)
+    if not isinstance(cells, list) or row >= len(cells):
+        return MISSING
+    return cells[row]
+
+
+def reconcile_detail_snapshot(
+    meta_payload: object,
+    cohorts_payload: object,
+    observations_payload: object,
+) -> list[str]:
+    """Reconcile complete A metadata, A rows and the detail snapshot membership.
+
+    Everything is derived from the measured payloads: A's ``total_rows`` must be
+    A's metadata ``counts.source_rows``; the detail snapshot must contain exactly
+    A's pre-filter selected rows (``selected_timepoint`` and an exposed/naive
+    exposure), in ascending ``source_index`` order, with text dictionaries and
+    typed projections that match each A row.  A consistently truncated but
+    internally plausible detail snapshot therefore fails.  Malformed shapes are
+    returned as structured errors, never raised.
+    """
+    errors: list[str] = []
+    if not isinstance(meta_payload, Mapping):
+        return ["reconcile:meta-not-an-object"]
+    if not isinstance(cohorts_payload, Mapping):
+        return ["reconcile:cohorts-not-an-object"]
+    if not isinstance(observations_payload, Mapping):
+        return ["reconcile:observations-not-an-object"]
+
+    counts = meta_payload.get("counts")
+    if not isinstance(counts, Mapping):
+        return ["reconcile:meta-counts"]
+    source_rows = _safe_int(counts.get("source_rows"))
+    total_rows = _safe_int(cohorts_payload.get("total_rows"))
+    items = cohorts_payload.get("items")
+    if source_rows is None or source_rows < 0:
+        errors.append("reconcile:meta-counts:source_rows")
+    if total_rows is None or total_rows < 0:
+        errors.append("reconcile:cohorts:total_rows")
+    if not isinstance(items, list):
+        return [*errors, "reconcile:cohorts:items"]
+    if source_rows is not None and total_rows is not None and source_rows != total_rows:
+        errors.append(f"reconcile:source-rows-mismatch:{source_rows}!={total_rows}")
+
+    selected: list[tuple[int, Mapping[str, Any]]] = []
+    for item in items:
+        if not isinstance(item, Mapping) or not isinstance(item.get("derived"), Mapping):
+            errors.append("reconcile:cohorts:malformed-item")
+            continue
+        derived = item["derived"]
+        if derived.get("selected_timepoint") is True and derived.get("exposure") in {
+            "exposed",
+            "naive",
+        }:
+            index = _safe_int(item.get("source_index"))
+            if index is None:
+                errors.append("reconcile:cohorts:selected-without-index")
+                continue
+            selected.append((index, item))
+    selected.sort(key=lambda pair: pair[0])
+    expected_indexes = [index for index, _ in selected]
+
+    rows = _safe_int(observations_payload.get("rows"))
+    if rows is None or rows < 0:
+        errors.append("reconcile:observations:rows")
+    if rows is not None and rows != len(selected):
+        errors.append(f"reconcile:detail-row-count:{rows}!={len(selected)}")
+    columns = observations_payload.get("columns")
+    actual_indexes = columns.get("source_index") if isinstance(columns, Mapping) else None
+    if not isinstance(actual_indexes, list):
+        errors.append("reconcile:detail:source_index")
+        actual_indexes = []
+    if actual_indexes != expected_indexes:
+        errors.append("reconcile:detail-source-index-membership")
+
+    for position, (source_index, item) in enumerate(selected):
+        if position >= len(actual_indexes):
+            break
+        clinical = item.get("clinical") if isinstance(item.get("clinical"), Mapping) else {}
+        derived = item["derived"]
+        cohort_key = derived.get("cohort_key")
+        if not isinstance(cohort_key, list) or len(cohort_key) != 3:
+            errors.append(f"reconcile:cohorts:cohort-key:{source_index}")
+            continue
+        expected_trial, expected_arm, expected_target = (
+            cohort_key[0],
+            cohort_key[1],
+            cohort_key[2],
+        )
+        inn_raw = clinical.get("Molecule Assessed for ADA INN Name")
+        expected_inn = inn_raw.strip() if isinstance(inn_raw, str) and inn_raw.strip() else None
+        source_type, source_identifier, source_href = _projected_source(clinical)
+        expected = {
+            "trial_id": expected_trial,
+            "arm_id": expected_arm,
+            "ada_target": expected_target,
+            "inn": expected_inn,
+            "source_type": source_type,
+            "source_identifier": source_identifier,
+            "source_href": source_href,
+            "exposure": derived.get("exposure"),
+        }
+        for column, value in expected.items():
+            actual = _text_at(observations_payload, column, position)
+            if actual is MISSING:
+                errors.append(f"reconcile:detail-missing:{column}:{source_index}")
+            elif actual != value:
+                errors.append(f"reconcile:detail-value:{column}:{source_index}")
+        pairs = {
+            "x": derived.get("ada_x"),
+            "n": derived.get("ada_n"),
+            "small": (
+                derived.get("ada_n") < 10
+                if _safe_int(derived.get("ada_n")) is not None
+                else MISSING
+            ),
+            "rate_pct": derived.get("ada_rate_percent"),
+        }
+        wilson = derived.get("wilson95")
+        if isinstance(wilson, list) and len(wilson) == 2:
+            pairs["wilson_lo_pct"] = wilson[0]
+            pairs["wilson_hi_pct"] = wilson[1]
+        flagged = derived.get("ada_discrepancy_flag") is True
+        pairs["source_rate_pct"] = derived.get("source_ada_percent") if flagged else None
+        pairs["discrepancy_pp"] = derived.get("ada_discrepancy_pp") if flagged else None
+        for column, value in pairs.items():
+            actual = _cell_at(observations_payload, column, position)
+            if actual is MISSING:
+                errors.append(f"reconcile:detail-missing:{column}:{source_index}")
+            elif _is_number(value):
+                if not _close_number(actual, value):
+                    errors.append(f"reconcile:detail-value:{column}:{source_index}")
+            elif actual != value:
+                errors.append(f"reconcile:detail-value:{column}:{source_index}")
+
+    # Membership/count reconciliation against A's metadata projections.
+    for partition, exposure in (("selected_exposed", "exposed"), ("selected_naive", "naive")):
+        group = counts.get(partition)
+        if not isinstance(group, Mapping):
+            errors.append(f"reconcile:meta-counts:{partition}")
+            continue
+        member_positions = [
+            position
+            for position, (_, item) in enumerate(selected)
+            if item["derived"].get("exposure") == exposure
+        ]
+        if _safe_int(group.get("cohorts")) != len(member_positions):
+            errors.append(f"reconcile:counts:{partition}:cohorts")
+        expected_sum = sum(
+            _safe_int(selected[position][1]["derived"].get("ada_n")) or 0
+            for position in member_positions
+        )
+        if _safe_int(group.get("sum_ada_n")) != expected_sum:
+            errors.append(f"reconcile:counts:{partition}:sum_ada_n")
+        trials = {
+            _text_at(observations_payload, "trial_id", position) for position in member_positions
+        }
+        inns = {_text_at(observations_payload, "inn", position) for position in member_positions}
+        trials.discard(None)
+        inns.discard(None)
+        if _safe_int(group.get("distinct_trials")) != len(trials):
+            errors.append(f"reconcile:counts:{partition}:distinct_trials")
+        if _safe_int(group.get("distinct_inns")) != len(inns):
+            errors.append(f"reconcile:counts:{partition}:distinct_inns")
     return errors
 
 
@@ -1056,21 +1337,125 @@ def validate_summary_measurement(
     return record
 
 
-def coverage_sweep(
+def sampled_selection(
+    options: Mapping[str, Sequence[str]],
+    *,
+    random_samples: int = RANDOM_SAMPLES,
+    seed: int = SAMPLE_SEED,
+) -> dict[str, Any]:
+    """Build the owner-approved, reproducible sampled query selection.
+
+    Classes: the four frozen sample queries, every single-option value, every
+    parameter omission, every canonical ``baseline`` x ``scale`` combination and
+    ``random_samples`` random valid canonical queries drawn from the fixed
+    recorded seed.  Every canonical combination is valid by construction,
+    including no-match combinations.  Returns the unique queries together with
+    the classes that selected them, so overlaps are visible.
+    """
+    selected: dict[str, dict[str, Any]] = {}
+    classes: dict[str, list[str]] = {}
+
+    def add(label: str, params: dict[str, str]) -> str:
+        query = canonical_query(params)
+        entry = selected.setdefault(query, {"params": params, "classes": []})
+        if label not in entry["classes"]:
+            entry["classes"].append(label)
+        classes.setdefault(label, []).append(query)
+        return query
+
+    for name, params in MANDATED_QUERIES:
+        add(f"mandated:{name}", dict(params))
+    for name in PARAM_ORDER:
+        add(f"omission:{name}", {})
+        for value in options[name]:
+            add(f"single:{name}", {name: value})
+    for baseline in (None, *options["baseline"]):
+        for scale in (None, *options["scale"]):
+            params: dict[str, str] = {}
+            if baseline is not None:
+                params["baseline"] = baseline
+            if scale is not None:
+                params["scale"] = scale
+            add(
+                f"baseline_scale:baseline={baseline or 'omitted'},scale={scale or 'omitted'}",
+                params,
+            )
+
+    rng = random.Random(seed)
+    random_generated = 0
+    for _ in range(max(0, random_samples)):
+        params = {}
+        for name in PARAM_ORDER:
+            values = options[name]
+            choice = rng.randrange(len(values) + 1)
+            if choice:
+                params[name] = values[choice - 1]
+        add("random", params)
+        random_generated += 1
+
+    return {
+        "seed": seed,
+        "seed_hex": hex(seed),
+        "random_samples_requested": random_samples,
+        "random_samples_generated": random_generated,
+        "algorithm": (
+            "frozen samples + every single-option value + every parameter omission + "
+            "every baseline x scale combination + random.Random(seed) draws where each "
+            "parameter is independently chosen from its canonical values or omission"
+        ),
+        "queries": [
+            {"query": query, "params": entry["params"], "classes": entry["classes"]}
+            for query, entry in selected.items()
+        ],
+        "classes": {
+            label: {
+                "selected_cases": len(queries),
+                "unique_queries": len(set(queries)),
+            }
+            for label, queries in classes.items()
+        },
+        "unique_queries": len(selected),
+        "overlapping_queries": sum(1 for entry in selected.values() if len(entry["classes"]) > 1),
+    }
+
+
+def _retain_measurement(record: dict[str, Any]) -> dict[str, Any]:
+    """Strip raw payloads after validation so a large sample stays bounded in memory."""
+    payload = record.get("identity", {}).get("payload")
+    record["empty_state"] = isinstance(payload, Mapping) and payload.get("state") == "empty"
+    for section in ("identity", "gzip"):
+        if isinstance(record.get(section), dict):
+            record[section].pop("payload", None)
+    return record
+
+
+def _max_record(
+    measured: Sequence[Mapping[str, Any]], section: str, field: str
+) -> Mapping[str, Any] | None:
+    best: Mapping[str, Any] | None = None
+    best_value = -1
+    for record in measured:
+        value = record.get(section, {}).get(field)
+        if _safe_int(value) is not None and value > best_value:
+            best, best_value = record, value
+    return best
+
+
+def sampled_size_gate(
     transport: HttpTransport,
     vocabulary: Mapping[str, Any],
     *,
     timeout: float,
     expected_version: str | None,
-    max_queries: int = MAX_SWEEP_QUERIES,
+    random_samples: int = RANDOM_SAMPLES,
 ) -> dict[str, Any]:
-    """Exhaustively measure every canonical query, or return incomplete.
+    """Measure the owner-approved sample in identity and gzip and gate its maxima.
 
-    A partial sweep is never evidence: when the canonical domain is larger than
-    ``max_queries`` the result is ``incomplete`` with the exact domain size and
-    no maxima are claimed.  Every retained measurement is a fully validated
-    identity/gzip pair (200s, coding, echo, dataset identity, payload contract,
-    byte equality), and the maxima are computed over that complete measured set.
+    No exhaustive sweep and no heuristic ceiling: every retained measurement is
+    a fully validated identity/gzip pair, maxima are computed over the complete
+    measured sample (over-cap but otherwise valid records included), and both
+    maxima must be re-verified over HTTP by the caller.  PASS means the sampled
+    size gate passed; the frozen all-query bound is explicitly not established.
     """
     try:
         options = canonical_options(vocabulary)
@@ -1078,129 +1463,119 @@ def coverage_sweep(
         return {
             "status": "incomplete",
             "errors": [str(error)],
-            "domain": {},
+            "selection": {},
             "coverage": {},
             "maxima": {},
             "measured": [],
         }
+    selection = sampled_selection(options, random_samples=random_samples)
     domain_count = canonical_domain_count(options)
-    parameters = {
-        name: {
-            "canonical_values": len(options[name]),
-            "omission": True,
-            "values": options[name],
-        }
-        for name in PARAM_ORDER
-    }
-    if domain_count > max_queries:
-        return {
-            "status": "incomplete",
-            "errors": [
-                f"domain-not-exhaustively-measured:{domain_count}>{max_queries}",
-                "no validated conservative ceiling is assumed; raise --max-sweep-queries "
-                "or return to the owner for a contract decision",
-            ],
-            "domain": {"parameters": parameters, "canonical_queries": domain_count},
-            "coverage": {
-                "exhaustive": False,
-                "measured_queries": 0,
-                "omissions": ["every canonical query (domain exceeds the sweep budget)"],
-            },
-            "maxima": {},
-            "measured": [],
-        }
-
     measured: list[dict[str, Any]] = []
-    for params in iter_canonical_domain(options):
-        measured.append(
-            validate_summary_measurement(
-                measure_query(transport, params, timeout=timeout), expected_version
-            )
+    for entry in selection["queries"]:
+        record = validate_summary_measurement(
+            measure_query(transport, entry["params"], timeout=timeout), expected_version
         )
-    return summarize_coverage(measured, options, domain_count)
+        record["selection_classes"] = list(entry["classes"])
+        measured.append(_retain_measurement(record))
 
-
-def summarize_coverage(
-    measured: Sequence[dict[str, Any]],
-    options: Mapping[str, Sequence[str]],
-    domain_count: int,
-) -> dict[str, Any]:
-    """Compute maxima, coverage counters and status from measured records.
-
-    Separated from the sweep loop so the maxima logic is directly testable: it
-    always covers the complete measured set it is given (including the
-    empty-string default query and no-match records) and never excludes a
-    retained measurement from the maxima.
-    """
     failures = [record for record in measured if not record["ok"]]
-    valid = [record for record in measured if record["ok"]]
-    max_identity = (
-        max(valid, key=lambda record: record["identity"].get("decoded_bytes") or 0)
-        if valid
-        else None
-    )
-    max_gzip = (
-        max(valid, key=lambda record: record["gzip"].get("body_bytes") or 0) if valid else None
-    )
-    per_parameter = {
-        name: sum(1 for record in measured if name in record["params"]) for name in PARAM_ORDER
+    identity_max = _max_record(measured, "identity", "decoded_bytes")
+    gzip_max = _max_record(measured, "gzip", "body_bytes")
+    empty_states = sum(1 for record in measured if record["empty_state"])
+
+    def maximum(record: Mapping[str, Any] | None, field: str) -> dict[str, Any] | None:
+        if record is None:
+            return None
+        section = "identity" if field == "decoded_bytes" else "gzip"
+        out_key = "decoded_bytes" if field == "decoded_bytes" else "gzip_bytes"
+        return {
+            "query": record["query"],
+            "params": record["params"],
+            out_key: record[section].get(field),
+        }
+
+    maxima = {
+        "identity": maximum(identity_max, "decoded_bytes"),
+        "gzip": maximum(gzip_max, "body_bytes"),
     }
-    empty_states = sum(
-        1
-        for record in measured
-        if isinstance(record["identity"].get("payload"), dict)
-        and record["identity"]["payload"].get("state") == "empty"
-    )
     errors: list[str] = []
     if failures:
-        errors.append(f"invalid-canonical-responses:{len(failures)}")
+        errors.append(f"invalid-sampled-responses:{len(failures)}")
+    gate_errors: list[str] = []
+    for encoding, threshold in (
+        ("identity", OWNER_OVERVIEW_DECODED_THRESHOLD),
+        ("gzip", OWNER_OVERVIEW_GZIP_THRESHOLD),
+    ):
+        measured_max = maxima[encoding]
+        key = "decoded_bytes" if encoding == "identity" else "gzip_bytes"
+        value = measured_max.get(key) if measured_max else None
+        if not _safe_int(value):
+            errors.append(f"no-valid-maximum:{encoding}")
+            gate_errors.append(f"no-valid-maximum:{encoding}")
+        elif value > threshold:
+            gate_errors.append(f"owner-threshold-exceeded:{encoding}:{value}>{threshold}")
+    gate_errors.extend(errors)
+    status = "fail" if gate_errors else "pass"
+
+    def headroom(value: object, threshold: int) -> int | None:
+        return threshold - value if _safe_int(value) is not None else None
+
     return {
-        "status": "fail" if failures else "pass",
-        "errors": errors,
-        "domain": {
-            "parameters": {
-                name: {
-                    "canonical_values": len(options[name]),
-                    "omission": True,
-                    "values": list(options[name]),
-                }
-                for name in PARAM_ORDER
-            },
-            "canonical_queries": domain_count,
-            "exhaustive": True,
-        },
+        "status": status,
+        "errors": gate_errors,
+        "owner_decision": (
+            "Owner-approved sampled size gate for this release decision, not exhaustive "
+            "proof. Maxima are gated at <=80% of the frozen caps, floored, never rounded "
+            "upward. The frozen all-query bound is NOT established and full Spec 004 "
+            "size compliance is not asserted."
+        ),
+        "all_query_bound_established": False,
+        "frozen_all_query_compliance": "not established",
+        "selection": selection,
         "coverage": {
-            "exhaustive": True,
+            "sampled": True,
+            "exhaustive": False,
+            "domain_canonical_queries": domain_count,
             "measured_queries": len(measured),
-            "identity_measured": len(measured),
-            "gzip_measured": len(measured),
+            "unique_queries": selection["unique_queries"],
+            "overlapping_queries": selection["overlapping_queries"],
+            "random_samples_requested": selection["random_samples_requested"],
+            "random_samples_generated": selection["random_samples_generated"],
+            "seed": selection["seed"],
             "empty_state_queries": empty_states,
-            "per_parameter": per_parameter,
-            "omissions": [],
-            "method": (
-                "every canonical query (each option and omission, including no-match "
-                "combinations) measured over HTTP in identity and gzip on this image"
-            ),
+            "classes": selection["classes"],
+            "invalid_queries": len(failures),
+            "omissions": [
+                "the frozen all-query domain was not exhaustively measured; this is a "
+                "sampled size gate only"
+            ],
         },
-        "maxima": {
-            "identity": (
-                {
-                    "query": max_identity["query"],
-                    "decoded_bytes": max_identity["identity"].get("decoded_bytes"),
-                }
-                if max_identity
-                else None
-            ),
-            "gzip": (
-                {
-                    "query": max_gzip["query"],
-                    "gzip_bytes": max_gzip["gzip"].get("body_bytes"),
-                }
-                if max_gzip
-                else None
-            ),
+        "maxima": maxima,
+        "gate": {
+            "status": status,
+            "threshold_ratio": OWNER_THRESHOLD_RATIO,
+            "frozen_caps": {
+                "identity_decoded_bytes": SUMMARY_DECODED_CAP,
+                "gzip_bytes": SUMMARY_GZIP_CAP,
+            },
+            "owner_thresholds": {
+                "identity_decoded_bytes": OWNER_OVERVIEW_DECODED_THRESHOLD,
+                "gzip_bytes": OWNER_OVERVIEW_GZIP_THRESHOLD,
+            },
+            "maxima": maxima,
+            "headroom_bytes": {
+                "identity": headroom(
+                    (maxima["identity"] or {}).get("decoded_bytes"),
+                    OWNER_OVERVIEW_DECODED_THRESHOLD,
+                ),
+                "gzip": headroom(
+                    (maxima["gzip"] or {}).get("gzip_bytes"),
+                    OWNER_OVERVIEW_GZIP_THRESHOLD,
+                ),
+            },
+            "errors": gate_errors,
         },
-        "measured": list(measured),
+        "measured": measured,
     }
 
 
@@ -1214,12 +1589,14 @@ def verify_maximum(
 ) -> dict[str, Any]:
     """Re-fetch one maxima-driving query over HTTP with full validation.
 
-    The recheck is not a byte-count comparison alone: the response must still be
-    a valid identity/gzip pair with the matching canonical echo and dataset
-    identity, and its measured size must equal the recorded maximum.
+    The empty string is the valid default query (``params == {}``) and is
+    re-fetched like any other maximum.  The recheck is not a byte-count
+    comparison alone: the response must still be a valid identity/gzip pair with
+    the matching canonical echo and dataset identity, and its measured size must
+    equal the recorded maximum.
     """
     query = maximum.get("query")
-    if not query:
+    if not isinstance(query, str):
         return {
             "encoding": encoding,
             "query": None,
@@ -1247,6 +1624,41 @@ def verify_maximum(
         "actual_bytes": actual_bytes,
         "verified": verified,
         "errors": verified["errors"],
+    }
+
+
+def verify_snapshot_maximum(
+    transport: HttpTransport,
+    maximum: Mapping[str, Any],
+    encoding: str,
+    *,
+    path: str,
+    timeout: float,
+    expected_version: str | None,
+) -> dict[str, Any]:
+    """Re-fetch the snapshot maximum over HTTP with both-representation validation."""
+    expected_bytes = (
+        maximum.get("decoded_bytes") if encoding == "identity" else maximum.get("gzip_bytes")
+    )
+    if not _safe_int(expected_bytes):
+        return {
+            "encoding": encoding,
+            "status": "incomplete",
+            "errors": ["no-recorded-maximum"],
+        }
+    identity = fetch_json(transport, path, encoding="identity", timeout=timeout)
+    gzip_record = fetch_json(transport, path, encoding="gzip", timeout=timeout)
+    errors = observations_pair_errors(identity, gzip_record, expected_version)
+    actual_bytes = (
+        identity.get("decoded_bytes") if encoding == "identity" else gzip_record.get("body_bytes")
+    )
+    matches = not errors and actual_bytes == expected_bytes
+    return {
+        "encoding": encoding,
+        "status": "pass" if matches else "fail",
+        "expected_bytes": expected_bytes,
+        "actual_bytes": actual_bytes,
+        "errors": errors,
     }
 
 
@@ -1330,7 +1742,7 @@ _READY_SCRIPT = """
       at: performance.now(),
       frameTime: time,
       visible: state.ok,
-      phase: callback.__releasePhase || null,
+      phase: callback.__overviewPhase || null,
     };
     window.__releaseEvents.push(event);
     callback(time);
@@ -2014,6 +2426,15 @@ def build_report(
         "sizes": {},
         "coverage": {},
         "browser": {},
+        "owner_decision": {
+            "sampled_size_gate": True,
+            "description": (
+                "Owner-approved sampled size gate for this release decision, not "
+                "exhaustive proof. PASS is a pass of the sampled size gate only; the "
+                "frozen all-query bound was NOT established and full Spec 004 size "
+                "compliance is not asserted."
+            ),
+        },
     }
     timeout = args.timeout
     report["runtime"] = runtime_evidence(args)
@@ -2192,13 +2613,13 @@ def build_report(
             )
         )
 
-    # Complete canonical query coverage.
-    coverage = coverage_sweep(
+    # Owner-approved sampled size gate: no exhaustive sweep, no heuristic ceiling.
+    coverage = sampled_size_gate(
         transport,
         vocabulary,
         timeout=timeout,
         expected_version=meta_version,
-        max_queries=args.max_sweep_queries,
+        random_samples=args.random_queries,
     )
     report["coverage"] = coverage
     report["checks"].append(
@@ -2206,21 +2627,23 @@ def build_report(
             "query-coverage-and-bounds",
             coverage["status"],
             errors=coverage["errors"],
-            domain=coverage.get("domain", {}).get("canonical_queries"),
-            exhaustive=coverage.get("coverage", {}).get("exhaustive"),
+            sampled=coverage.get("coverage", {}).get("sampled"),
+            unique_queries=coverage.get("coverage", {}).get("unique_queries"),
+            domain=coverage.get("coverage", {}).get("domain_canonical_queries"),
             maxima=coverage.get("maxima", {}),
+            gate=coverage.get("gate", {}),
+            all_query_bound_established=coverage.get("all_query_bound_established"),
+            owner_decision=coverage.get("owner_decision"),
         )
     )
 
-    # Mandated sample queries reuse the complete sweep where possible.
-    by_query = {record["query"]: record for record in coverage.get("measured", [])}
+    # Mandated sample queries are measured again with full payloads (the retained
+    # sample records intentionally drop payloads to stay bounded in memory).
     mandated_records: list[dict[str, Any]] = []
     for name, params in MANDATED_QUERIES:
-        record = by_query.get(canonical_query(params))
-        if record is None:
-            record = validate_summary_measurement(
-                measure_query(transport, params, timeout=timeout), meta_version
-            )
+        record = validate_summary_measurement(
+            measure_query(transport, params, timeout=timeout), meta_version
+        )
         mandated_records.append({"name": name, **record})
     report["coverage"]["mandated"] = mandated_records
     for entry in mandated_records:
@@ -2240,7 +2663,7 @@ def build_report(
                 _check(
                     f"maxima-verified:{encoding}",
                     "incomplete",
-                    detail="no complete measured maximum is available",
+                    detail="no sampled maximum is available",
                 )
             )
             continue
@@ -2264,6 +2687,14 @@ def build_report(
         )
     report["coverage"]["verified_maxima"] = verified_maxima
 
+    # A's own snapshot transport gate, reported independently.
+    cohorts_identity = fetch_json(
+        transport, "/api/v2/cohorts", encoding="identity", timeout=timeout
+    )
+    cohorts_gzip = fetch_json(transport, "/api/v2/cohorts", encoding="gzip", timeout=timeout)
+    report["sizes"]["cohorts"] = {"identity": cohorts_identity, "gzip": cohorts_gzip}
+    report["checks"].append(snapshot_transport_check(meta_identity, cohorts_identity, cohorts_gzip))
+
     # Full observation snapshot over both encodings.
     observations_path = "/overview/observations?dataset_version=" + quote(
         meta_version or "", safe=""
@@ -2280,13 +2711,105 @@ def build_report(
         observations_size_check(observations_identity, observations_gzip, meta_version)
     )
 
-    # A's own snapshot transport gate, reported independently.
-    cohorts_identity = fetch_json(
-        transport, "/api/v2/cohorts", encoding="identity", timeout=timeout
+    # Owner-approved sampled gate for the full snapshot, separate from the frozen cap.
+    snapshot_identity_bytes = observations_identity.get("decoded_bytes")
+    snapshot_gzip_bytes = observations_gzip.get("body_bytes")
+    snapshot_gate_errors: list[str] = []
+    for encoding, value, threshold in (
+        ("identity", snapshot_identity_bytes, OWNER_OBSERVATIONS_DECODED_THRESHOLD),
+        ("gzip", snapshot_gzip_bytes, OWNER_OBSERVATIONS_GZIP_THRESHOLD),
+    ):
+        if not _safe_int(value):
+            snapshot_gate_errors.append(f"no-valid-snapshot-measurement:{encoding}")
+        elif value > threshold:
+            snapshot_gate_errors.append(f"owner-threshold-exceeded:{encoding}:{value}>{threshold}")
+    report["sizes"]["observations_sampled_gate"] = {
+        "status": "fail" if snapshot_gate_errors else "pass",
+        "threshold_ratio": OWNER_THRESHOLD_RATIO,
+        "frozen_caps": {
+            "identity_decoded_bytes": OBSERVATIONS_DECODED_CAP,
+            "gzip_bytes": OBSERVATIONS_GZIP_CAP,
+        },
+        "owner_thresholds": {
+            "identity_decoded_bytes": OWNER_OBSERVATIONS_DECODED_THRESHOLD,
+            "gzip_bytes": OWNER_OBSERVATIONS_GZIP_THRESHOLD,
+        },
+        "measured_bytes": {
+            "identity_decoded_bytes": snapshot_identity_bytes,
+            "gzip_bytes": snapshot_gzip_bytes,
+        },
+        "headroom_bytes": {
+            "identity": (
+                OWNER_OBSERVATIONS_DECODED_THRESHOLD - snapshot_identity_bytes
+                if _safe_int(snapshot_identity_bytes) is not None
+                else None
+            ),
+            "gzip": (
+                OWNER_OBSERVATIONS_GZIP_THRESHOLD - snapshot_gzip_bytes
+                if _safe_int(snapshot_gzip_bytes) is not None
+                else None
+            ),
+        },
+        "errors": snapshot_gate_errors,
+        "all_query_bound_established": False,
+    }
+    report["checks"].append(
+        _check(
+            "observation-size-sampled-gate",
+            report["sizes"]["observations_sampled_gate"]["status"],
+            errors=snapshot_gate_errors,
+            owner_thresholds=report["sizes"]["observations_sampled_gate"]["owner_thresholds"],
+            measured_bytes=report["sizes"]["observations_sampled_gate"]["measured_bytes"],
+            headroom_bytes=report["sizes"]["observations_sampled_gate"]["headroom_bytes"],
+        )
     )
-    cohorts_gzip = fetch_json(transport, "/api/v2/cohorts", encoding="gzip", timeout=timeout)
-    report["sizes"]["cohorts"] = {"identity": cohorts_identity, "gzip": cohorts_gzip}
-    report["checks"].append(snapshot_transport_check(meta_identity, cohorts_identity, cohorts_gzip))
+
+    # Reconcile complete A metadata, A rows and the detail snapshot membership.
+    reconciliation_errors = reconcile_detail_snapshot(
+        meta_identity.get("payload"),
+        cohorts_identity.get("payload"),
+        observations_identity.get("payload"),
+    )
+    report["checks"].append(
+        _check(
+            "observation-membership",
+            "fail" if reconciliation_errors else "pass",
+            errors=reconciliation_errors,
+        )
+    )
+
+    snapshot_maxima = {
+        "identity": {
+            "query": observations_path,
+            "decoded_bytes": snapshot_identity_bytes,
+        },
+        "gzip": {
+            "query": observations_path,
+            "gzip_bytes": snapshot_gzip_bytes,
+        },
+    }
+    report["sizes"]["observations_maxima"] = snapshot_maxima
+    verified_snapshot_maxima: list[dict[str, Any]] = []
+    for encoding in ("identity", "gzip"):
+        verified_snapshot = verify_snapshot_maximum(
+            transport,
+            snapshot_maxima[encoding],
+            encoding,
+            path=observations_path,
+            timeout=timeout,
+            expected_version=meta_version,
+        )
+        verified_snapshot_maxima.append(verified_snapshot)
+        report["checks"].append(
+            _check(
+                f"snapshot-maxima-verified:{encoding}",
+                verified_snapshot["status"],
+                expected_bytes=verified_snapshot.get("expected_bytes"),
+                actual_bytes=verified_snapshot.get("actual_bytes"),
+                errors=verified_snapshot.get("errors", []),
+            )
+        )
+    report["sizes"]["observations_verified_maxima"] = verified_snapshot_maxima
 
     # Stable dataset version across every observed stage.
     versions = {
@@ -2384,9 +2907,10 @@ def _overall(checks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 INVOCATION_EXAMPLE = (
+    "mkdir -p release-evidence && chown 65534:65534 release-evidence\n"
     "docker run --rm --user 65534:65534 --network app-only --read-only \\\n"
     "  --tmpfs /tmp:rw,exec,size=1g -e TMPDIR=/tmp \\\n"
-    "  --tmpfs /report:rw,size=64m --memory 2g --cpus 2 \\\n"
+    '  -v "$PWD/release-evidence:/report:rw" --memory 2g --cpus 2 \\\n'
     '  -v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro" \\\n'
     "  sf-accept-tester:2 python /measure/measure_release.py \\\n"
     "    --base-url http://app:8000 --output /report/release-evidence.json \\\n"
@@ -2463,12 +2987,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="per-request deadline in seconds (default: 5)",
     )
     parser.add_argument(
-        "--max-sweep-queries",
+        "--random-queries",
         type=int,
-        default=MAX_SWEEP_QUERIES,
+        default=RANDOM_SAMPLES,
         help=(
-            "maximum canonical queries to measure exhaustively; a larger domain makes "
-            f"coverage incomplete (default: {MAX_SWEEP_QUERIES})"
+            "random valid canonical queries in the owner-approved sampled size gate, "
+            f"drawn from fixed seed {SAMPLE_SEED} (default: {RANDOM_SAMPLES})"
         ),
     )
     parser.add_argument(
@@ -2535,8 +3059,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--samples must be positive")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    if args.max_sweep_queries <= 0:
-        parser.error("--max-sweep-queries must be positive")
+    if args.random_queries <= 0:
+        parser.error("--random-queries must be positive")
     transport = UrllibTransport(args.base_url)
     report = build_report(args, transport)
     output = Path(args.output)

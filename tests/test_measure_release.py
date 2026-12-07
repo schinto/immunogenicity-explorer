@@ -6,12 +6,14 @@ with a fake Playwright runner that produces the AC22 readiness trace.  No
 external network, browser binary, container or background process is used here;
 the installed-image and browser jobs exercise the real application separately.
 
-Round-1 review regressions are explicit: exhaustive coverage instead of a
-heuristic ceiling, validated canonical echoes and datasets, a complete measured
-set for the maxima, pinned provenance and snapshot reconciliation, corrupt gzip
-handling, valid warm-ups and final-byte deadlines, a genuine mark-start gate with
-asset evidence, a 20-sample browser requirement, and honest tester/app runtime
-provenance.
+Round-1 review regressions are explicit: a reproducible sampled size gate with
+overlaps instead of a heuristic ceiling or exhaustive sweep, validated canonical
+echoes and datasets, a complete measured sample for the maxima (including the
+empty default), pinned provenance and complete A/detail reconciliation, corrupt
+gzip and malformed dictionary handling, valid warm-ups and final-byte deadlines,
+the shipped ``__overviewPhase`` hook, a genuine mark-start gate with asset
+evidence, a 20-sample browser requirement, a persistent writable report mount,
+and honest tester/app runtime provenance.
 """
 
 from __future__ import annotations
@@ -154,6 +156,83 @@ def summary_payload(
     }
 
 
+#: Complete A rows and their detail projections.  A's selected set is all three
+#: rows here (two exposed, one naive), and the C1 counts in summary_payload are
+#: independent first-view values.
+FIXTURE_ROWS: tuple[dict[str, Any], ...] = (
+    {
+        "source_index": 1,
+        "trial": "T1",
+        "arm": "1",
+        "target": "ADA",
+        "inn": "Drug A",
+        "source_type": "Clinicaltrials.gov",
+        "identifier": "NCT00000001",
+        "exposure": "exposed",
+        "x": 1,
+        "n": 10,
+        "rate_pct": 10.0,
+        "wilson": [1.0, 20.0],
+    },
+    {
+        "source_index": 2,
+        "trial": "T1",
+        "arm": "2",
+        "target": "ADA",
+        "inn": "Drug A",
+        "source_type": "Clinicaltrials.gov",
+        "identifier": "NCT00000002",
+        "exposure": "naive",
+        "x": 1,
+        "n": 10,
+        "rate_pct": 10.0,
+        "wilson": [1.0, 20.0],
+    },
+    {
+        "source_index": 3,
+        "trial": "T1",
+        "arm": "3",
+        "target": "ADA",
+        "inn": "Drug A",
+        "source_type": "Clinicaltrials.gov",
+        "identifier": "NCT00000003",
+        "exposure": "exposed",
+        "x": 1,
+        "n": 20,
+        "rate_pct": 5.0,
+        "wilson": [1.0, 15.0],
+    },
+)
+
+
+def _row_source_href(row: dict[str, Any]) -> str:
+    return f"https://clinicaltrials.gov/study/{row['identifier']}"
+
+
+def _row_clinical(row: dict[str, Any]) -> dict[str, str]:
+    return {
+        "Trial ID": row["trial"],
+        "Molecule Assessed for ADA INN Name": row["inn"],
+        "Trial External Source": row["source_type"],
+        "External Source Identifier": row["identifier"],
+    }
+
+
+def _row_derived(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "selected_timepoint": True,
+        "exposure": row["exposure"],
+        "cohort_key": [row["trial"], row["arm"], row["target"]],
+        "ada_x": row["x"],
+        "ada_n": row["n"],
+        "ada_rate_percent": row["rate_pct"],
+        "source_ada_percent": None,
+        "ada_discrepancy_pp": None,
+        "ada_discrepancy_flag": False,
+        "wilson95": list(row["wilson"]),
+    }
+
+
 def _text_dictionary_column(values: list[str | None]) -> tuple[list[str], list[int | None]]:
     dictionary = sorted({value for value in values if value is not None})
     index = {value: position for position, value in enumerate(dictionary)}
@@ -161,17 +240,25 @@ def _text_dictionary_column(values: list[str | None]) -> tuple[list[str], list[i
     return dictionary, cells
 
 
-def observations_payload(*, rows: int = 3, version: str = VERSION) -> dict[str, Any]:
-    exposures = ["exposed", "naive", "exposed"]
+def observations_payload(
+    rows: int | None = None,
+    *,
+    source_rows: tuple[dict[str, Any], ...] = FIXTURE_ROWS,
+    version: str = VERSION,
+) -> dict[str, Any]:
+    """A complete detail snapshot matching A's selected rows by default."""
+    selected = list(source_rows)
+    if rows is not None:
+        selected = selected[:rows]
     text_values: dict[str, list[str | None]] = {
-        "trial_id": ["T1"] * rows,
-        "arm_id": [str(index + 1) for index in range(rows)],
-        "ada_target": ["ADA"] * rows,
-        "inn": ["Drug A"] * rows,
-        "source_type": ["Clinicaltrials.gov"] * rows,
-        "source_identifier": [f"NCT{index + 1}" for index in range(rows)],
-        "source_href": [f"https://example.org/{index + 1}" for index in range(rows)],
-        "exposure": [exposures[index % 3] for index in range(rows)],
+        "trial_id": [row["trial"] for row in selected],
+        "arm_id": [row["arm"] for row in selected],
+        "ada_target": [row["target"] for row in selected],
+        "inn": [row["inn"] for row in selected],
+        "source_type": [row["source_type"] for row in selected],
+        "source_identifier": [row["identifier"] for row in selected],
+        "source_href": [_row_source_href(row) for row in selected],
+        "exposure": [row["exposure"] for row in selected],
     }
     dictionaries: dict[str, list[str]] = {}
     columns: dict[str, list[Any]] = {}
@@ -179,23 +266,43 @@ def observations_payload(*, rows: int = 3, version: str = VERSION) -> dict[str, 
         dictionaries[name], columns[name] = _text_dictionary_column(values)
     columns.update(
         {
-            "source_index": list(range(1, rows + 1)),
-            "x": [1] * rows,
-            "n": [10] * rows,
-            "rate_pct": [10.0] * rows,
-            "wilson_lo_pct": [1.0] * rows,
-            "wilson_hi_pct": [20.0] * rows,
-            "source_rate_pct": [None] * rows,
-            "discrepancy_pp": [None] * rows,
-            "small": [False] * rows,
+            "source_index": [row["source_index"] for row in selected],
+            "x": [row["x"] for row in selected],
+            "n": [row["n"] for row in selected],
+            "rate_pct": [row["rate_pct"] for row in selected],
+            "wilson_lo_pct": [row["wilson"][0] for row in selected],
+            "wilson_hi_pct": [row["wilson"][1] for row in selected],
+            "source_rate_pct": [None] * len(selected),
+            "discrepancy_pp": [None] * len(selected),
+            "small": [row["n"] < 10 for row in selected],
         }
     )
     return {
         "observation_version": 1,
         "dataset_version": version,
-        "rows": rows,
+        "rows": len(selected),
         "dictionaries": dictionaries,
         "columns": {name: columns[name] for name in measure.OBSERVATION_COLUMNS},
+    }
+
+
+def fixture_counts() -> dict[str, Any]:
+    exposed = [row for row in FIXTURE_ROWS if row["exposure"] == "exposed"]
+    naive = [row for row in FIXTURE_ROWS if row["exposure"] == "naive"]
+    return {
+        "source_rows": len(FIXTURE_ROWS),
+        "selected_exposed": {
+            "cohorts": len(exposed),
+            "distinct_trials": 1,
+            "distinct_inns": 1,
+            "sum_ada_n": sum(row["n"] for row in exposed),
+        },
+        "selected_naive": {
+            "cohorts": len(naive),
+            "distinct_trials": 1,
+            "distinct_inns": 1,
+            "sum_ada_n": sum(row["n"] for row in naive),
+        },
     }
 
 
@@ -203,6 +310,7 @@ def meta_payload(
     *,
     source_commit: str = measure.TRUSTED_SOURCE_COMMIT,
     dataset_version: str = VERSION,
+    counts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "contract_version": 1,
@@ -211,26 +319,30 @@ def meta_payload(
         "license": measure.TRUSTED_LICENSE,
         "doi": measure.TRUSTED_DOI,
         "clinical_context_notice": "Rates are not comparable without context.",
-        "controlled_values": {},
-        "column_definitions": {},
-        "counts": {},
+        "controlled_values": {"route": {"values": ["Intravenous"]}},
+        "column_definitions": {"Trial ID": {"definition": "trial identifier"}},
+        "counts": counts if counts is not None else fixture_counts(),
     }
 
 
-def cohorts_payload(*, total_rows: int = 3) -> dict[str, Any]:
+def cohorts_payload(
+    *,
+    rows: tuple[dict[str, Any], ...] = FIXTURE_ROWS,
+    total_rows: int | None = None,
+) -> dict[str, Any]:
     items = [
         {
-            "source_index": index + 1,
-            "clinical": {},
+            "source_index": row["source_index"],
+            "clinical": _row_clinical(row),
             "therapeutic": None,
-            "derived": {},
+            "derived": _row_derived(row),
         }
-        for index in range(total_rows)
+        for row in rows
     ]
     return {
         "contract_version": 1,
         "dataset_version": VERSION,
-        "total_rows": total_rows,
+        "total_rows": len(items) if total_rows is None else total_rows,
         "items": items,
     }
 
@@ -380,7 +492,14 @@ def test_cli_help_documents_a_runnable_private_unprivileged_invocation() -> None
     assert "65534:65534" in text
     assert "app-only" in text
     assert "--tmpfs /tmp" in text and "TMPDIR=/tmp" in text
-    assert "--tmpfs /report" in text
+    # The report directory is a persistent, explicitly writable bind mount owned
+    # by UID/GID 65534 -- never container tmpfs that disappears with --rm.
+    assert '"$PWD/release-evidence:/report:rw"' in text
+    assert "chown 65534:65534 release-evidence" in text
+    assert "--tmpfs /report" not in text
+    assert "--output /report/release-evidence.json" in text
+    # The script mount stays read-only and the network stays app-only.
+    assert "/measure/measure_release.py:ro" in text
     assert "512 MB" in text and "0.5 CPU" in text
     assert "--memory-mb" in text and "--cpus" in text
     assert "--tester-memory-mb" in text and "--tester-cpus" in text
@@ -560,6 +679,54 @@ def test_observation_snapshot_has_its_own_caps_and_validates_dictionaries() -> N
     )
 
 
+def test_malformed_observation_dictionaries_are_structured_failures() -> None:
+    unhashable = observations_payload()
+    unhashable["dictionaries"]["trial_id"] = [{"bad": 1}]
+    errors = measure.inspect_observations(unhashable)
+    assert "observations:dictionary-type:trial_id" in errors
+
+    mixed = observations_payload()
+    mixed["dictionaries"]["arm_id"] = ["1", 2]
+    errors = measure.inspect_observations(mixed)
+    assert "observations:dictionary-type:arm_id" in errors
+
+
+def test_detail_snapshot_reconciles_against_complete_A_and_metadata() -> None:
+    meta = meta_payload()
+    cohorts = cohorts_payload()
+    observations = observations_payload()
+    assert measure.reconcile_detail_snapshot(meta, cohorts, observations) == []
+
+    # A consistently truncated detail snapshot (plausible shape, missing a row).
+    truncated = observations_payload(rows=2)
+    errors = measure.reconcile_detail_snapshot(meta, cohorts, truncated)
+    assert any("detail-row-count" in error for error in errors)
+    assert any("detail-source-index-membership" in error for error in errors)
+
+    # Zero rows with empty dictionaries and columns is still not A's selected set.
+    empty = observations_payload(rows=0)
+    errors = measure.reconcile_detail_snapshot(meta, cohorts, empty)
+    assert any("detail-row-count" in error for error in errors)
+
+    # An internally consistent but different membership (source_index 1, 2, 4).
+    other = observations_payload()
+    other["columns"]["source_index"] = [1, 2, 4]
+    errors = measure.reconcile_detail_snapshot(meta, cohorts, other)
+    assert any("detail-source-index-membership" in error for error in errors)
+
+    # A's total_rows must equal A's metadata counts.source_rows.
+    counts = fixture_counts()
+    counts["source_rows"] = 2
+    errors = measure.reconcile_detail_snapshot(meta_payload(counts=counts), cohorts, observations)
+    assert any("source-rows-mismatch" in error for error in errors)
+
+    # A row projection that disagrees with the detail cells fails.
+    mismatched = observations_payload()
+    mismatched["columns"]["n"] = [11, 10, 20]
+    errors = measure.reconcile_detail_snapshot(meta, cohorts, mismatched)
+    assert any("detail-value:n:1" in error for error in errors)
+
+
 def test_summary_and_observation_over_cap_measurements_fail() -> None:
     transport = FixtureTransport(summary_padding=SUMMARY_CAP + 10)
     identity = measure.fetch_json(transport, "/overview/data", encoding="identity", timeout=5.0)
@@ -594,78 +761,119 @@ def test_stale_dataset_version_fails() -> None:
     assert any("dataset-version" in error for error in record["errors"])
 
 
-def test_exhaustive_sweep_covers_no_match_and_includes_default_in_maxima() -> None:
-    transport = FixtureTransport(default_padding=1000)
-    coverage = measure.coverage_sweep(
-        transport, NO_MATCH_VOCABULARY, timeout=5.0, expected_version=VERSION
-    )
-    assert coverage["status"] == "pass", coverage["errors"]
-    assert coverage["coverage"]["exhaustive"] is True
-    assert coverage["coverage"]["measured_queries"] == coverage["domain"]["canonical_queries"]
-    assert coverage["coverage"]["empty_state_queries"] >= 1
-    assert coverage["coverage"]["omissions"] == []
-    queries = {record["query"] for record in coverage["measured"]}
-    assert "" in queries  # the empty-string default query is measured
-    assert "indication=Disease+B&route=Subcutaneous" in queries  # a no-match pair
-    # The default is the largest identity body and it is part of the measured set.
-    assert coverage["maxima"]["identity"]["query"] == ""
-    assert coverage["maxima"]["identity"]["decoded_bytes"] >= 1000
-
-
-def test_mandated_combination_can_drive_the_measured_maximum() -> None:
-    combination = measure.canonical_query({"route": "Intravenous", "baseline": "1", "scale": "log"})
-    transport = FixtureTransport(maximize_query=combination, maximize_padding=4000)
-    options = measure.canonical_options(VOCABULARY)
-    measured = [
-        measure.validate_summary_measurement(
-            measure.measure_query(transport, params, timeout=5.0), VERSION
-        )
-        for params in (
-            {},
-            {"route": "Subcutaneous"},
-            {"route": "Intravenous", "baseline": "1", "scale": "log"},
-        )
+def test_sampled_selection_is_reproducible_and_reports_coverage_overlaps() -> None:
+    options = measure.canonical_options(NO_MATCH_VOCABULARY)
+    first = measure.sampled_selection(options, random_samples=20)
+    again = measure.sampled_selection(options, random_samples=20)
+    different = measure.sampled_selection(options, random_samples=20, seed=measure.SAMPLE_SEED + 1)
+    assert [entry["query"] for entry in first["queries"]] == [
+        entry["query"] for entry in again["queries"]
     ]
-    coverage = measure.summarize_coverage(
-        measured, options, measure.canonical_domain_count(options)
+    assert [entry["query"] for entry in first["queries"]] != [
+        entry["query"] for entry in different["queries"]
+    ]
+    assert first["seed"] == measure.SAMPLE_SEED
+    assert first["random_samples_generated"] == 20
+    classes = first["classes"]
+    for label in (
+        "mandated:default",
+        "mandated:baseline",
+        "mandated:route",
+        "mandated:route_baseline_log",
+        "single:ada_bin",
+        "omission:year",
+        "baseline_scale:baseline=1,scale=log",
+        "random",
+    ):
+        assert label in classes, label
+    assert classes["mandated:default"]["selected_cases"] == 1
+    assert classes["omission:year"]["selected_cases"] == 1
+    assert first["overlapping_queries"] >= 1
+    queries = {entry["query"] for entry in first["queries"]}
+    assert "" in queries  # the empty-string default query is part of the sample
+
+
+def test_sampled_gate_measures_the_sample_and_keeps_the_default_maximum() -> None:
+    transport = FixtureTransport(default_padding=1000)
+    gate = measure.sampled_size_gate(
+        transport,
+        NO_MATCH_VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        random_samples=100,
     )
-    assert coverage["status"] == "pass", coverage["errors"]
-    assert coverage["maxima"]["identity"]["query"] == combination
-    assert coverage["maxima"]["gzip"]["query"] == combination
-    assert combination in {record["query"] for record in coverage["measured"]}
+    assert gate["status"] == "pass", gate["errors"]
+    assert gate["coverage"]["sampled"] is True
+    assert gate["coverage"]["exhaustive"] is False
+    assert gate["all_query_bound_established"] is False
+    assert gate["coverage"]["measured_queries"] == gate["coverage"]["unique_queries"]
+    assert gate["coverage"]["random_samples_generated"] == 100
+    assert gate["coverage"]["empty_state_queries"] >= 1
+    assert gate["coverage"]["omissions"]
+    assert gate["maxima"]["identity"]["query"] == ""
+    assert gate["maxima"]["identity"]["decoded_bytes"] >= 1000
+    assert gate["gate"]["owner_thresholds"]["identity_decoded_bytes"] == (
+        measure.OWNER_OVERVIEW_DECODED_THRESHOLD
+    )
+    assert gate["gate"]["headroom_bytes"]["identity"] >= 0
 
 
-def test_partial_or_larger_domain_is_incomplete_never_a_pass() -> None:
-    options = measure.canonical_options(VOCABULARY)
-    count = measure.canonical_domain_count(options)
-    coverage = measure.coverage_sweep(
-        FixtureTransport(),
+def test_mandated_combination_can_drive_the_sampled_maximum() -> None:
+    combination = measure.canonical_query({"route": "Intravenous", "baseline": "1", "scale": "log"})
+    gate = measure.sampled_size_gate(
+        FixtureTransport(maximize_query=combination, maximize_padding=4000),
         VOCABULARY,
         timeout=5.0,
         expected_version=VERSION,
-        max_queries=count - 1,
+        random_samples=50,
     )
-    assert coverage["status"] == "incomplete"
-    assert coverage["domain"]["canonical_queries"] == count
-    assert coverage["maxima"] == {}
-    assert any("domain-not-exhaustively-measured" in error for error in coverage["errors"])
-    assert coverage["coverage"]["exhaustive"] is False
+    assert gate["status"] == "pass", gate["errors"]
+    assert gate["maxima"]["identity"]["query"] == combination
+    assert gate["maxima"]["gzip"]["query"] == combination
 
 
-def test_invalid_canonical_response_fails_the_whole_sweep() -> None:
-    transport = FixtureTransport(fail_single_query="zero")
-    options = measure.canonical_options(VOCABULARY)
-    measured = [
-        measure.validate_summary_measurement(
-            measure.measure_query(transport, params, timeout=5.0), VERSION
-        )
-        for params in ({}, {"ada_bin": "zero"}, {"route": "Intravenous"})
-    ]
-    coverage = measure.summarize_coverage(
-        measured, options, measure.canonical_domain_count(options)
+def test_owner_threshold_exceedance_fails_the_sampled_gate() -> None:
+    padding = measure.OWNER_OVERVIEW_DECODED_THRESHOLD + 10
+    gate = measure.sampled_size_gate(
+        FixtureTransport(summary_padding=padding),
+        VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        random_samples=5,
     )
-    assert coverage["status"] == "fail"
-    assert any("invalid-canonical-responses" in error for error in coverage["errors"])
+    assert gate["status"] == "fail"
+    assert any("owner-threshold-exceeded:identity" in error for error in gate["errors"])
+    assert gate["gate"]["headroom_bytes"]["identity"] < 0
+    # The frozen cap is still larger than this body; the owner threshold is stricter.
+    assert gate["maxima"]["identity"]["decoded_bytes"] <= measure.SUMMARY_DECODED_CAP
+
+
+def test_over_cap_measurement_stays_the_measured_maximum() -> None:
+    gate = measure.sampled_size_gate(
+        FixtureTransport(summary_padding=measure.SUMMARY_DECODED_CAP + 10),
+        VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        random_samples=1,
+    )
+    maximum = gate["maxima"]["identity"]
+    assert maximum["decoded_bytes"] > measure.SUMMARY_DECODED_CAP
+    record = next(entry for entry in gate["measured"] if entry["query"] == maximum["query"])
+    assert record["ok"] is False
+    assert record["identity"]["decoded_bytes"] == maximum["decoded_bytes"]
+    assert gate["status"] == "fail"
+
+
+def test_invalid_sampled_response_fails_the_sampled_gate() -> None:
+    counted = measure.sampled_size_gate(
+        FixtureTransport(fail_single_query="zero"),
+        VOCABULARY,
+        timeout=5.0,
+        expected_version=VERSION,
+        random_samples=0,
+    )
+    assert counted["status"] == "fail"
+    assert any("invalid-sampled-responses" in error for error in counted["errors"])
 
 
 def test_verify_maximum_rechecks_echo_version_and_bytes() -> None:
@@ -696,6 +904,22 @@ def test_verify_maximum_rechecks_echo_version_and_bytes() -> None:
     )
     assert stale_record["status"] == "fail"
     assert any("query-echo-mismatch" in error for error in stale_record["errors"])
+
+    # The empty string is the valid default maximum: re-fetched in both encodings.
+    default_record = measure.validate_summary_measurement(
+        measure.measure_query(transport, {}, timeout=5.0), VERSION
+    )
+    default_maximum = {
+        "query": "",
+        "decoded_bytes": default_record["identity"]["decoded_bytes"],
+        "gzip_bytes": default_record["gzip"]["body_bytes"],
+    }
+    for encoding in ("identity", "gzip"):
+        verified_default = measure.verify_maximum(
+            transport, default_maximum, encoding, timeout=5.0, expected_version=VERSION
+        )
+        assert verified_default["status"] == "pass", verified_default["errors"]
+        assert verified_default["query"] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -901,6 +1125,27 @@ def test_invalid_timing_mark_and_readiness_traces_fail(mutate: Any, clause: str)
     trace = _valid_trace()
     mutate(trace)
     assert measure.first_view_failure(trace, EXPECTED) == clause
+
+
+# ---------------------------------------------------------------------------
+# AC22 readiness hook contract
+# ---------------------------------------------------------------------------
+
+
+def test_ready_script_reads_the_shipped_overview_phase_hook() -> None:
+    """The injected frame wrapper must read the property the app actually sets.
+
+    ``frontend/overview/src/App.svelte`` tags its readiness callbacks with
+    ``__overviewPhase``; reading ``__releasePhase`` would return null for a
+    genuine navigation and fail ``readiness-callback-identity``.
+    """
+    assert "callback.__overviewPhase" in measure._READY_SCRIPT
+    assert "__releasePhase" not in measure._READY_SCRIPT
+    app = (
+        Path(__file__).resolve().parents[1] / "frontend" / "overview" / "src" / "App.svelte"
+    ).read_text(encoding="utf-8")
+    assert "__overviewPhase" in app
+    assert "__releasePhase" not in app
 
 
 # ---------------------------------------------------------------------------
@@ -1340,7 +1585,7 @@ def test_missing_narrower_filtered_view_is_none_not_an_unfiltered_fallback() -> 
 def test_public_fixture_success_reports_every_gate_and_exits_zero(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    args = args_for(tmp_path, "--cold-instance", "--samples", "20")
+    args = args_for(tmp_path, "--cold-instance", "--samples", "20", "--random-queries", "30")
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
     report = measure.build_report(
         args, FixtureTransport(), playwright_module=FakePlaywrightModule()
@@ -1360,6 +1605,10 @@ def test_public_fixture_success_reports_every_gate_and_exits_zero(
         "maxima-verified:identity",
         "maxima-verified:gzip",
         "observation-size",
+        "observation-size-sampled-gate",
+        "observation-membership",
+        "snapshot-maxima-verified:identity",
+        "snapshot-maxima-verified:gzip",
         "a-snapshot-transport",
         "stable-dataset-version",
         "runtime-provenance",
@@ -1374,11 +1623,23 @@ def test_public_fixture_success_reports_every_gate_and_exits_zero(
     assert report["inputs"]["image"]["source"] == "operator-supplied"
     assert report["browser"]["runner"]["chromium"] == "Chromium 145.0.7632.6"
     assert report["runtime"]["invocation"]["user"] == "65534:65534"
-    assert report["coverage"]["coverage"]["exhaustive"] is True
+    # PASS is explicitly the owner-approved sampled size gate, not full compliance.
+    assert report["owner_decision"]["sampled_size_gate"] is True
+    assert report["coverage"]["coverage"]["sampled"] is True
+    assert report["coverage"]["coverage"]["exhaustive"] is False
+    assert report["coverage"]["all_query_bound_established"] is False
     assert (
         report["coverage"]["coverage"]["measured_queries"]
-        == (report["coverage"]["domain"]["canonical_queries"])
+        == report["coverage"]["coverage"]["unique_queries"]
     )
+    assert report["coverage"]["gate"]["status"] == "pass"
+    maximum_query = report["coverage"]["maxima"]["identity"]["query"]
+    assert maximum_query in {entry["query"] for entry in report["coverage"]["measured"]}
+    checks = {check["id"]: check for check in report["checks"]}
+    assert checks["maxima-verified:identity"]["status"] == "pass"
+    assert checks["maxima-verified:gzip"]["status"] == "pass"
+    assert checks["observation-membership"]["errors"] == []
+    assert checks["observation-size-sampled-gate"]["headroom_bytes"]["identity"] > 0
     # The single cold diagnostic lives at report level, not copied per series.
     assert report["api"]["cold"]["observation"]["cold"] is True
     assert all(item["cold"]["copied_into_series"] is False for item in series_checks(report))
@@ -1388,24 +1649,41 @@ def series_checks(report: dict[str, Any]) -> list[dict[str, Any]]:
     return report["api"]["series"]
 
 
-def test_larger_domain_makes_the_report_incomplete(
+def test_sampled_gate_exceedance_fails_the_report(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    args = args_for(tmp_path, "--random-queries", "5")
     report = measure.build_report(
-        args, FixtureTransport(), playwright_module=FakePlaywrightModule()
+        args,
+        FixtureTransport(summary_padding=measure.OWNER_OVERVIEW_DECODED_THRESHOLD + 10),
+        playwright_module=FakePlaywrightModule(),
     )
-    assert report["status"]["status"] == "incomplete"
-    assert "query-coverage-and-bounds" in report["status"]["incomplete_checks"]
-    assert report["status"]["exit_code"] == 2
+    assert report["status"]["status"] == "fail"
+    assert "query-coverage-and-bounds" in report["status"]["failed_checks"]
+    assert report["coverage"]["all_query_bound_established"] is False
+    assert report["status"]["exit_code"] == 1
+
+
+def test_missing_detail_snapshot_membership_fails_the_report(
+    tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+    args = args_for(tmp_path, "--random-queries", "5")
+    report = measure.build_report(
+        args,
+        FixtureTransport(observations=observations_payload(rows=2)),
+        playwright_module=FakePlaywrightModule(),
+    )
+    assert report["status"]["status"] == "fail"
+    assert "observation-membership" in report["status"]["failed_checks"]
 
 
 def test_missing_representative_view_and_too_few_samples_are_incomplete(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    args = args_for(tmp_path, "--max-sweep-queries", "10", "--samples", "1")
+    args = args_for(tmp_path, "--random-queries", "5", "--samples", "1")
     report = measure.build_report(
         args, FixtureTransport(no_narrower=True), playwright_module=FakePlaywrightModule()
     )
@@ -1420,7 +1698,7 @@ def test_untrusted_dataset_pin_fails_the_report(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    args = args_for(tmp_path, "--random-queries", "5")
     transport = FixtureTransport(meta=meta_payload(source_commit="1" * 40))
     report = measure.build_report(args, transport, playwright_module=FakePlaywrightModule())
     assert report["status"]["status"] == "fail"
@@ -1431,7 +1709,7 @@ def test_wrong_encoding_fails_the_report(
     tmp_path: Path, release_uid: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
-    args = args_for(tmp_path, "--max-sweep-queries", "10")
+    args = args_for(tmp_path, "--random-queries", "5")
     report = measure.build_report(
         args, FixtureTransport(wrong_encoding=True), playwright_module=FakePlaywrightModule()
     )
@@ -1444,6 +1722,27 @@ def test_main_writes_the_report_without_raw_payloads_and_returns_the_exit_code(
 ) -> None:
     monkeypatch.setattr(measure, "UrllibTransport", lambda base: FixtureTransport())
     monkeypatch.setattr("importlib.metadata.version", lambda name: "1.48.0")
+
+    def fake_browser(base_url: str, expected: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "pass",
+            "errors": [],
+            "runner": {"playwright": "1.48.0", "chromium": "Chromium fake"},
+            "pin_discrepancy": False,
+            "build_gzip": {},
+            "profiles": {
+                profile: {
+                    "status": "pass",
+                    "p95_ms": 1.0,
+                    "sample_count": 20,
+                    "failures": [],
+                    "errors": [],
+                }
+                for profile in measure.BROWSER_PROFILES
+            },
+        }
+
+    monkeypatch.setattr(measure, "run_browser_series", fake_browser)
     output = tmp_path / "report.json"
     code = measure.main(
         [
@@ -1452,17 +1751,17 @@ def test_main_writes_the_report_without_raw_payloads_and_returns_the_exit_code(
             "--output",
             str(output),
             "--cold-instance",
-            "--max-sweep-queries",
-            "50",
+            "--random-queries",
+            "5",
             "--image",
             "immunogenicity-explorer:release",
             "--commit",
             "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
         ]
     )
-    # A tiny sweep budget makes coverage incomplete, which is a non-zero exit.
-    assert code == 2
+    assert code == 0
     written = json.loads(output.read_text(encoding="utf-8"))
     assert written["schema"] == "ida-release-measurement/1"
-    assert written["status"]["exit_code"] == 2
-    assert '"payload"' not in output.read_text(encoding="utf-8")
+    assert written["status"]["exit_code"] == 0
+    assert written["owner_decision"]["sampled_size_gate"] is True
+    assert "payload" not in written
