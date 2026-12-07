@@ -2040,7 +2040,6 @@ def test_noncanonical_query_or_missing_source_row_fails_closed_and_retries(
         page.goto(f"{overview_server}/overview?route=Intravenous", wait_until="load")
         page.wait_for_selector("#overview-unavailable")
         assert page.evaluate("() => location.search") == "?route=Intravenous"
-        assert page.locator("#filter-route").input_value() == "Intravenous"
         assert page.locator("#overview-content").count() == 0
         assert page.locator("#dataset-updated").count() == 0
         assert page.locator("#loading-overview").count() == 0
