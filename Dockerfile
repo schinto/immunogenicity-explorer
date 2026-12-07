@@ -27,6 +27,26 @@ RUN npm run build
 # base. It runs against the freshly built `dist/`.
 RUN npm run test:gate
 
+# Production Python dependencies are installed from the committed `uv.lock`, not
+# resolved afresh inside the image. This discarded stage exports the locked
+# requirements with the same uv pin as CI (0.13.9, installed from a hash-verified
+# wheel). `--locked` fails if the lock is stale, `--no-dev` drops the test group
+# and `--no-emit-project` leaves the app itself out; the export carries a SHA-256
+# for every artifact. The shipped image therefore needs no uv at runtime.
+FROM python:3.13-slim-bookworm AS python-requirements
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /build
+COPY pyproject.toml uv.lock ./
+RUN pip install --no-cache-dir --require-hashes \
+        --hash=sha256:d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19 \
+        "uv==0.13.9" \
+    && uv export --locked --no-dev --no-emit-project \
+        --format requirements.txt --output-file requirements.txt \
+    && test -s requirements.txt
+
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -36,8 +56,34 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Dependencies first, so the Docker layer is kept on code changes
+# Dependencies first, so the Docker layer is kept on code changes. They are
+# installed from the locked, hash-pinned export; `--require-hashes` makes any
+# lock, export or artifact mismatch fail the build closed.
 COPY pyproject.toml README.md ./
+COPY --from=python-requirements /build/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt \
+    && python - <<'PY'
+import re
+from importlib import metadata
+from pathlib import Path
+
+pins = {}
+for line in Path("/tmp/requirements.txt").read_text(encoding="utf-8").splitlines():
+    match = re.match(r"^([A-Za-z0-9_.-]+)==([^\s;]+)", line)
+    if match:
+        pins[match.group(1).lower()] = match.group(2)
+
+for name in ("fastapi", "opentelemetry-api"):
+    pinned = pins.get(name)
+    if pinned is None:
+        raise SystemExit(f"{name} is missing from the locked export")
+    installed = metadata.version(name)
+    if installed != pinned:
+        raise SystemExit(f"{name} installed as {installed}, uv.lock pins {pinned}")
+    print(f"{name} {installed} installed from uv.lock")
+
+Path("/tmp/requirements.txt").unlink()
+PY
 COPY src ./src
 # The built overview bundle is installed as `ida/static/overview/` package data
 # and served by the existing `/assets` mount. No HTML entry is emitted.
@@ -61,7 +107,7 @@ if token not in text:
 template.write_text(text.replace(token, entry), encoding="utf-8")
 print(f"overview entry resolved from manifest: {entry}")
 PY
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps .
 
 # Package gate (spec 003): the installed wheel, not the source tree, must carry
 # the served assets and both OFL notices. Fail the build if any is missing, not
