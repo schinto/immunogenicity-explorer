@@ -3520,8 +3520,11 @@ def test_c5_renders_the_server_projected_frequency_distribution(
         year_details = row.locator(".c5-year-details")
         assert year_details.locator(".c5-rate-values li").count() == 0
         year_details.locator(":scope > summary").click()
-        page.wait_for_selector("#c5-table .c5-year-details[open] .c5-rate-values")
         note = year_details.locator(".c5-plot-note")
+        # The native disclosure flips `open` before Svelte mounts this year's
+        # pending content, so wait on the scoped note rather than on any
+        # already-open neighbour's values.
+        note.wait_for(state="visible")
         assert note.is_visible()
         assert "plotted cohort coordinates" in note.inner_text().lower()
         rendered = [
