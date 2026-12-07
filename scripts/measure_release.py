@@ -120,7 +120,7 @@ import urllib.request
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
@@ -288,6 +288,15 @@ DIAGNOSTIC_KEYS = (
 # ---------------------------------------------------------------------------
 # Small shared helpers
 # ---------------------------------------------------------------------------
+
+
+def utc_now() -> datetime:
+    """Return the current UTC-aware timestamp.
+
+    ``timezone.utc`` rather than the 3.11-only ``UTC`` alias keeps the
+    standalone tool importable on the Python 3.10 tester image.
+    """
+    return datetime.now(timezone.utc)  # noqa: UP017 - the UTC alias needs Python 3.11
 
 
 def nearest_rank_p95(samples: Sequence[float]) -> float:
@@ -2568,7 +2577,7 @@ def build_report(
             "name": "measure_release.py",
             "version": TOOL_VERSION,
             "argv": list(sys.argv),
-            "generated_at": datetime.now(UTC).isoformat(),
+            "generated_at": utc_now().isoformat(),
             "python": platform.python_version(),
         },
         "inputs": {

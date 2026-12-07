@@ -24,6 +24,7 @@ import importlib.util
 import json
 import sys
 import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -533,6 +534,21 @@ def test_cli_help_documents_a_runnable_private_unprivileged_invocation() -> None
 def test_absent_content_encoding_means_identity() -> None:
     assert measure.observed_encoding({}) == "identity"
     assert measure.observed_encoding({"content-encoding": "GZip"}) == "gzip"
+
+
+def test_measure_release_stays_importable_on_the_python_310_tester_image() -> None:
+    """The tester image runs Python 3.10; ``datetime.UTC`` only exists on 3.11+."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "from datetime import UTC" not in source
+    assert "datetime.UTC" not in source
+    assert not hasattr(measure, "UTC")
+
+
+def test_release_timestamp_is_utc_aware_iso8601() -> None:
+    stamp = measure.utc_now()
+    assert isinstance(stamp, datetime)
+    assert stamp.utcoffset() == timedelta(0)
+    assert stamp.isoformat().endswith("+00:00")
 
 
 def test_canonical_domain_enumerates_every_value_and_omission() -> None:
@@ -1906,6 +1922,10 @@ def test_public_fixture_success_reports_every_gate_and_exits_zero(
     assert report["inputs"]["image"]["source"] == "operator-supplied"
     assert report["browser"]["runner"]["chromium"] == "Chromium 145.0.7632.6"
     assert report["runtime"]["invocation"]["user"] == "65534:65534"
+    # The report timestamp is UTC-aware ISO 8601, not a naive local time.
+    generated_at = datetime.fromisoformat(report["tool"]["generated_at"])
+    assert generated_at.utcoffset() == timedelta(0)
+    assert report["tool"]["generated_at"].endswith("+00:00")
     # PASS is explicitly the owner-approved sampled size gate, not full compliance.
     assert report["owner_decision"]["sampled_size_gate"] is True
     assert report["coverage"]["coverage"]["sampled"] is True
