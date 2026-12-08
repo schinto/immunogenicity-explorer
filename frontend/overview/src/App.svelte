@@ -1722,11 +1722,45 @@
   }
 
   function acrossStudies(): [string, Ref[]][] {
+    // Only the routes that actually carry accepted observations become axes.
+    // An empty route list contributes no category, so a one-route view never
+    // shows an empty SC or IV axis; both empty means no across-studies chart.
     if (!summary) return [];
-    return [
+    const routes: [string, Ref[]][] = [
       ["SC", summary.panels.c4.across_studies.sc],
       ["IV", summary.panels.c4.across_studies.iv],
     ];
+    return routes.filter(([, refs]) => refs.length > 0);
+  }
+
+  function c4MissingRouteText(): string {
+    // Identify the route that the current filters removed, without inventing a
+    // scientific no-match from a pending or failed fetch. Only a summary that
+    // is actually rendered reaches this copy.
+    if (!summary) return "";
+    const scPresent = summary.panels.c4.across_studies.sc.length > 0;
+    const ivPresent = summary.panels.c4.across_studies.iv.length > 0;
+    if (scPresent === ivPresent) return "";
+    return scPresent
+      ? "No eligible Intravenous cohorts match the current filters."
+      : "No eligible Subcutaneous cohorts match the current filters.";
+  }
+
+  function c4ContrastEmptyReason(): string {
+    // Explanations derive from the committed route filter and the accepted
+    // payload, never from a pending or failed detail request. The wording
+    // never promises that removing a filter will produce a pair.
+    const route = queryFromUrl().route ?? "";
+    if (route === "Subcutaneous") {
+      return "The current route filter only permits Subcutaneous; a within-trial contrast needs both SC and IV arms.";
+    }
+    if (route === "Intravenous") {
+      return "The current route filter only permits Intravenous; a within-trial contrast needs both SC and IV arms.";
+    }
+    if (route) {
+      return "Matching uses only the exact Subcutaneous and Intravenous routes.";
+    }
+    return "No eligible pair with the same trial, assessed INN and ADA target and distinct arms was found under the current filters.";
   }
 
   function c4SummaryRows(): { arm: string; ref: Ref; rate: number; small: boolean }[] {
@@ -2227,13 +2261,12 @@
     const c4 = chartFor("c4-chart");
     if (c4) {
       // The category axis and the series data share one ordered arm key list,
-      // so each distribution is plotted under its own route label. Small
-      // cohorts keep their refs and are drawn as separate triangle series.
-      const arms = ["SC across studies", "IV across studies"];
-      const routeRows = [
-        ...summary.panels.c4.across_studies.sc.map((ref) => ({ arm: 0, ref })),
-        ...summary.panels.c4.across_studies.iv.map((ref) => ({ arm: 1, ref })),
-      ]
+      // built only from the route lists that carry accepted observations. A
+      // missing route therefore contributes no category, never an empty axis.
+      const routeGroups = acrossStudies();
+      const arms = routeGroups.map(([arm]) => `${arm} across studies`);
+      const routeRows = routeGroups
+        .flatMap(([, refs], index) => refs.map((ref) => ({ arm: index, ref })))
         .filter(({ ref }) => points.get(ref) !== undefined)
         .map(({ arm, ref }) => ({
           arm,
@@ -2242,7 +2275,7 @@
           small: smallRefs.has(ref),
           symbol: smallRefs.has(ref) ? "triangle" : "circle",
         }));
-      const series = [0, 1].flatMap((arm) => [
+      const series = routeGroups.flatMap((_, arm) => [
         {
           name: arms[arm],
           type: "scatter",
@@ -2766,8 +2799,18 @@
           <p class="tier">within-trial contrast · descriptive across products</p>
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
-          <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
-          <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          {#if acrossStudies().length}
+            <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
+            {#if c4MissingRouteText()}
+              <p id="c4-across-missing-route">{c4MissingRouteText()}</p>
+            {/if}
+          {:else}
+            <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
+          {/if}
+          {#if summary.panels.c4.contrasts.length}
+            <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          {/if}
+          {#if acrossStudies().length}
           <details class="chart-data" id="c4-across-data" bind:open={c4AcrossOpen}>
             <summary>View C4 across-studies SC and IV data</summary>
             {#if c4AcrossOpen}
@@ -2814,6 +2857,7 @@
           {/if}
             {/if}
           </details>
+          {/if}
           <details class="chart-data" id="c4-contrasts-data" bind:open={c4ContrastOpen}>
             <summary>View C4 within-trial contrast data</summary>
             {#if c4ContrastOpen}
@@ -2845,7 +2889,7 @@
               </tbody>
             </table>
           {:else}
-            <p id="c4-no-contrasts">No eligible within-trial contrasts</p>
+            <p id="c4-no-contrasts">No eligible within-trial contrasts. {c4ContrastEmptyReason()}</p>
           {/if}
             {/if}
           </details>
