@@ -300,6 +300,16 @@
   let entryCounter = 0;
   let requestEntryId = -1;
   let requestExplicit = false;
+  // Every history entry records the document lifetime that wrote it. After a
+  // reload the counter restarts while older entries keep their ids, so a
+  // numeric comparison alone cannot prove that an explicit action happened
+  // during the live request. Only an entry written by this document can carry
+  // action intent; entries persisted from an earlier lifetime restore scroll
+  // only.
+  const documentLifetime =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   // The phone filter form starts closed below 768 CSS px and is a plain visible
   // form at and above that boundary.
   let phoneLayout = false;
@@ -454,6 +464,7 @@
       destination,
       id: entryCounter,
       explicit: destination !== undefined,
+      lifetime: documentLifetime,
     };
     if (push) history.pushState(state, "", url);
     else history.replaceState(state, "", url);
@@ -465,6 +476,7 @@
     search: string;
     destination: string | null;
     explicit: boolean;
+    lifetime: string | null;
   } {
     // The active entry is the single source of truth for what the address
     // denotes after traversal. A pushState entry carries its own destination;
@@ -473,6 +485,7 @@
       overview?: unknown;
       destination?: unknown;
       id?: unknown;
+      lifetime?: unknown;
     } | null;
     const search = typeof state?.overview === "string" ? state.overview : initialQuery();
     const id = typeof state?.id === "number" ? state.id : 0;
@@ -480,7 +493,8 @@
     if (state && typeof state.destination === "string") destination = state.destination;
     else if (state && state.destination === null) destination = null;
     else destination = currentFragment();
-    return { id, search, destination, explicit: Boolean(state?.explicit) };
+    const lifetime = typeof state?.lifetime === "string" ? state.lifetime : null;
+    return { id, search, destination, explicit: Boolean(state?.explicit), lifetime };
   }
 
   async function focusDestination(fragment: string | null): Promise<void> {
@@ -1850,17 +1864,22 @@
   function resolveJourneyForEntry(active: {
     id: number;
     destination: string | null;
+    explicit: boolean;
+    lifetime: string | null;
   }): void {
     // One central rule for scroll, focus and Retry: the active history entry
-    // decides. Back on the request's own entry keeps only the focus its own
-    // action owns; an entry pushed after the request began is a still-current
-    // explicit action and owns focus; an older entry means any action focus was
-    // abandoned and expires. Passive direct loads never acquire focus.
-    if (active.id === requestEntryId) {
+    // decides, and only intent recorded by this document lifetime counts.
+    // Back on the request's own entry keeps only the focus its own action owns;
+    // an entry written after the request began by a still-current explicit
+    // action owns focus; an older entry means any action focus was abandoned
+    // and expires. An entry persisted across a reload keeps its old id but not
+    // its authority: it restores scroll only.
+    const sameLifetime = active.lifetime === documentLifetime;
+    if (sameLifetime && active.id === requestEntryId) {
       pendingFocusDestination = requestExplicit ? active.destination : null;
       focusIntentActive = requestExplicit;
       focusOnFailure = requestExplicit;
-    } else if (active.id > requestEntryId) {
+    } else if (sameLifetime && active.id > requestEntryId && active.explicit) {
       pendingFocusDestination = active.destination;
       focusIntentActive = true;
       focusOnFailure = true;

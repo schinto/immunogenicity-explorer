@@ -7251,20 +7251,56 @@ def _fifty_one_observations(origin: str) -> dict[str, Any]:
     }
 
 
-def _install_fifty_one_routes(page: Any, origin: str) -> None:
+#: Distinct, known membership per ADA frequency class for the chart contract.
+#: Every exercised bin accepts its own disjoint exposed cohorts, so a Filter or
+#: Clear that keeps the right chip and URL but returns the wrong rows cannot
+#: pass the assertion.
+CHART_BIN_MEMBERS: dict[str, list[int]] = {
+    "zero": [3, 7, 11],
+    "0-10": [12, 18, 24],
+    "10-20": [31, 37, 43],
+    "20-30": [5, 9, 15],
+    "30-40": [21, 27, 33],
+    "40-50": [2, 8, 14],
+    "50-60": [26, 32, 38],
+    "60-70": [4, 10, 16],
+    "70-80": [22, 28, 34],
+    "80-90": [6, 13, 19],
+    "90-100": [23, 29, 35],
+}
+
+
+def _install_fifty_one_routes(
+    page: Any, origin: str, bin_members: dict[str, list[int]] | None = None
+) -> None:
     served_observations = json.dumps(_fifty_one_observations(origin))
 
     def summary_handler(route: Any) -> None:
         # Rewrite the real response for this exact request so the canonical
         # query echo keeps matching a changed query in the reset scenario. A
         # narrowed ada_bin=zero request gets a smaller result from the same
-        # controlled snapshot, which is still large enough to page.
+        # controlled snapshot, which is still large enough to page. When
+        # `bin_members` is supplied, every class accepts only its own known
+        # cohorts so Filter and Clear have observable membership.
         response = route.fetch()
         body = response.json()
         query = urlsplit(route.request.url).query
         params = parse_qs(query)
-        refs = [3, 7, 11] if params.get("ada_bin") == ["zero"] else FIFTY_ONE_REFS
+        selected = (params.get("ada_bin") or [None])[0]
+        if bin_members is not None:
+            refs = bin_members.get(selected, FIFTY_ONE_REFS) if selected else FIFTY_ONE_REFS
+        else:
+            refs = [3, 7, 11] if selected == "zero" else FIFTY_ONE_REFS
         body = _fifty_one_summary_body(body, refs)
+        if bin_members is not None:
+            body["panels"]["c2"]["bins"] = [
+                {
+                    **bin_entry,
+                    "observations": list(bin_members.get(bin_entry["key"], [])),
+                    "cohorts": len(bin_members.get(bin_entry["key"], [])),
+                }
+                for bin_entry in body["panels"]["c2"]["bins"]
+            ]
         route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
 
     def observations_handler(route: Any) -> None:
@@ -7857,6 +7893,58 @@ def _heading_below_sticky_row(page: Any, heading_id: str) -> dict[str, Any]:
 
 def _pager_rows(page: Any) -> list[str]:
     return [text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()]
+
+
+def _all_observation_refs(page: Any) -> list[int]:
+    """Return the exact ordered exposed membership across every pager page.
+
+    Reads the public table by driving the real pager controls, so a wrong
+    accepted cohort list cannot pass just because the totals look right.
+    """
+    page.wait_for_selector("#observations-table")
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length > 0"
+    )
+
+    def current_refs() -> list[int]:
+        return [
+            int(value)
+            for value in page.locator("#observations-table tbody tr").evaluate_all(
+                "rows => rows.map((row) => row.dataset.ref)"
+            )
+        ]
+
+    def status_text() -> str:
+        return page.evaluate(
+            "() => document.querySelector('#observations-page-status')?.textContent ?? ''"
+        )
+
+    # Normalise to the first page.
+    while True:
+        previous = page.locator("#observations-prev")
+        if previous.count() == 0 or previous.is_disabled():
+            break
+        before = status_text()
+        previous.click()
+        page.wait_for_function(
+            "(before) => document.getElementById('observations-page-status')"
+            "?.textContent !== before",
+            arg=before,
+        )
+    refs: list[int] = []
+    while True:
+        refs.extend(current_refs())
+        following = page.locator("#observations-next")
+        if following.count() == 0 or following.is_disabled():
+            break
+        before = status_text()
+        following.click()
+        page.wait_for_function(
+            "(before) => document.getElementById('observations-page-status')"
+            "?.textContent !== before",
+            arg=before,
+        )
+    return refs
 
 
 def _page_two_rows() -> list[str]:
@@ -9154,7 +9242,7 @@ def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
 ) -> None:
     """AC27: a real plotted chart action commits only its facet."""
     page = open_page(chromium_browser)
-    _install_fifty_one_routes(page, overview_server)
+    _install_fifty_one_routes(page, overview_server, CHART_BIN_MEMBERS)
     requests: list[str] = []
     page.on("request", lambda request: requests.append(request.url))
     page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
@@ -9238,6 +9326,9 @@ def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
     assert len(_api_urls(requests)) == before_requests + 1
     assert page.evaluate("() => location.hash") == "#panel-c2"
     assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+    # Exact accepted rows belong to this bin's controlled membership, not the
+    # full reference list.
+    assert _all_observation_refs(page) == CHART_BIN_MEMBERS[target["key"]]
 
     # The same plotted mark clears its committed facet on a second activation.
     click_mark(target["key"])
@@ -9247,6 +9338,8 @@ def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
     assert _hint_text(page) == ""
     assert page.evaluate("() => history.length") == before_history + 2
     assert len(_api_urls(requests)) == before_requests + 2
+    # Clearing restores exactly the unfiltered exposed membership.
+    assert _all_observation_refs(page) == FIFTY_ONE_REFS
 
     # A mark that matches only the draft Filters its own committed facet: the
     # committed query has no ada_bin, so the plotted activation accepts it and
@@ -9271,6 +9364,8 @@ def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
     assert _hint_text(page) == ""
     assert len(_api_urls(requests)) == draft_requests + 1
     assert page.evaluate("() => history.length") == draft_history + 1
+    # The draft-matching mark accepts exactly that bin's controlled members.
+    assert _all_observation_refs(page) == CHART_BIN_MEMBERS[draft_bin]
 
     # Clearing a committed bin while a different bin is drafted uses the
     # committed facet, not the draft, and discards the unrelated draft.
@@ -9287,6 +9382,7 @@ def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
     assert _hint_text(page) == ""
     assert len(_api_urls(requests)) == clear_requests + 1
     assert page.evaluate("() => history.length") == clear_history + 1
+    assert _all_observation_refs(page) == FIFTY_ONE_REFS
     page.context.close()
 
 
@@ -9370,12 +9466,20 @@ def test_phone_touch_filter_clear_and_apply_focus(
     page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
     assert page.evaluate("() => location.hash") == "#panel-c2"
     assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        f"/overview?modality=Protein&ada_bin={bin_key}#panel-c2"
+    )
 
     touch_edge_activate(page, "#c2-data > summary")
     page.wait_for_selector("#c2-table")
     page.locator("#c2-table .chart-action").first.tap()
     page.wait_for_function("() => location.search === '?modality=Protein'")
     page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    # Clear keeps the section destination visible below the sticky row.
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        "/overview?modality=Protein#panel-c2"
+    )
+    assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
 
     if page.locator("#phone-filters").get_attribute("open") is None:
         touch_edge_activate(page, "#phone-filters-summary")
@@ -9390,6 +9494,13 @@ def test_phone_touch_filter_clear_and_apply_focus(
     page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
     assert page.locator("#filter-chips li").count() == 2
     assert _hint_text(page) == ""
+    # Apply commits the exact accepted address with its destination fragment,
+    # and the focused chips group sits below the sticky row, not behind it.
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        f"/overview{_canonical_search(modality='Protein', route='Intravenous')}"
+        "#overview-active-filters"
+    )
+    assert _heading_below_sticky_row(page, "overview-active-filters")["inView"]
     page.context.close()
 
 
@@ -9421,6 +9532,10 @@ def test_phone_section_activation_by_touch(
         page.wait_for_function("(hash) => location.hash === hash", arg=f"#{section}")
         page.wait_for_function("(id) => document.activeElement?.id === id", arg=f"{section}-title")
         assert _heading_below_sticky_row(page, f"{section}-title")["inView"]
+        # A section tap changes only the fragment; the committed query stays.
+        assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+            f"/overview?modality=Protein#{section}"
+        )
         # A section jump never overflows the document horizontally.
         assert page.evaluate(
             "() => document.documentElement.scrollWidth <= window.innerWidth + 0.5"
@@ -9481,15 +9596,24 @@ def test_navigation_intent_follows_the_active_history_entry(
     page.wait_for_selector("#observations-table")
     held = []
     page.route("**/overview/data*", lambda route: held.append(route))
+    before_reset = len(_summary_requests(requests))
     page.click("#reset-overview")
     page.wait_for_selector("#loading-overview")
+    # Reset starts exactly one summary request; the jump and Back add none.
+    assert len(_summary_requests(requests)) == before_reset + 1
     page.locator("#overview-sections a[href='#panel-c6']").click()
     page.wait_for_function("() => location.hash === '#panel-c6'")
     page.go_back()
     page.wait_for_function("() => location.hash === ''")
+    assert len(_summary_requests(requests)) == before_reset + 1
+    # Back restores the entry's own scroll position instead of the abandoned
+    # C6 heading, and acceptance must keep it there.
+    assert page.evaluate("() => window.scrollY") == 0
     held[0].continue_()
     page.wait_for_selector("#overview-content", state="attached")
     assert page.evaluate("() => location.pathname + location.search + location.hash") == "/overview"
+    assert len(_summary_requests(requests)) == before_reset + 1
+    assert page.evaluate("() => window.scrollY") == 0
     active = _active_element_id(page)
     assert active != "panel-c6-title", active
     assert active != "overview-active-filters", active
@@ -9529,4 +9653,106 @@ def test_navigation_intent_follows_the_active_history_entry(
         "?route=Subcutaneous&modality=Protein#overview-active-filters"
     )
     assert len(_summary_requests(requests)) == len(retry_before) + 1
+    page.context.close()
+
+
+def test_passive_navigation_after_reload_keeps_scroll_not_action_focus(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26 / owner property (b): pre-reload history cannot assign action focus.
+
+    Both directions use real Forward/Back navigation and a real reload. The
+    page-local entry counter restarts on reload while older entries keep their
+    ids, so only intent recorded by the current document may focus a
+    destination. A history-started summary restores the visible destination and
+    leaves focus alone, without an extra request.
+    """
+    sc_search = _canonical_search(route="Subcutaneous")
+
+    # (1) Forward after reload: bare, Apply SC, C6, Back twice, reload, then
+    # Forward to the SC Apply entry (held) and Forward to C6.
+    page = open_page(chromium_browser)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    page.wait_for_selector("#observations-table")
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    page.wait_for_function("(value) => location.search === value", arg=sc_search)
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.go_back()
+    page.wait_for_function("() => location.hash === '#overview-active-filters'")
+    page.go_back()
+    page.wait_for_function(
+        "() => location.pathname + location.search + location.hash === '/overview'"
+    )
+    page.reload(wait_until="load")
+    wait_ready(page)
+    page.wait_for_selector("#observations-table")
+
+    held: list[Any] = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    page.go_forward()
+    page.wait_for_function("(value) => location.search === value", arg=sc_search)
+    page.wait_for_selector("#loading-overview")
+    assert len(held) == 1
+    page.go_forward()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    # The C6 entry belongs to the previous document: it starts no request.
+    assert len(held) == 1
+    before_release = _summary_requests(requests)
+    held[0].continue_()
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_function("() => document.querySelector('#c2-chart') !== null")
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        f"/overview{sc_search}#panel-c6"
+    )
+    assert _heading_below_sticky_row(page, "panel-c6-title")["inView"]
+    assert _active_element_id(page) != "panel-c6-title"
+    assert not _active_element_id(page).endswith("-title")
+    assert _active_element_id(page) != "overview-active-filters"
+    assert _summary_requests(requests) == before_release
+    page.unroute("**/overview/data*")
+    page.context.close()
+
+    # (2) Back after reload: bare, C5, C6, reload at C6 with the initial
+    # summary held, then Back to C5 and release.
+    page = open_page(chromium_browser)
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    page.wait_for_selector("#observations-table")
+    page.locator("#overview-sections a[href='#panel-c5']").click()
+    page.wait_for_function("() => location.hash === '#panel-c5'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c5-title'")
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c6-title'")
+
+    held = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector("#loading-overview")
+    assert len(held) == 1
+    before_release = len(_summary_requests(requests))
+    page.go_back()
+    page.wait_for_function("() => location.hash === '#panel-c5'")
+    assert len(_summary_requests(requests)) == before_release
+    assert len(held) == 1
+    held[0].continue_()
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_function("() => document.querySelector('#c2-chart') !== null")
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        "/overview#panel-c5"
+    )
+    assert _heading_below_sticky_row(page, "panel-c5-title")["inView"]
+    assert _active_element_id(page) != "panel-c5-title"
+    assert not _active_element_id(page).endswith("-title")
+    assert _active_element_id(page) != "overview-active-filters"
+    assert len(_summary_requests(requests)) == before_release
+    page.unroute("**/overview/data*")
     page.context.close()
