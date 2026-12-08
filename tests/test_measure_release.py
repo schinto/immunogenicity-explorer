@@ -1289,7 +1289,9 @@ def _valid_trace() -> dict[str, Any]:
         "snapshot": {
             "ok": True,
             "kpis": dict(EXPECTED["kpis"]),
-            "rows": [{"label": label, "count": str(count)} for label, count in EXPECTED["bins"]],
+            "bins": [{"label": label, "count": str(count)} for label, count in EXPECTED["bins"]],
+            "chartPopulated": True,
+            "fallbackVisible": False,
             "readinessFrames": [10.0, 10.1],
         },
         "mark": 10.2,
@@ -1317,7 +1319,7 @@ def test_valid_first_view_trace_is_accepted() -> None:
         (lambda trace: trace.update(mark_start=None), "missing-mark-start"),
         (lambda trace: trace["snapshot"].update(ok=False), "visible-content"),
         (lambda trace: trace["snapshot"]["kpis"].update(cohorts="0"), "kpi-values"),
-        (lambda trace: trace["snapshot"]["rows"][3].update(count="99"), "bin-counts"),
+        (lambda trace: trace["snapshot"]["bins"][3].update(count="99"), "bin-counts"),
         (lambda trace: trace["frames"][0].update(visible=False), "readiness-callback-hidden"),
         (lambda trace: trace["frames"][1].update(executedAt=20.0), "readiness-execution-order"),
         (lambda trace: trace.update(witness=[10.0, 10.5, 10.1]), "witness-intervening-frame"),
@@ -1336,34 +1338,159 @@ def test_invalid_timing_mark_and_readiness_traces_fail(mutate: Any, clause: str)
 
 _NODE_ENV = r"""
 const EXPECTED = __EXPECTED__;
-const mode = process.argv[2] || "valid";
+const mode = process.argv[2] || "closed-table";
 const marks = [];
 let clock = 0;
 const nodes = {};
-function node(text) {
+function rect(left, top, width, height) {
+  return {left, top, right: left + width, bottom: top + height, width, height};
+}
+function makeNode(options) {
+  const opts = options || {};
+  const node = {
+    textContent: opts.text || "",
+    dataset: opts.dataset || {},
+    clientWidth: opts.clientWidth || 0,
+    ownerSVGElement: opts.ownerSVGElement || null,
+    parentElement: opts.parentElement || null,
+    _visible: opts.visible !== false,
+    _computed: opts.computed || null,
+    _children: opts.children || {},
+    _attrs: opts.attrs || {},
+    _rect: opts.rect || rect(0, 0, 10, 10),
+    checkVisibility: () => node._visible,
+    getBoundingClientRect: () => ({...node._rect}),
+    getAttribute: (name) => Object.prototype.hasOwnProperty.call(node._attrs, name)
+      ? node._attrs[name] : null,
+    querySelector: (sel) => (node._children[sel] || [])[0] || null,
+    querySelectorAll: (sel) => node._children[sel] || [],
+  };
+  return node;
+}
+function chartGeometry() {
+  return EXPECTED.bins.map(([key, cohorts], index) => ({
+    key,
+    cohorts,
+    x: 40 + index * 50,
+    y: cohorts > 0 ? 200 - cohorts * 20 : null,
+    base: 200,
+  }));
+}
+function textComputed() {
+  return {visibility: "visible", display: "block", opacity: "1"};
+}
+function barComputed() {
   return {
-    textContent: text,
-    checkVisibility: () => true,
-    getBoundingClientRect: () => ({width: 10, height: 10}),
-    querySelector: () => node(text),
+    visibility: "visible", display: "block", opacity: "1",
+    fill: "rgb(0, 0, 0)", fillOpacity: "1",
   };
 }
-for (const [id, value] of Object.entries(EXPECTED.kpis)) nodes["#kpi-" + id] = node(value);
-const rows = EXPECTED.bins.map(([label, count]) => {
-  const row = node("");
-  row.querySelector = (sel) => node(sel === "th" ? label : String(count));
-  return row;
-});
-const table = node("");
-table.querySelectorAll = () => rows;
-nodes["#c2-table"] = table;
+function chartNode() {
+  const geometry = chartGeometry();
+  const bars = [];
+  if (mode !== "empty-chart") {
+    for (const entry of geometry) {
+      if (entry.cohorts > 0) {
+        // "wrong-bar" keeps the accepted labels and recorded metadata but
+        // displaces one drawn bar, so only the paint/geometry check rejects it.
+        const barRect = mode === "wrong-bar" && entry.x === 190
+          ? rect(entry.x + 40 - 10, entry.y, 20, entry.base - entry.y)
+          : rect(entry.x - 10, entry.y, 20, entry.base - entry.y);
+        // "unpainted-bars" draws the data bars at the correct geometry but
+        // with a transparent fill, so they are not painted evidence.
+        const computed = mode === "unpainted-bars"
+          ? {...barComputed(), fill: "transparent"}
+          : barComputed();
+        bars.push(makeNode({
+          attrs: {d: "M0 0 L1 1 Z"},
+          rect: barRect,
+          computed,
+        }));
+      }
+    }
+  }
+  // "unpainted-bars" also carries a nonempty, painted, non-data path (an axis
+  // line without a close command): any-path witnesses accept the SVG, the real
+  // predicate does not treat it as a painted data bar.
+  const extras = mode === "unpainted-bars"
+    ? [makeNode({attrs: {d: "M0 200 L800 200"}, computed: barComputed()})]
+    : [];
+  const texts = EXPECTED.bins.map(([key]) => makeNode({text: key, computed: textComputed()}));
+  const svg = makeNode({children: {text: texts, path: bars.concat(extras)}});
+  for (const bar of bars) bar.ownerSVGElement = svg;
+  for (const extra of extras) extra.ownerSVGElement = svg;
+  let bins = EXPECTED.bins.map(([key, cohorts]) => ({key, cohorts}));
+  let recorded = geometry;
+  // "wrong-bin" is a recorded-metadata mismatch. "stale" keeps the accepted
+  // metadata and instead moves a drawn bar after valid readiness callbacks, so
+  // the mark has to evaluate the current geometry rather than stale metadata.
+  if (mode === "wrong-bin") {
+    bins = bins.map((entry, index) => (
+      index === 3 ? {key: entry.key, cohorts: entry.cohorts + 1} : entry
+    ));
+    recorded = geometry.map((entry, index) => (
+      index === 3 ? {...entry, cohorts: entry.cohorts + 1} : entry
+    ));
+  }
+  return makeNode({
+    dataset: {
+      c2State: "ready",
+      c2Bins: JSON.stringify(bins),
+      c2Geometry: JSON.stringify(recorded),
+    },
+    clientWidth: 800,
+    rect: rect(0, 0, 800, 300),
+    children: {svg: [svg]},
+    visible: mode !== "hidden-chart",
+  });
+}
+function fallbackNode(isVisible) {
+  const items = EXPECTED.bins.map(([key, cohorts]) => makeNode({
+    attrs: {"data-c2-bin": key, "data-c2-count": String(cohorts)},
+    text: key + ": " + cohorts + " cohorts",
+  }));
+  if (mode === "wrong-fallback") items[2].textContent = items[2].textContent + " extra";
+  return makeNode({visible: isVisible, children: {"[data-c2-bin]": items}});
+}
+function tableNode() {
+  const rows = EXPECTED.bins.map(([label, count]) => {
+    const th = makeNode({text: label});
+    const td = makeNode({text: String(count)});
+    return makeNode({children: {th: [th], td: [td]}});
+  });
+  return makeNode({children: {"tbody tr": rows}});
+}
+for (const [id, value] of Object.entries(EXPECTED.kpis)) {
+  nodes["#kpi-" + id] = makeNode({text: value});
+}
+if (mode === "fallback" || mode === "hidden-fallback" || mode === "wrong-fallback") {
+  nodes["#c2-fallback"] = fallbackNode(mode !== "hidden-fallback");
+} else if (mode === "table-only") {
+  nodes["#c2-table"] = tableNode();
+} else {
+  nodes["#c2-chart"] = chartNode();
+}
+function legacyRowsOk() {
+  const table = document.querySelector("#c2-table");
+  const rows = table ? [...table.querySelectorAll("tbody tr")] : [];
+  return rows.length === EXPECTED.bins.length && rows.every((row, index) => {
+    const th = row.querySelector("th");
+    const td = row.querySelector("td");
+    return th && td && th.textContent === EXPECTED.bins[index][0]
+      && td.textContent === String(EXPECTED.bins[index][1]);
+  });
+}
 globalThis.window = globalThis;
 globalThis.__releaseExpected = EXPECTED;
 globalThis.document = {
-  querySelector: (sel) => (sel === "#c2-chart" ? null : nodes[sel] || null),
-  querySelectorAll: (sel) => (sel === "#c2-table tbody tr" ? rows : []),
+  querySelector: (sel) => nodes[sel] || null,
+  querySelectorAll: (sel) => {
+    if (sel !== "#c2-table tbody tr") return [];
+    const table = nodes["#c2-table"];
+    return table ? table.querySelectorAll(sel) : [];
+  },
 };
-globalThis.getComputedStyle = () => ({visibility: "visible", display: "block", opacity: "1"});
+globalThis.getComputedStyle = (node) => node._computed || textComputed();
 globalThis.performance = {now: () => clock, mark: (name) => marks.push({name, startTime: clock})};
 globalThis.fetch = () => Promise.resolve({ok: true});
 let rafQueue = [];
@@ -1385,6 +1512,18 @@ clock = 10.1;
 schedule(() => {}, "ready-second");
 flush(); flush();
 clock = 10.15;
+if (mode === "stale") {
+  // The view was valid at both readiness callbacks; displace a drawn data bar
+  // before the mark so the mark must evaluate the current geometry instead of
+  // trusting the recorded metadata.
+  const chart = nodes["#c2-chart"];
+  const svg = chart.querySelector("svg");
+  const bars = svg.querySelectorAll("path");
+  if (bars.length) {
+    bars[0]._rect = rect(bars[0]._rect.left + 60, bars[0]._rect.top,
+      bars[0]._rect.width, bars[0]._rect.height);
+  }
+}
 if (mode === "request-before-mark") {
   globalThis.fetch("/overview/observations?dataset_version=1.0.0");
 }
@@ -1399,6 +1538,7 @@ console.log(JSON.stringify({
   observations: events.filter((e) => e.type === "observation-request").map((e) => e.at),
   frames: events.filter((e) => e.type === "frame"),
   witness: globalThis.__releaseFrames.filter((f) => f.type === "witness").map((f) => f.frameTime),
+  legacy_rows_ok: legacyRowsOk(),
 }));
 """
 
@@ -1433,7 +1573,7 @@ def test_ready_script_reads_the_shipped_overview_phase_hook(tmp_path: Path) -> N
     property and one with the observation request before the mark must both
     fail, so the regression cannot pass merely because a string is present.
     """
-    valid = _execute_injected_hook(tmp_path, "valid")
+    valid = _execute_injected_hook(tmp_path, "closed-table")
     assert measure.first_view_failure(valid, EXPECTED) is None
     assert [frame["phase"] for frame in valid["frames"]] == ["ready-first", "ready-second"]
     assert valid["witness"] == [10.0, 10.1]
@@ -1447,6 +1587,117 @@ def test_ready_script_reads_the_shipped_overview_phase_hook(tmp_path: Path) -> N
     assert measure.first_view_failure(early_request, EXPECTED) == (
         "observation-request-before-mark"
     )
+
+
+def test_old_rows_rule_false_rejects_the_real_closed_table_ready_ui(tmp_path: Path) -> None:
+    """The pre-fix tool required visible ``#c2-table`` rows and so rejected Slice 1.
+
+    The harness models the shipped default overview: the C2 chart is ready with
+    its public exact bin evidence while the chart-data disclosure is closed and
+    no table rows are mounted.  The legacy rows rule rejects that state; the
+    accepted first-view predicate must accept it.
+    """
+    closed = _execute_injected_hook(tmp_path, "closed-table")
+    snapshot = closed["snapshot"]
+    assert closed["legacy_rows_ok"] is False
+    assert "rows" not in snapshot
+    assert snapshot["chartPopulated"] is True
+    assert snapshot["fallbackVisible"] is False
+    assert snapshot["bins"] == [
+        {"label": label, "count": str(count), "visible": True} for label, count in EXPECTED["bins"]
+    ]
+    assert measure.first_view_failure(closed, EXPECTED) is None
+
+
+def test_chart_init_fallback_is_accepted_without_opening_a_disclosure(tmp_path: Path) -> None:
+    """The visible compact fallback list proves the view when the chart failed."""
+    fallback = _execute_injected_hook(tmp_path, "fallback")
+    snapshot = fallback["snapshot"]
+    assert fallback["legacy_rows_ok"] is False
+    assert snapshot["chartPopulated"] is False
+    assert snapshot["fallbackVisible"] is True
+    assert snapshot["ok"] is True
+    assert measure.first_view_failure(fallback, EXPECTED) is None
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "hidden-chart",
+        "empty-chart",
+        "wrong-bar",
+        "unpainted-bars",
+        "wrong-bin",
+        "stale",
+        "hidden-fallback",
+        "wrong-fallback",
+        "table-only",
+    ],
+)
+def test_unaccepted_c2_evidence_never_qualifies(tmp_path: Path, mode: str) -> None:
+    """Hidden, empty, wrong, stale and table-only states cannot prove the view.
+
+    ``table-only`` models a programmatically opened disclosure: its exact rows
+    are visible and satisfy the legacy rows rule, yet an opened table is not
+    evidence of the accepted summary at the mark.
+    """
+    trace = _execute_injected_hook(tmp_path, mode)
+    assert trace["snapshot"]["ok"] is False, trace
+    assert measure.first_view_failure(trace, EXPECTED) == "visible-content", trace
+    if mode == "table-only":
+        assert trace["legacy_rows_ok"] is True
+
+
+@pytest.mark.parametrize("mode", ["wrong-bar", "unpainted-bars", "stale"])
+def test_painted_bin_geometry_at_the_mark_is_required(tmp_path: Path, mode: str) -> None:
+    """Accepted metadata and visible labels alone cannot prove the first view.
+
+    Each control keeps the exact accepted ``c2Bins``/``c2Geometry`` metadata and
+    the visible class labels, and fails only through the drawn-bar evidence:
+    ``wrong-bar`` displaces one painted data bar, ``unpainted-bars`` paints the
+    data bars transparent beside a painted non-data axis path, and ``stale``
+    starts valid and moves a bar before the mark.  A witness reduced to any SVG
+    path would accept all three, so the rejection must come from the real
+    paint/geometry predicate through ``first_view_failure``.
+    """
+    trace = _execute_injected_hook(tmp_path, mode)
+    snapshot = trace["snapshot"]
+    expected_bins = [
+        {"label": label, "count": str(count), "visible": True} for label, count in EXPECTED["bins"]
+    ]
+    # The recorded metadata and labels were accepted; only the painted bars fail.
+    assert snapshot["bins"] == expected_bins, trace
+    assert snapshot["chartPopulated"] is False, trace
+    assert snapshot["fallbackVisible"] is False, trace
+    assert snapshot["ok"] is False, trace
+    assert measure.first_view_failure(trace, EXPECTED) == "visible-content", trace
+    if mode == "stale":
+        # Both readiness callbacks ran while the view was still valid; the
+        # rejection is the geometry at the mark, not a metadata mismatch.
+        assert [frame["visible"] for frame in trace["frames"]] == [True, True], trace
+
+
+@pytest.mark.parametrize(
+    ("mutate", "clause"),
+    [
+        (
+            lambda snapshot: snapshot.update(chartPopulated=False, fallbackVisible=False),
+            "c2-evidence",
+        ),
+        (
+            lambda snapshot: snapshot.update(chartPopulated=False, fallbackVisible=True),
+            None,
+        ),
+        (lambda snapshot: snapshot["bins"][0].update(label="wrong"), "bin-labels"),
+        (lambda snapshot: snapshot["bins"][0].update(count="9"), "bin-counts"),
+    ],
+)
+def test_first_view_predicate_binds_the_mark_to_the_accepted_bin_evidence(
+    mutate: Any, clause: str | None
+) -> None:
+    trace = _valid_trace()
+    mutate(trace["snapshot"])
+    assert measure.first_view_failure(trace, EXPECTED) == clause
 
 
 # ---------------------------------------------------------------------------
@@ -1601,9 +1852,11 @@ class _FakePage:
             "snapshot": {
                 "ok": True,
                 "kpis": expected["kpis"],
-                "rows": [
+                "bins": [
                     {"label": label, "count": str(count)} for label, count in expected["bins"]
                 ],
+                "chartPopulated": True,
+                "fallbackVisible": False,
                 "readinessFrames": [10.0, 10.1],
             },
             "markStart": self.config.get("mark_start", 10.2),

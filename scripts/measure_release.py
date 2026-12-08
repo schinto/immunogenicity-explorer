@@ -1855,6 +1855,70 @@ _READY_SCRIPT = """
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const expectedBins = () => window.__releaseExpected.bins.map(
+    ([label, count]) => ({label: String(label), count: String(count)})
+  );
+  // Exact accepted C2 bin evidence: the populated, visible chart must carry
+  // every exact accepted class label and its drawn bars must match the bin
+  // evidence recorded at render time, or the visible compact fallback list must
+  // carry the same exact labels and counts. The closed chart-data disclosure
+  // and its unmounted table are never required.
+  const binsMatch = (entries) => {
+    const bins = expectedBins();
+    return entries.length === bins.length && entries.every((entry, index) =>
+      entry.visible && entry.label === bins[index].label
+        && entry.count === bins[index].count);
+  };
+  const textVisible = (root) => [...root.querySelectorAll('text')]
+    .filter(visible)
+    .map((node) => (node.textContent || '').trim());
+  // A drawn mark can legitimately be zero-height (a log axis minimum), so mark
+  // visibility ignores the element's pixel height while still rejecting hidden
+  // or unpainted marks.
+  const markVisible = (node) => {
+    if (!node) return false;
+    if (node.checkVisibility && !node.checkVisibility({
+      checkOpacity: true, checkVisibilityCSS: true,
+    })) return false;
+    const style = getComputedStyle(node);
+    return style.visibility !== 'hidden' && style.display !== 'none'
+      && Number(style.opacity) !== 0;
+  };
+  // Effective painted SVG fill: resolved fill alpha plus the product of the
+  // element's own and ancestor fill-opacity/opacity. Chromium resolves SVG
+  // `fill="transparent"` to a zero-alpha colour, so the resolved alpha is
+  // parsed rather than the literal spelling.
+  const colorAlpha = (value) => {
+    const text = (value || '').trim().toLowerCase();
+    if (!text || text === 'none' || text === 'transparent') return 0;
+    const match = text.match(/^(?:rgba?|hsla?)\\(([^)]*)\\)$/);
+    if (!match) return 1;
+    const parts = match[1].split(/[,\\s/]+/).filter(Boolean);
+    if (parts.length >= 4) {
+      const parsed = parseFloat(parts[3]);
+      return Number.isFinite(parsed) ? parsed : 1;
+    }
+    return 1;
+  };
+  const paintedFillVisible = (node) => {
+    const style = getComputedStyle(node);
+    const fill = (style.fill || node.getAttribute('fill') || '')
+      .trim().toLowerCase();
+    const fillAlpha = colorAlpha(fill);
+    if (fillAlpha <= 0) return false;
+    let alpha = fillAlpha;
+    let current = node;
+    const svg = node.ownerSVGElement;
+    while (current && current !== svg) {
+      const computed = getComputedStyle(current);
+      const fillOpacity = parseFloat(computed.fillOpacity);
+      if (Number.isFinite(fillOpacity)) alpha *= fillOpacity;
+      const opacity = parseFloat(computed.opacity);
+      if (Number.isFinite(opacity)) alpha *= opacity;
+      current = current.parentElement;
+    }
+    return alpha > 0;
+  };
   const viewState = () => {
     const expected = window.__releaseExpected;
     const kpiIds = {
@@ -1869,28 +1933,95 @@ _READY_SCRIPT = """
       kpis[key] = text;
       if (!visible(node) || text !== expected.kpis[key]) kpisOk = false;
     }
-    const rows = [...document.querySelectorAll('#c2-table tbody tr')].map((row) => {
-      const th = row.querySelector('th');
-      const td = row.querySelector('td');
-      return {
-        label: th ? th.textContent.trim() : '',
-        count: td ? td.textContent.trim() : '',
-        visible: visible(row) && visible(th) && visible(td),
-      };
-    });
-    const rowsOk = rows.length === expected.bins.length
-      && rows.every((row, index) => row.label === expected.bins[index][0]
-        && row.count === String(expected.bins[index][1]) && row.visible);
+    const bins = expectedBins();
+    const nonZero = bins.filter((bin) => bin.count !== '0').length;
     const chart = document.querySelector('#c2-chart');
     const svg = chart ? chart.querySelector('svg') : null;
-    const chartPopulated = !!(chart && visible(chart)
-      && chart.clientWidth > 0 && svg && svg.querySelector('path'));
-    const table = document.querySelector('#c2-table');
-    const tableVisible = !!(table && visible(table)
-      && rows.every((row) => row.visible));
+    let evidence = [];
+    let chartPopulated = false;
+    if (chart && visible(chart) && chart.clientWidth > 0 && svg && visible(svg)
+        && chart.dataset && chart.dataset.c2State === 'ready') {
+      try {
+        evidence = JSON.parse(chart.dataset.c2Bins || '[]').map((entry) => ({
+          label: String(entry.key),
+          count: String(entry.cohorts),
+          visible: visible(chart),
+        }));
+      } catch (error) {
+        evidence = [];
+      }
+      const labels = textVisible(svg);
+      const labelsOk = bins.every((bin) => labels.includes(bin.label));
+      let geometryOk = false;
+      try {
+        const geometry = JSON.parse(chart.dataset.c2Geometry || 'null');
+        geometryOk = Array.isArray(geometry) && geometry.length === bins.length
+          && geometry.every((entry, index) => entry
+            && entry.key === bins[index].label
+            && String(entry.cohorts) === bins[index].count);
+        if (geometryOk) {
+          const chartRect = chart.getBoundingClientRect();
+          const bars = [...svg.querySelectorAll('path')]
+            .filter((node) => markVisible(node) && paintedFillVisible(node)
+              && /z/i.test(node.getAttribute('d') || ''))
+            .map((node) => {
+              const rect = node.getBoundingClientRect();
+              return {
+                left: rect.left - chartRect.left,
+                right: rect.right - chartRect.left,
+                top: rect.top - chartRect.top,
+                bottom: rect.bottom - chartRect.top,
+                width: rect.width,
+                height: rect.height,
+              };
+            });
+          const used = new Set();
+          let matched = 0;
+          for (const entry of geometry) {
+            if (typeof entry.x !== 'number') continue;
+            if (String(entry.cohorts) === '0') {
+              if (bars.some((bar) => bar.height > 2
+                && Math.abs((bar.left + bar.right) / 2 - entry.x) <= 2.5)) {
+                geometryOk = false;
+                break;
+              }
+              continue;
+            }
+            if (typeof entry.y !== 'number') { geometryOk = false; break; }
+            const match = bars.findIndex((bar, index) => !used.has(index)
+              && bar.width > 0 && bar.height >= 0
+              && Math.abs((bar.left + bar.right) / 2 - entry.x) <= 2.5
+              && Math.abs(bar.top - entry.y) <= 2.5
+              && (typeof entry.base !== 'number'
+                || Math.abs(bar.bottom - entry.base) <= 2.5));
+            if (match < 0) { geometryOk = false; break; }
+            used.add(match);
+            matched += 1;
+          }
+          geometryOk = geometryOk && matched === nonZero;
+        }
+      } catch (error) {
+        geometryOk = false;
+      }
+      chartPopulated = binsMatch(evidence) && labelsOk && geometryOk;
+    }
+    let fallbackVisible = false;
+    if (!chartPopulated) {
+      const fallback = document.querySelector('#c2-fallback');
+      if (fallback && visible(fallback)) {
+        evidence = [...fallback.querySelectorAll('[data-c2-bin]')].map((node) => ({
+          label: node.getAttribute('data-c2-bin'),
+          count: node.getAttribute('data-c2-count'),
+          text: (node.textContent || '').trim(),
+          visible: visible(node),
+        }));
+        fallbackVisible = binsMatch(evidence) && evidence.every((entry, index) =>
+          entry.text === bins[index].label + ': ' + bins[index].count + ' cohorts');
+      }
+    }
     return {
-      ok: kpisOk && rowsOk && (chartPopulated || tableVisible),
-      kpis, rows, chartPopulated, tableVisible,
+      ok: kpisOk && (chartPopulated || fallbackVisible),
+      kpis, bins: evidence, chartPopulated, fallbackVisible,
     };
   };
   const raf = window.requestAnimationFrame.bind(window);
@@ -1950,10 +2081,18 @@ def first_view_failure(trace: Mapping[str, Any], expected: Mapping[str, Any]) ->
         return "visible-content"
     if snapshot.get("kpis") != expected.get("kpis"):
         return "kpi-values"
-    rows = snapshot.get("rows") or []
-    if [row.get("label") for row in rows] != [bin[0] for bin in expected.get("bins", [])]:
+    # The mark is only meaningful when the accepted C2 evidence is visible as
+    # the populated chart (exact recorded bins plus drawn bars) or as the
+    # visible compact fallback list. A closed disclosure, an empty or painted
+    # container alone, a hidden fallback or an opened data table is not
+    # evidence of the accepted summary at the mark.
+    if not (snapshot.get("chartPopulated") or snapshot.get("fallbackVisible")):
+        return "c2-evidence"
+    bins = snapshot.get("bins") or []
+    expected_bins = expected.get("bins", [])
+    if [entry.get("label") for entry in bins] != [str(bin[0]) for bin in expected_bins]:
         return "bin-labels"
-    if [row.get("count") for row in rows] != [str(bin[1]) for bin in expected.get("bins", [])]:
+    if [entry.get("count") for entry in bins] != [str(bin[1]) for bin in expected_bins]:
         return "bin-counts"
     mark = trace.get("mark")
     if mark is None:
