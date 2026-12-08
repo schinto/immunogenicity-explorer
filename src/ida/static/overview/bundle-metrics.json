@@ -3,32 +3,32 @@
   "node": "v24.22.3",
   "zlib": "1.3.2.1-motley-285e94b",
   "entry": "src/main.ts",
-  "entry_file": "entry-C_0GdEon.js",
-  "entry_url": "/assets/overview/entry-C_0GdEon.js",
+  "entry_file": "entry-WIZAwB86.js",
+  "entry_url": "/assets/overview/entry-WIZAwB86.js",
   "files": [
     {
       "key": "src/main.ts",
-      "file": "entry-C_0GdEon.js",
-      "url": "/assets/overview/entry-C_0GdEon.js",
+      "file": "entry-WIZAwB86.js",
+      "url": "/assets/overview/entry-WIZAwB86.js",
       "lazy": false,
-      "bytes": 615257,
-      "gzipBytes": 203114,
-      "sha256": "46765862959249bc9a74d566acb6bd286bfbacc92915bf2281d2f4f88dc1ddc9"
+      "bytes": 628847,
+      "gzipBytes": 206045,
+      "sha256": "7465ef62a1a64b43412941c7e4cb4f168e6912ac95523406680107389aeb5a2d"
     }
   ],
   "css": [
     {
       "key": "src/main.ts",
-      "file": "assets/main-BrMU9hSv.css",
-      "url": "/assets/overview/assets/main-BrMU9hSv.css",
+      "file": "assets/main-C7RPEgG3.css",
+      "url": "/assets/overview/assets/main-C7RPEgG3.css",
       "lazy": false,
-      "bytes": 6826,
-      "sha256": "f5e4dc017b621515afffd9e9e597b9865c9b1c922b71040f4cd5e490531e31f6"
+      "bytes": 8680,
+      "sha256": "f9f5c19cb1a848e29526d4b1b95fc40cd2e9437736c7747eeae32c3ebd91d57b"
     }
   ],
-  "decodedJsBytes": 615257,
-  "gzipJsBytes": 203114,
-  "decodedCssBytes": 6826,
+  "decodedJsBytes": 628847,
+  "gzipJsBytes": 206045,
+  "decodedCssBytes": 8680,
   "caps": {
     "decodedJsBytes": 655360,
     "gzipJsBytes": 229376,
@@ -36,10 +36,10 @@
   },
   "modules": [
     "\u0000rolldown/runtime.js",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_a8dda096/frontend/overview/src/App.svelte",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_a8dda096/frontend/overview/src/App.svelte?svelte&type=style&lang.css",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_a8dda096/frontend/overview/src/charts.ts",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_a8dda096/frontend/overview/src/main.ts",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_70517e68/frontend/overview/src/App.svelte",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_70517e68/frontend/overview/src/App.svelte?svelte&type=style&lang.css",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_70517e68/frontend/overview/src/charts.ts",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_70517e68/frontend/overview/src/main.ts",
     "echarts/lib/animation/basicTransition.js",
     "echarts/lib/chart/bar/BarSeries.js",
     "echarts/lib/chart/bar/BarView.js",

@@ -25,6 +25,7 @@ import warnings
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -384,13 +385,43 @@ def phone_page(playwright: Any, engine: Any, name: str, scheme: str = "light") -
     return context.new_page()
 
 
+def open_chart_data(page: Any, *ids: str) -> None:
+    """Open the named native chart-data disclosures (all when none is named).
+
+    The disclosure rows are mounted only while open, so a caller reading table
+    content has to open the disclosure through its summary, exactly as a user
+    would. A synthetic click fires the native toggle that Svelte binds to.
+    """
+    if ids:
+        for node_id in ids:
+            page.wait_for_selector(f"#{node_id}", state="attached")
+        nodes = [page.locator(f"#{node_id}") for node_id in ids]
+    else:
+        nodes = [
+            page.locator("details.chart-data").nth(index)
+            for index in range(page.locator("details.chart-data").count())
+        ]
+    for node in nodes:
+        node.evaluate(
+            """(node) => {
+                if (!node || node.tagName !== 'DETAILS' || node.open) return;
+                const summary = node.querySelector(':scope > summary');
+                if (summary) summary.click();
+            }"""
+        )
+
+
 def wait_ready(page: Any) -> None:
     page.wait_for_selector("#overview-content", state="attached")
     page.wait_for_selector("#kpi-cohorts")
+    open_chart_data(page)
+    page.wait_for_selector("#c2-table", state="attached")
 
 
 def wait_details(page: Any) -> None:
     page.wait_for_selector("#observations-table")
+    open_chart_data(page)
+    page.wait_for_selector("#c2-table", state="attached")
 
 
 def collectors(page: Any) -> dict[str, list[str]]:
@@ -511,6 +542,14 @@ PHONE_HIT_AREAS = PHONE_CONTROLS + (
     "#panel-c3 table a",
     ".chart-action",
     "#c5-table button",
+    "#c2-data > summary",
+    "#c4-across-data > summary",
+    "#c4-contrasts-data > summary",
+    "#c5-data > summary",
+    "#baseline-data > summary",
+    ".c5-year-details > summary",
+    "#observations-prev",
+    "#observations-next",
     "details.why a",
     "#summary-retry",
     "#invalid-retry",
@@ -528,29 +567,56 @@ PHONE_HIT_AREAS = PHONE_CONTROLS + (
 
 
 def expand_disclosures(page: Any) -> None:
-    """Open every disclosure so its controls take part in hit testing."""
-    page.evaluate(
-        """() => {
-            for (const node of document.querySelectorAll('details.why, details.group-details'))
-                node.open = true;
-        }"""
-    )
+    """Open every disclosure so its controls take part in hit testing.
+
+    Each disclosure is toggled in its own protocol round trip, so a state
+    update from one toggle is flushed before the next, and a rapid synthetic
+    burst cannot leave only the last of several keyed disclosures open.
+    """
+    selector = "details.why, details.group-details, details.chart-data, details.c5-year-details"
+    # Opening one chart-data disclosure can mount new nested disclosures, which
+    # shifts the node list. Repeat until every disclosure is open so a late
+    # remount cannot leave the last ones closed.
+    for _ in range(6):
+        if page.evaluate(
+            "(sel) => [...document.querySelectorAll(sel)].every((node) => node.open)",
+            selector,
+        ):
+            return
+        count = page.locator(selector).count()
+        for index in range(count):
+            node = page.locator(selector).nth(index)
+            node.evaluate(
+                """(node) => {
+                    if (node.open) return;
+                    const summary = node.querySelector(':scope > summary');
+                    if (summary) summary.click();
+                    else node.open = true;
+                }"""
+            )
 
 
 def hit_test_offenders(page: Any, selectors: Sequence[str]) -> list[dict[str, Any]]:
     """Return controls whose center or inset edge is not the control itself."""
     return page.evaluate(
-        """(selectors) => {
+        """async (selectors) => {
             const offenders = [];
             const describe = (node) => node
                 ? node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') : null;
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
             for (const selector of selectors) {
                 const nodes = [...document.querySelectorAll(selector)];
-                nodes.forEach((node, index) => {
-                    if (!(node instanceof HTMLElement)) return;
+                for (const [index, node] of nodes.entries()) {
+                    if (!(node instanceof HTMLElement)) continue;
                     const rect = node.getBoundingClientRect();
-                    if (rect.width === 0 || rect.height === 0) return;
-                    node.scrollIntoView({block: 'center', inline: 'center'});
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    // Scroll explicitly and wait one frame: native scrollIntoView
+                    // animates under the stylesheet's smooth scrolling, which
+                    // would otherwise leave the point outside the viewport.
+                    const top = window.scrollY + rect.top
+                        - window.innerHeight / 2 + rect.height / 2;
+                    window.scrollTo({top, left: 0, behavior: 'instant'});
+                    await frame();
                     const box = node.getBoundingClientRect();
                     const points = [
                         [box.left + 3, box.top + 3],
@@ -573,7 +639,7 @@ def hit_test_offenders(page: Any, selectors: Sequence[str]) -> list[dict[str, An
                             break;
                         }
                     }
-                });
+                }
             }
             return offenders;
         }""",
@@ -1616,6 +1682,8 @@ def test_empty_baseline_count_paints_from_the_summary_before_details(
     assert page.locator("#baseline-table-empty").count() == 0
     assert held, "the observation request was not intercepted"
     held[0].continue_()
+    page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(page, "baseline-data-empty")
     page.wait_for_selector("#baseline-table-empty")
     assert page.locator("#baseline-count-empty").inner_text().strip() == expected
     assert page.locator("#baseline-table-empty tbody tr").count() == 2
@@ -1735,6 +1803,7 @@ def test_detail_deadline_aborts_one_request_and_keeps_the_summary(
     assert page.evaluate("() => location.search") == "?route=Subcutaneous"
     assert page.evaluate("() => history.length") == history_length
     # The accepted summary stays fully usable; no partial detail table appears.
+    open_chart_data(page)
     assert page.locator("#kpi-cohorts").inner_text().strip() == "4"
     assert page.locator("#c2-table tbody tr").count() == 11
     assert page.locator("#c4-across-studies-summary-table").count() == 1
@@ -1964,6 +2033,8 @@ def test_empty_summary_version_conflict_reloads_a_genuine_empty_b(
     with page.expect_navigation():
         page.click("#reload-overview")
     page.wait_for_selector("#overview-empty")
+    page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(page, "baseline-data-empty")
     page.wait_for_selector("#baseline-table-empty")
     assert counts == {"data": 3, "details": 2}, counts
     assert "dataset_version=B" in page.evaluate(
@@ -2578,6 +2649,8 @@ def test_source_links_use_only_fixed_destinations(
         wait_until="load",
     )
     empty.wait_for_selector("#overview-empty")
+    empty.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(empty, "baseline-data-empty")
     empty.wait_for_selector("#baseline-table-empty")
     empty_rows = _data_rows(empty, "#baseline-table-empty")
     assert [row["header"] for row in empty_rows] == BASELINE_LABELS
@@ -2998,6 +3071,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
         expected_summary["panels"]["c1"]["cohorts"]
     )
     assert_table_membership(page, overview_server, expected_search)
+    open_chart_data(page, "c2-data")
     assert rendered_bins(expected_search)
     action = page.locator("#c2-table .chart-action").first
     assert action.inner_text().strip() == "Clear"
@@ -3022,6 +3096,7 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
         restored["panels"]["c1"]["cohorts"]
     )
     assert_table_membership(page, overview_server, "?modality=Protein")
+    open_chart_data(page, "c2-data")
     assert rendered_bins("?modality=Protein")
     assert page.locator("#c2-table .chart-action").first.inner_text().strip() == "Filter"
 
@@ -3044,20 +3119,24 @@ def test_table_filter_actions_replace_and_clear_their_own_facet(
     )
     assert page.locator("#kpi-cohorts").inner_text().strip() == "6"
     assert_table_membership(page, overview_server, "")
+    open_chart_data(page, "c2-data")
     assert rendered_bins("")
 
     page.locator("#c2-table .chart-action").first.click()
     page.wait_for_function("() => location.search.includes('ada_bin=zero')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.locator("#filter-chips li").count() == 1
+    open_chart_data(page, "c2-data")
     page.locator("#c2-table .chart-action").first.click()
     page.wait_for_function("() => location.search === ''")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
 
+    open_chart_data(page, "c5-data")
     page.locator("#c5-table .chart-action").first.click()
     page.wait_for_function("() => location.search.includes('year=')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
     assert page.locator("#filter-chips li").count() == 1
+    open_chart_data(page, "c5-data")
     page.locator("#c5-table .chart-action").first.click()
     page.wait_for_function("() => location.search === ''")
     page.context.close()
@@ -3391,6 +3470,12 @@ def test_c5_median_segments_only_bridge_adjacent_eligible_years(
     page.context.close()
 
 
+def rows_unknown_last(rows: Any) -> bool:
+    """The unknown-year row is rendered last, never inside the time axis."""
+    years = [row.get_attribute("data-year") for row in rows.all()]
+    return "~missing" not in years or years[-1] == "~missing"
+
+
 def test_c5_renders_the_server_projected_frequency_distribution(
     chromium_browser: Any, overview_server: str
 ) -> None:
@@ -3415,18 +3500,162 @@ def test_c5_renders_the_server_projected_frequency_distribution(
             for ref in ref_list
         ]
 
+    # While observations are pending each year disclosure carries the plotted
+    # coordinates only; a closed year mounts no individual values.
     page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
     page.goto(f"{overview_server}/overview", wait_until="load")
     wait_ready(page)
     for year in summary["panels"]["c5"]["years"]:
-        row = page.locator(
-            "#c5-table tbody tr",
-            has_text=("Unknown year" if year["year"] == "~missing" else year["year"]),
-        ).first
-        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
+        row = (
+            page.locator("#c5-table tbody tr")
+            .filter(
+                has=page.locator(
+                    "th", has_text="Unknown year" if year["year"] == "~missing" else year["year"]
+                )
+            )
+            .first
+        )
+        year_details = row.locator(".c5-year-details")
+        assert year_details.locator(".c5-rate-values li").count() == 0
+        year_details.locator(":scope > summary").click()
+        note = year_details.locator(".c5-plot-note")
+        # The native disclosure flips `open` before Svelte mounts this year's
+        # pending content, so wait on the scoped note rather than on any
+        # already-open neighbour's values.
+        note.wait_for(state="visible")
+        assert note.is_visible()
+        assert "plotted cohort coordinates" in note.inner_text().lower()
+        rendered = [
+            item.strip() for item in year_details.locator(".c5-rate-values li").all_inner_texts()
+        ]
         assert rendered == expected_rates(year["observations"]), (year, rendered)
     assert page.locator("#c5-table").inner_text().count("Unknown year") >= 1
+    assert rows_unknown_last(page.locator("#c5-table tbody tr"))
     page.context.close()
+
+    # Once observations are ready the same year disclosure carries the complete
+    # R4/source detail instead, still only for the year the user opened.
+    ready_page = open_page(chromium_browser)
+    ready_page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(ready_page)
+    observations = _observation_rows(overview_server)
+    years = summary["panels"]["c5"]["years"]
+    year_rows = ready_page.locator("#c5-table tbody tr")
+    assert year_rows.count() == len(years)
+    for index, year in enumerate(years):
+        row = year_rows.nth(index)
+        assert row.get_attribute("data-year") == year["year"]
+        cells = row.locator(":scope > td")
+        assert cells.nth(0).inner_text().strip() == str(year["cohorts"])
+        if year["median_pct"] is None:
+            assert cells.nth(1).inner_text().strip() == "Not available"
+            if year["year"] != "~missing":
+                assert cells.nth(2).inner_text().strip() == "zu wenige Kohorten"
+        else:
+            assert cells.nth(1).inner_text().strip() == f"{year['median_pct']:.2f}%"
+            assert cells.nth(2).inner_text().strip() == ""
+    assert rows_unknown_last(year_rows)
+    for year in years:
+        row = (
+            ready_page.locator("#c5-table tbody tr")
+            .filter(
+                has=ready_page.locator(
+                    "th", has_text="Unknown year" if year["year"] == "~missing" else year["year"]
+                )
+            )
+            .first
+        )
+        row.locator(".c5-year-details > summary").click()
+        items = row.locator(".c5-rate-values li")
+        items.first.wait_for()
+        assert [int(item.get_attribute("data-ref")) for item in items.all()] == year[
+            "observations"
+        ], year
+        for item, ref in zip(items.all(), year["observations"], strict=True):
+            observation = observations[ref]
+            text = item.inner_text()
+            assert f"{observation['x']}/{observation['n']}" in text, (text, observation)
+            assert f"{observation['rate_pct']:.2f}%" in text, (text, observation)
+            assert f"{observation['wilson_lo_pct']:.2f}%" in text, (text, observation)
+            assert f"{observation['wilson_hi_pct']:.2f}%" in text, (text, observation)
+            assert (observation["source_type"] or "Source not reported") in text, (
+                text,
+                observation,
+            )
+            if observation["source_rate_pct"] is None:
+                # A null projected pair is benign: either the source reported
+                # exactly the count-derived rate (CT1002 reports 12.5 for 1/8)
+                # or the comparison is unavailable. The view must omit the
+                # comparison rather than claim the source rate is unreported.
+                assert "Source rate" not in text, (ref, text)
+                assert "Source-reported ADA frequency" not in text, (ref, text)
+            else:
+                assert (
+                    "Source-reported ADA frequency: "
+                    f"{observation['source_rate_pct']:.2f}% "
+                    f"({_number_text(observation['discrepancy_pp'])} pp)"
+                ) in text, (ref, text)
+            anchor = item.locator("a")
+            if observation["source_href"]:
+                assert anchor.count() == 1
+                assert anchor.get_attribute("href") == observation["source_href"]
+                assert anchor.get_attribute("target") == "_blank"
+                assert anchor.get_attribute("rel") == "noopener noreferrer"
+                anchor_text = (anchor.text_content() or "").strip()
+                assert anchor_text.startswith(observation["source_identifier"] or "Not reported"), (
+                    anchor_text,
+                    observation,
+                )
+                assert anchor_text.endswith("(opens in a new tab)"), (anchor_text, observation)
+            else:
+                assert anchor.count() == 0
+    # The year Filter is operable by keyboard and commits exactly that year.
+    filter_year = next(year for year in years if year["year"] != "~missing")
+    button = (
+        ready_page.locator("#c5-table tbody tr")
+        .filter(has=ready_page.locator("th", has_text=filter_year["year"]))
+        .first.locator(".chart-action")
+    )
+    button.focus()
+    ready_page.keyboard.press("Enter")
+    ready_page.wait_for_function(
+        "(year) => new URLSearchParams(window.location.search).get('year') === year",
+        arg=filter_year["year"],
+    )
+    assert ready_page.input_value("#filter-year") == filter_year["year"]
+    ready_page.context.close()
+
+    # Flagged control: a source-reported rate that differs from the counts must
+    # carry the specified comparison label and values; the same fixture row is
+    # unflagged in the accepted payload because its reported rate matches.
+    flagged_ref = next(
+        ref for ref, observation in observations.items() if observation["trial_id"] == "CT1002"
+    )
+    assert observations[flagged_ref]["source_rate_pct"] is None
+
+    def flag_c5_source(body: dict[str, Any]) -> None:
+        index = body["columns"]["source_index"].index(flagged_ref)
+        body["columns"]["source_rate_pct"][index] = 16.0
+        body["columns"]["discrepancy_pp"][index] = 3.5
+
+    flagged_page = open_page(chromium_browser)
+    flagged_page.route(
+        "**/overview/observations*",
+        _served_details_json(overview_server, "", flag_c5_source),
+    )
+    flagged_page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(flagged_page)
+    flagged_year = next(year for year in years if flagged_ref in year["observations"])
+    flagged_row = flagged_page.locator(f"#c5-table tbody tr[data-year='{flagged_year['year']}']")
+    flagged_row.locator(".c5-year-details > summary").click()
+    flagged_item = flagged_row.locator(f"li[data-ref='{flagged_ref}']")
+    flagged_item.first.wait_for()
+    flagged_text = flagged_item.inner_text()
+    assert "Source-reported ADA frequency: 16.00% (3.50 pp)" in flagged_text, flagged_text
+    assert "Source rate" not in flagged_text, flagged_text
+    flagged_page.context.close()
 
     split = [refs[0], refs[1]]
     other = [refs[2], refs[3]]
@@ -3441,20 +3670,277 @@ def test_c5_renders_the_server_projected_frequency_distribution(
         _mutated_summary(route, mutate)
 
     mutated = open_page(chromium_browser)
+    held_mutated: list[Any] = []
+    mutated.route("**/overview/observations*", _hold_routes(held_mutated))
     mutated.route("**/overview/data*", patch_c5)
     mutated.goto(f"{overview_server}/overview", wait_until="load")
+    # `wait_ready` opens the outer C5 data disclosure, mounting the year rows
+    # exactly as a user reading the table would.
     wait_ready(mutated)
     rows = mutated.locator("#c5-table tbody tr")
     assert rows.count() == 2
+    # While the details are held, each opened year must render the exact
+    # ordered plotted coordinates for its own references, small-cohort notes
+    # included. Equal counts and medians must not collapse the two synthetic
+    # years into one distribution.
     for index, ref_list in enumerate((split, other)):
         row = rows.nth(index)
         assert row.locator("th").inner_text().strip() == ("2001" if index == 0 else "2002")
         assert row.locator("td").nth(0).inner_text().strip() == "10"
-        assert row.locator("td").nth(2).inner_text().strip() == "30.00%"
-        rendered = [item.strip() for item in row.locator(".c5-rate-values li").all_inner_texts()]
+        assert row.locator("td").nth(1).inner_text().strip() == "30.00%"
+        assert row.locator("td").nth(2).inner_text().strip() == ""
+        year_details = row.locator(".c5-year-details")
+        assert year_details.locator(".c5-rate-values li").count() == 0
+        year_details.locator(":scope > summary").click()
+        note = year_details.locator(".c5-plot-note")
+        note.wait_for(state="visible")
+        assert "plotted cohort coordinates" in note.inner_text().lower()
+        rendered = [
+            item.strip() for item in year_details.locator(".c5-rate-values li").all_inner_texts()
+        ]
         assert rendered == expected_rates(ref_list), (index, rendered)
     assert expected_rates(split) != expected_rates(other)
+    # Once the held details arrive the same year disclosures carry the ordered
+    # observation references behind those coordinates.
+    for route in held_mutated:
+        route.continue_()
+    mutated.wait_for_selector("#c5-year-2001-status:has-text('ready')")
+    for index, ref_list in enumerate((split, other)):
+        row = mutated.locator("#c5-table tbody tr").nth(index)
+        row.locator(".c5-rate-values li").first.wait_for()
+        items = row.locator(".c5-rate-values li")
+        assert [int(item.get_attribute("data-ref")) for item in items.all()] == ref_list, index
+        for item, ref in zip(items.all(), ref_list, strict=True):
+            assert f"{rate[ref]:.2f}%" in item.inner_text(), (ref, item.inner_text())
     mutated.context.close()
+
+
+def test_c5_opened_year_stays_open_and_focused_as_details_arrive(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: an opened year disclosure keeps focus and its open state when
+    details arrive, while every other year stays closed."""
+    summary = _summary_payload(overview_server)
+    years = [year for year in summary["panels"]["c5"]["years"]]
+    assert len(years) >= 2
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    year_details = page.locator("#c5-table .c5-year-details")
+    assert year_details.count() == len(years)
+    first = year_details.first
+    first.locator(":scope > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#c5-table .c5-year-details[open] .c5-rate-values")
+    assert first.get_attribute("open") is not None
+    assert page.evaluate(
+        "() => document.activeElement === document.querySelector("
+        "'#c5-table .c5-year-details > summary')"
+    )
+    assert page.locator("#c5-table .c5-year-details[open]").count() == 1
+    for route in held:
+        route.continue_()
+    page.wait_for_selector("#c5-table .c5-year-details[open] .c5-rate-values a")
+    assert first.get_attribute("open") is not None
+    assert page.locator("#c5-table .c5-year-details[open]").count() == 1
+    assert page.evaluate(
+        "() => document.activeElement === document.querySelector("
+        "'#c5-table .c5-year-details > summary')"
+    )
+    assert page.locator("#c5-table .c5-year-details .c5-plot-note").count() == 0
+    page.context.close()
+
+
+def _first_c3_facet_id(page: Any) -> str:
+    """Return the first C3 facet disclosure element id on the accepted page."""
+    return page.evaluate("() => document.querySelector(\"details[id^='c3-'][id$='-data']\").id")
+
+
+def test_c3_disclosures_carry_scoped_status_and_shared_recovery(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: each C3 facet disclosure has scoped live status and recovery.
+
+    A pending, failed or version-mismatched observation snapshot is reported
+    inside the open facet disclosure with the shared Retry/Reload control, and
+    the open disclosure with focus on its summary survives detail arrival.
+    """
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.wait_for_selector("#loading-observations")
+    facet_id = _first_c3_facet_id(page)
+    facet_key = facet_id[len("c3-") : -len("-data")]
+    disclosure = page.locator(f"#{facet_id}")
+    other_ids = page.evaluate(
+        """(facetId) => [...document.querySelectorAll("details[id^='c3-'][id$='-data']")]
+            .map((node) => node.id).filter((id) => id !== facetId)""",
+        facet_id,
+    )
+    assert other_ids, "the fixture must render more than one C3 facet"
+    disclosure.locator(":scope > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"#{facet_id}[open] #c3-{facet_key}-status")
+    assert "loading" in page.locator(f"#c3-{facet_key}-status").inner_text().lower()
+    for other_id in other_ids:
+        assert page.locator(f"#{other_id}").get_attribute("open") is None, other_id
+    for route in held:
+        route.continue_()
+    page.wait_for_function(
+        """(selector) => (document.querySelector(selector)?.textContent || '')
+            .toLowerCase().includes('ready')""",
+        arg=f"#c3-{facet_key}-status",
+    )
+    assert page.locator(f"#{facet_id}").get_attribute("open") is not None
+    assert page.evaluate(
+        """(selector) => document.activeElement
+            === document.querySelector(selector + ' > summary')""",
+        f"#{facet_id}",
+    )
+    page.context.close()
+
+    # Failure inside the open facet disclosure, with the shared retry control
+    # recovering in place while the disclosure stays open.
+    failed = open_page(chromium_browser)
+    failed.route("**/overview/observations*", lambda route: route.abort("failed"))
+    failed.goto(f"{overview_server}/overview", wait_until="load")
+    failed.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    failed.wait_for_selector("#observations-retry")
+    failed.locator(f"#{facet_id} > summary").click()
+    failed.wait_for_selector(f"#c3-{facet_key}-unavailable")
+    assert failed.locator(f"#c3-{facet_key}-retry").is_visible()
+    failed.unroute("**/overview/observations*")
+    failed.locator(f"#c3-{facet_key}-retry").click()
+    failed.wait_for_selector(f"#c3-table-{facet_key} .group-details")
+    failed.wait_for_function(
+        """(selector) => (document.querySelector(selector)?.textContent || '')
+            .toLowerCase().includes('ready')""",
+        arg=f"#c3-{facet_key}-status",
+    )
+    assert failed.locator(f"#{facet_id}").get_attribute("open") is not None
+    failed.context.close()
+
+    # Version mismatch stays inside the open facet disclosure and points at
+    # the existing shared reload recovery.
+    versioned = open_page(chromium_browser)
+    versioned.route(
+        "**/overview/observations*",
+        _details_route(
+            lambda body: body.__setitem__("dataset_version", body["dataset_version"] + "-x")
+        ),
+    )
+    versioned.goto(f"{overview_server}/overview", wait_until="load")
+    versioned.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    versioned.locator(f"#{facet_id} > summary").click()
+    versioned.wait_for_selector(f"#c3-{facet_key}-updated")
+    reload_link = versioned.locator(f"#c3-{facet_key}-reload")
+    assert reload_link.is_visible()
+    assert "reload" in reload_link.inner_text().lower()
+    assert versioned.locator(f"#{facet_id}").get_attribute("open") is not None
+    for other_id in other_ids:
+        assert versioned.locator(f"#{other_id}").get_attribute("open") is None, other_id
+    versioned.context.close()
+
+
+def test_c5_year_disclosures_carry_scoped_status_and_shared_recovery(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23/AC25: a C5 year disclosure reports loading, failure and version
+    state in place, keeps its plotted values labelled while pending, and
+    recovers through the shared Retry/Reload without losing its open state.
+    """
+    summary = _summary_payload(overview_server)
+    year = str(summary["panels"]["c5"]["years"][0]["year"])
+    page_id = f"c5-year-{year}"
+
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.wait_for_selector("#loading-observations")
+    open_chart_data(page, "c5-data")
+    page.wait_for_selector(f"#{page_id}-details")
+    details = page.locator(f"#{page_id}-details")
+    details.locator(":scope > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector(f"#{page_id}-status")
+    assert "loading" in page.locator(f"#{page_id}-status").inner_text().lower()
+    # Pending plotted coordinates remain explicitly labelled as such.
+    assert page.locator(f"#{page_id}-details .c5-plot-note").count() == 1
+    assert details.get_attribute("open") is not None
+    for route in held:
+        route.continue_()
+    page.wait_for_function(
+        """(selector) => (document.querySelector(selector)?.textContent || '')
+            .toLowerCase().includes('ready')""",
+        arg=f"#{page_id}-status",
+    )
+    assert details.get_attribute("open") is not None
+    assert page.evaluate(
+        """(selector) => document.activeElement
+            === document.querySelector(selector + ' > summary')""",
+        f"#{page_id}-details",
+    )
+    assert page.locator(f"#{page_id}-details .c5-rate-values li").count() > 0
+    page.context.close()
+
+    # Failure: scoped alert and the shared retry, recovering in place.
+    failed = open_page(chromium_browser)
+    failed.route("**/overview/observations*", lambda route: route.abort("failed"))
+    failed.goto(f"{overview_server}/overview", wait_until="load")
+    failed.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    failed.wait_for_selector("#observations-retry")
+    open_chart_data(failed, "c5-data")
+    failed.wait_for_selector(f"#{page_id}-details")
+    failed.locator(f".c5-year-details[data-year='{year}'] > summary").click()
+    failed.wait_for_selector(f"#{page_id}-unavailable")
+    assert failed.locator(f"#{page_id}-retry").is_visible()
+    unavailable_note = failed.locator(
+        f".c5-year-details[data-year='{year}'] .c5-plot-note"
+    ).inner_text()
+    assert "unavailable" in unavailable_note.lower(), unavailable_note
+    assert "load" not in unavailable_note.lower(), unavailable_note
+    assert failed.locator(f"#{page_id}-details .c5-rate-values li").count() > 0
+    failed.unroute("**/overview/observations*")
+    failed.locator(f"#{page_id}-retry").click()
+    failed.wait_for_selector(f"#{page_id}-details .c5-rate-values a")
+    failed.wait_for_function(
+        """(selector) => (document.querySelector(selector)?.textContent || '')
+            .toLowerCase().includes('ready')""",
+        arg=f"#{page_id}-status",
+    )
+    assert failed.locator(f".c5-year-details[data-year='{year}']").get_attribute("open") is not None
+    failed.context.close()
+
+    # Version mismatch: scoped alert and a link to the shared reload recovery.
+    versioned = open_page(chromium_browser)
+    versioned.route(
+        "**/overview/observations*",
+        _details_route(
+            lambda body: body.__setitem__("dataset_version", body["dataset_version"] + "-x")
+        ),
+    )
+    versioned.goto(f"{overview_server}/overview", wait_until="load")
+    versioned.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    open_chart_data(versioned, "c5-data")
+    versioned.wait_for_selector(f"#{page_id}-details")
+    versioned.locator(f".c5-year-details[data-year='{year}'] > summary").click()
+    versioned.wait_for_selector(f"#{page_id}-updated")
+    updated_note = versioned.locator(
+        f".c5-year-details[data-year='{year}'] .c5-plot-note"
+    ).inner_text()
+    assert "version" in updated_note.lower(), updated_note
+    assert "load" not in updated_note.lower(), updated_note
+    assert versioned.locator(f"#{page_id}-details .c5-rate-values li").count() > 0
+    reload_link = versioned.locator(f"#{page_id}-reload")
+    assert reload_link.is_visible()
+    assert "reload" in reload_link.inner_text().lower()
+    versioned.context.close()
 
 
 def test_c6_names_the_uncaptured_fields(chromium_browser: Any, overview_server: str) -> None:
@@ -3744,6 +4230,125 @@ def test_c4_chart_and_summary_table_map_routes_while_details_are_pending_and_fai
             for route in held:
                 route.abort()
         page.context.close()
+
+
+def test_c4_disclosures_are_independent_with_scoped_live_detail_status(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: C4 chart sides have separate native disclosures and scoped live
+    detail status; focus and the closed neighbour survive detail arrival."""
+    page = open_page(chromium_browser)
+    held: list[Any] = []
+    page.route("**/overview/observations*", _hold_routes(held))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.wait_for_selector("#loading-observations")
+    across = page.locator("#c4-across-data")
+    contrasts = page.locator("#c4-contrasts-data")
+    assert across.get_attribute("open") is None
+    assert contrasts.get_attribute("open") is None
+    # The summaries name the two chart sides distinctly.
+    assert "across-studies" in across.locator(":scope > summary").inner_text().lower()
+    assert "within-trial" in contrasts.locator(":scope > summary").inner_text().lower()
+
+    # Keyboard opens only the across-studies disclosure; the within-trial
+    # neighbour stays closed and the scoped loading status appears inside.
+    across.locator(":scope > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#c4-across-status")
+    assert "loading" in page.locator("#c4-across-status").inner_text().lower()
+    assert contrasts.get_attribute("open") is None
+    assert page.locator("#c4-contrasts-table").count() == 0
+    assert page.locator("#c4-across-studies-summary-table").count() == 1
+    assert page.locator("#c4-across-studies-summary-table a").count() == 0
+
+    # Details arrive while focus sits on the summary: the disclosure stays
+    # open and focused, the neighbour remains closed, and the scoped status
+    # turns into the ready state without moving membership.
+    observed = page.evaluate(
+        "() => document.activeElement === document.querySelector('#c4-across-data > summary')"
+    )
+    assert observed is True
+    for route in held:
+        route.continue_()
+    page.wait_for_selector("#c4-across-studies-table")
+    page.wait_for_function(
+        "() => (document.querySelector('#c4-across-status')?.textContent || '')"
+        ".toLowerCase().includes('ready')"
+    )
+    assert across.get_attribute("open") is not None
+    assert contrasts.get_attribute("open") is None
+    assert (
+        page.evaluate(
+            "() => document.activeElement === document.querySelector('#c4-across-data > summary')"
+        )
+        is True
+    )
+    expected = _c4_expected(_summary_payload(overview_server))
+    assert page.locator("#c4-across-studies-table tbody tr").count() == len(expected)
+    page.context.close()
+
+
+def test_c4_scoped_failure_recovery_version_and_no_contrast(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: open C4 disclosures carry their own failure, explicit recovery,
+    version information and the unchanged no-contrast message."""
+    expected = _c4_expected(_summary_payload(overview_server))
+    page = open_page(chromium_browser)
+    page.route("**/overview/observations*", lambda route: route.abort("failed"))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.wait_for_selector("#observations-retry")
+    page.locator("#c4-across-data > summary").click()
+    page.wait_for_selector("#c4-across-unavailable")
+    assert page.locator("#c4-contrasts-data").get_attribute("open") is None
+    assert page.locator("#c4-across-retry").is_visible()
+    page.unroute("**/overview/observations*")
+    page.locator("#c4-across-retry").click()
+    page.wait_for_selector("#c4-across-studies-table")
+    assert page.locator("#c4-across-studies-table tbody tr").count() == len(expected)
+    assert page.locator("#c4-across-data").get_attribute("open") is not None
+    page.context.close()
+
+    # Version mismatch stays within the open disclosure and points at the
+    # existing shared reload recovery.
+    versioned = open_page(chromium_browser)
+    versioned.route(
+        "**/overview/observations*",
+        _details_route(
+            lambda body: body.__setitem__("dataset_version", body["dataset_version"] + "-x")
+        ),
+    )
+    versioned.goto(f"{overview_server}/overview", wait_until="load")
+    versioned.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    versioned.locator("#c4-contrasts-data > summary").click()
+    versioned.wait_for_selector("#c4-contrast-updated")
+    reload_link = versioned.locator("#c4-contrast-reload")
+    assert reload_link.is_visible()
+    assert "reload" in reload_link.inner_text().lower()
+    assert versioned.locator("#c4-across-data").get_attribute("open") is None
+    versioned.context.close()
+
+    # The existing no-contrast message is preserved inside the contrasts
+    # disclosure only.
+    def drop_contrasts(route: Any) -> None:
+        def mutate(body: dict[str, Any]) -> None:
+            body["panels"]["c4"]["contrasts"] = []
+
+        _mutated_summary(route, mutate)
+
+    no_contrast = open_page(chromium_browser)
+    no_contrast.route("**/overview/data*", drop_contrasts)
+    no_contrast.goto(f"{overview_server}/overview", wait_until="load")
+    no_contrast.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    no_contrast.locator("#c4-contrasts-data > summary").click()
+    message = no_contrast.locator("#c4-no-contrasts")
+    message.wait_for()
+    assert message.is_visible()
+    assert "no eligible within-trial contrasts" in message.inner_text().lower()
+    assert no_contrast.locator("#c4-contrasts-table").count() == 0
+    no_contrast.context.close()
 
 
 def _observation_payload(origin: str, search: str = "") -> dict[str, Any]:
@@ -4317,6 +4922,29 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     offenders = hit_test_offenders(page, PHONE_HIT_AREAS)
     assert offenders == [], offenders
 
+    # The year Filter inside the C5 table is a real touch target; both
+    # directions commit the canonical year query.
+    open_chart_data(page, "c5-data")
+    page.wait_for_selector("#c5-table")
+
+    def touch_year_filter() -> None:
+        open_chart_data(page, "c5-data")
+        page.wait_for_selector("#c5-table .chart-action")
+        # Actionability/hit-target proof instead of a fixed delay: the control
+        # itself must own its inset and centre points before the touch lands.
+        offenders = hit_test_offenders(page, ["#c5-table .chart-action"])
+        assert offenders == [], offenders
+        touch_edge_activate(page, "#c5-table .chart-action")
+
+    touch_year_filter()
+    page.wait_for_function("() => location.search.includes('year=')")
+    page.wait_for_selector("#observations-table")
+    expand_disclosures(page)
+    touch_year_filter()
+    page.wait_for_function("() => !location.search.includes('year=')")
+    page.wait_for_selector("#observations-table")
+    expand_disclosures(page)
+
     # Table semantics and associations survive the phone layout.
     for table_id in ("#observations-table", "#panel-c3 table", "#c4-across-studies-table"):
         table = page.locator(table_id).first
@@ -4374,9 +5002,15 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     touch_edge_activate(page, toggle)
     page.wait_for_function("() => location.search.includes('ada_bin=')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    page.wait_for_selector("#observations-table")
+    expand_disclosures(page)
     touch_edge_activate(page, toggle)
     page.wait_for_function("() => !location.search.includes('ada_bin=')")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    page.wait_for_selector("#observations-table")
+    expand_disclosures(page)
+    page.wait_for_selector("#observations-table")
+    expand_disclosures(page)
     page.select_option("#filter-scale", "log")
     focus_and_activate(page, "#apply-overview-filters")
     page.wait_for_function("() => location.search.includes('scale=log')")
@@ -4506,6 +5140,8 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         wait_until="load",
     )
     empty_page.wait_for_selector("#overview-empty")
+    empty_page.wait_for_selector("#baseline-data-empty", state="attached")
+    open_chart_data(empty_page, "baseline-data-empty")
     empty_page.wait_for_selector("#baseline-table-empty", state="attached")
     assert empty_page.locator("#baseline-table-empty tbody tr").count() == 2
     assert empty_page.locator("#c6-table-empty").count() == 1
@@ -5082,18 +5718,8 @@ def first_view_order_ok(trace: dict[str, Any]) -> bool:
     return first_view_order_failure(trace) is None
 
 
-def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str) -> float:
-    """Measure navigation start to the first meaningful view mark once."""
-    if profile == "desktop-chromium":
-        context = browser.new_context(
-            viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
-        )
-    else:
-        context = _fresh_phone_context(playwright, browser)
-    try:
-        page = context.new_page()
-        page.add_init_script(
-            """(() => {
+#: Init script that exposes the public first-view predicate for tests.
+FIRST_VIEW_PROBE_SCRIPT = """(() => {
                 window.__overviewEvents = [];
                 window.__markSnapshot = null;
                 window.__valuesVisibleAt = null;
@@ -5118,6 +5744,68 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                     '50-60', '60-70', '70-80', '80-90', '90-100',
                 ];
                 const expectedCounts = [1, 0, 1, 2, 0, 0, 1, 0, 0, 0, 1];
+                const expectedNonZero = expectedCounts.filter((count) => count > 0).length;
+                const expectedBins = expectedLabels.map(
+                    (key, index) => ({label: key, count: String(expectedCounts[index])})
+                );
+                const binsMatch = (entries) => entries.length === expectedBins.length
+                    && entries.every((entry, index) => entry.visible
+                        && entry.label === expectedBins[index].label
+                        && entry.count === expectedBins[index].count);
+                const textVisible = (root) => [...root.querySelectorAll('text')]
+                    .filter(visible)
+                    .map((node) => (node.textContent || '').trim());
+                // A drawn mark can legitimately be zero-height (a log axis
+                // minimum), so mark visibility ignores the element's pixel
+                // height while still rejecting hidden or unpainted marks.
+                const markVisible = (node) => {
+                    if (!node) return false;
+                    if (node.checkVisibility && !node.checkVisibility({
+                        checkOpacity: true, checkVisibilityCSS: true,
+                    })) return false;
+                    const style = getComputedStyle(node);
+                    return style.visibility !== 'hidden' && style.display !== 'none'
+                        && Number(style.opacity) !== 0;
+                };
+                // Effective painted SVG fill: resolved fill alpha plus the
+                // product of the element's own and ancestor
+                // fill-opacity/opacity. Chromium resolves SVG
+                // `fill="transparent"` to a zero-alpha colour, so the resolved
+                // alpha is parsed rather than the literal spelling.
+                const colorAlpha = (value) => {
+                    const text = (value || '').trim().toLowerCase();
+                    if (!text || text === 'none' || text === 'transparent') return 0;
+                    const match = text.match(/^(?:rgba?|hsla?)\\(([^)]*)\\)$/);
+                    if (!match) return 1;
+                    const parts = match[1].split(/[,\\s/]+/).filter(Boolean);
+                    if (parts.length >= 4) {
+                        const parsed = parseFloat(parts[3]);
+                        return Number.isFinite(parsed) ? parsed : 1;
+                    }
+                    return 1;
+                };
+                const paintedFillVisible = (node) => {
+                    const style = getComputedStyle(node);
+                    const fill = (style.fill || node.getAttribute('fill') || '')
+                        .trim().toLowerCase();
+                    const fillAlpha = colorAlpha(fill);
+                    if (fillAlpha <= 0) return false;
+                    let alpha = fillAlpha;
+                    let current = node;
+                    const svg = node.ownerSVGElement;
+                    while (current && current !== svg) {
+                        const computed = getComputedStyle(current);
+                        const fillOpacity = parseFloat(computed.fillOpacity);
+                        if (Number.isFinite(fillOpacity)) alpha *= fillOpacity;
+                        const opacity = parseFloat(computed.opacity);
+                        if (Number.isFinite(opacity)) alpha *= opacity;
+                        current = current.parentElement;
+                    }
+                    return alpha > 0;
+                };
+                const drawnBars = (root) => [...root.querySelectorAll('path')]
+                    .filter((node) => visible(node) && paintedFillVisible(node)
+                        && /z/i.test(node.getAttribute('d') || ''));
                 window.__viewState = () => {
                     const kpis = {};
                     let kpisOk = true;
@@ -5127,32 +5815,125 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                         kpis[key] = text;
                         if (!visible(node) || text !== exactKpis[key]) kpisOk = false;
                     }
-                    const rows = [...document.querySelectorAll('#c2-table tbody tr')]
-                        .map((row) => {
-                            const th = row.querySelector('th');
-                            const td = row.querySelector('td');
-                            return {
-                                label: th ? th.textContent.trim() : '',
-                                count: td ? td.textContent.trim() : '',
-                                visible: visible(row) && visible(th) && visible(td),
-                            };
-                        });
-                    const rowsOk = rows.length === expectedLabels.length
-                        && rows.every((row, index) => row.label === expectedLabels[index]
-                            && row.count === String(expectedCounts[index]) && row.visible);
+                    // Exact accepted C2 bin evidence: a populated, visible
+                    // chart whose own text carries every exact class label and
+                    // whose drawn bars cover every non-zero class, or the
+                    // visible compact fallback list with exact labels/counts.
                     const chart = document.querySelector('#c2-chart');
                     const svg = chart ? chart.querySelector('svg') : null;
-                    const chartPopulated = !!(chart && visible(chart)
-                        && chart.clientWidth > 0 && svg && svg.querySelector('path'));
-                    const table = document.querySelector('#c2-table');
-                    const tableVisible = !!(table && visible(table)
-                        && rows.every((row) => row.visible));
+                    let evidence = [];
+                    let chartPopulated = false;
+                    if (chart && visible(chart) && chart.clientWidth > 0 && svg
+                        && visible(svg) && chart.dataset.c2State === 'ready') {
+                        try {
+                            evidence = JSON.parse(chart.dataset.c2Bins || '[]')
+                                .map((entry) => ({
+                                    label: String(entry.key),
+                                    count: String(entry.cohorts),
+                                    visible: visible(chart),
+                                }));
+                        } catch (error) {
+                            evidence = [];
+                        }
+                        const labels = textVisible(svg);
+                        const labelsOk = expectedLabels.every(
+                            (label) => labels.includes(label)
+                        );
+                        // Exact rendered-bin geometry: every drawable accepted
+                        // bin must have its own visible bar at the palette
+                        // position and height-derived top edge recorded at
+                        // render time. Labels, attributes and other metadata
+                        // alone never qualify, so repeated or displaced marks
+                        // fail even when the labels stay exact.
+                        let geometryOk = false;
+                        try {
+                            const geometry = JSON.parse(chart.dataset.c2Geometry || 'null');
+                            geometryOk = Array.isArray(geometry)
+                                && geometry.length === expectedBins.length
+                                && geometry.every((entry, index) => entry
+                                    && entry.key === expectedBins[index].label
+                                    && String(entry.cohorts) === expectedBins[index].count);
+                            if (geometryOk) {
+                                const chartRect = chart.getBoundingClientRect();
+                                const bars = [...svg.querySelectorAll('path')]
+                                    .filter((node) => markVisible(node)
+                                        && paintedFillVisible(node)
+                                        && /z/i.test(node.getAttribute('d') || ''))
+                                    .map((node) => {
+                                        const rect = node.getBoundingClientRect();
+                                        return {
+                                            left: rect.left - chartRect.left,
+                                            right: rect.right - chartRect.left,
+                                            top: rect.top - chartRect.top,
+                                            bottom: rect.bottom - chartRect.top,
+                                            width: rect.width,
+                                            height: rect.height,
+                                        };
+                                    });
+                                const used = new Set();
+                                let matched = 0;
+                                for (const entry of geometry) {
+                                    if (typeof entry.x !== 'number') continue;
+                                    if (String(entry.cohorts) === '0') {
+                                        // A positive rendered mark on an
+                                        // accepted-zero bin is not evidence,
+                                        // in either scale; the category centre
+                                        // stays available even without a log y
+                                        // coordinate.
+                                        if (bars.some((bar) => bar.height > 2
+                                            && Math.abs((bar.left + bar.right) / 2
+                                                - entry.x) <= 2.5)) {
+                                            geometryOk = false;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if (typeof entry.y !== 'number') {
+                                        geometryOk = false;
+                                        break;
+                                    }
+                                    const match = bars.findIndex((bar, index) =>
+                                        !used.has(index) && bar.width > 0
+                                        && bar.height >= 0
+                                        && Math.abs((bar.left + bar.right) / 2
+                                            - entry.x) <= 2.5
+                                        && Math.abs(bar.top - entry.y) <= 2.5
+                                        && (typeof entry.base !== 'number'
+                                            || Math.abs(bar.bottom - entry.base) <= 2.5));
+                                    if (match < 0) { geometryOk = false; break; }
+                                    used.add(match);
+                                    matched += 1;
+                                }
+                                geometryOk = geometryOk && matched === expectedNonZero;
+                            }
+                        } catch (error) {
+                            geometryOk = false;
+                        }
+                        chartPopulated = binsMatch(evidence) && labelsOk && geometryOk;
+                    }
+                    let fallbackVisible = false;
+                    if (!chartPopulated) {
+                        const fallback = document.querySelector('#c2-fallback');
+                        if (fallback && visible(fallback)) {
+                            evidence = [...fallback.querySelectorAll('[data-c2-bin]')]
+                                .map((node) => ({
+                                    label: node.getAttribute('data-c2-bin'),
+                                    count: node.getAttribute('data-c2-count'),
+                                    text: (node.textContent || '').trim(),
+                                    visible: visible(node),
+                                }));
+                            fallbackVisible = binsMatch(evidence)
+                                && evidence.every((entry, index) =>
+                                    entry.text === expectedBins[index].label
+                                        + ': ' + expectedBins[index].count + ' cohorts');
+                        }
+                    }
                     return {
-                        ok: kpisOk && rowsOk && (chartPopulated || tableVisible),
+                        ok: kpisOk && (chartPopulated || fallbackVisible),
                         kpis,
-                        rows,
+                        bins: evidence,
                         chartPopulated,
-                        tableVisible,
+                        fallbackVisible,
                     };
                 };
                 const raf = window.requestAnimationFrame.bind(window);
@@ -5230,8 +6011,42 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
                     return promise;
                 };
             })();"""
+
+
+def _measure_first_view(
+    browser: Any,
+    playwright: Any,
+    origin: str,
+    profile: str,
+    *,
+    force_fallback: bool = False,
+    expect_fallback: bool = False,
+    search: str = "",
+) -> float:
+    """Measure navigation start to the first meaningful view mark once."""
+    if profile == "desktop-chromium":
+        context = browser.new_context(
+            viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
         )
-        page.goto(f"{origin}/overview", wait_until="load")
+    else:
+        context = _fresh_phone_context(playwright, browser)
+    try:
+        page = context.new_page()
+        page.add_init_script(FIRST_VIEW_PROBE_SCRIPT)
+        if force_fallback:
+            page.add_init_script(
+                """(() => {
+                    const append = Node.prototype.appendChild;
+                    Node.prototype.appendChild = function (node) {
+                        if (this instanceof Element && this.closest
+                            && this.closest('#c2-chart')) {
+                            throw new Error('forced C2 chart initialisation failure');
+                        }
+                        return append.call(this, node);
+                    };
+                })();"""
+            )
+        page.goto(f"{origin}/overview{search}", wait_until="load")
         page.wait_for_selector("#overview-content")
         page.wait_for_function(
             "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
@@ -5248,7 +6063,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "cohorts": "6",
             "patients": "85",
         }, snapshot
-        assert [row["label"] for row in snapshot["rows"]] == [
+        assert [row["label"] for row in snapshot["bins"]] == [
             "zero",
             "0-10",
             "10-20",
@@ -5261,7 +6076,7 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "80-90",
             "90-100",
         ], snapshot
-        assert [row["count"] for row in snapshot["rows"]] == [
+        assert [row["count"] for row in snapshot["bins"]] == [
             "1",
             "0",
             "1",
@@ -5274,8 +6089,9 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
             "0",
             "1",
         ], snapshot
+        assert all(row["visible"] for row in snapshot["bins"]), snapshot
         assert snapshot["ok"] is True, snapshot
-        assert snapshot["chartPopulated"] or snapshot["tableVisible"], snapshot
+        assert snapshot["chartPopulated"] or snapshot["fallbackVisible"], snapshot
         trace = page.evaluate(
             """() => {
                 const mark = performance.getEntriesByName('overview-first-meaningful-view')[0];
@@ -5378,27 +6194,235 @@ def _measure_first_view(browser: Any, playwright: Any, origin: str, profile: str
         hidden = page.evaluate(
             """() => {
                 for (const id of ['#kpi-trials', '#kpi-inns', '#kpi-cohorts',
-                    '#kpi-patients', '#c2-chart', '#c2-table'])
+                    '#kpi-patients'])
                     document.querySelector(id).style.visibility = 'hidden';
+                const chart = document.querySelector('#c2-chart');
+                if (chart) chart.style.visibility = 'hidden';
                 return window.__viewState();
             }"""
         )
         assert hidden["ok"] is False, hidden
         assert not first_view_order_ok(dict(trace, snapshot=hidden)), hidden
-        # Negative control: an empty chart host without a visible exact C2
-        # equivalent fails the same predicate.
-        empty_chart = page.evaluate(
+        # Negative control: the chart host and its metadata stay visible, but
+        # the SVG itself is hidden. A visible host around hidden marks is not
+        # evidence.
+        hidden_svg = page.evaluate(
             """() => {
                 for (const id of ['#kpi-trials', '#kpi-inns', '#kpi-cohorts',
-                    '#kpi-patients', '#c2-chart', '#c2-table'])
+                    '#kpi-patients'])
                     document.querySelector(id).style.visibility = '';
-                document.querySelectorAll('#c2-chart svg path').forEach((node) => node.remove());
-                document.querySelector('#c2-table').style.visibility = 'hidden';
+                const chart = document.querySelector('#c2-chart');
+                if (chart) {
+                    chart.style.visibility = '';
+                    const svg = chart.querySelector('svg');
+                    if (svg) svg.style.visibility = 'hidden';
+                }
                 return window.__viewState();
             }"""
         )
-        assert empty_chart["ok"] is False, empty_chart
-        assert not first_view_order_ok(dict(trace, snapshot=empty_chart)), empty_chart
+        assert hidden_svg["ok"] is False or expect_fallback, hidden_svg
+        assert not first_view_order_ok(dict(trace, snapshot=hidden_svg)) or expect_fallback, (
+            hidden_svg
+        )
+        # Negative control: with the chart intact, substitute rendered marks
+        # while leaving every label and the exact bin metadata untouched.
+        # All bars replaced by one repeated rectangle, and one bar with a
+        # wrong count/height, must both fail the accepted-summary predicate.
+        geometry_controls = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#c2-chart');
+                const svg = chart ? chart.querySelector('svg') : null;
+                if (svg) svg.style.visibility = '';
+                const restored = window.__viewState();
+                const bars = chart ? [...chart.querySelectorAll('svg path')]
+                    .filter((node) => /z/i.test(node.getAttribute('d') || '')
+                        && (node.getAttribute('fill') || '').toLowerCase() !== 'none')
+                    : [];
+                if (bars.length < 2) {
+                    return {restored, bars: bars.length,
+                        repeated: restored, wrongCount: restored};
+                }
+                const originals = bars.map((node) => node.getAttribute('d'));
+                const repeatedD = originals[0];
+                bars.forEach((node) => node.setAttribute('d', repeatedD));
+                const repeated = window.__viewState();
+                bars.forEach((node, index) => node.setAttribute('d', originals[index]));
+                const sorted = [...bars].sort(
+                    (a, b) => a.getBBox().height - b.getBBox().height
+                );
+                const small = sorted[0].getAttribute('d');
+                const tall = sorted[sorted.length - 1];
+                const tallOriginal = tall.getAttribute('d');
+                tall.setAttribute('d', small);
+                const wrongCount = window.__viewState();
+                tall.setAttribute('d', tallOriginal);
+                // Independent position-only control: translate one positive
+                // bar horizontally by 38 CSS px. Path data, class labels and
+                // the accepted bin metadata stay exact.
+                const positiveBars = bars.filter(
+                    (node) => node.getBoundingClientRect().height > 2
+                );
+                let wrongPosition = null;
+                let wrongHeight = null;
+                let zeroBinMark = null;
+                let zeroBinApplicable = false;
+                if (positiveBars.length) {
+                    const moved = positiveBars[positiveBars.length - 1];
+                    const movedOriginal = moved.getAttribute('transform');
+                    moved.setAttribute(
+                        'transform',
+                        (movedOriginal ? movedOriginal + ' ' : '') + 'translate(38 0)'
+                    );
+                    wrongPosition = window.__viewState();
+                    if (movedOriginal === null) moved.removeAttribute('transform');
+                    else moved.setAttribute('transform', movedOriginal);
+                    // Independent height-only control: scale the same bar
+                    // vertically about its top edge. Position and extent stay
+                    // put, the rendered height halves.
+                    moved.style.transformBox = 'fill-box';
+                    moved.style.transformOrigin = 'top';
+                    moved.style.transform = 'scaleY(0.5)';
+                    wrongHeight = window.__viewState();
+                    moved.style.transform = '';
+                    moved.style.transformBox = '';
+                    moved.style.transformOrigin = '';
+                    // An unexpected positive mark on an accepted-zero bin.
+                    let geometryEntries = [];
+                    try {
+                        geometryEntries = JSON.parse(chart.dataset.c2Geometry || '[]');
+                    } catch (error) {
+                        geometryEntries = [];
+                    }
+                    const zeroEntry = geometryEntries.find(
+                        (entry) => String(entry.cohorts) === '0'
+                            && typeof entry.x === 'number'
+                    );
+                    if (zeroEntry) {
+                        zeroBinApplicable = true;
+                        const chartRect = chart.getBoundingClientRect();
+                        const source = positiveBars[0];
+                        const sourceRect = source.getBoundingClientRect();
+                        const centre = sourceRect.left + sourceRect.width / 2
+                            - chartRect.left;
+                        const clone = source.cloneNode(true);
+                        clone.setAttribute(
+                            'transform', 'translate(' + (zeroEntry.x - centre) + ' 0)'
+                        );
+                        source.parentNode.appendChild(clone);
+                        zeroBinMark = window.__viewState();
+                        clone.remove();
+                    }
+                }
+                return {restored, bars: bars.length, repeated, wrongCount,
+                    wrongPosition, wrongHeight, zeroBinMark, zeroBinApplicable};
+            }"""
+        )
+        if not expect_fallback:
+            assert geometry_controls["bars"] >= 2, geometry_controls
+            assert geometry_controls["restored"]["ok"] is True, geometry_controls["restored"]
+            assert geometry_controls["repeated"]["ok"] is False, geometry_controls["repeated"]
+            assert geometry_controls["wrongCount"]["ok"] is False, geometry_controls["wrongCount"]
+            # Position-only, height-only and an unexpected positive mark on an
+            # accepted-zero bin are independent rejects with the exact labels
+            # and metadata still in place.
+            assert geometry_controls["wrongPosition"] is not None, geometry_controls
+            assert geometry_controls["wrongPosition"]["ok"] is False, geometry_controls[
+                "wrongPosition"
+            ]
+            assert geometry_controls["wrongHeight"] is not None, geometry_controls
+            assert geometry_controls["wrongHeight"]["ok"] is False, geometry_controls["wrongHeight"]
+            if geometry_controls["zeroBinApplicable"]:
+                assert geometry_controls["zeroBinMark"] is not None, geometry_controls
+                assert geometry_controls["zeroBinMark"]["ok"] is False, geometry_controls[
+                    "zeroBinMark"
+                ]
+        # Negative control: only axes remain. The visible class labels survive
+        # but no drawn bar does, so the populated-chart predicate fails.
+        axes_only = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#c2-chart');
+                if (chart) {
+                    const svg = chart.querySelector('svg');
+                    if (svg) svg.style.visibility = '';
+                    chart.querySelectorAll('svg path').forEach((node) => {
+                        const d = node.getAttribute('d') || '';
+                        if (/z/i.test(d)) node.remove();
+                    });
+                }
+                return window.__viewState();
+            }"""
+        )
+        assert axes_only["ok"] is False or expect_fallback, axes_only
+        assert not first_view_order_ok(dict(trace, snapshot=axes_only)) or expect_fallback, (
+            axes_only
+        )
+        # Negative control: one visible class label is wrong.
+        wrong_label = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#c2-chart');
+                if (chart) {
+                    const label = [...chart.querySelectorAll('svg text')]
+                        .find((node) => (node.textContent || '').trim() === 'zero');
+                    if (label) label.textContent = 'not-a-bin';
+                }
+                return window.__viewState();
+            }"""
+        )
+        assert wrong_label["ok"] is False or expect_fallback, wrong_label
+        assert not first_view_order_ok(dict(trace, snapshot=wrong_label)) or expect_fallback, (
+            wrong_label
+        )
+        if expect_fallback:
+            assert snapshot["fallbackVisible"] is True, snapshot
+            assert snapshot["chartPopulated"] is False, snapshot
+            # The failed chart's empty image host is removed, not left as an
+            # invisible or empty role=img under the fallback list.
+            assert page.locator("#c2-chart").count() == 0, "failed chart host remained mounted"
+            exact = page.locator("#c2-fallback [data-c2-bin]").evaluate_all(
+                """(nodes) => nodes.map((node) => (node.textContent || '').trim())"""
+            )
+            assert exact == [
+                f"{label}: {count} cohorts"
+                for label, count in zip(
+                    (
+                        "zero",
+                        "0-10",
+                        "10-20",
+                        "20-30",
+                        "30-40",
+                        "40-50",
+                        "50-60",
+                        "60-70",
+                        "70-80",
+                        "80-90",
+                        "90-100",
+                    ),
+                    ("1", "0", "1", "2", "0", "0", "1", "0", "0", "0", "1"),
+                    strict=True,
+                )
+            ], exact
+            # Negative controls under the fallback branch: wrong visible label,
+            # empty visible text and a hidden fallback all fail the same state.
+            fallback_controls = page.evaluate(
+                """() => {
+                    const fallback = document.querySelector('#c2-fallback');
+                    const first = fallback.querySelector('[data-c2-bin]');
+                    const original = first.textContent;
+                    const states = {};
+                    first.textContent = 'zero: 9 cohorts';
+                    states.wrong = window.__viewState();
+                    first.textContent = '';
+                    states.empty = window.__viewState();
+                    first.textContent = original;
+                    fallback.style.display = 'none';
+                    states.hidden = window.__viewState();
+                    fallback.style.display = '';
+                    return states;
+                }"""
+            )
+            for name, state in fallback_controls.items():
+                assert state["ok"] is False, (name, state)
+                assert not first_view_order_ok(dict(trace, snapshot=state)), (name, state)
         return float(trace["mark"])
     finally:
         context.close()
@@ -5535,6 +6559,506 @@ def test_superseded_readiness_chain_never_marks_or_starts_details(
     page.context.close()
 
 
+def test_repeated_c2_bar_geometry_never_marks_or_starts_details(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22: rendered geometry, not labels or metadata, proves the C2 view.
+
+    The reviewer's counterexample replaces every drawn bar with one repeated
+    rectangle while the exact class labels and the exact bin metadata stay
+    untouched. The production readiness chain must therefore never emit the
+    first-view mark and never start the observation request for that page.
+    """
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            const repeated = 'M 10 10 L 40 10 L 40 40 L 10 40 Z';
+            let rewriting = false;
+            const rewrite = () => {
+                const chart = document.querySelector('#c2-chart');
+                if (!chart) return;
+                for (const node of chart.querySelectorAll('svg path')) {
+                    const d = node.getAttribute('d');
+                    if (d && /z/i.test(d) && d !== repeated) {
+                        rewriting = true;
+                        node.setAttribute('d', repeated);
+                        rewriting = false;
+                    }
+                }
+            };
+            new MutationObserver(() => {
+                if (rewriting) return;
+                rewrite();
+            }).observe(document, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['d'],
+            });
+            window.__frames = 0;
+            window.__observationRequests = 0;
+            const fetchOriginal = window.fetch;
+            window.fetch = (...args) => {
+                if (String(args[0]).includes('/overview/observations'))
+                    window.__observationRequests += 1;
+                return fetchOriginal(...args);
+            };
+            const raf = window.requestAnimationFrame.bind(window);
+            const tick = () => { window.__frames += 1; raf(tick); };
+            raf(tick);
+        })();"""
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    # The readiness chain gives up after 60 bounded attempts; well past that,
+    # no mark and no detail request may exist.
+    page.wait_for_function("() => window.__frames >= 90")
+    report = page.evaluate(
+        """() => {
+            const chart = document.querySelector('#c2-chart');
+            const bins = JSON.parse(chart.dataset.c2Bins || '[]');
+            const bars = [...chart.querySelectorAll('svg path')].filter((node) =>
+                /z/i.test(node.getAttribute('d') || '')
+                && (node.getAttribute('fill') || '').toLowerCase() !== 'none');
+            const labels = [...chart.querySelectorAll('svg text')]
+                .map((node) => (node.textContent || '').trim());
+            return {
+                marks: performance.getEntriesByName('overview-first-meaningful-view').length,
+                observations: window.__observationRequests,
+                frames: window.__frames,
+                bins,
+                labels,
+                bars: bars.length,
+                identical: bars.length > 1
+                    && new Set(bars.map((node) => node.getAttribute('d'))).size === 1,
+            };
+        }"""
+    )
+    assert report["marks"] == 0, report
+    assert report["observations"] == 0, report
+    assert report["bins"], report
+    assert [entry["cohorts"] for entry in report["bins"]] == [
+        1,
+        0,
+        1,
+        2,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+    ], report
+    assert "zero" in report["labels"] and "90-100" in report["labels"], report
+    assert report["bars"] >= 2 and report["identical"] is True, report
+    page.context.close()
+
+
+def test_wrong_count_c2_bar_geometry_never_marks_or_starts_details(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22: a bar at another bin's height cannot prove its own bin.
+
+    The labels and the exact bin metadata stay untouched while the tallest
+    drawn bar takes the geometry of the shortest one. The production readiness
+    chain must compare each rendered mark with its accepted bin value, so the
+    wrong count can neither emit the first-view mark nor start the detail
+    request.
+    """
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            let applied = false;
+            const mutate = () => {
+                if (applied) return;
+                const chart = document.querySelector('#c2-chart');
+                if (!chart) return;
+                const bars = [...chart.querySelectorAll('svg path')].filter((node) => {
+                    const d = node.getAttribute('d') || '';
+                    const fill = (node.getAttribute('fill') || '').toLowerCase();
+                    return /z/i.test(d) && fill !== 'none';
+                });
+                if (bars.length < 2) return;
+                bars.sort((a, b) => a.getBBox().height - b.getBBox().height);
+                const shortest = bars[0];
+                const tallest = bars[bars.length - 1];
+                const from = tallest.getBBox().height;
+                const to = shortest.getBBox().height;
+                if (!(from > to)) return;
+                applied = true;
+                window.__wrongCount = {from, to};
+                tallest.setAttribute('d', shortest.getAttribute('d'));
+            };
+            new MutationObserver(mutate).observe(document, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['d'],
+            });
+            window.__frames = 0;
+            window.__observationRequests = 0;
+            const fetchOriginal = window.fetch;
+            window.fetch = (...args) => {
+                if (String(args[0]).includes('/overview/observations'))
+                    window.__observationRequests += 1;
+                return fetchOriginal(...args);
+            };
+            const raf = window.requestAnimationFrame.bind(window);
+            const tick = () => { window.__frames += 1; raf(tick); };
+            raf(tick);
+        })();"""
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.wait_for_function("() => window.__frames >= 90")
+    report = page.evaluate(
+        """() => {
+            const chart = document.querySelector('#c2-chart');
+            const bars = [...chart.querySelectorAll('svg path')]
+                .filter((node) => {
+                    const d = node.getAttribute('d') || '';
+                    const fill = (node.getAttribute('fill') || '').toLowerCase();
+                    return /z/i.test(d) && fill !== 'none';
+                })
+                .map((node) => node.getBBox().height);
+            return {
+                marks: performance.getEntriesByName('overview-first-meaningful-view').length,
+                observations: window.__observationRequests,
+                frames: window.__frames,
+                bins: JSON.parse(chart.dataset.c2Bins || '[]'),
+                labels: [...chart.querySelectorAll('svg text')]
+                    .map((node) => (node.textContent || '').trim()),
+                wrongCount: window.__wrongCount || null,
+                maxHeight: bars.length ? Math.max(...bars) : null,
+            };
+        }"""
+    )
+    assert report["marks"] == 0, report
+    assert report["observations"] == 0, report
+    assert report["wrongCount"] is not None, report
+    assert report["maxHeight"] < report["wrongCount"]["from"] - 1, report
+    assert [entry["cohorts"] for entry in report["bins"]] == [
+        1,
+        0,
+        1,
+        2,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+    ], report
+    assert "zero" in report["labels"] and "90-100" in report["labels"], report
+    page.context.close()
+
+
+C2_GEOMETRY_PROBE_SCRIPT = """(() => {
+  const mode = '__MODE__';
+  window.__mutationReport = null;
+  window.__observationRequests = 0;
+  const fetchOriginal = window.fetch;
+  window.fetch = (...args) => {
+    if (String(args[0]).includes('/overview/observations'))
+      window.__observationRequests += 1;
+    return fetchOriginal(...args);
+  };
+  window.__frames = 0;
+  const tick = () => { window.__frames += 1; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+  let applied = false;
+  const snapshot = (bar) => {
+    const rect = bar.getBoundingClientRect();
+    return {left: rect.left, top: rect.top, width: rect.width, height: rect.height};
+  };
+  const attempt = () => {
+    if (applied) return;
+    const chart = document.querySelector('#c2-chart');
+    if (!chart || !chart.dataset.c2Geometry) return;
+    const svg = chart.querySelector('svg');
+    if (!svg) return;
+    const bars = [...svg.querySelectorAll('path')].filter((node) => {
+      const d = node.getAttribute('d') || '';
+      return /z/i.test(d) && (node.getAttribute('fill') || '').toLowerCase() !== 'none';
+    });
+    if (!bars.length) return;
+    const positive = bars.filter((bar) => bar.getBoundingClientRect().height > 2);
+    let report = null;
+    if (mode === 'control' || mode === 'log-control') {
+      report = {mode};
+    } else if (mode === 'position') {
+      if (!positive.length) return;
+      const bar = positive[positive.length - 1];
+      const before = snapshot(bar);
+      const original = bar.getAttribute('transform');
+      bar.setAttribute('transform',
+        (original ? original + ' ' : '') + 'translate(38 0)');
+      report = {mode, before, after: snapshot(bar)};
+    } else if (mode === 'height') {
+      if (!positive.length) return;
+      const bar = positive[0];
+      const before = snapshot(bar);
+      bar.style.transformBox = 'fill-box';
+      bar.style.transformOrigin = 'top';
+      bar.style.transform = 'scaleY(0.5)';
+      report = {mode, before, after: snapshot(bar)};
+    } else if (mode === 'zero') {
+      const geometry = JSON.parse(chart.dataset.c2Geometry || '[]');
+      const zero = geometry.find((entry) => String(entry.cohorts) === '0'
+        && typeof entry.x === 'number');
+      if (!zero || !positive.length) return;
+      const chartRect = chart.getBoundingClientRect();
+      const source = positive[0];
+      const rect = source.getBoundingClientRect();
+      const centre = rect.left + rect.width / 2 - chartRect.left;
+      const clone = source.cloneNode(true);
+      clone.setAttribute('transform', 'translate(' + (zero.x - centre) + ' 0)');
+      source.parentNode.appendChild(clone);
+      const after = clone.getBoundingClientRect();
+      report = {mode, zeroX: zero.x,
+        markLeft: after.left - chartRect.left,
+        markCentre: after.left + after.width / 2 - chartRect.left,
+        markHeight: after.height};
+    } else if (mode === 'fill-opacity') {
+      if (!positive.length) return;
+      const before = positive.map((bar) => {
+        const style = getComputedStyle(bar);
+        return {attr: bar.getAttribute('fill-opacity'), opacity: style.fillOpacity};
+      });
+      for (const bar of positive) bar.setAttribute('fill-opacity', '0');
+      const after = positive.map((bar) => getComputedStyle(bar).fillOpacity);
+      report = {mode, before, after, count: positive.length};
+    } else if (mode === 'transparent-fill') {
+      // Only the solid paint spelling changes: geometry, labels, accepted
+      // metadata and KPIs stay untouched. Chromium resolves SVG
+      // `fill="transparent"` to a zero-alpha colour, not the literal keyword.
+      if (!positive.length) return;
+      const before = positive.map((bar) => getComputedStyle(bar).fill);
+      for (const bar of positive) bar.setAttribute('fill', 'transparent');
+      const after = positive.map((bar) => getComputedStyle(bar).fill);
+      report = {mode, before, after, count: positive.length};
+    } else if (mode === 'log-zero') {
+      const geometry = JSON.parse(chart.dataset.c2Geometry || '[]');
+      const zeroIndex = geometry.findIndex((entry) => String(entry.cohorts) === '0');
+      if (zeroIndex < 0 || !positive.length) return;
+      const zero = geometry[zeroIndex];
+      // The pinned pre-fix geometry may omit the log-zero x coordinate; the
+      // category centres are evenly spaced, so interpolate it from the nearest
+      // numeric neighbours to place the mark on the real accepted-zero class.
+      let zeroX = typeof zero.x === 'number' ? zero.x : null;
+      if (zeroX === null) {
+        let before = null;
+        let after = null;
+        geometry.forEach((entry, index) => {
+          if (typeof entry.x !== 'number') return;
+          if (index < zeroIndex && (before === null
+            || index > geometry.indexOf(before))) before = entry;
+          if (index > zeroIndex && (after === null
+            || index < geometry.indexOf(after))) after = entry;
+        });
+        if (before && after) {
+          const span = geometry.indexOf(after) - geometry.indexOf(before);
+          zeroX = before.x + (after.x - before.x) * (zeroIndex - geometry.indexOf(before)) / span;
+        }
+      }
+      if (zeroX === null) return;
+      const chartRect = chart.getBoundingClientRect();
+      const source = positive[0];
+      const rect = source.getBoundingClientRect();
+      const centre = rect.left + rect.width / 2 - chartRect.left;
+      const clone = source.cloneNode(true);
+      clone.setAttribute('transform', 'translate(' + (zeroX - centre) + ' 0)');
+      source.parentNode.appendChild(clone);
+      const after = clone.getBoundingClientRect();
+      report = {mode, zeroX,
+        markLeft: after.left - chartRect.left,
+        markCentre: after.left + after.width / 2 - chartRect.left,
+        markHeight: after.height};
+    }
+    if (!report) return;
+    applied = true;
+    window.__mutationReport = report;
+  };
+  new MutationObserver(attempt).observe(document, {
+    childList: true, subtree: true, attributes: true,
+  });
+  window.__tryMutation = attempt;
+})();"""
+
+
+def _run_c2_geometry_probe(browser: Any, origin: str, mode: str) -> dict[str, Any]:
+    """Apply one C2 chart mutation before readiness and report the outcome."""
+    context = browser.new_context(
+        viewport=DESKTOP_VIEWPORT, color_scheme="light", java_script_enabled=True
+    )
+    page = context.new_page()
+    page.add_init_script(FIRST_VIEW_PROBE_SCRIPT)
+    page.add_init_script(C2_GEOMETRY_PROBE_SCRIPT.replace("__MODE__", mode))
+    try:
+        suffix = "?scale=log" if mode in ("log-zero", "log-control") else ""
+        page.goto(f"{origin}/overview{suffix}", wait_until="load")
+        page.wait_for_selector("#overview-content")
+        page.wait_for_function("() => window.__mutationReport !== null", timeout=15000)
+        page.evaluate("() => window.__tryMutation()")
+        page.wait_for_function("() => window.__frames >= 120", timeout=20000)
+        return page.evaluate(
+            """() => {
+                const chart = document.querySelector('#c2-chart');
+                return {
+                    report: window.__mutationReport,
+                    marks: performance.getEntriesByName(
+                        'overview-first-meaningful-view').length,
+                    observations: window.__observationRequests,
+                    state: window.__viewState(),
+                    bins: JSON.parse((chart && chart.dataset.c2Bins) || '[]'),
+                    labels: chart ? [...chart.querySelectorAll('svg text')]
+                        .map((node) => (node.textContent || '').trim()) : [],
+                };
+            }"""
+        )
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("mode", ["position", "height", "zero"])
+def test_rendered_c2_geometry_rejects_displacement_height_and_zero_marks(
+    chromium_browser: Any, overview_server: str, mode: str
+) -> None:
+    """AC22: the runtime mark/request and the public first-view predicate both
+    compare each accepted bin with the *rendered* chart-relative bar position.
+
+    The untouched control marks and requests once. A bar translated 38 CSS px,
+    a bar whose height is halved about its top edge, and an unexpected positive
+    mark on an accepted-zero bin each keep the path, labels and accepted bin
+    metadata intact yet must neither mark nor start the detail request, and the
+    public predicate must report the accepted chart as not populated.
+    """
+    control = _run_c2_geometry_probe(chromium_browser, overview_server, "control")
+    assert control["marks"] == 1, control
+    assert control["observations"] == 1, control
+    assert control["state"]["ok"] is True, control["state"]
+    assert control["state"]["chartPopulated"] is True, control["state"]
+
+    mutated = _run_c2_geometry_probe(chromium_browser, overview_server, mode)
+    report = mutated["report"]
+    assert report["mode"] == mode, report
+    if mode == "position":
+        shift = report["after"]["left"] - report["before"]["left"]
+        assert abs(shift - 38) <= 1.5, report
+    elif mode == "height":
+        assert abs(report["after"]["top"] - report["before"]["top"]) <= 1.5, report
+        assert report["after"]["height"] <= report["before"]["height"] * 0.75, report
+        assert (
+            abs(
+                (report["after"]["left"] + report["after"]["width"] / 2)
+                - (report["before"]["left"] + report["before"]["width"] / 2)
+            )
+            <= 1.5
+        ), report
+    else:
+        assert abs(report["markCentre"] - report["zeroX"]) <= 2.5, report
+        assert report["markHeight"] > 2, report
+    assert mutated["marks"] == 0, mutated
+    assert mutated["observations"] == 0, mutated
+    assert mutated["state"]["ok"] is False, mutated["state"]
+    assert mutated["state"]["chartPopulated"] is False, mutated["state"]
+    assert [entry["cohorts"] for entry in mutated["bins"]] == [
+        1,
+        0,
+        1,
+        2,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+    ], mutated["bins"]
+    assert "zero" in mutated["labels"] and "90-100" in mutated["labels"], mutated["labels"]
+
+
+def _resolved_color_alpha(value: str) -> float:
+    """Alpha channel of a resolved CSS colour, or 0 for none/transparent."""
+    text = (value or "").strip().lower()
+    if not text or text in {"none", "transparent"}:
+        return 0.0
+    match = re.match(r"^(?:rgba?|hsla?)\(([^)]*)\)$", text)
+    if not match:
+        return 1.0
+    parts = [part for part in re.split(r"[,\s/]+", match.group(1).strip()) if part]
+    if len(parts) >= 4:
+        try:
+            return float(parts[3])
+        except ValueError:
+            return 1.0
+    return 1.0
+
+
+@pytest.mark.parametrize("mode", ["fill-opacity", "transparent-fill", "log-zero"])
+def test_c2_readiness_rejects_unpainted_bars_and_log_zero_marks(
+    chromium_browser: Any, overview_server: str, mode: str
+) -> None:
+    """AC22: readiness requires effectively painted bars and rejects a positive
+    mark on an accepted-zero class on a log axis.
+
+    For `fill-opacity` every positive bar keeps its exact geometry but is made
+    transparent; for `transparent-fill` only the solid paint spelling changes to
+    an SVG `transparent` fill that Chromium resolves to a zero-alpha colour; for
+    `log-zero` a visible positive bar is centred on the accepted-zero `0-10`
+    category at `?scale=log`. None may produce a first-view mark or an
+    observation request, and the public predicate must report the chart as not
+    populated.
+    """
+    control_mode = "log-control" if mode == "log-zero" else "control"
+    control = _run_c2_geometry_probe(chromium_browser, overview_server, control_mode)
+    assert control["marks"] == 1, control
+    assert control["observations"] == 1, control
+    assert control["state"]["ok"] is True, control["state"]
+    assert control["state"]["chartPopulated"] is True, control["state"]
+
+    mutated = _run_c2_geometry_probe(chromium_browser, overview_server, mode)
+    report = mutated["report"]
+    assert report["mode"] == mode, report
+    if mode == "fill-opacity":
+        assert report["count"] >= 4, report
+        assert all(float(opacity) == 0 for opacity in report["after"]), report
+    elif mode == "transparent-fill":
+        assert report["count"] >= 4, report
+        # The mutation kept the resolved fill a solid colour but with zero
+        # alpha; the branching must be on that resolved alpha, not a literal
+        # `transparent` spelling.
+        assert all(_resolved_color_alpha(value) == 0 for value in report["after"]), report
+    else:
+        assert abs(report["markCentre"] - report["zeroX"]) <= 2.5, report
+        assert report["markHeight"] > 2, report
+    assert mutated["marks"] == 0, mutated
+    assert mutated["observations"] == 0, mutated
+    assert mutated["state"]["ok"] is False, mutated["state"]
+    assert mutated["state"]["chartPopulated"] is False, mutated["state"]
+
+
+def test_log_scale_first_view_accepts_zero_and_minimum_bins(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22: a log C2 axis passes on its real marks, including zero classes.
+
+    Zero-count classes have no drawable value on a log axis and must not be
+    required as bars, while every non-zero class still needs its own matching
+    rendered bar before the mark and the detail request.
+    """
+    elapsed = _measure_first_view(
+        chromium_browser,
+        playwright_instance,
+        overview_server,
+        "desktop-chromium",
+        search="?scale=log",
+    )
+    assert elapsed > 0
+
+
 @pytest.mark.parametrize("profile", ["desktop-chromium", "android-chromium"])
 def test_first_view_p95_stays_within_the_profiles_budget(
     playwright_instance: Any, chromium_browser: Any, overview_server: str, profile: str
@@ -5558,3 +7082,619 @@ def test_first_view_p95_stays_within_the_profiles_budget(
     # is also emitted as a warning summary line that the pinned CI log keeps.
     warnings.warn("FIRST-VIEW p95 " + json.dumps(evidence, sort_keys=True), stacklevel=1)
     assert p95 <= FIRST_VIEW_BUDGET_MS, f"{profile} first-view p95 {p95:.1f} ms"
+
+
+# ---------------------------------------------------------------------------
+# Spec 004 revision 5, slice 1: disclosures, C2 fallback and cohort paging
+# ---------------------------------------------------------------------------
+
+
+FIFTY_ONE_REFS = list(range(1, 52))
+CONTROLLED_BASELINE_REFS = [101, 102]
+
+
+def _controlled_key(ref: int) -> str:
+    """One controlled, independently defined cohort label."""
+    return f"CTRL-{ref:03d} · ARM-{ref:03d} · TARGET-{ref:03d}"
+
+
+def _controlled_href(ref: int) -> str:
+    return f"https://example.test/source/{ref}"
+
+
+def _fifty_one_summary_body(summary: dict[str, Any], refs: list[int]) -> dict[str, Any]:
+    """Rewrite one summary body to expose the controlled ordered references."""
+    refs = list(refs)
+    summary["state"] = "ready"
+    summary["plot_points"] = {
+        "ref": refs,
+        "rate_pct": [float(10 + (ref % 41)) for ref in refs],
+        "small": [False for _ in refs],
+    }
+    if summary["panels"]["c7"]["baseline"] is not None:
+        summary["panels"]["c7"]["baseline"] = {
+            "cohorts": len(CONTROLLED_BASELINE_REFS),
+            "observations": list(CONTROLLED_BASELINE_REFS),
+        }
+    summary["panels"]["c1"]["cohorts"] = len(refs)
+    return summary
+
+
+def _fifty_one_observations(origin: str) -> dict[str, Any]:
+    """Return distinct, ordered controlled observation rows.
+
+    Every exposed reference gets its own trial/arm/target identity and source
+    destination, and the two naive baseline references live in the same
+    snapshot but never in the exposed membership.
+    """
+    template = _observation_payload(origin)
+    refs = [*FIFTY_ONE_REFS, *CONTROLLED_BASELINE_REFS]
+    rate = {ref: float(10 + (ref % 41)) for ref in refs}
+    values: list[dict[str, Any]] = []
+    for ref in refs:
+        values.append(
+            {
+                "source_index": ref,
+                "x": 10 + (ref % 20),
+                "n": 100 + ref,
+                "trial_id": f"CTRL-{ref:03d}",
+                "arm_id": f"ARM-{ref:03d}",
+                "ada_target": f"TARGET-{ref:03d}",
+                "inn": f"INN-{ref % 3}",
+                "source_type": "Journal Article",
+                "source_identifier": f"SRC-{ref:03d}",
+                "source_href": _controlled_href(ref),
+                "exposure": "naive" if ref in CONTROLLED_BASELINE_REFS else "exposed",
+                "rate_pct": rate[ref],
+                "wilson_lo_pct": max(0.0, rate[ref] - 5.0),
+                "wilson_hi_pct": min(100.0, rate[ref] + 5.0),
+                "source_rate_pct": None,
+                "discrepancy_pp": None,
+                "small": False,
+            }
+        )
+    columns: dict[str, list[Any]] = {}
+    dictionaries: dict[str, list[str]] = {}
+    for name in template["columns"]:
+        if name in template["dictionaries"]:
+            texts = [value[name] for value in values]
+            dictionary = sorted(set(texts))
+            index = {text: position for position, text in enumerate(dictionary)}
+            dictionaries[name] = dictionary
+            columns[name] = [index[text] for text in texts]
+        else:
+            columns[name] = [value[name] for value in values]
+    return {
+        "observation_version": template["observation_version"],
+        "dataset_version": template["dataset_version"],
+        "rows": len(values),
+        "dictionaries": dictionaries,
+        "columns": columns,
+    }
+
+
+def _install_fifty_one_routes(page: Any, origin: str) -> None:
+    served_observations = json.dumps(_fifty_one_observations(origin))
+
+    def summary_handler(route: Any) -> None:
+        # Rewrite the real response for this exact request so the canonical
+        # query echo keeps matching a changed query in the reset scenario. A
+        # narrowed ada_bin=zero request gets a smaller result from the same
+        # controlled snapshot, which is still large enough to page.
+        response = route.fetch()
+        body = response.json()
+        query = urlsplit(route.request.url).query
+        params = parse_qs(query)
+        refs = [3, 7, 11] if params.get("ada_bin") == ["zero"] else FIFTY_ONE_REFS
+        body = _fifty_one_summary_body(body, refs)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    def observations_handler(route: Any) -> None:
+        route.fulfill(status=200, content_type="application/json", body=served_observations)
+
+    page.route("**/overview/data*", summary_handler)
+    page.route("**/overview/observations*", observations_handler)
+
+
+def test_chart_data_disclosures_start_closed_and_reveal_tables(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: chart-data disclosures start closed and mount no hidden rows."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    # Every chart-data disclosure is closed and therefore hosts no rows at all.
+    assert page.locator("details.chart-data[open]").count() == 0
+    assert page.locator("#c2-table").count() == 0
+    assert page.locator("#panel-c3 table").count() == 0
+    assert page.locator("#c4-across-data table").count() == 0
+    assert page.locator("#c4-contrasts-data table").count() == 0
+    assert page.locator("#c5-table").count() == 0
+    assert page.locator("#c2-data button").count() == 0
+    assert page.locator("#c5-table").count() == 0
+    # The chart itself is the visible evidence while the disclosure is closed.
+    assert page.locator("#c2-chart[data-c2-bins]").count() == 1
+
+    # Keyboard activation opens the native disclosure and mounts its exact rows.
+    page.locator("#c2-data > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#c2-table")
+    assert page.locator("#c2-data").get_attribute("open") is not None
+    assert page.locator("#c2-table caption").count() == 1
+    assert page.locator('#c2-table thead th[scope="col"]').count() == 4
+    assert page.locator("#c2-table tbody tr").count() == 11
+    assert page.locator("#c2-table tbody th[scope='row']").count() == 11
+
+    # Closing it again removes the rows, not just their visibility.
+    page.locator("#c2-data > summary").click()
+    page.wait_for_selector("#c2-table", state="detached")
+    assert page.locator("#c2-table").count() == 0
+    page.context.close()
+
+
+def test_chart_data_disclosure_opens_by_touch(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23: a native chart-data disclosure is reachable by touch on a phone."""
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    assert page.locator("#c2-table").count() == 0
+    touch_edge_activate(page, "#c2-data > summary")
+    page.wait_for_selector("#c2-table")
+    assert page.locator("#c2-data").get_attribute("open") is not None
+    assert page.locator("#c2-table tbody tr").count() == 11
+    page.context.close()
+
+
+def test_c2_chart_failure_shows_exact_visible_bin_list_without_disclosure(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22/AC23: a failed C2 chart falls back to exact visible bin evidence."""
+    summary = _summary_payload(overview_server)
+    bins = summary["panels"]["c2"]["bins"]
+    page = open_page(chromium_browser)
+    page.add_init_script(
+        """(() => {
+            const native = Node.prototype.appendChild;
+            Node.prototype.appendChild = function (child) {
+                if (this instanceof Element && this.closest
+                    && this.closest('#c2-chart')) {
+                    throw new Error('forced C2 chart initialisation failure');
+                }
+                return native.call(this, child);
+            };
+        })();"""
+    )
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    fallback = page.locator("#c2-fallback")
+    fallback.wait_for()
+    items = fallback.locator("li")
+    assert items.count() == len(bins)
+    assert [item.get_attribute("data-c2-bin") for item in items.all()] == [
+        bin_entry["key"] for bin_entry in bins
+    ]
+    assert [item.get_attribute("data-c2-count") for item in items.all()] == [
+        str(bin_entry["cohorts"]) for bin_entry in bins
+    ]
+    assert [item.inner_text().strip() for item in items.all()] == [
+        f"{bin_entry['key']}: {bin_entry['cohorts']} cohorts" for bin_entry in bins
+    ]
+    assert all(item.is_visible() for item in items.all())
+    # The failed chart's empty image host is removed, and no hidden table
+    # evidence is left behind.
+    assert page.locator("#c2-chart").count() == 0
+    assert page.locator("#c2-data[open]").count() == 0
+    assert page.locator("#c2-table").count() == 0
+    # The inherited two-stage mark and detail request still start from the
+    # visible fallback, with no disclosure interaction.
+    page.wait_for_function(
+        "() => performance.getEntriesByName('overview-first-meaningful-view').length === 1"
+    )
+    page.wait_for_selector("#observations-table")
+    page.context.close()
+
+
+def test_c2_fallback_passes_the_same_first_view_protocol(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC22/AC23: the visible fallback is proven by the same generation,
+    adjacent-frame and fetch-order protocol as the populated chart, including
+    wrong/empty/hidden fallback negative controls."""
+    elapsed = _measure_first_view(
+        chromium_browser,
+        playwright_instance,
+        overview_server,
+        "desktop-chromium",
+        force_fallback=True,
+        expect_fallback=True,
+    )
+    assert elapsed > 0, elapsed
+
+
+def test_observations_pager_shows_exact_25_25_1_without_extra_requests(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: distinct ordered cohorts page 25/25/1 locally with an exact
+    announcement, focus continuity, no history and no extra requests."""
+    page = open_page(chromium_browser)
+    starts: list[str] = []
+    page.on("request", lambda request: starts.append(request.url))
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    # Do not use the helper that opens every disclosure: the baseline must be
+    # observed closed before any interaction.
+    page.wait_for_selector("#observations-table")
+    page.wait_for_selector("#observations-pager")
+    status = page.locator("#observations-page-status")
+    assert page.locator("#baseline-data").get_attribute("open") is None
+    assert page.locator("#baseline-table").count() == 0
+
+    def assert_rows(refs: list[int]) -> None:
+        rows = page.locator("#observations-table tbody tr")
+        assert rows.count() == len(refs), (refs, rows.count())
+        for row, ref in zip(rows.all(), refs, strict=True):
+            assert row.get_attribute("data-ref") == str(ref)
+            assert row.locator("th").inner_text().strip() == _controlled_key(ref)
+            anchor = row.locator("a")
+            assert anchor.count() == 1
+            assert anchor.get_attribute("href") == _controlled_href(ref)
+            assert anchor.get_attribute("target") == "_blank"
+
+    assert_rows(FIFTY_ONE_REFS[:25])
+    assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+    assert "Exposed cohort details" in page.locator("#panel-details").inner_text()
+    assert page.locator("#observations-prev").is_disabled()
+    assert not page.locator("#observations-next").is_disabled()
+    history_length = page.evaluate("() => history.length")
+    url_before = page.url
+    assert len([url for url in starts if "/overview/data" in url]) == 1
+    assert len([url for url in starts if "/overview/observations" in url]) == 1
+
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert_rows(FIFTY_ONE_REFS[25:50])
+    assert status.inner_text() == "Showing cohorts 26–50 of 51. Page 2 of 3."
+    assert page.evaluate("() => document.activeElement.id") == "observations-page-status"
+    assert not page.locator("#observations-prev").is_disabled()
+
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 1"
+    )
+    assert_rows(FIFTY_ONE_REFS[50:])
+    assert status.inner_text() == "Showing cohorts 51–51 of 51. Page 3 of 3."
+    assert page.locator("#observations-next").is_disabled()
+    assert not page.locator("#observations-prev").is_disabled()
+
+    # The backward direction keeps the same exact identities and destinations.
+    page.locator("#observations-prev").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert_rows(FIFTY_ONE_REFS[25:50])
+    assert status.inner_text() == "Showing cohorts 26–50 of 51. Page 2 of 3."
+    page.locator("#observations-prev").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert_rows(FIFTY_ONE_REFS[:25])
+    assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+    assert "Exposed cohort details" in page.locator("#panel-details").inner_text()
+
+    # Paging is local: no extra summary or observation request and no history.
+    assert len([url for url in starts if "/overview/data" in url]) == 1
+    assert len([url for url in starts if "/overview/observations" in url]) == 1
+    assert page.evaluate("() => history.length") == history_length
+    assert page.url == url_before
+
+    # A separately closed naive baseline is not part of the exposed pager and
+    # carries its own exact identities and fixed source destinations.
+    page.locator("#baseline-data > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#baseline-table")
+    baseline_rows = page.locator("#baseline-table tbody tr")
+    assert baseline_rows.count() == len(CONTROLLED_BASELINE_REFS)
+    for row, ref in zip(baseline_rows.all(), CONTROLLED_BASELINE_REFS, strict=True):
+        assert row.locator("th").inner_text().strip() == _controlled_key(ref)
+        assert row.locator("a").get_attribute("href") == _controlled_href(ref)
+    assert page.locator("#observations-table tbody tr").count() == 25
+
+    # A narrowed same-snapshot result is a single page with exact membership.
+    page.select_option("#filter-ada-bin", "zero")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => window.location.search.includes('ada_bin=zero')")
+    page.wait_for_selector("#observations-table")
+    assert_rows([3, 7, 11])
+    assert page.locator("#observations-page-status").inner_text() == (
+        "Showing cohorts 1–3 of 3. Page 1 of 1."
+    )
+    assert page.locator("#observations-pager").count() == 0
+    assert len([url for url in starts if "/overview/data" in url]) == 2
+    assert len([url for url in starts if "/overview/observations" in url]) == 1
+    page.context.close()
+
+    # Pending and failed detail states expose no pager or page status, so the
+    # local page cannot claim a range before membership is known.
+    for mode in ("pending", "failed"):
+        other = open_page(chromium_browser)
+        held: list[Any] = []
+        _install_fifty_one_routes(other, overview_server)
+        if mode == "pending":
+            other.route("**/overview/observations*", _hold_routes(held))
+        else:
+            other.route("**/overview/observations*", lambda route: route.abort("failed"))
+        other.goto(f"{overview_server}/overview", wait_until="load")
+        other.wait_for_selector(
+            "#loading-observations" if mode == "pending" else "#observations-retry"
+        )
+        assert other.locator("#observations-table").count() == 0
+        assert other.locator("#observations-page-status").count() == 0
+        assert other.locator("#observations-pager").count() == 0
+        assert other.locator("#baseline-data").count() == 0
+        other.context.close()
+
+
+def test_phone_pager_hit_targets_with_fifty_one_rows(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: at a measured 390 CSS px, both enabled pager controls are real
+    44 x 44 hit targets, not just names in a selector list.
+
+    The default fixture renders six rows and therefore no pager at all; this
+    exercises the 51-ref fixture on the phone profile on page two, where both
+    the previous and next controls are rendered and enabled.
+    """
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    assert page.viewport_size == PHONE_VIEWPORT, page.viewport_size
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    page.wait_for_selector("#observations-pager")
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        """() => document.querySelectorAll('#observations-table tbody tr').length === 25
+            && (document.querySelector('#observations-page-status')?.textContent || '')
+                .includes('Page 2 of 3')"""
+    )
+    previous = page.locator("#observations-prev")
+    following = page.locator("#observations-next")
+    assert previous.is_visible() and following.is_visible()
+    assert not previous.is_disabled() and not following.is_disabled()
+    small = undersized_controls(page, ("#observations-prev", "#observations-next"))
+    assert small == [], small
+    offenders = hit_test_offenders(page, ("#observations-prev", "#observations-next"))
+    assert offenders == [], offenders
+    # Both inset edges page the local view in each direction.
+    touch_edge_activate(page, "#observations-next")
+    page.wait_for_function(
+        """() => (document.querySelector('#observations-page-status')?.textContent || '')
+            .includes('Page 3 of 3')"""
+    )
+    touch_edge_activate(page, "#observations-prev")
+    page.wait_for_function(
+        """() => (document.querySelector('#observations-page-status')?.textContent || '')
+            .includes('Page 2 of 3')"""
+    )
+    page.context.close()
+
+
+def test_phone_pager_brings_heading_and_range_back_into_view(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: paging keeps the table heading and the new range in view, with
+    focus still on the live status.
+
+    On the 51-ref fixture at 390 CSS px the pager and status can be visible
+    while the `Exposed cohort details` heading is above the viewport. Tapping
+    Next must bring the heading back, keep it and the range in view, and leave
+    focus on the status so the new range is announced once. Paging stays local:
+    no request and no history entry.
+    """
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    assert page.viewport_size == PHONE_VIEWPORT, page.viewport_size
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    page.wait_for_selector("#observations-pager")
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.evaluate(
+        """() => {
+            const heading = document.querySelector('#observations-heading');
+            const rect = heading.getBoundingClientRect();
+            const top = window.scrollY + rect.bottom + 15;
+            window.scrollTo(0, top);
+        }"""
+    )
+    before = page.evaluate(
+        """() => {
+            const box = (selector) => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return {top: rect.top, bottom: rect.bottom};
+            };
+            return {
+                height: window.innerHeight,
+                heading: box('#observations-heading'),
+                status: box('#observations-page-status'),
+                next: box('#observations-next'),
+                history: history.length,
+                href: window.location.href,
+            };
+        }"""
+    )
+    # Precondition: the range and Next are visible while the heading is above.
+    assert before["heading"]["bottom"] <= 0, before
+    assert 0 <= before["status"]["top"] < before["height"], before
+    assert 0 <= before["next"]["top"] < before["next"]["bottom"] <= before["height"], before
+    box = page.locator("#observations-next").bounding_box()
+    assert box is not None
+    page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.wait_for_function(
+        """() => (document.querySelector('#observations-page-status')?.textContent || '')
+            .includes('Page 2 of 3')"""
+    )
+    after = page.evaluate(
+        """() => {
+            const box = (selector) => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return {top: rect.top, bottom: rect.bottom};
+            };
+            return {
+                height: window.innerHeight,
+                heading: box('#observations-heading'),
+                status: box('#observations-page-status'),
+                active: document.activeElement ? document.activeElement.id : null,
+                statusText: document.querySelector('#observations-page-status').textContent,
+                statusCount: document.querySelectorAll('#observations-page-status').length,
+                history: history.length,
+                href: window.location.href,
+                rows: document.querySelectorAll('#observations-table tbody tr').length,
+            };
+        }"""
+    )
+    assert after["heading"]["top"] >= -1, after
+    assert after["heading"]["bottom"] <= after["height"], after
+    assert 0 <= after["status"]["top"] < after["height"], after
+    assert after["active"] == "observations-page-status", after
+    assert after["rows"] == 25, after
+    assert "Showing cohorts 26–50 of 51" in after["statusText"], after
+    assert after["statusText"].strip().count("Page 2 of 3") == 1, after
+    assert after["statusCount"] == 1, after
+    assert after["history"] == before["history"], (before, after)
+    assert after["href"] == before["href"], (before, after)
+    assert requests == [], requests
+    page.context.close()
+
+
+def test_observation_page_reset_only_for_committed_navigation(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23/AC24: disclosures close only for a changed committed query; the
+    local page survives anchor-only movement and fragment traversal."""
+    page = open_page(chromium_browser)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    page.wait_for_selector("#observations-table")
+    page.wait_for_selector("#observations-pager")
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Open every disclosure family the changed-query boundary must close.
+    for selector in (
+        "#c2-data > summary",
+        "#c4-across-data > summary",
+        "#c4-contrasts-data > summary",
+        "#c5-data > summary",
+        "#c5-table .c5-year-details > summary",
+        "#baseline-data > summary",
+    ):
+        page.locator(selector).first.click()
+    page.wait_for_selector("#c2-table")
+    page.wait_for_selector("#baseline-table")
+    page.wait_for_selector("#c5-table .c5-year-details[open]")
+    assert page.locator("#c4-across-data[open]").count() == 1
+    assert page.locator("#c4-contrasts-data[open]").count() == 1
+
+    # Anchor-only address movement does not commit a new query: the page and
+    # the open disclosures are retained. A real native fragment navigation
+    # fires popstate with an unchanged search and must not fetch or reset.
+    page.evaluate("() => { window.location.hash = 'panel-c5'; }")
+    page.wait_for_function("() => window.location.hash === '#panel-c5'")
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+    assert page.locator("#c2-data[open]").count() == 1
+    assert page.locator("#baseline-data[open]").count() == 1
+    assert page.locator("#c5-table .c5-year-details[open]").count() == 1
+
+    # Traversal between fragment entries of the same query keeps the same
+    # state; the route handlers may fetch neither summary nor observations.
+    data_before = len([url for url in requests if "/overview/data" in url])
+    observations_before = len([url for url in requests if "/overview/observations" in url])
+    page.go_back()
+    page.wait_for_function("() => window.location.hash === ''")
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+    assert page.locator("#c2-data[open]").count() == 1
+    page.go_forward()
+    page.wait_for_function("() => window.location.hash === '#panel-c5'")
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+    assert page.locator("#baseline-data[open]").count() == 1
+    assert len([url for url in requests if "/overview/data" in url]) == data_before
+    assert len([url for url in requests if "/overview/observations" in url]) == (
+        observations_before
+    )
+
+    # A draft filter edit is not committed either.
+    page.select_option("#filter-scale", "log")
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Applying a changed query commits it, closes every disclosure and starts
+    # the local pager again on page one.
+    page.click("#apply-overview-filters")
+    page.wait_for_function(
+        "() => new URLSearchParams(window.location.search).get('scale') === 'log'"
+    )
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    assert page.locator("details.chart-data[open]").count() == 0
+    assert page.locator(".c5-year-details[open]").count() == 0
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # Paging again, then traversing query history, resets to the first page.
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    assert "Page 2 of 3" in page.locator("#observations-page-status").inner_text()
+    page.go_back()
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+
+    # A reload returns to the first page as well.
+    page.locator("#observations-next").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+    )
+    page.reload(wait_until="load")
+    wait_details(page)
+    page.wait_for_selector("#observations-pager")
+    assert "Page 1 of 3" in page.locator("#observations-page-status").inner_text()
+    page.context.close()
+
+
+def test_one_page_hides_the_pager_but_keeps_the_status(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: a single local page has no pager controls and an exact status."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(page)
+    assert page.locator("#observations-pager").count() == 0
+    status = page.locator("#observations-page-status").inner_text()
+    assert status == "Showing cohorts 1–6 of 6. Page 1 of 1."
+    assert page.locator("#observations-table tbody tr").count() == 6
+    page.context.close()
+
+
+def test_empty_and_ready_baseline_disclosures_both_start_closed(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC23/AC24: both baseline disclosure variants begin closed with no rows
+    and reveal the separate naive baseline only on request."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview?baseline=1&ada_bin=10-20&year=2001", wait_until="load")
+    page.wait_for_selector("#overview-empty")
+    page.wait_for_selector("#baseline-data-empty")
+    assert page.locator("#baseline-data-empty").get_attribute("open") is None
+    assert page.locator("#baseline-table-empty").count() == 0
+    page.locator("#baseline-data-empty > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#baseline-table-empty")
+    assert page.locator("#baseline-table-empty tbody tr").count() > 0
+    page.context.close()

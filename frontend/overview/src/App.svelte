@@ -229,6 +229,29 @@
   let summaryConflict = false;
   let themeScheme = "light";
 
+  // Chart-data tables are native disclosures that start closed. Their rows are
+  // only mounted while open, so a closed disclosure exposes no row actions to
+  // the keyboard or the accessibility tree and mounts no observation rows.
+  let c2DataOpen = false;
+  // C4 has two independently operable disclosures: the across-studies
+  // distributions and the within-trial contrasts are different chart sides.
+  let c4AcrossOpen = false;
+  let c4ContrastOpen = false;
+  let c5DataOpen = false;
+  let baselineDataOpen = false;
+  let baselineEmptyDataOpen = false;
+  let c3DataOpen: Record<string, boolean> = {};
+  // Per-year C5 disclosures keep their own open state: opening one year never
+  // opens a neighbour when its observation details arrive.
+  let c5YearOpen: Record<string, boolean> = {};
+  // A C2 chart that cannot initialise falls back to a compact list carrying
+  // the same exact bin labels and counts as visible evidence.
+  let c2FallbackVisible = false;
+  let c2ChartFailed = false;
+  // Pagination of the exposed observations is local and never fetches.
+  const OBSERVATION_PAGE_SIZE = 25;
+  let observationPage = 1;
+
   // Form controls mirror the committed canonical query.
   let form: Record<string, string> = {
     indication: "",
@@ -342,8 +365,27 @@
     detailTerminalVersion = pinnedVersion;
   }
 
+  function resetDisclosures() {
+    // A changed committed query starts every chart, year and baseline
+    // disclosure closed again. Fragment-only movement and uncommitted form
+    // drafts never call this, so an open disclosure survives them.
+    c2DataOpen = false;
+    c4AcrossOpen = false;
+    c4ContrastOpen = false;
+    c5DataOpen = false;
+    baselineDataOpen = false;
+    baselineEmptyDataOpen = false;
+    c3DataOpen = {};
+    c5YearOpen = {};
+  }
+
   function resetSummaryState() {
     summary = null;
+    // A changed or traversed query starts the local observation pager at the
+    // first page. Anchor-only movement and still-uncommitted form edits never
+    // call this function, so they retain the current page.
+    observationPage = 1;
+    resetDisclosures();
   }
 
   function canonicalHistoryUpdate(search: string, push: boolean) {
@@ -645,19 +687,196 @@
       const node = document.getElementById(id);
       if (!node || !(node.textContent ?? "").trim() || !isCheckVisible(node)) return false;
     }
-    const chart = document.getElementById("c2-chart");
+    return c2EvidenceVisible();
+  }
+
+  type C2BarPixel = {
+    key: string;
+    cohorts: number;
+    x: number | null;
+    y: number | null;
+    base: number | null;
+  };
+
+  function resolvedColorAlpha(value: string): number {
+    // Alpha channel of a resolved CSS colour. Chromium resolves SVG
+    // `fill="transparent"` to e.g. `rgba(0, 0, 0, 0)`, so a literal keyword
+    // check is not enough; parse the resolved alpha instead.
+    const text = (value || "").trim().toLowerCase();
+    if (!text || text === "none" || text === "transparent") return 0;
+    const match = text.match(/^(?:rgba?|hsla?)\(([^)]*)\)$/);
+    if (!match) return 1;
+    const parts = match[1].split(/[,\s/]+/).filter(Boolean);
+    if (parts.length >= 4) {
+      const alpha = Number.parseFloat(parts[3]);
+      return Number.isFinite(alpha) ? alpha : 1;
+    }
+    return 1;
+  }
+
+  function barFillIsPainted(node: Element): boolean {
+    // Effective painted fill: the resolved SVG fill's own alpha and the product
+    // of the element's own (and ancestor) fill-opacity/opacity. A
+    // geometry-correct bar made invisible with `fill-opacity="0"`, a
+    // zero-alpha `transparent` fill or an invisible ancestor is not evidence.
+    const style = getComputedStyle(node);
+    const fill = (style.fill || node.getAttribute("fill") || "").trim().toLowerCase();
+    const fillAlpha = resolvedColorAlpha(fill);
+    if (fillAlpha <= 0) return false;
+    let alpha = fillAlpha;
+    const svg = (node as SVGElement).ownerSVGElement ?? null;
+    let current: Element | null = node;
+    while (current && current !== svg) {
+      const computed = getComputedStyle(current);
+      const fillOpacity = Number.parseFloat(computed.fillOpacity);
+      if (Number.isFinite(fillOpacity)) alpha *= fillOpacity;
+      const opacity = Number.parseFloat(computed.opacity);
+      if (Number.isFinite(opacity)) alpha *= opacity;
+      current = current.parentElement;
+    }
+    return alpha > 0;
+  }
+
+  function c2BarPixels(instance: ReturnType<typeof init>, bins: Bin[]): C2BarPixel[] {
+    // The exact chart-relative pixel position of each accepted bin's centre,
+    // top edge and baseline, derived from the live chart coordinate system. The
+    // category centre is always kept, even for an accepted-zero bin on a log
+    // axis that has no drawable y-coordinate, so an unexpected positive mark in
+    // that class can still be rejected.
+    const log = summary?.panels.c2.scale === "log";
+    const axisMin = log ? 1 : 0;
+    return bins.map((bin, index) => {
+      const basePoint = instance.convertToPixel({ seriesIndex: 0 }, [index, axisMin]);
+      const x =
+        Array.isArray(basePoint) && Number.isFinite(basePoint[0]) ? basePoint[0] : null;
+      const base =
+        Array.isArray(basePoint) && Number.isFinite(basePoint[1]) ? basePoint[1] : null;
+      if (log && bin.cohorts === 0) {
+        return { key: bin.key, cohorts: bin.cohorts, x, y: null, base };
+      }
+      const point = instance.convertToPixel({ seriesIndex: 0 }, [index, bin.cohorts]);
+      if (!Array.isArray(point) || point.length < 2) {
+        return { key: bin.key, cohorts: bin.cohorts, x, y: null, base };
+      }
+      return { key: bin.key, cohorts: bin.cohorts, x, y: point[1], base };
+    });
+  }
+
+  function chartShowsC2Bins(chart: HTMLElement, bins: Bin[]): boolean {
+    // The chart is evidence only when its SVG is itself visible, carries every
+    // exact accepted class label as visible text, and every non-zero accepted
+    // bin has its own visible bar whose *rendered* position and extent match
+    // that bin's exact palette coordinate and value. Rendered client geometry
+    // (chart-relative bounding rectangles) is used, so a translated, copied,
+    // rescaled or otherwise displaced mark cannot prove its bin; hidden marks
+    // and metadata alone never qualify.
+    const svg = chart.querySelector("svg");
+    if (!svg || !isCheckVisible(svg)) return false;
+    const visibleText = Array.from(svg.querySelectorAll("text"))
+      .filter(isCheckVisible)
+      .map((node) => (node.textContent ?? "").trim());
+    if (!bins.every((bin) => visibleText.includes(bin.key))) return false;
+    const instance = charts.get("c2-chart");
+    if (!instance) return false;
+    const chartRect = chart.getBoundingClientRect();
+    const pixels = c2BarPixels(instance, bins);
+    const bars = Array.from(svg.querySelectorAll("path"))
+      .filter((node) => {
+        if (!isCheckVisible(node)) return false;
+        if (!barFillIsPainted(node)) return false;
+        const d = node.getAttribute("d") ?? "";
+        return /z/i.test(d);
+      })
+      .map((node) => {
+        const rect = node.getBoundingClientRect();
+        return {
+          left: rect.left - chartRect.left,
+          right: rect.right - chartRect.left,
+          top: rect.top - chartRect.top,
+          bottom: rect.bottom - chartRect.top,
+          width: rect.width,
+          height: rect.height,
+        };
+      });
+    const tolerance = 2.5;
+    const used = new Set<number>();
+    for (let index = 0; index < bins.length; index++) {
+      const pixel = pixels[index];
+      const px = pixel.x;
+      const py = pixel.y;
+      const base = pixel.base;
+      if (px === null) continue;
+      if (bins[index].cohorts <= 0) {
+        // An accepted-zero bin must not carry a positive rendered mark of its
+        // own, in either scale; a zero-height bar at the baseline is legitimate
+        // and its category centre stays available even without a log y value.
+        const positiveMark = bars.some(
+          (bar) =>
+            bar.height > 2 &&
+            Math.abs((bar.left + bar.right) / 2 - px) <= tolerance,
+        );
+        if (positiveMark) return false;
+        continue;
+      }
+      if (py === null) return false;
+      const match = bars.findIndex(
+        (bar, barIndex) =>
+          !used.has(barIndex) &&
+          bar.width > 0 &&
+          bar.height >= 0 &&
+          Math.abs((bar.left + bar.right) / 2 - px) <= tolerance &&
+          Math.abs(bar.top - py) <= tolerance &&
+          (base === null || Math.abs(bar.bottom - base) <= tolerance),
+      );
+      if (match < 0) return false;
+      used.add(match);
+    }
+    return true;
+  }
+
+  function c2EvidenceVisible(): boolean {
+    // A populated chart with public exact bin evidence, or the visible compact
+    // fallback list carrying the same exact accepted labels and counts. The
+    // closed C2 table is never required to prove the first meaningful view.
+    if (!summary) return false;
+    const bins = summary.panels.c2.bins;
+    const chart = document.getElementById("c2-chart") as HTMLDivElement | null;
     if (
       chart &&
+      chart.dataset.c2State === "ready" &&
       isCheckVisible(chart) &&
       chart.clientWidth > 0 &&
-      chart.querySelector("svg path")
+      chartShowsC2Bins(chart, bins)
     ) {
-      return true;
+      try {
+        const evidence = JSON.parse(chart.dataset.c2Bins ?? "[]");
+        if (
+          Array.isArray(evidence) &&
+          evidence.length === bins.length &&
+          evidence.every(
+            (entry, index) =>
+              entry.key === bins[index].key && entry.cohorts === bins[index].cohorts,
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
     }
-    const table = document.getElementById("c2-table");
-    if (!table || !isCheckVisible(table)) return false;
-    const rows = Array.from(table.querySelectorAll("tbody tr"));
-    return rows.length > 0 && rows.every(isCheckVisible);
+    const fallback = document.getElementById("c2-fallback");
+    if (!fallback || !isCheckVisible(fallback)) return false;
+    const items = Array.from(fallback.querySelectorAll("[data-c2-bin]"));
+    if (items.length !== bins.length) return false;
+    return items.every((item, index) => {
+      const expected = bins[index];
+      return (
+        item.getAttribute("data-c2-bin") === expected.key &&
+        item.getAttribute("data-c2-count") === String(expected.cohorts) &&
+        (item.textContent ?? "").trim() === `${expected.key}: ${expected.cohorts} cohorts` &&
+        isCheckVisible(item)
+      );
+    });
   }
 
   function afterTask(): Promise<void> {
@@ -1153,6 +1372,42 @@
     return result;
   }
 
+  function exposedRefs(): Ref[] {
+    return summary?.plot_points.ref ?? [];
+  }
+
+  function observationPageCount(): number {
+    return Math.max(1, Math.ceil(exposedRefs().length / OBSERVATION_PAGE_SIZE));
+  }
+
+  function observationPageBounds(): { first: number; last: number; total: number } {
+    const total = exposedRefs().length;
+    const first = total === 0 ? 0 : (observationPage - 1) * OBSERVATION_PAGE_SIZE + 1;
+    const last = Math.min(total, observationPage * OBSERVATION_PAGE_SIZE);
+    return { first, last, total };
+  }
+
+  function pagedExposedObservations(): Observation[] {
+    const start = (observationPage - 1) * OBSERVATION_PAGE_SIZE;
+    return observationsFor(exposedRefs().slice(start, start + OBSERVATION_PAGE_SIZE));
+  }
+
+  async function changeObservationPage(delta: number): Promise<void> {
+    const next = Math.min(observationPageCount(), Math.max(1, observationPage + delta));
+    if (next === observationPage) return;
+    observationPage = next;
+    await tick();
+    // Keep the table heading and the new range in view, while focus and the
+    // announcement stay together on the live status: a keyboard user is not
+    // dropped at the document body and does not lose the cohort context.
+    document.getElementById("observations-heading")?.scrollIntoView({ block: "start" });
+    document.getElementById("observations-page-status")?.focus({ preventScroll: true });
+  }
+
+  function toggleC5Year(key: string, isOpen: boolean): void {
+    c5YearOpen = { ...c5YearOpen, [key]: isOpen };
+  }
+
   function acrossStudies(): [string, Ref[]][] {
     if (!summary) return [];
     return [
@@ -1268,6 +1523,11 @@
   }
 
   function onPopState() {
+    // Native fragment navigation and Back/Forward between entries of the same
+    // committed query fire popstate without changing the search. That is not a
+    // committed query change: the accepted summary, disclosure state, local
+    // page and observation details stay exactly as they were.
+    if (window.location.search === lastRequestedSearch) return;
     const params = queryFromUrl();
     syncForm(params);
     void loadSummary(window.location.search, false);
@@ -1419,42 +1679,77 @@
       return chart;
     };
 
-    const c2 = chartFor("c2-chart");
-    if (c2) {
-      const log = summary.panels.c2.scale === "log";
-      c2.setOption(
-        {
-          animation: false,
-          backgroundColor: "transparent",
-          textStyle: { color: colors.text },
-          grid: { left: 48, right: 12, top: 24, bottom: 48 },
-          tooltip: { trigger: "axis" },
-          xAxis: {
-            type: "category",
-            data: summary.panels.c2.bins.map((bin) => bin.key),
-            axisLabel: { color: colors.secondary, interval: 0, rotate: 45 },
-            axisLine: { lineStyle: { color: colors.divider } },
-          },
-          yAxis: {
-            type: log ? "log" : "value",
-            min: log ? 1 : 0,
-            axisLabel: { color: colors.secondary },
-            splitLine: { lineStyle: { color: colors.divider } },
-          },
-          series: [
+    const c2Node = document.getElementById("c2-chart") as HTMLDivElement | null;
+    let c2: ReturnType<typeof init> | null = null;
+    if (!c2ChartFailed) {
+      try {
+        c2 = chartFor("c2-chart");
+        if (c2) {
+          const log = summary.panels.c2.scale === "log";
+          c2.setOption(
             {
-              type: "bar",
-              data: summary.panels.c2.bins.map((bin) => ({
-                value: log && bin.cohorts === 0 ? null : bin.cohorts,
-                name: bin.key,
-              })),
-              itemStyle: { color: colors.rate },
+              animation: false,
+              backgroundColor: "transparent",
+              textStyle: { color: colors.text },
+              grid: { left: 48, right: 12, top: 24, bottom: 48 },
+              tooltip: { trigger: "axis" },
+              xAxis: {
+                type: "category",
+                data: summary.panels.c2.bins.map((bin) => bin.key),
+                axisLabel: { color: colors.secondary, interval: 0, rotate: 45 },
+                axisLine: { lineStyle: { color: colors.divider } },
+              },
+              yAxis: {
+                type: log ? "log" : "value",
+                min: log ? 1 : 0,
+                axisLabel: { color: colors.secondary },
+                splitLine: { lineStyle: { color: colors.divider } },
+              },
+              series: [
+                {
+                  type: "bar",
+                  data: summary.panels.c2.bins.map((bin) => ({
+                    value: log && bin.cohorts === 0 ? null : bin.cohorts,
+                    name: bin.key,
+                  })),
+                  itemStyle: { color: colors.rate },
+                },
+              ],
             },
-          ],
-        },
-        true,
-      );
-      bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
+            true,
+          );
+          if (c2Node) {
+            // Stable, scoped public evidence of the exact accepted bins.
+            c2Node.dataset.c2State = "ready";
+            c2Node.dataset.c2Bins = JSON.stringify(
+              summary.panels.c2.bins.map((bin) => ({ key: bin.key, cohorts: bin.cohorts })),
+            );
+            // Public geometry evidence: the exact rendered top edge and centre
+            // of every drawable accepted bin at the moment of render. The
+            // first-view predicate compares the visible SVG bar boxes against
+            // it, so wrong positions or counts cannot pass on labels alone.
+            c2Node.dataset.c2Geometry = JSON.stringify(
+              c2BarPixels(c2, summary.panels.c2.bins),
+            );
+          }
+          bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
+        }
+      } catch {
+        // A chart that cannot initialise must never host hidden evidence: drop
+        // the partial render and show the exact compact list instead.
+        c2ChartFailed = true;
+        c2FallbackVisible = true;
+        if (c2) c2.dispose();
+        charts.delete("c2-chart");
+        if (c2Node) {
+          delete c2Node.dataset.c2State;
+          delete c2Node.dataset.c2Bins;
+          delete c2Node.dataset.c2Geometry;
+          c2Node.replaceChildren();
+        }
+      }
+    } else if (chartNodes.has("c2-chart")) {
+      c2FallbackVisible = true;
     }
     const smallRefs = new Set<number>();
     summary.plot_points.ref.forEach((ref, index) => {
@@ -1978,16 +2273,30 @@
           <h2 id="panel-c2-title">C2. ADA distribution</h2>
           <p class="tier">descriptive across products</p>
           <p>ADA frequency at a timepoint. Zero-positive cohorts: <span id="c2-zero-positive">{summary.panels.c2.zero_positive}</span></p>
-          <div class="chart" id="c2-chart" use:chartHost role="img" aria-label="ADA frequency distribution by class"></div>
-          <table id="c2-table">
-            <caption>ADA frequency classes, cohort counts and small cohorts</caption>
-            <thead><tr><th scope="col">Class</th><th scope="col">Cohorts</th><th scope="col">Small cohorts (n &lt; 10)</th><th scope="col">Filter</th></tr></thead>
-            <tbody>
+          {#if !c2ChartFailed}
+            <div class="chart" id="c2-chart" use:chartHost role="img" aria-label="ADA frequency distribution by class"></div>
+          {/if}
+          {#if c2FallbackVisible}
+            <ul id="c2-fallback" class="chart-fallback" aria-label="ADA frequency class cohort counts">
               {#each summary.panels.c2.bins as bin}
-                <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("ada_bin", bin.key)} ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key)}>{actionLabel("ada_bin", bin.key)}</button></td></tr>
+                <li data-c2-bin={bin.key} data-c2-count={bin.cohorts}>{bin.key}: {bin.cohorts} cohorts</li>
               {/each}
-            </tbody>
-          </table>
+            </ul>
+          {/if}
+          <details class="chart-data" id="c2-data" bind:open={c2DataOpen}>
+            <summary>View C2 ADA frequency class data</summary>
+            {#if c2DataOpen}
+              <table id="c2-table">
+                <caption>ADA frequency classes, cohort counts and small cohorts</caption>
+                <thead><tr><th scope="col">Class</th><th scope="col">Cohorts</th><th scope="col">Small cohorts (n &lt; 10)</th><th scope="col">Filter</th></tr></thead>
+                <tbody>
+                  {#each summary.panels.c2.bins as bin}
+                    <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("ada_bin", bin.key)} ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key)}>{actionLabel("ada_bin", bin.key)}</button></td></tr>
+                  {/each}
+                </tbody>
+              </table>
+            {/if}
+          </details>
           <details class="why"><summary>Why this view? — C2 ADA distribution</summary><p>{WHY.c2} {#each WHY_REFS.c2 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
@@ -2002,6 +2311,26 @@
               <p class="spelling-note">Spelling variants retained as distinct categories: {facet.spelling_variants.map((pair) => pair.join(" / ")).join("; ")}</p>
             {/if}
             <div class="chart" id={`c3-chart-${facet.key}`} use:chartHost role="img" aria-label={`${CONTEXT_LABELS[facet.key]} rate distribution`}></div>
+            <details class="chart-data" id={`c3-${facet.key}-data`} open={c3DataOpen[facet.key] ?? false} on:toggle={(event) => (c3DataOpen = { ...c3DataOpen, [facet.key]: event.currentTarget.open })}>
+              <summary>View C3 {CONTEXT_LABELS[facet.key]} data</summary>
+              {#if c3DataOpen[facet.key] ?? false}
+            <div class="detail-scope-status">
+              {#if detailsPhase === "ready"}
+                <p id={`c3-${facet.key}-status`} role="status">{CONTEXT_LABELS[facet.key]} observation details ready.</p>
+              {:else if detailsPhase === "loading"}
+                <p id={`c3-${facet.key}-status`} role="status">Loading {CONTEXT_LABELS[facet.key]} observation details</p>
+              {:else if detailsPhase === "unavailable"}
+                <div id={`c3-${facet.key}-unavailable`} role="alert">
+                  <p>{CONTEXT_LABELS[facet.key]} observation details unavailable</p>
+                  <button type="button" id={`c3-${facet.key}-retry`} on:click={retryDetails}>Retry observations</button>
+                </div>
+              {:else if detailsPhase === "updated"}
+                <div id={`c3-${facet.key}-updated`} role="alert">
+                  <p>The observation data belongs to another dataset version.</p>
+                  <a href={window.location.pathname + window.location.search} id={`c3-${facet.key}-reload`} on:click={reloadPage}>Reload overview</a>
+                </div>
+              {/if}
+            </div>
             <table id={`c3-table-${facet.key}`}>
               <caption>{CONTEXT_LABELS[facet.key]} categories and cohort counts</caption>
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
@@ -2011,6 +2340,8 @@
                 {/each}
               </tbody>
             </table>
+              {/if}
+            </details>
           {/each}
         </section>
 
@@ -2021,6 +2352,26 @@
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
           <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          <details class="chart-data" id="c4-across-data" bind:open={c4AcrossOpen}>
+            <summary>View C4 across-studies SC and IV data</summary>
+            {#if c4AcrossOpen}
+          <div class="detail-scope-status">
+            {#if detailsPhase === "ready"}
+              <p id="c4-across-status" role="status">Across-studies SC and IV observation details ready.</p>
+            {:else if detailsPhase === "loading"}
+              <p id="c4-across-status" role="status">Loading across-studies observation details</p>
+            {:else if detailsPhase === "unavailable"}
+              <div id="c4-across-unavailable" role="alert">
+                <p>Across-studies observation details unavailable</p>
+                <button type="button" id="c4-across-retry" on:click={retryDetails}>Retry observations</button>
+              </div>
+            {:else if detailsPhase === "updated"}
+              <div id="c4-across-updated" role="alert">
+                <p>The observation data belongs to another dataset version.</p>
+                <a href={window.location.pathname + window.location.search} id="c4-across-reload" on:click={reloadPage}>Reload overview</a>
+              </div>
+            {/if}
+          </div>
           {#if detailsPhase !== "ready"}
             <table id="c4-across-studies-summary-table">
               <caption>Across-studies SC and IV summary rates; counts, intervals and sources load with observations</caption>
@@ -2045,6 +2396,28 @@
               </tbody>
             </table>
           {/if}
+            {/if}
+          </details>
+          <details class="chart-data" id="c4-contrasts-data" bind:open={c4ContrastOpen}>
+            <summary>View C4 within-trial contrast data</summary>
+            {#if c4ContrastOpen}
+          <div class="detail-scope-status">
+            {#if detailsPhase === "ready"}
+              <p id="c4-contrast-status" role="status">Within-trial contrast observation details ready.</p>
+            {:else if detailsPhase === "loading"}
+              <p id="c4-contrast-status" role="status">Loading within-trial contrast observation details</p>
+            {:else if detailsPhase === "unavailable"}
+              <div id="c4-contrast-unavailable" role="alert">
+                <p>Within-trial contrast observation details unavailable</p>
+                <button type="button" id="c4-contrast-retry" on:click={retryDetails}>Retry observations</button>
+              </div>
+            {:else if detailsPhase === "updated"}
+              <div id="c4-contrast-updated" role="alert">
+                <p>The observation data belongs to another dataset version.</p>
+                <a href={window.location.pathname + window.location.search} id="c4-contrast-reload" on:click={reloadPage}>Reload overview</a>
+              </div>
+            {/if}
+          </div>
           {#if summary.panels.c4.contrasts.length}
             <table id="c4-contrasts-table">
               <caption>Within-trial SC minus IV median differences in percentage points</caption>
@@ -2058,6 +2431,8 @@
           {:else}
             <p id="c4-no-contrasts">No eligible within-trial contrasts</p>
           {/if}
+            {/if}
+          </details>
           <details class="why"><summary>Why this view? — C4 Within trial vs across studies</summary><p>{WHY.c4} {#each WHY_REFS.c4 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
@@ -2076,15 +2451,66 @@
           <p id="c5-sparse-note" class="sparse-note">* zu wenige Kohorten: years with fewer than 10 cohorts have no median point.</p>
           <h3>Unknown year (separate from the time axis)</h3>
           <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
+          <details class="chart-data" id="c5-data" bind:open={c5DataOpen}>
+            <summary>View C5 trial start year data</summary>
+            {#if c5DataOpen}
           <table id="c5-table">
             <caption>Cohort counts, cohort frequency distribution and median ADA frequency by trial start year</caption>
-            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Cohort ADA frequencies</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Filter</th></tr></thead>
+            <thead><tr><th scope="col">Trial start year</th><th scope="col">Cohorts</th><th scope="col">Median ADA frequency</th><th scope="col">Note</th><th scope="col">Cohort ADA frequencies</th><th scope="col">Filter</th></tr></thead>
             <tbody>
               {#each summary.panels.c5.years as year}
-                <tr><th scope="row">{yearLabel(year.year)}</th><td>{year.cohorts}</td><td><ul class="c5-rate-values">{#each groupRates(year.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></td><td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td><td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td></tr>
+                <tr data-year={year.year}>
+                  <th scope="row">{yearLabel(year.year)}</th>
+                  <td>{year.cohorts}</td>
+                  <td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td>
+                  <td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td>
+                  <td>
+                    <details class="c5-year-details" id={`c5-year-${year.year}-details`} data-year={year.year} open={c5YearOpen[year.year] ?? false} on:toggle={(event) => toggleC5Year(year.year, event.currentTarget.open)}>
+                      <summary>{yearLabel(year.year)} cohort ADA frequencies</summary>
+                      {#if c5YearOpen[year.year] ?? false}
+                        <div class="detail-scope-status">
+                          {#if detailsPhase === "ready"}
+                            <p id={`c5-year-${year.year}-status`} role="status">{yearLabel(year.year)} observation details ready.</p>
+                          {:else if detailsPhase === "loading"}
+                            <p id={`c5-year-${year.year}-status`} role="status">Loading {yearLabel(year.year)} observation details</p>
+                          {:else if detailsPhase === "unavailable"}
+                            <div id={`c5-year-${year.year}-unavailable`} role="alert">
+                              <p>{yearLabel(year.year)} observation details unavailable</p>
+                              <button type="button" id={`c5-year-${year.year}-retry`} on:click={retryDetails}>Retry observations</button>
+                            </div>
+                          {:else if detailsPhase === "updated"}
+                            <div id={`c5-year-${year.year}-updated`} role="alert">
+                              <p>The observation data belongs to another dataset version.</p>
+                              <a href={window.location.pathname + window.location.search} id={`c5-year-${year.year}-reload`} on:click={reloadPage}>Reload overview</a>
+                            </div>
+                          {/if}
+                        </div>
+                        {#if detailsPhase === "ready"}
+                          <ul class="c5-rate-values">{#each observationsFor(year.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""}{#if observation.source_rate_pct !== null} · Source-reported ADA frequency: {formatPct(observation.source_rate_pct)} ({formatNumber(observation.discrepancy_pp)} pp){/if} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul>
+                        {:else}
+                          <p class="c5-plot-note">
+                            {#if detailsPhase === "loading"}
+                              Plotted cohort coordinates while observation details load; x/n, intervals and sources follow with those details.
+                            {:else if detailsPhase === "unavailable"}
+                              Plotted cohort coordinates; the observation details are unavailable.
+                            {:else if detailsPhase === "updated"}
+                              Plotted cohort coordinates; the observation details belong to another dataset version.
+                            {:else}
+                              Plotted cohort coordinates; x/n, intervals and sources appear with the observation details.
+                            {/if}
+                          </p>
+                          <ul class="c5-rate-values">{#each groupRates(year.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul>
+                        {/if}
+                      {/if}
+                    </details>
+                  </td>
+                  <td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td>
+                </tr>
               {/each}
             </tbody>
           </table>
+            {/if}
+          </details>
           <details class="why"><summary>Why this view? — C5 Trial start year</summary><p>{WHY.c5} {#each WHY_REFS.c5 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
@@ -2150,6 +2576,9 @@
           {:else if detailsPhase === "ready" && summary.panels.c7.baseline}
             <h3>Therapeutic-naive baseline</h3>
             <p>Naive cohorts are kept separate and never merged into exposed values.</p>
+            <details class="chart-data" id="baseline-data" bind:open={baselineDataOpen}>
+              <summary>View therapeutic-naive baseline data</summary>
+              {#if baselineDataOpen}
             <table id="baseline-table">
               <caption>Therapeutic-naive baseline observations</caption>
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
@@ -2159,16 +2588,25 @@
                 {/each}
               </tbody>
             </table>
+              {/if}
+            </details>
           {/if}
 
           {#if detailsPhase === "ready"}
-            <h3>Exposed cohort details</h3>
+            <h3 id="observations-heading">Exposed cohort details</h3>
+            <p id="observations-page-status" role="status" tabindex="-1">Showing cohorts {observationPageBounds().first}–{observationPageBounds().last} of {observationPageBounds().total}. Page {observationPage} of {observationPageCount()}.</p>
+            {#if observationPageCount() > 1}
+              <nav id="observations-pager" aria-label="Cohort observation pages">
+                <button type="button" id="observations-prev" disabled={observationPage === 1} on:click={() => changeObservationPage(-1)}>Previous cohorts</button>
+                <button type="button" id="observations-next" disabled={observationPage === observationPageCount()} on:click={() => changeObservationPage(1)}>Next cohorts</button>
+              </nav>
+            {/if}
             <table id="observations-table">
               <caption>Selected exposed observations for the current view</caption>
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source</th></tr></thead>
               <tbody>
-                {#each observationsFor(summary.plot_points.ref) as observation}
-                  <tr class:small={observation.small}>
+                {#each pagedExposedObservations() as observation}
+                  <tr class:small={observation.small} data-ref={observation.source_index}>
                     <th scope="row">{observationLabel(observation)}</th>
                     <td>{countText(observation)}</td>
                     <td>{formatPct(observation.rate_pct)}</td>
@@ -2192,6 +2630,9 @@
         {#if detailsPhase === "ready" && summary.panels.c7.baseline}
           <h3>Therapeutic-naive baseline</h3>
           <p>The therapeutic-naive baseline has {summary.panels.c7.baseline.cohorts} cohorts and is kept separate from exposed values.</p>
+          <details class="chart-data" id="baseline-data-empty" bind:open={baselineEmptyDataOpen}>
+            <summary>View therapeutic-naive baseline data</summary>
+            {#if baselineEmptyDataOpen}
           <table id="baseline-table-empty">
             <caption>Therapeutic-naive baseline observations</caption>
             <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
@@ -2201,6 +2642,8 @@
               {/each}
             </tbody>
           </table>
+            {/if}
+          </details>
         {:else if detailsPhase === "loading"}
           <p id="loading-empty-observations" role="status">Loading the separate naive baseline</p>
         {:else if detailsPhase === "unavailable"}
@@ -2497,6 +2940,78 @@
   }
   .why {
     margin-top: 0.5rem;
+  }
+  .chart-data {
+    margin: 0.25rem 0 0.75rem;
+    border-top: 1px solid var(--divider);
+  }
+  .chart-data > summary,
+  .c5-year-details > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .chart-data > summary::before,
+  .c5-year-details > summary::before {
+    content: "▸";
+    margin-right: 0.4rem;
+    font-size: 0.8em;
+  }
+  .chart-data[open] > summary::before,
+  .c5-year-details[open] > summary::before {
+    content: "▾";
+  }
+  .chart-data > summary:focus-visible,
+  .c5-year-details > summary:focus-visible,
+  #observations-page-status:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+  .detail-scope-status > p,
+  .detail-scope-status > div {
+    margin: 0.25rem 0 0.5rem;
+  }
+  .c5-plot-note {
+    margin: 0 0 0.25rem;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+  }
+  .c5-year-details {
+    margin: 0;
+  }
+  .c5-year-details > summary {
+    font-weight: 500;
+    font-size: 0.85rem;
+  }
+  #c2-fallback {
+    margin: 0.25rem 0 0.75rem;
+    padding-left: 1rem;
+  }
+  #observations-page-status {
+    margin: 0.25rem 0;
+    color: var(--text-secondary);
+  }
+  #observations-pager {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 0.5rem 0;
+  }
+  #observations-pager button {
+    padding: 0.35rem 0.75rem;
+    font: inherit;
+    color: var(--accent);
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    border-radius: 0.35rem;
+    cursor: pointer;
+  }
+  #observations-pager button:disabled {
+    color: var(--text-secondary);
+    cursor: default;
   }
   .why summary,
   .group-details > summary {
