@@ -285,6 +285,10 @@
   // a newer request, Retry included, supersedes the previous destination.
   let pendingFocusDestination: string | null = null;
   let intendedDestination: string | null = null;
+  // Whether the pending request's focus intent belongs to an explicit user
+  // action (Apply, Reset, Retry, row/chart action, section jump). Passive
+  // history traversal only restores scroll; it never acquires action focus.
+  let focusIntentActive = false;
   // A user-initiated load (Apply, Reset, Retry) owns recovery focus when it
   // fails; a direct load or history traversal does not steal focus.
   let focusOnFailure = false;
@@ -323,6 +327,10 @@
     return {
       destroy() {
         chartNodes.delete(key);
+        // The next mount creates a fresh instance; the click binding must be
+        // re-established for it rather than staying consumed by the disposed
+        // chart.
+        clickBound.delete(key);
         const chart = charts.get(key);
         if (chart) {
           chart.dispose();
@@ -473,9 +481,29 @@
     const target = sectionTarget(fragment);
     if (!target) return;
     target.scrollIntoView({ block: "start", behavior: "auto" });
+    // Layout above the target can still settle after the accepted summary
+    // paints (for example a disclosure row remount); restore the same
+    // unobscured position once the next frame has laid out.
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => resolve());
+    });
+    if (currentFragment() !== fragment) return;
+    target.scrollIntoView({ block: "start", behavior: "auto" });
   }
 
   function onSectionLink(event: MouseEvent, fragment: string): void {
+    // Modified activation (Ctrl/Cmd/Shift/Alt-click or a non-primary button)
+    // keeps native link behaviour, including opening a new tab.
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
     event.preventDefault();
     if (!isSectionFragment(fragment) || fragment === ACTIVE_FILTERS_ID) return;
     // Section-only movement keeps the committed query, membership, local page
@@ -491,6 +519,7 @@
       // the pending request a user-initiated journey: if it fails, recovery
       // must be reachable instead of leaving focus on the nav link.
       pendingFocusDestination = fragment;
+      focusIntentActive = true;
       focusOnFailure = true;
     } else if (phase === "ready" || phase === "empty") {
       void focusDestination(fragment);
@@ -638,6 +667,7 @@
     // The accepted response owns this destination; a newer request replaces it.
     intendedDestination = destination ?? null;
     pendingFocusDestination = destination ?? null;
+    focusIntentActive = recoverFocus;
     focusOnFailure = recoverFocus;
     summaryController?.abort();
     const controller = new AbortController();
@@ -712,6 +742,7 @@
       await tick();
       const focusTarget = pendingFocusDestination;
       pendingFocusDestination = null;
+      focusIntentActive = false;
       if (generation !== summaryGeneration) return;
       if (focusTarget) await focusDestination(focusTarget);
       else await restoreFragmentScroll();
@@ -1777,7 +1808,7 @@
     window.location.reload();
   }
 
-  function onPopState() {
+  function onPopState(event: PopStateEvent) {
     // Anchor-only traversal between entries that denote the same committed
     // query is never a query change: the accepted summary, recovery state,
     // disclosure state, local page and draft stay exactly as they were, and no
@@ -1789,14 +1820,17 @@
       lastRequestedSearch !== null &&
       queryIdentity(window.location.search) === queryIdentity(lastRequestedSearch)
     ) {
-      const fragment = currentFragment();
-      if (phase === "loading") {
-        // A traversal during a pending request retargets that request's focus
-        // to the address the user actually landed on, keeping focus consistent.
-        pendingFocusDestination = fragment;
+      if (phase === "loading" && focusIntentActive) {
+        // The focus intent belongs to the explicit action that is still
+        // current. Passive traversal must not create or acquire one: return to
+        // the explicit action's own entry and keep its destination so a
+        // still-pending Apply is focused on acceptance, but a history-started
+        // request is never focused by traversal.
+        if (typeof event.state?.destination === "string") {
+          pendingFocusDestination = event.state.destination;
+        }
       }
-      // The latest explicit destination is what a later Retry must restore.
-      intendedDestination = fragment;
+      // Passive traversal never rewrites the latest explicit Retry destination.
       if (phase === "ready" || phase === "empty") {
         void restoreFragmentScroll();
       }

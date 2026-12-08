@@ -15,6 +15,7 @@ request is asserted to stay on the exact loopback origin.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -25,7 +26,7 @@ import warnings
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
@@ -459,8 +460,12 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                 if (element.classList.contains('visually-hidden')) continue;
                 // The phone section row is the one permitted local horizontal
                 // scroller: its own rect stays in the viewport, its offscreen
-                // links live inside the row's scrollport.
-                const inSectionRow = element.closest('#overview-sections') !== null;
+                // links live inside the row's scrollport. The nav container
+                // itself is still checked like every other element, and is
+                // exempt only from the intrinsic-width rule because it is the
+                // scroller.
+                const isNav = element.id === 'overview-sections';
+                const inSectionRow = !isNav && element.closest('#overview-sections') !== null;
                 const rect = element.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) continue;
                 const named = element.tagName.toLowerCase()
@@ -469,7 +474,7 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                     && (rect.right > window.innerWidth + 0.5 || rect.left < -0.5)) {
                     offenders.push(named);
                 }
-                if (!inSectionRow
+                if (!inSectionRow && !isNav
                     && element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1) {
                     intrinsic.push(named);
                 }
@@ -919,6 +924,45 @@ def touch_edge_activate(page: Any, selector: str) -> None:
     box = locator.bounding_box()
     assert box is not None, selector
     page.touchscreen.tap(box["x"] + 3, box["y"] + 3)
+
+
+def touch_swipe(page: Any, x: float, y: float, x_distance: int) -> None:
+    """Dispatch a real trusted touch drag through the DevTools protocol.
+
+    ``page.touchscreen`` only exposes taps in this Playwright build, so a real
+    touch drag is driven by CDP touch events. WebKit has no equivalent here;
+    its confinement evidence stays keyboard focus based and is reported
+    separately from physical iOS touch.
+    """
+    session = page.context.new_cdp_session(page)
+    start_x = x
+    try:
+        session.send(
+            "Input.dispatchTouchEvent",
+            {
+                "type": "touchStart",
+                "touchPoints": [{"id": 1, "x": start_x, "y": y}],
+            },
+        )
+        steps = 8
+        for step in range(1, steps + 1):
+            session.send(
+                "Input.dispatchTouchEvent",
+                {
+                    "type": "touchMove",
+                    "touchPoints": [
+                        {
+                            "id": 1,
+                            "x": start_x + (x_distance * step) / steps,
+                            "y": y,
+                        }
+                    ],
+                },
+            )
+            page.evaluate("() => new Promise((resolve) => requestAnimationFrame(resolve))")
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    finally:
+        session.detach()
 
 
 def _control_probe(page: Any, selector: str) -> dict[str, Any]:
@@ -7108,6 +7152,30 @@ def _controlled_key(ref: int) -> str:
     return f"CTRL-{ref:03d} · ARM-{ref:03d} · TARGET-{ref:03d}"
 
 
+def _canonical_search(**params: str) -> str:
+    """The app's canonical query spelling for the accepted parameters."""
+    order = [
+        "indication",
+        "route",
+        "modality",
+        "species",
+        "randomized",
+        "year",
+        "ada_bin",
+        "baseline",
+        "has_assay",
+        "hide_small",
+        "scale",
+    ]
+    defaults = {"baseline": "0", "has_assay": "", "hide_small": "0", "scale": "linear"}
+    pairs = [
+        (name, params[name])
+        for name in order
+        if name in params and params[name] and params[name] != defaults.get(name, "")
+    ]
+    return f"?{urlencode(pairs)}" if pairs else ""
+
+
 def _controlled_href(ref: int) -> str:
     return f"https://example.test/source/{ref}"
 
@@ -8025,6 +8093,8 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     wait_ready(page)
     wait_details(page)
     hint = page.locator("#filters-pending-change")
+    hint_handle = hint.element_handle()
+    assert hint_handle is not None
     chips = page.locator("#filter-chips li")
     accepted_cohorts = page.locator("#kpi-cohorts").inner_text().strip()
     assert _hint_text(page) == ""
@@ -8036,6 +8106,13 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
         assert hint.is_visible()
         assert hint.inner_text().strip() == "Changes not applied"
         assert hint.get_attribute("role") == "status"
+        # The one established live region stays the same node; editing must not
+        # replace it with a fresh element carrying the same id.
+        assert page.evaluate(
+            "(node) => node.isConnected"
+            " && node === document.querySelector('#filters-pending-change')",
+            hint_handle,
+        )
         assert chips.count() == 1 and "Protein" in chips.first.inner_text()
         assert page.locator("#kpi-cohorts").inner_text().strip() == accepted_cohorts
         assert len(_api_urls(requests)) == before_requests
@@ -8164,23 +8241,26 @@ def test_phone_filters_disclosure_and_compact_navigation(
     page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
     wait_ready(page)
     assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (1 active)"
+    assert page.locator("#phone-filters").get_attribute("open") is None
     assert page.locator("#filter-chips li").count() == 1
     assert page.evaluate(
         "() => !document.querySelector('#phone-filters').contains("
         "document.querySelector('#filter-chips'))"
     )
+    # A fresh one-filter load is closed and still shows data in the first screen.
+    assert page.locator("#kpi-trials").bounding_box()["y"] < 844
 
     # Keyboard opens the native disclosure.
     page.locator("#phone-filters-summary").focus()
     page.keyboard.press("Enter")
-    page.wait_for_function("() => document.querySelector('#phone-filters').open")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
     page.wait_for_selector("#filter-route")
 
     # An attempted close while the draft is dirty stays open.
     page.select_option("#filter-route", "Subcutaneous")
     _wait_hint(page)
     page.locator("#phone-filters-summary").click()
-    page.wait_for_function("() => document.querySelector('#phone-filters').open")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
 
     # Apply accepts the query, clears the hint and focuses the accepted group.
     page.click("#apply-overview-filters")
@@ -8192,11 +8272,38 @@ def test_phone_filters_disclosure_and_compact_navigation(
     # Once applied, closing is allowed again; touch taps use the same native
     # disclosure semantics as the keyboard.
     page.locator("#phone-filters-summary").click()
-    page.wait_for_function("() => !document.querySelector('#phone-filters').open")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open !== true")
     page.tap("#phone-filters-summary")
-    page.wait_for_function("() => document.querySelector('#phone-filters').open")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
     page.tap("#phone-filters-summary")
-    page.wait_for_function("() => !document.querySelector('#phone-filters').open")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open !== true")
+
+    # Revert a dirty edit: the hint clears and closing is allowed again.
+    page.tap("#phone-filters-summary")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    page.select_option("#filter-route", "Intravenous")
+    _wait_hint(page)
+    page.select_option("#filter-route", "Subcutaneous")
+    page.wait_for_function(
+        "() => document.querySelector('#filters-pending-change')?.textContent.trim() === ''"
+    )
+    page.tap("#phone-filters-summary")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open !== true")
+    assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (2 active)"
+    assert page.locator("#filter-chips li").count() == 2
+
+    # Clear one committed chip through its real touch target; the form resyncs
+    # and the now matching disclosure can be closed.
+    page.tap("#phone-filters-summary")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    page.locator("#filter-chips button[aria-label*='Subcutaneous']").tap()
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    page.wait_for_function("() => (document.querySelector('#filter-route')?.value ?? '') === ''")
+    assert _hint_text(page) == ""
+    page.tap("#phone-filters-summary")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open !== true")
+    assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (1 active)"
 
     # One compact, non-wrapping sticky row with confined horizontal scrolling.
     assert page.locator("#overview-sections a").count() == 7
@@ -8227,10 +8334,11 @@ def test_phone_filters_disclosure_and_compact_navigation(
     assert metrics["navRight"] <= metrics["viewport"] + 0.5
     assert metrics["rows"] == 1
     assert metrics["undersized"] == 0
-    # A real horizontal input gesture scrolls only the row, never the page.
-    # Playwright's mobile WebKit exposes no wheel input, so the iPhone profile
-    # proves confinement through real keyboard focus moves instead; the
-    # Chromium phone profile exercises the actual swipe-equivalent gesture.
+    # A real trusted touch swipe scrolls only the row, never the page. The
+    # iPhone profile proves confinement through real keyboard focus moves
+    # instead: Playwright's mobile WebKit exposes no touch-drag input, and
+    # emulated keyboard evidence is reported separately from physical iOS
+    # touch, which remains open release evidence.
     assert (
         page.evaluate(
             "() => getComputedStyle(document.querySelector('#overview-sections'))"
@@ -8238,15 +8346,20 @@ def test_phone_filters_disclosure_and_compact_navigation(
         )
         == "contain"
     )
+    nav_box = _rect(page, "#overview-sections")
+    assert nav_box["x"] >= -0.5
+    assert nav_box["x"] + nav_box["width"] <= metrics["viewport"] + 0.5
     if profile == "chromium":
-        nav_box = _rect(page, "#overview-sections")
-        page.mouse.move(
+        scroll_y = page.evaluate("() => window.scrollY")
+        touch_swipe(
+            page,
             nav_box["x"] + nav_box["width"] / 2,
             nav_box["y"] + nav_box["height"] / 2,
+            -160,
         )
-        page.mouse.wheel(90, 0)
         page.wait_for_function("() => document.querySelector('#overview-sections').scrollLeft > 0")
         assert page.evaluate("() => window.scrollX") == 0
+        assert page.evaluate("() => window.scrollY") == scroll_y
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
     else:
         page.locator("#overview-sections a").first.focus()
@@ -8279,22 +8392,42 @@ def test_phone_filters_disclosure_and_compact_navigation(
     assert focus_report["width"] >= 2
     assert focus_report["inside"], focus_report
 
-    # Tab reaches all seven links and brings each offscreen one into the row.
+    # Tab reaches all seven links, including each offscreen one; every link
+    # exposes a real 44 x 44 hit area whose center reaches the link, and its
+    # focus outline stays inside the row's scrollport.
     page.locator("#overview-sections a").first.focus()
     for index, section in enumerate(SECTION_IDS):
         if index:
             page.keyboard.press("Tab")
         assert page.evaluate("() => document.activeElement?.getAttribute('href')") == f"#{section}"
-        assert page.evaluate(
-            """(href) => {
+        link_report = dict(
+            page.evaluate(
+                """(href) => {
                 const link = document.querySelector(`#overview-sections a[href="${href}"]`);
                 const nav = document.querySelector('#overview-sections');
                 const l = link.getBoundingClientRect();
                 const n = nav.getBoundingClientRect();
-                return l.left >= n.left - 1 && l.right <= n.right + 1;
+                const style = getComputedStyle(link);
+                const offset = parseFloat(style.outlineOffset) || 0;
+                const outline = parseFloat(style.outlineWidth) || 0;
+                const hit = document.elementFromPoint(
+                    l.left + l.width / 2, l.top + l.height / 2);
+                return {
+                    width: l.width,
+                    height: l.height,
+                    insideScrollport: l.left >= n.left - 1 && l.right <= n.right + 1,
+                    hit: hit === link || link.contains(hit),
+                    outlineInside: l.left - outline - offset >= n.left - 0.5
+                        && l.right + outline + offset <= n.right + 0.5,
+                };
             }""",
-            f"#{section}",
-        ), section
+                f"#{section}",
+            ),
+        )
+        assert link_report["width"] >= 44 and link_report["height"] >= 44, (section, link_report)
+        assert link_report["insideScrollport"], (section, link_report)
+        assert link_report["hit"], (section, link_report)
+        assert link_report["outlineInside"], (section, link_report)
     page.keyboard.press("Enter")
     page.wait_for_function("() => location.hash === '#panel-c7'")
     page.wait_for_function("() => document.activeElement?.id === 'panel-c7-title'")
@@ -8633,19 +8766,48 @@ def test_all_seven_section_links_activate_and_traverse_in_order(
         assert len(_api_urls(requests)) == before
     assert page.evaluate("() => history.length") == history_before + 7
 
+    def assert_local_state() -> None:
+        assert _pager_rows(page) == _page_two_rows()
+        assert page.locator("#c2-data").get_attribute("open") is not None
+        assert page.locator("#filter-route").input_value() == "Intravenous"
+        assert _hint_text(page) == "Changes not applied"
+        assert len(_api_urls(requests)) == before
+
     # Back through the seven real entries in exact reverse order; every step
-    # keeps membership, local page and disclosure state with no request.
+    # keeps full ordered membership, local page, disclosure and draft state with
+    # no request and without acquiring action focus.
     expected = [f"#{section}" for section in reversed(SECTION_IDS[:-1])] + [""]
+    page.evaluate("() => document.activeElement?.blur?.()")
+    assert _active_element_id(page) == ""
     observed = []
     for _ in expected:
         page.go_back()
         page.wait_for_function("() => new Promise((resolve) => setTimeout(() => resolve(true), 0))")
         observed.append(page.evaluate("() => location.hash"))
-        assert _pager_rows(page) == _page_two_rows()
-        assert page.locator("#c2-data").get_attribute("open") is not None
-        assert page.locator("#filter-route").input_value() == "Intravenous"
+        assert_local_state()
+        assert _active_element_id(page) == ""
     assert observed == expected, observed
-    assert len(_api_urls(requests)) == before
+
+    # Forward through the same seven entries: the full ordered state survives
+    # and passive traversal still owns no focus.
+    for section in SECTION_IDS:
+        page.go_forward()
+        page.wait_for_function(f"() => location.hash === '#{section}'")
+        assert_local_state()
+        assert _active_element_id(page) == ""
+        page.wait_for_function(
+            """(id) => {
+                const heading = document.getElementById(id);
+                const nav = document.getElementById('overview-sections');
+                if (!heading || !nav) return false;
+                const h = heading.getBoundingClientRect();
+                const n = nav.getBoundingClientRect();
+                return h.top >= n.bottom - 1 && h.top < window.innerHeight - 8;
+            }""",
+            arg=f"{section}-title",
+        )
+        assert _heading_below_sticky_row(page, f"{section}-title")["inView"]
+    assert page.evaluate("() => history.length") == history_before + 7
     page.context.close()
 
 
@@ -8851,4 +9013,329 @@ def test_anchor_only_journeys_preserve_query_and_recovery(
     assert page.evaluate("() => location.hash") == "#panel-c3"
     assert len(_api_urls(requests)) == before + 1
     page.unroute("**/overview/data*")
+    page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Review round 3: focus provenance, native modified activation and the named
+# AC26/AC27/AC29 outcome gaps.
+# ---------------------------------------------------------------------------
+
+
+def test_history_started_summary_never_acquires_action_focus(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: passive Back/Forward restores scroll without action focus.
+
+    The sequence is the reviewer's ordinary-input counterexample: Apply SC,
+    follow C6, Apply IV, hold the history-started SC summary, Back again to the
+    SC Active filters entry, and release. The only actions that own focus are
+    the two Apply clicks; ordinary traversal must not focus chips or a heading.
+    """
+    page = open_page(chromium_browser)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+
+    # Apply SC to completion so the form is still usable on C6.
+    sc_search = _canonical_search(route="Subcutaneous", modality="Protein")
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_function(
+        "(expected) => location.pathname + location.search === expected",
+        arg=f"/overview{sc_search}",
+    )
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    # Follow C6 with a real click; its source heading takes focus.
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c6-title'")
+
+    # Hold every later summary request.
+    held: list[Any] = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    started = len(_api_urls(requests))
+    history_entries = page.evaluate("() => history.length")
+
+    # Apply IV: an explicit action whose pending request is held (generation 1).
+    page.select_option("#filter-route", "Intravenous")
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#loading-overview")
+    assert len(held) == 1
+
+    # Back to the C6 entry is a changed-query traversal: it starts the SC
+    # summary (generation 2) and is held too.
+    page.go_back()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.wait_for_selector("#loading-overview")
+    assert len(held) == 2
+    after_history_request = len(_api_urls(requests))
+    assert after_history_request == started + 2
+
+    # Back again lands on the SC Active filters entry; it is the same committed
+    # query, so it must not start another request.
+    page.go_back()
+    page.wait_for_function("() => location.hash === '#overview-active-filters'")
+    assert len(held) == 2
+    assert len(_api_urls(requests)) == after_history_request
+    assert page.evaluate("() => location.pathname + location.search") == (f"/overview{sc_search}")
+
+    # Release the history-started SC summary: passive traversal owns no focus.
+    held[1].continue_()
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    page.wait_for_selector("#overview-content", state="attached")
+    active = page.evaluate("() => document.activeElement?.id ?? ''")
+    assert active != "overview-active-filters", active
+    assert not active.endswith("-title"), active
+    assert page.evaluate("() => location.hash") == "#overview-active-filters"
+    chips_rect = _rect(page, "#overview-active-filters")
+    assert chips_rect["y"] < 844 and chips_rect["y"] + chips_rect["height"] > 0
+    assert page.locator("#filter-route").input_value() == "Subcutaneous"
+    assert page.evaluate("() => history.length") == history_entries + 1
+    assert len(_api_urls(requests)) == after_history_request
+
+    # The superseded generation cannot apply a destination after the fact.
+    with contextlib.suppress(Exception):
+        held[0].continue_()
+    assert page.evaluate("() => location.pathname + location.search") == (f"/overview{sc_search}")
+    assert page.evaluate("() => document.activeElement?.id ?? ''") == active
+    page.unroute("**/overview/data*")
+    page.context.close()
+
+
+def test_modified_section_activation_keeps_native_link_behaviour(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: only ordinary activation is intercepted; Ctrl-click stays native."""
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    page.wait_for_selector("#observations-table")
+    original_url = page.url
+    history_entries = page.evaluate("() => history.length")
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+
+    link = page.locator("#overview-sections a[href='#panel-c6']")
+    link.scroll_into_view_if_needed()
+    with page.context.expect_page() as opened:
+        link.click(modifiers=["Control"])
+    new_page = opened.value
+    new_page.wait_for_load_state("load")
+    assert new_page.url.endswith("#panel-c6"), new_page.url
+    new_page.close()
+
+    # The current tab did not move, add an entry, or acquire focus, and no
+    # dashboard request started from the native activation.
+    assert page.url == original_url
+    assert page.evaluate("() => location.pathname + location.search + location.hash") == (
+        "/overview?modality=Protein"
+    )
+    assert page.evaluate("() => history.length") == history_entries
+    assert _api_urls(requests) == []
+    assert page.evaluate("() => document.activeElement?.id ?? ''") != "panel-c6-title"
+
+    # Ordinary activation still intercepts and restores the intended heading.
+    link.click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c6-title'")
+    page.context.close()
+
+
+def test_plotted_chart_filter_uses_committed_state_with_dirty_drafts(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC27: a real plotted chart action commits only its facet."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+    page.locator("#c2-chart").scroll_into_view_if_needed()
+
+    geometry = json.loads(page.locator("#c2-chart").get_attribute("data-c2-geometry") or "[]")
+    bins = json.loads(page.locator("#c2-chart").get_attribute("data-c2-bins") or "[]")
+    assert bins and geometry
+    target = next(item for item in geometry if item["cohorts"] > 0 and item["y"] is not None)
+    distinct = next(bin_entry["key"] for bin_entry in bins if bin_entry["key"] != target["key"])
+
+    # Same-facet and unrelated drafts stay uncommitted.
+    page.select_option("#filter-ada-bin", distinct)
+    page.select_option("#filter-route", "Intravenous")
+    _wait_hint(page)
+    assert page.locator("#filter-chips li").count() == 1
+    before_requests = len(_api_urls(requests))
+    before_history = page.evaluate("() => history.length")
+    assert page.evaluate("() => location.search") == "?modality=Protein"
+
+    def click_mark(key: str) -> None:
+        # Dismiss any tooltip left under the cursor by the previous activation;
+        # its overlay would otherwise receive the next real click.
+        page.mouse.move(2, 2)
+        page.locator("#c2-chart").scroll_into_view_if_needed()
+        # Wait for the bar's rendered geometry to match the accepted bin, so a
+        # mid-animation frame cannot swallow the activation.
+        page.wait_for_function(
+            """(key) => {
+                const chart = document.querySelector('#c2-chart');
+                if (!chart || !chart.dataset.c2Geometry) return false;
+                const bin = JSON.parse(chart.dataset.c2Geometry).find((item) => item.key === key);
+                if (!bin || bin.y === null) return false;
+                const base = chart.getBoundingClientRect();
+                return [...chart.querySelectorAll('svg path')].some((path) => {
+                    const rect = path.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return false;
+                    const left = rect.left - base.left;
+                    const right = rect.right - base.left;
+                    const top = rect.top - base.top;
+                    return Math.abs((left + right) / 2 - bin.x) <= 2.5
+                        && Math.abs(top - bin.y) <= 2.5;
+                });
+            }""",
+            arg=key,
+        )
+        chart = _rect(page, "#c2-chart")
+        hit = page.evaluate(
+            """(key) => {
+                const chart = document.querySelector('#c2-chart');
+                const bin = JSON.parse(chart.dataset.c2Geometry).find((item) => item.key === key);
+                const base = chart.getBoundingClientRect();
+                for (const path of chart.querySelectorAll('svg path')) {
+                    const rect = path.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const left = rect.left - base.left;
+                    const right = rect.right - base.left;
+                    if (Math.abs((left + right) / 2 - bin.x) <= 2.5
+                        && Math.abs((rect.top - base.top) - bin.y) <= 2.5) {
+                        return {x: (left + right) / 2, y: rect.top - base.top + rect.height / 2};
+                    }
+                }
+                return null;
+            }""",
+            key,
+        )
+        assert hit is not None, key
+        page.mouse.click(chart["x"] + hit["x"], chart["y"] + hit["y"])
+
+    committed = f"?modality=Protein&ada_bin={target['key']}"
+    click_mark(target["key"])
+    page.wait_for_function("(expected) => location.search === expected", arg=committed)
+    page.wait_for_function("() => (document.querySelector('#filter-ada-bin')?.value ?? '') !== ''")
+    page.wait_for_function("() => (document.querySelector('#filter-route')?.value ?? '') === ''")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert _hint_text(page) == ""
+    assert page.locator("#filter-chips li").count() == 2
+    assert page.evaluate("() => history.length") == before_history + 1
+    assert len(_api_urls(requests)) == before_requests + 1
+    assert page.evaluate("() => location.hash") == "#panel-c2"
+    assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+
+    # The same plotted mark clears its committed facet on a second activation.
+    click_mark(target["key"])
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert page.locator("#filter-chips li").count() == 1
+    assert _hint_text(page) == ""
+    assert page.evaluate("() => history.length") == before_history + 2
+    assert len(_api_urls(requests)) == before_requests + 2
+    page.context.close()
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+def test_phone_row_and_apply_focus_by_keyboard(
+    playwright_instance: Any, request: Any, overview_server: str, profile: str
+) -> None:
+    """AC29: keyboard row Filter/Clear and Apply focus on a measured phone."""
+    browser = request.getfixturevalue(f"{profile}_browser")
+    page = phone_page(playwright_instance, browser, profile)
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+
+    # Keyboard opens the phone filters; the chart-data table is already mounted
+    # from the ready view, so the row action runs from C2.
+    page.locator("#phone-filters-summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    page.wait_for_selector("#c2-table")
+    bin_key = page.locator("#c2-table tbody th").first.inner_text().strip()
+    page.locator("#c2-table .chart-action").first.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => (document.querySelector('#filter-ada-bin')?.value ?? '') !== ''")
+    expected = f"?modality=Protein&ada_bin={bin_key}"
+    page.wait_for_function("(value) => location.search === value", arg=expected)
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert page.evaluate("() => location.hash") == "#panel-c2"
+    assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+
+    # Keyboard Clear through the same plotted-data row.
+    page.locator("#c2-data > summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#c2-table")
+    page.locator("#c2-table .chart-action").first.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert page.locator("#filter-chips li").count() == 1
+
+    # Keyboard Apply commits the draft and focuses the accepted chips.
+    if page.locator("#phone-filters").get_attribute("open") is None:
+        page.locator("#phone-filters-summary").focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    page.select_option("#filter-route", "Intravenous")
+    _wait_hint(page)
+    page.locator("#apply-overview-filters").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "(value) => location.search === value",
+        arg=_canonical_search(modality="Protein", route="Intravenous"),
+    )
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.locator("#filter-chips li").count() == 2
+    assert _hint_text(page) == ""
+    page.context.close()
+
+
+def test_phone_touch_filter_clear_and_apply_focus(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC29: real Pixel 7 touch row Filter/Clear and Apply focus outcomes."""
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    touch_edge_activate(page, "#phone-filters-summary")
+    page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    # The ready view already mounted the chart-data table.
+    page.wait_for_selector("#c2-table")
+    bin_key = page.locator("#c2-table tbody th").first.inner_text().strip()
+    page.locator("#c2-table .chart-action").first.tap()
+    page.wait_for_function(
+        "(value) => location.search === value",
+        arg=f"?modality=Protein&ada_bin={bin_key}",
+    )
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert page.evaluate("() => location.hash") == "#panel-c2"
+    assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+
+    touch_edge_activate(page, "#c2-data > summary")
+    page.wait_for_selector("#c2-table")
+    page.locator("#c2-table .chart-action").first.tap()
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+
+    if page.locator("#phone-filters").get_attribute("open") is None:
+        touch_edge_activate(page, "#phone-filters-summary")
+        page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+    page.select_option("#filter-route", "Intravenous")
+    _wait_hint(page)
+    touch_edge_activate(page, "#apply-overview-filters")
+    page.wait_for_function(
+        "(value) => location.search === value",
+        arg=_canonical_search(modality="Protein", route="Intravenous"),
+    )
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.locator("#filter-chips li").count() == 2
+    assert _hint_text(page) == ""
     page.context.close()
