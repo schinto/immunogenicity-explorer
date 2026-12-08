@@ -8185,12 +8185,33 @@ def test_phone_filters_disclosure_and_compact_navigation(
     assert metrics["rows"] == 1
     assert metrics["undersized"] == 0
     # A real horizontal input gesture scrolls only the row, never the page.
-    nav_box = _rect(page, "#overview-sections")
-    page.mouse.move(nav_box["x"] + nav_box["width"] / 2, nav_box["y"] + nav_box["height"] / 2)
-    page.mouse.wheel(90, 0)
-    page.wait_for_function("() => document.querySelector('#overview-sections').scrollLeft > 0")
-    assert page.evaluate("() => window.scrollX") == 0
-    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    # Playwright's mobile WebKit exposes no wheel input, so the iPhone profile
+    # proves confinement through real keyboard focus moves instead; the
+    # Chromium phone profile exercises the actual swipe-equivalent gesture.
+    assert (
+        page.evaluate(
+            "() => getComputedStyle(document.querySelector('#overview-sections'))"
+            ".overscrollBehaviorX"
+        )
+        == "contain"
+    )
+    if profile == "chromium":
+        nav_box = _rect(page, "#overview-sections")
+        page.mouse.move(
+            nav_box["x"] + nav_box["width"] / 2,
+            nav_box["y"] + nav_box["height"] / 2,
+        )
+        page.mouse.wheel(90, 0)
+        page.wait_for_function("() => document.querySelector('#overview-sections').scrollLeft > 0")
+        assert page.evaluate("() => window.scrollX") == 0
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    else:
+        page.locator("#overview-sections a").first.focus()
+        for _ in range(6):
+            page.keyboard.press("Tab")
+        page.wait_for_function("() => document.querySelector('#overview-sections').scrollLeft > 0")
+        assert page.evaluate("() => window.scrollX") == 0
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
     # The focus outline (2px at a 3px offset) stays inside the scrollport at
     # the first, left-aligned link instead of being clipped by the row.
     page.locator("#overview-sections a").first.focus()
