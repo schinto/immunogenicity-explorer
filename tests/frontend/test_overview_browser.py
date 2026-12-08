@@ -3620,24 +3620,48 @@ def test_c5_renders_the_server_projected_frequency_distribution(
         _mutated_summary(route, mutate)
 
     mutated = open_page(chromium_browser)
+    held_mutated: list[Any] = []
+    mutated.route("**/overview/observations*", _hold_routes(held_mutated))
     mutated.route("**/overview/data*", patch_c5)
     mutated.goto(f"{overview_server}/overview", wait_until="load")
-    wait_details(mutated)
+    # `wait_ready` opens the outer C5 data disclosure, mounting the year rows
+    # exactly as a user reading the table would.
+    wait_ready(mutated)
     rows = mutated.locator("#c5-table tbody tr")
     assert rows.count() == 2
+    # While the details are held, each opened year must render the exact
+    # ordered plotted coordinates for its own references, small-cohort notes
+    # included. Equal counts and medians must not collapse the two synthetic
+    # years into one distribution.
     for index, ref_list in enumerate((split, other)):
         row = rows.nth(index)
         assert row.locator("th").inner_text().strip() == ("2001" if index == 0 else "2002")
         assert row.locator("td").nth(0).inner_text().strip() == "10"
         assert row.locator("td").nth(1).inner_text().strip() == "30.00%"
         assert row.locator("td").nth(2).inner_text().strip() == ""
-        row.locator(".c5-year-details > summary").click()
+        year_details = row.locator(".c5-year-details")
+        assert year_details.locator(".c5-rate-values li").count() == 0
+        year_details.locator(":scope > summary").click()
+        note = year_details.locator(".c5-plot-note")
+        note.wait_for(state="visible")
+        assert "plotted cohort coordinates" in note.inner_text().lower()
+        rendered = [
+            item.strip() for item in year_details.locator(".c5-rate-values li").all_inner_texts()
+        ]
+        assert rendered == expected_rates(ref_list), (index, rendered)
+    assert expected_rates(split) != expected_rates(other)
+    # Once the held details arrive the same year disclosures carry the ordered
+    # observation references behind those coordinates.
+    for route in held_mutated:
+        route.continue_()
+    mutated.wait_for_selector("#c5-year-2001-status:has-text('ready')")
+    for index, ref_list in enumerate((split, other)):
+        row = mutated.locator("#c5-table tbody tr").nth(index)
+        row.locator(".c5-rate-values li").first.wait_for()
         items = row.locator(".c5-rate-values li")
-        items.first.wait_for()
-        assert [int(item.get_attribute("data-ref")) for item in items.all()] == ref_list
+        assert [int(item.get_attribute("data-ref")) for item in items.all()] == ref_list, index
         for item, ref in zip(items.all(), ref_list, strict=True):
             assert f"{rate[ref]:.2f}%" in item.inner_text(), (ref, item.inner_text())
-    assert expected_rates(split) != expected_rates(other)
     mutated.context.close()
 
 
