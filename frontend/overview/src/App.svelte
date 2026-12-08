@@ -698,28 +698,49 @@
     base: number | null;
   };
 
+  function barFillIsPainted(node: Element): boolean {
+    // Effective painted fill: the resolved SVG fill and the product of the
+    // element's own (and ancestor) fill-opacity/opacity. A geometry-correct
+    // bar made invisible with `fill-opacity="0"` is not evidence.
+    const style = getComputedStyle(node);
+    const fill = (style.fill || node.getAttribute("fill") || "").trim().toLowerCase();
+    if (!fill || fill === "none" || fill === "transparent") return false;
+    let alpha = 1;
+    const svg = (node as SVGElement).ownerSVGElement ?? null;
+    let current: Element | null = node;
+    while (current && current !== svg) {
+      const computed = getComputedStyle(current);
+      const fillOpacity = Number.parseFloat(computed.fillOpacity);
+      if (Number.isFinite(fillOpacity)) alpha *= fillOpacity;
+      const opacity = Number.parseFloat(computed.opacity);
+      if (Number.isFinite(opacity)) alpha *= opacity;
+      current = current.parentElement;
+    }
+    return alpha > 0;
+  }
+
   function c2BarPixels(instance: ReturnType<typeof init>, bins: Bin[]): C2BarPixel[] {
     // The exact chart-relative pixel position of each accepted bin's centre,
-    // top edge and baseline, derived from the live chart coordinate system. A
-    // bin with no drawable value (a zero count on a log axis) has no position.
-    // This is the geometry the rendered bars must actually match, so labels
-    // and metadata alone never qualify.
+    // top edge and baseline, derived from the live chart coordinate system. The
+    // category centre is always kept, even for an accepted-zero bin on a log
+    // axis that has no drawable y-coordinate, so an unexpected positive mark in
+    // that class can still be rejected.
     const log = summary?.panels.c2.scale === "log";
     const axisMin = log ? 1 : 0;
     return bins.map((bin, index) => {
+      const basePoint = instance.convertToPixel({ seriesIndex: 0 }, [index, axisMin]);
+      const x =
+        Array.isArray(basePoint) && Number.isFinite(basePoint[0]) ? basePoint[0] : null;
+      const base =
+        Array.isArray(basePoint) && Number.isFinite(basePoint[1]) ? basePoint[1] : null;
       if (log && bin.cohorts === 0) {
-        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null, base: null };
+        return { key: bin.key, cohorts: bin.cohorts, x, y: null, base };
       }
       const point = instance.convertToPixel({ seriesIndex: 0 }, [index, bin.cohorts]);
-      const baseline = instance.convertToPixel({ seriesIndex: 0 }, [index, axisMin]);
       if (!Array.isArray(point) || point.length < 2) {
-        return { key: bin.key, cohorts: bin.cohorts, x: null, y: null, base: null };
+        return { key: bin.key, cohorts: bin.cohorts, x, y: null, base };
       }
-      const base =
-        Array.isArray(baseline) && baseline.length >= 2 && Number.isFinite(baseline[1])
-          ? baseline[1]
-          : null;
-      return { key: bin.key, cohorts: bin.cohorts, x: point[0], y: point[1], base };
+      return { key: bin.key, cohorts: bin.cohorts, x, y: point[1], base };
     });
   }
 
@@ -744,9 +765,9 @@
     const bars = Array.from(svg.querySelectorAll("path"))
       .filter((node) => {
         if (!isCheckVisible(node)) return false;
+        if (!barFillIsPainted(node)) return false;
         const d = node.getAttribute("d") ?? "";
-        const fill = (node.getAttribute("fill") ?? "").toLowerCase();
-        return /z/i.test(d) && fill !== "none";
+        return /z/i.test(d);
       })
       .map((node) => {
         const rect = node.getBoundingClientRect();
@@ -766,10 +787,11 @@
       const px = pixel.x;
       const py = pixel.y;
       const base = pixel.base;
-      if (px === null || py === null) continue;
+      if (px === null) continue;
       if (bins[index].cohorts <= 0) {
         // An accepted-zero bin must not carry a positive rendered mark of its
-        // own; a zero-height bar at the baseline is legitimate.
+        // own, in either scale; a zero-height bar at the baseline is legitimate
+        // and its category centre stays available even without a log y value.
         const positiveMark = bars.some(
           (bar) =>
             bar.height > 2 &&
@@ -778,6 +800,7 @@
         if (positiveMark) return false;
         continue;
       }
+      if (py === null) return false;
       const match = bars.findIndex(
         (bar, barIndex) =>
           !used.has(barIndex) &&
@@ -1356,9 +1379,11 @@
     if (next === observationPage) return;
     observationPage = next;
     await tick();
-    // Focus and announcement stay together: the live status names the new
-    // page and range, so a keyboard user is not dropped at the document body.
-    document.getElementById("observations-page-status")?.focus();
+    // Keep the table heading and the new range in view, while focus and the
+    // announcement stay together on the live status: a keyboard user is not
+    // dropped at the document body and does not lose the cohort context.
+    document.getElementById("observations-heading")?.scrollIntoView({ block: "start" });
+    document.getElementById("observations-page-status")?.focus({ preventScroll: true });
   }
 
   function toggleC5Year(key: string, isOpen: boolean): void {
@@ -2550,7 +2575,7 @@
           {/if}
 
           {#if detailsPhase === "ready"}
-            <h3>Exposed cohort details</h3>
+            <h3 id="observations-heading">Exposed cohort details</h3>
             <p id="observations-page-status" role="status" tabindex="-1">Showing cohorts {observationPageBounds().first}–{observationPageBounds().last} of {observationPageBounds().total}. Page {observationPage} of {observationPageCount()}.</p>
             {#if observationPageCount() > 1}
               <nav id="observations-pager" aria-label="Cohort observation pages">

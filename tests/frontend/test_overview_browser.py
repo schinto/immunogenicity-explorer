@@ -5693,10 +5693,31 @@ FIRST_VIEW_PROBE_SCRIPT = """(() => {
                     return style.visibility !== 'hidden' && style.display !== 'none'
                         && Number(style.opacity) !== 0;
                 };
+                // Effective painted SVG fill: resolved fill plus the product of
+                // the element's own and ancestor fill-opacity/opacity. Bars
+                // hidden with fill-opacity="0" are not evidence even when
+                // their geometry is exact.
+                const paintedFillVisible = (node) => {
+                    const style = getComputedStyle(node);
+                    const fill = (style.fill || node.getAttribute('fill') || '')
+                        .trim().toLowerCase();
+                    if (!fill || fill === 'none' || fill === 'transparent') return false;
+                    let alpha = 1;
+                    let current = node;
+                    const svg = node.ownerSVGElement;
+                    while (current && current !== svg) {
+                        const computed = getComputedStyle(current);
+                        const fillOpacity = parseFloat(computed.fillOpacity);
+                        if (Number.isFinite(fillOpacity)) alpha *= fillOpacity;
+                        const opacity = parseFloat(computed.opacity);
+                        if (Number.isFinite(opacity)) alpha *= opacity;
+                        current = current.parentElement;
+                    }
+                    return alpha > 0;
+                };
                 const drawnBars = (root) => [...root.querySelectorAll('path')]
-                    .filter((node) => visible(node)
-                        && /z/i.test(node.getAttribute('d') || '')
-                        && (node.getAttribute('fill') || '').toLowerCase() !== 'none');
+                    .filter((node) => visible(node) && paintedFillVisible(node)
+                        && /z/i.test(node.getAttribute('d') || ''));
                 window.__viewState = () => {
                     const kpis = {};
                     let kpisOk = true;
@@ -5748,9 +5769,8 @@ FIRST_VIEW_PROBE_SCRIPT = """(() => {
                                 const chartRect = chart.getBoundingClientRect();
                                 const bars = [...svg.querySelectorAll('path')]
                                     .filter((node) => markVisible(node)
-                                        && /z/i.test(node.getAttribute('d') || '')
-                                        && (node.getAttribute('fill') || '')
-                                            .toLowerCase() !== 'none')
+                                        && paintedFillVisible(node)
+                                        && /z/i.test(node.getAttribute('d') || ''))
                                     .map((node) => {
                                         const rect = node.getBoundingClientRect();
                                         return {
@@ -5765,11 +5785,13 @@ FIRST_VIEW_PROBE_SCRIPT = """(() => {
                                 const used = new Set();
                                 let matched = 0;
                                 for (const entry of geometry) {
-                                    if (typeof entry.x !== 'number'
-                                        || typeof entry.y !== 'number') continue;
+                                    if (typeof entry.x !== 'number') continue;
                                     if (String(entry.cohorts) === '0') {
                                         // A positive rendered mark on an
-                                        // accepted-zero bin is not evidence.
+                                        // accepted-zero bin is not evidence,
+                                        // in either scale; the category centre
+                                        // stays available even without a log y
+                                        // coordinate.
                                         if (bars.some((bar) => bar.height > 2
                                             && Math.abs((bar.left + bar.right) / 2
                                                 - entry.x) <= 2.5)) {
@@ -5777,6 +5799,10 @@ FIRST_VIEW_PROBE_SCRIPT = """(() => {
                                             break;
                                         }
                                         continue;
+                                    }
+                                    if (typeof entry.y !== 'number') {
+                                        geometryOk = false;
+                                        break;
                                     }
                                     const match = bars.findIndex((bar, index) =>
                                         !used.has(index) && bar.width > 0
@@ -6672,7 +6698,7 @@ C2_GEOMETRY_PROBE_SCRIPT = """(() => {
     if (!bars.length) return;
     const positive = bars.filter((bar) => bar.getBoundingClientRect().height > 2);
     let report = null;
-    if (mode === 'control') {
+    if (mode === 'control' || mode === 'log-control') {
       report = {mode};
     } else if (mode === 'position') {
       if (!positive.length) return;
@@ -6707,6 +6733,52 @@ C2_GEOMETRY_PROBE_SCRIPT = """(() => {
         markLeft: after.left - chartRect.left,
         markCentre: after.left + after.width / 2 - chartRect.left,
         markHeight: after.height};
+    } else if (mode === 'fill-opacity') {
+      if (!positive.length) return;
+      const before = positive.map((bar) => {
+        const style = getComputedStyle(bar);
+        return {attr: bar.getAttribute('fill-opacity'), opacity: style.fillOpacity};
+      });
+      for (const bar of positive) bar.setAttribute('fill-opacity', '0');
+      const after = positive.map((bar) => getComputedStyle(bar).fillOpacity);
+      report = {mode, before, after, count: positive.length};
+    } else if (mode === 'log-zero') {
+      const geometry = JSON.parse(chart.dataset.c2Geometry || '[]');
+      const zeroIndex = geometry.findIndex((entry) => String(entry.cohorts) === '0');
+      if (zeroIndex < 0 || !positive.length) return;
+      const zero = geometry[zeroIndex];
+      // The pinned pre-fix geometry may omit the log-zero x coordinate; the
+      // category centres are evenly spaced, so interpolate it from the nearest
+      // numeric neighbours to place the mark on the real accepted-zero class.
+      let zeroX = typeof zero.x === 'number' ? zero.x : null;
+      if (zeroX === null) {
+        let before = null;
+        let after = null;
+        geometry.forEach((entry, index) => {
+          if (typeof entry.x !== 'number') return;
+          if (index < zeroIndex && (before === null
+            || index > geometry.indexOf(before))) before = entry;
+          if (index > zeroIndex && (after === null
+            || index < geometry.indexOf(after))) after = entry;
+        });
+        if (before && after) {
+          const span = geometry.indexOf(after) - geometry.indexOf(before);
+          zeroX = before.x + (after.x - before.x) * (zeroIndex - geometry.indexOf(before)) / span;
+        }
+      }
+      if (zeroX === null) return;
+      const chartRect = chart.getBoundingClientRect();
+      const source = positive[0];
+      const rect = source.getBoundingClientRect();
+      const centre = rect.left + rect.width / 2 - chartRect.left;
+      const clone = source.cloneNode(true);
+      clone.setAttribute('transform', 'translate(' + (zeroX - centre) + ' 0)');
+      source.parentNode.appendChild(clone);
+      const after = clone.getBoundingClientRect();
+      report = {mode, zeroX,
+        markLeft: after.left - chartRect.left,
+        markCentre: after.left + after.width / 2 - chartRect.left,
+        markHeight: after.height};
     }
     if (!report) return;
     applied = true;
@@ -6728,7 +6800,8 @@ def _run_c2_geometry_probe(browser: Any, origin: str, mode: str) -> dict[str, An
     page.add_init_script(FIRST_VIEW_PROBE_SCRIPT)
     page.add_init_script(C2_GEOMETRY_PROBE_SCRIPT.replace("__MODE__", mode))
     try:
-        page.goto(f"{origin}/overview", wait_until="load")
+        suffix = "?scale=log" if mode in ("log-zero", "log-control") else ""
+        page.goto(f"{origin}/overview{suffix}", wait_until="load")
         page.wait_for_selector("#overview-content")
         page.wait_for_function("() => window.__mutationReport !== null", timeout=15000)
         page.evaluate("() => window.__tryMutation()")
@@ -6808,6 +6881,41 @@ def test_rendered_c2_geometry_rejects_displacement_height_and_zero_marks(
         1,
     ], mutated["bins"]
     assert "zero" in mutated["labels"] and "90-100" in mutated["labels"], mutated["labels"]
+
+
+@pytest.mark.parametrize("mode", ["fill-opacity", "log-zero"])
+def test_c2_readiness_rejects_unpainted_bars_and_log_zero_marks(
+    chromium_browser: Any, overview_server: str, mode: str
+) -> None:
+    """AC22: readiness requires effectively painted bars and rejects a positive
+    mark on an accepted-zero class on a log axis.
+
+    For `fill-opacity` every positive bar keeps its exact geometry but is made
+    transparent; for `log-zero` a visible positive bar is centred on the
+    accepted-zero `0-10` category at `?scale=log`. Neither may produce a
+    first-view mark or an observation request, and the public predicate must
+    report the chart as not populated.
+    """
+    control_mode = "log-control" if mode == "log-zero" else "control"
+    control = _run_c2_geometry_probe(chromium_browser, overview_server, control_mode)
+    assert control["marks"] == 1, control
+    assert control["observations"] == 1, control
+    assert control["state"]["ok"] is True, control["state"]
+    assert control["state"]["chartPopulated"] is True, control["state"]
+
+    mutated = _run_c2_geometry_probe(chromium_browser, overview_server, mode)
+    report = mutated["report"]
+    assert report["mode"] == mode, report
+    if mode == "fill-opacity":
+        assert report["count"] >= 4, report
+        assert all(float(opacity) == 0 for opacity in report["after"]), report
+    else:
+        assert abs(report["markCentre"] - report["zeroX"]) <= 2.5, report
+        assert report["markHeight"] > 2, report
+    assert mutated["marks"] == 0, mutated
+    assert mutated["observations"] == 0, mutated
+    assert mutated["state"]["ok"] is False, mutated["state"]
+    assert mutated["state"]["chartPopulated"] is False, mutated["state"]
 
 
 def test_log_scale_first_view_accepts_zero_and_minimum_bins(
@@ -7249,6 +7357,93 @@ def test_phone_pager_hit_targets_with_fifty_one_rows(
         """() => (document.querySelector('#observations-page-status')?.textContent || '')
             .includes('Page 2 of 3')"""
     )
+    page.context.close()
+
+
+def test_phone_pager_brings_heading_and_range_back_into_view(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC24: paging keeps the table heading and the new range in view, with
+    focus still on the live status.
+
+    On the 51-ref fixture at 390 CSS px the pager and status can be visible
+    while the `Exposed cohort details` heading is above the viewport. Tapping
+    Next must bring the heading back, keep it and the range in view, and leave
+    focus on the status so the new range is announced once. Paging stays local:
+    no request and no history entry.
+    """
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    assert page.viewport_size == PHONE_VIEWPORT, page.viewport_size
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    page.wait_for_selector("#observations-pager")
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.evaluate(
+        """() => {
+            const heading = document.querySelector('#observations-heading');
+            const rect = heading.getBoundingClientRect();
+            const top = window.scrollY + rect.bottom + 15;
+            window.scrollTo(0, top);
+        }"""
+    )
+    before = page.evaluate(
+        """() => {
+            const box = (selector) => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return {top: rect.top, bottom: rect.bottom};
+            };
+            return {
+                height: window.innerHeight,
+                heading: box('#observations-heading'),
+                status: box('#observations-page-status'),
+                next: box('#observations-next'),
+                history: history.length,
+                href: window.location.href,
+            };
+        }"""
+    )
+    # Precondition: the range and Next are visible while the heading is above.
+    assert before["heading"]["bottom"] <= 0, before
+    assert 0 <= before["status"]["top"] < before["height"], before
+    assert 0 <= before["next"]["top"] < before["next"]["bottom"] <= before["height"], before
+    box = page.locator("#observations-next").bounding_box()
+    assert box is not None
+    page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.wait_for_function(
+        """() => (document.querySelector('#observations-page-status')?.textContent || '')
+            .includes('Page 2 of 3')"""
+    )
+    after = page.evaluate(
+        """() => {
+            const box = (selector) => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return {top: rect.top, bottom: rect.bottom};
+            };
+            return {
+                height: window.innerHeight,
+                heading: box('#observations-heading'),
+                status: box('#observations-page-status'),
+                active: document.activeElement ? document.activeElement.id : null,
+                statusText: document.querySelector('#observations-page-status').textContent,
+                statusCount: document.querySelectorAll('#observations-page-status').length,
+                history: history.length,
+                href: window.location.href,
+                rows: document.querySelectorAll('#observations-table tbody tr').length,
+            };
+        }"""
+    )
+    assert after["heading"]["top"] >= -1, after
+    assert after["heading"]["bottom"] <= after["height"], after
+    assert 0 <= after["status"]["top"] < after["height"], after
+    assert after["active"] == "observations-page-status", after
+    assert after["rows"] == 25, after
+    assert "Showing cohorts 26–50 of 51" in after["statusText"], after
+    assert after["statusText"].strip().count("Page 2 of 3") == 1, after
+    assert after["statusCount"] == 1, after
+    assert after["history"] == before["history"], (before, after)
+    assert after["href"] == before["href"], (before, after)
+    assert requests == [], requests
     page.context.close()
 
 
