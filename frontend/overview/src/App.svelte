@@ -292,6 +292,14 @@
   // A user-initiated load (Apply, Reset, Retry) owns recovery focus when it
   // fails; a direct load or history traversal does not steal focus.
   let focusOnFailure = false;
+  // Identity of the history entry the pending request committed, and whether
+  // that request was started by an explicit user action rather than a direct
+  // load or passive traversal. Scroll, focus and the Retry destination are
+  // resolved from the entry the user is actually on, so an abandoned section
+  // jump can never keep focus or redirect a later Retry.
+  let entryCounter = 0;
+  let requestEntryId = -1;
+  let requestExplicit = false;
   // The phone filter form starts closed below 768 CSS px and is a plain visible
   // form at and above that boundary.
   let phoneLayout = false;
@@ -429,7 +437,7 @@
     search: string,
     destination: string | null | undefined,
     push: boolean,
-  ): void {
+  ): number {
     // `undefined` keeps the address fragment (direct load, reload, traversal);
     // `null` deliberately drops it (Reset); a string sets the destination.
     const hash =
@@ -440,9 +448,39 @@
           : "";
     // One changed query and its destination fragment are one history entry.
     const url = `/overview${search}${hash}`;
-    const state = { overview: search, destination };
+    entryCounter += 1;
+    const state = {
+      overview: search,
+      destination,
+      id: entryCounter,
+      explicit: destination !== undefined,
+    };
     if (push) history.pushState(state, "", url);
     else history.replaceState(state, "", url);
+    return entryCounter;
+  }
+
+  function readActiveEntry(event?: PopStateEvent): {
+    id: number;
+    search: string;
+    destination: string | null;
+    explicit: boolean;
+  } {
+    // The active entry is the single source of truth for what the address
+    // denotes after traversal. A pushState entry carries its own destination;
+    // the initial document entry falls back to the fragment that loaded it.
+    const state = (event?.state ?? history.state) as {
+      overview?: unknown;
+      destination?: unknown;
+      id?: unknown;
+    } | null;
+    const search = typeof state?.overview === "string" ? state.overview : initialQuery();
+    const id = typeof state?.id === "number" ? state.id : 0;
+    let destination: string | null;
+    if (state && typeof state.destination === "string") destination = state.destination;
+    else if (state && state.destination === null) destination = null;
+    else destination = currentFragment();
+    return { id, search, destination, explicit: Boolean(state?.explicit) };
   }
 
   async function focusDestination(fragment: string | null): Promise<void> {
@@ -611,7 +649,7 @@
     destination: string | null | undefined,
     push: boolean,
   ) {
-    navigateHistory(search, destination, push);
+    return navigateHistory(search, destination, push);
   }
 
   function expectedObservationsUrl(datasetVersion: string, candidate: string): boolean {
@@ -669,6 +707,7 @@
     pendingFocusDestination = destination ?? null;
     focusIntentActive = recoverFocus;
     focusOnFailure = recoverFocus;
+    requestExplicit = recoverFocus;
     summaryController?.abort();
     const controller = new AbortController();
     summaryController = controller;
@@ -676,7 +715,7 @@
     phase = "loading";
     // The requested canonical address is committed before the request so a
     // failure, retry or version conflict keeps the query the user asked for.
-    canonicalHistoryUpdate(search, destination, push);
+    requestEntryId = canonicalHistoryUpdate(search, destination, push);
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch(`/overview/data${search}`, {
@@ -1808,6 +1847,30 @@
     window.location.reload();
   }
 
+  function resolveJourneyForEntry(active: {
+    id: number;
+    destination: string | null;
+  }): void {
+    // One central rule for scroll, focus and Retry: the active history entry
+    // decides. Back on the request's own entry keeps only the focus its own
+    // action owns; an entry pushed after the request began is a still-current
+    // explicit action and owns focus; an older entry means any action focus was
+    // abandoned and expires. Passive direct loads never acquire focus.
+    if (active.id === requestEntryId) {
+      pendingFocusDestination = requestExplicit ? active.destination : null;
+      focusIntentActive = requestExplicit;
+      focusOnFailure = requestExplicit;
+    } else if (active.id > requestEntryId) {
+      pendingFocusDestination = active.destination;
+      focusIntentActive = true;
+      focusOnFailure = true;
+    } else {
+      pendingFocusDestination = null;
+      focusIntentActive = false;
+      focusOnFailure = false;
+    }
+  }
+
   function onPopState(event: PopStateEvent) {
     // Anchor-only traversal between entries that denote the same committed
     // query is never a query change: the accepted summary, recovery state,
@@ -1820,17 +1883,13 @@
       lastRequestedSearch !== null &&
       queryIdentity(window.location.search) === queryIdentity(lastRequestedSearch)
     ) {
-      if (phase === "loading" && focusIntentActive) {
-        // The focus intent belongs to the explicit action that is still
-        // current. Passive traversal must not create or acquire one: return to
-        // the explicit action's own entry and keep its destination so a
-        // still-pending Apply is focused on acceptance, but a history-started
-        // request is never focused by traversal.
-        if (typeof event.state?.destination === "string") {
-          pendingFocusDestination = event.state.destination;
-        }
+      const active = readActiveEntry(event);
+      // A Retry follows the entry the user actually returned to, so an
+      // abandoned section jump cannot redirect it.
+      intendedDestination = active.destination;
+      if (phase === "loading") {
+        resolveJourneyForEntry(active);
       }
-      // Passive traversal never rewrites the latest explicit Retry destination.
       if (phase === "ready" || phase === "empty") {
         void restoreFragmentScroll();
       }
