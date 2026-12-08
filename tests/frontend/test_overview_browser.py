@@ -7741,6 +7741,28 @@ def _active_element_id(page: Any) -> str:
     return page.evaluate("() => document.activeElement?.id || ''")
 
 
+def _hint_text(page: Any) -> str:
+    """Return the polite pending-change text of the always-mounted status region.
+
+    AC27 keeps one role=status node mounted from the moment the form is shown,
+    so an edit updates an established live region instead of inserting a new
+    one. The node is empty exactly when the canonical draft matches the
+    committed query.
+    """
+    hint = page.locator("#filters-pending-change")
+    assert hint.count() == 1, "the pending-change status region must stay mounted"
+    assert hint.get_attribute("role") == "status"
+    return hint.inner_text().strip()
+
+
+def _wait_hint(page: Any, text: str = "Changes not applied") -> None:
+    """Wait until the established status region shows exactly `text`."""
+    page.wait_for_function(
+        "(text) => document.querySelector('#filters-pending-change')?.textContent === text",
+        arg=text,
+    )
+
+
 def _heading_below_sticky_row(page: Any, heading_id: str) -> dict[str, Any]:
     report = page.evaluate(
         """(id) => {
@@ -7763,6 +7785,11 @@ def _heading_below_sticky_row(page: Any, heading_id: str) -> dict[str, Any]:
 
 def _pager_rows(page: Any) -> list[str]:
     return [text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()]
+
+
+def _page_two_rows() -> list[str]:
+    """Exact ordered membership of the second 25-row observation page."""
+    return [_controlled_key(ref) for ref in FIFTY_ONE_REFS[25:50]]
 
 
 def sized_page(
@@ -8000,7 +8027,7 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     hint = page.locator("#filters-pending-change")
     chips = page.locator("#filter-chips li")
     accepted_cohorts = page.locator("#kpi-cohorts").inner_text().strip()
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
     assert chips.count() == 1 and "Protein" in chips.first.inner_text()
     before_requests = len(_api_urls(requests))
     before_history = page.evaluate("() => history.length")
@@ -8018,17 +8045,17 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     page.select_option("#filter-route", "Intravenous")
     assert_draft_only()
     page.select_option("#filter-route", "")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
 
     page.check("#filter-baseline")
     assert_draft_only()
     page.uncheck("#filter-baseline")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
 
     page.select_option("#filter-scale", "log")
     assert_draft_only()
     page.select_option("#filter-scale", "linear")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
 
     # Commit a route chip, then edit that same facet and an unrelated one.
     page.select_option("#filter-route", "Subcutaneous")
@@ -8036,7 +8063,7 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     page.click("#apply-overview-filters")
     page.wait_for_function("() => location.search === '?route=Subcutaneous&modality=Protein'")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
     committed_chips = page.locator("#filter-chips li")
     assert any("Subcutaneous" in text for text in committed_chips.all_inner_texts())
     assert len(_api_urls(requests)) == before_requests + 1
@@ -8047,7 +8074,7 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     assert committed_chips.count() == 2
     assert any("Subcutaneous" in text for text in committed_chips.all_inner_texts())
     page.select_option("#filter-route", "Subcutaneous")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
 
     bins = page.locator("#filter-ada-bin option").evaluate_all(
         "(nodes) => nodes.map((node) => node.value).filter(Boolean)"
@@ -8056,7 +8083,23 @@ def test_changes_not_applied_hint_tracks_the_draft_exactly(
     assert hint.is_visible()
     assert page.evaluate("() => location.search") == "?route=Subcutaneous&modality=Protein"
     page.select_option("#filter-ada-bin", "")
-    assert hint.count() == 0
+    assert _hint_text(page) == ""
+
+    # A changed-query history traversal uses the committed destination, resyncs
+    # the form and clears a dirty draft instead of carrying it across entries.
+    bins = page.locator("#filter-ada-bin option").evaluate_all(
+        "(nodes) => nodes.map((node) => node.value).filter(Boolean)"
+    )
+    page.select_option("#filter-ada-bin", bins[0])
+    assert _hint_text(page) == "Changes not applied"
+    dirty_before = len(_api_urls(requests))
+    page.go_back()
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    assert page.locator("#filter-ada-bin").input_value() == ""
+    assert page.locator("#filter-route").input_value() == ""
+    assert _hint_text(page) == ""
+    assert len(_api_urls(requests)) == dirty_before + 1
     page.context.close()
 
 
@@ -8085,7 +8128,7 @@ def test_row_action_resyncs_the_form_and_hides_stale_results(
     # The unsubmitted route draft did not enter the query and the form resynced.
     assert page.evaluate("() => location.search.includes('route=')") is False
     assert page.locator("#filter-route").input_value() == ""
-    assert page.locator("#filters-pending-change").count() == 0
+    assert _hint_text(page) == ""
     page.context.close()
 
 
@@ -8135,7 +8178,7 @@ def test_phone_filters_disclosure_and_compact_navigation(
 
     # An attempted close while the draft is dirty stays open.
     page.select_option("#filter-route", "Subcutaneous")
-    page.wait_for_selector("#filters-pending-change")
+    _wait_hint(page)
     page.locator("#phone-filters-summary").click()
     page.wait_for_function("() => document.querySelector('#phone-filters').open")
 
@@ -8144,7 +8187,7 @@ def test_phone_filters_disclosure_and_compact_navigation(
     page.wait_for_function("() => location.search.includes('route=Subcutaneous')")
     page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
-    assert page.locator("#filters-pending-change").count() == 0
+    assert _hint_text(page) == ""
     assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (2 active)"
     # Once applied, closing is allowed again; touch taps use the same native
     # disclosure semantics as the keyboard.
@@ -8396,14 +8439,16 @@ def test_pending_focus_precedence_retry_reset_and_section_override(
 
     # Reset targets the bare /overview address and clears the draft hint.
     page.select_option("#filter-scale", "log")
-    page.wait_for_selector("#filters-pending-change")
+    _wait_hint(page)
     page.click("#reset-overview")
     page.wait_for_function(
         "() => location.pathname === '/overview' && location.search === '' && location.hash === ''"
     )
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
-    page.wait_for_function("() => !document.querySelector('#filters-pending-change')")
-    assert page.locator("#filters-pending-change").count() == 0
+    page.wait_for_function(
+        "() => document.querySelector('#filters-pending-change')?.textContent.trim() === ''"
+    )
+    assert _hint_text(page) == ""
     page.context.close()
 
 
@@ -8507,7 +8552,7 @@ def test_section_traversal_of_equivalent_query_keeps_state(
     )
     assert page.locator("#c2-data").get_attribute("open") is not None
     page.select_option("#filter-route", "Intravenous")
-    page.wait_for_selector("#filters-pending-change")
+    _wait_hint(page)
     before = len(_api_urls(requests))
     history_before = page.evaluate("() => history.length")
 
@@ -8517,22 +8562,22 @@ def test_section_traversal_of_equivalent_query_keeps_state(
     page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
     assert page.evaluate("() => history.length") == history_before + 1
     assert len(_api_urls(requests)) == before
-    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    assert _pager_rows(page) == _page_two_rows()
     assert page.locator("#c2-data").get_attribute("open") is not None
     assert page.locator("#filter-route").input_value() == "Intravenous"
 
     page.go_back()
     page.wait_for_function("() => location.search === '?scale=linear' && location.hash === ''")
-    page.wait_for_selector("#filters-pending-change")
     assert len(_api_urls(requests)) == before
-    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    assert _hint_text(page) == "Changes not applied"
+    assert _pager_rows(page) == _page_two_rows()
     assert page.locator("#c2-data").get_attribute("open") is not None
     assert page.locator("#filter-route").input_value() == "Intravenous"
 
     page.go_forward()
     page.wait_for_function("() => location.hash === '#panel-c2'")
     assert len(_api_urls(requests)) == before
-    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    assert _pager_rows(page) == _page_two_rows()
 
     # A rejected query is a different committed query: traversing onto it must
     # fetch and show the invalid-filter recovery, not silently keep state.
@@ -8566,7 +8611,7 @@ def test_all_seven_section_links_activate_and_traverse_in_order(
     )
     assert page.locator("#c2-data").get_attribute("open") is not None
     page.select_option("#filter-route", "Intravenous")
-    page.wait_for_selector("#filters-pending-change")
+    _wait_hint(page)
     before = len(_api_urls(requests))
     history_before = page.evaluate("() => history.length")
 
@@ -8582,7 +8627,7 @@ def test_all_seven_section_links_activate_and_traverse_in_order(
         report = _heading_below_sticky_row(page, f"{section}-title")
         assert report["inView"], (section, report)
         assert page.evaluate("() => window.scrollY") >= 0
-        assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+        assert _pager_rows(page) == _page_two_rows()
         assert page.locator("#c2-data").get_attribute("open") is not None
         assert page.locator("#filter-route").input_value() == "Intravenous"
         assert len(_api_urls(requests)) == before
@@ -8596,7 +8641,7 @@ def test_all_seven_section_links_activate_and_traverse_in_order(
         page.go_back()
         page.wait_for_function("() => new Promise((resolve) => setTimeout(() => resolve(true), 0))")
         observed.append(page.evaluate("() => location.hash"))
-        assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+        assert _pager_rows(page) == _page_two_rows()
         assert page.locator("#c2-data").get_attribute("open") is not None
         assert page.locator("#filter-route").input_value() == "Intravenous"
     assert observed == expected, observed
@@ -8679,4 +8724,131 @@ def test_focus_and_retry_survive_traversal_and_failure(
     page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
     assert page.evaluate("() => location.pathname + location.search + location.hash") == "/overview"
     assert len(_api_urls(requests)) == reset_before + 2
+    page.context.close()
+
+
+def test_anchor_only_journeys_preserve_query_and_recovery(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: anchor-only action/traversal preserves the query, recovery and destination."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+
+    def unavailable(route: Any) -> None:
+        route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"error":"overview_unavailable"}',
+        )
+
+    # (a) Apply fails, then an explicit section jump while the recovery view is
+    # visible, then Retry. The jumped section stays the address and the Retry
+    # destination instead of reverting to the earlier Apply intent.
+    page.route("**/overview/data*", unavailable)
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#overview-unavailable")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-unavailable'")
+    before = len(_api_urls(requests))
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-unavailable'")
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous"
+    assert page.locator("#overview-unavailable").count() == 1
+    assert page.locator("#invalid-filters").count() == 0
+    assert len(_api_urls(requests)) == before
+    page.unroute("**/overview/data*")
+    retry_before = len(_api_urls(requests))
+    page.click("#summary-retry")
+    page.wait_for_function("() => document.querySelector('#panel-c6') !== null")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c6-title'")
+    assert page.evaluate("() => location.search + location.hash") == "?route=Subcutaneous#panel-c6"
+    assert page.locator("#filter-chips li").count() == 1
+    assert len(_api_urls(requests)) == retry_before + 1
+
+    # (b) A jump while the committed request is pending, then that request
+    # fails, then Back. The anchor-only traversal keeps the recovery view and
+    # starts no request; focus is not handed to a stale destination.
+    held: list[Any] = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    page.select_option("#filter-route", "Intravenous")
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#loading-overview")
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    held[0].fulfill(
+        status=503,
+        content_type="application/json",
+        body='{"error":"overview_unavailable"}',
+    )
+    page.wait_for_selector("#overview-unavailable")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-unavailable'")
+    before = len(_api_urls(requests))
+    page.unroute("**/overview/data*")
+    page.go_back()
+    page.wait_for_function(
+        "() => location.search === '?route=Intravenous'"
+        " && location.hash === '#overview-active-filters'"
+    )
+    page.wait_for_selector("#overview-unavailable")
+    assert page.locator("#invalid-filters").count() == 0
+    assert len(_api_urls(requests)) == before
+    assert page.evaluate("() => document.activeElement?.id") == "overview-unavailable"
+
+    # (c) A section jump while the initial direct load is pending is a
+    # user-initiated journey: its failure focuses recovery instead of leaving
+    # focus on the navigation link.
+    direct: list[Any] = []
+    page.route("**/overview/data*", lambda route: direct.append(route))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="domcontentloaded")
+    page.wait_for_selector("#loading-overview")
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    direct[0].fulfill(
+        status=503,
+        content_type="application/json",
+        body='{"error":"overview_unavailable"}',
+    )
+    page.wait_for_selector("#overview-unavailable")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-unavailable'")
+    page.unroute("**/overview/data*")
+
+    # (d) A section jump from a rejected query preserves that exact query and
+    # its invalid-filter recovery instead of rewriting the address.
+    page.goto(f"{overview_server}/overview?unknown=1", wait_until="load")
+    page.wait_for_selector("#invalid-filters")
+    before = len(_api_urls(requests))
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.wait_for_function("() => document.activeElement?.id === 'invalid-filters'")
+    assert page.evaluate("() => location.pathname + location.search") == "/overview?unknown=1"
+    assert page.locator("#invalid-filters").count() == 1
+    assert page.locator("#overview-unavailable").count() == 0
+    assert len(_api_urls(requests)) == before
+
+    # A newer explicit jump supersedes the earlier destination of the same
+    # pending request: one request, latest heading focused, no stale focus.
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    held.clear()
+    page.route("**/overview/data*", lambda route: held.append(route))
+    before = len(_api_urls(requests))
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#loading-overview")
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    page.locator("#overview-sections a[href='#panel-c3']").click()
+    page.wait_for_function("() => location.hash === '#panel-c3'")
+    assert len(held) == 1
+    held[0].continue_()
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c3-title'")
+    assert page.evaluate("() => location.hash") == "#panel-c3"
+    assert len(_api_urls(requests)) == before + 1
+    page.unroute("**/overview/data*")
     page.context.close()

@@ -369,6 +369,16 @@
     return canonicalSearch(queryFromUrl());
   }
 
+  function historySearch(): string {
+    // Anchor-only movement preserves the exact query the address denotes. A
+    // valid query is written in canonical form (one entry per changed query);
+    // a rejected query is kept verbatim so a section jump cannot silently
+    // repair or drop the query that produced the invalid-filter view.
+    return queryIdentity(window.location.search).startsWith("invalid:")
+      ? window.location.search
+      : committedSearch();
+  }
+
   function queryIdentity(search: string): string {
     // Two spellings of the same accepted query share one identity (key order,
     // encoding and defaults canonicalise away). Anything the typed contract
@@ -469,15 +479,27 @@
     event.preventDefault();
     if (!isSectionFragment(fragment) || fragment === ACTIVE_FILTERS_ID) return;
     // Section-only movement keeps the committed query, membership, local page
-    // and disclosure state, and never starts a request.
-    navigateHistory(committedSearch(), fragment, true);
+    // and disclosure state, and never starts a request. A rejected query is
+    // preserved verbatim so the fragment action cannot rewrite the address.
+    navigateHistory(historySearch(), fragment, true);
+    // The latest explicit destination is what a Retry must restore, whatever
+    // the current phase (pending request, recovery, or accepted summary).
+    intendedDestination = fragment;
     if (phase === "loading") {
       // An explicit section jump outranks the pending request's focus target,
-      // and a Retry after a failure keeps this destination too.
+      // and a Retry after a failure keeps this destination too. The jump makes
+      // the pending request a user-initiated journey: if it fails, recovery
+      // must be reachable instead of leaving focus on the nav link.
       pendingFocusDestination = fragment;
-      intendedDestination = fragment;
-    } else {
+      focusOnFailure = true;
+    } else if (phase === "ready" || phase === "empty") {
       void focusDestination(fragment);
+    } else if (phase === "unavailable") {
+      // Recovery views have no panel headings; keep the user on the recovery
+      // action so the retry remains reachable and focus is not stranded.
+      void focusRecovery("overview-unavailable");
+    } else if (phase === "invalid") {
+      void focusRecovery("invalid-filters");
     }
   }
 
@@ -1756,27 +1778,28 @@
   }
 
   function onPopState() {
-    // Native fragment navigation and Back/Forward between entries of the same
-    // committed query fire popstate without changing the query semantics. That
-    // is not a committed query change: the accepted summary, disclosure state,
-    // local page and observation details stay exactly as they were, and only a
-    // valid destination fragment is restored. Raw spelling differences
+    // Anchor-only traversal between entries that denote the same committed
+    // query is never a query change: the accepted summary, recovery state,
+    // disclosure state, local page and draft stay exactly as they were, and no
+    // request starts. That holds after a failure too, where the address was
+    // committed by the failed request. Raw spelling differences
     // (`?scale=linear` versus the canonical bare address) are the same query;
-    // a rejected or failed query is not.
-    const settled =
-      phase === "ready" || phase === "empty" || phase === "loading";
+    // a rejected query is not.
     if (
-      settled &&
       lastRequestedSearch !== null &&
       queryIdentity(window.location.search) === queryIdentity(lastRequestedSearch)
     ) {
-      // A traversal during a pending request retargets that request's focus to
-      // the address the user actually landed on, keeping focus consistent.
+      const fragment = currentFragment();
       if (phase === "loading") {
-        pendingFocusDestination = currentFragment();
-        intendedDestination = currentFragment();
+        // A traversal during a pending request retargets that request's focus
+        // to the address the user actually landed on, keeping focus consistent.
+        pendingFocusDestination = fragment;
       }
-      void restoreFragmentScroll();
+      // The latest explicit destination is what a later Retry must restore.
+      intendedDestination = fragment;
+      if (phase === "ready" || phase === "empty") {
+        void restoreFragmentScroll();
+      }
       return;
     }
     const params = queryFromUrl();
@@ -2452,9 +2475,7 @@
     </label>
     <div class="filter-submit">
       <button type="submit" id="apply-overview-filters">Apply filters</button>
-      {#if formDiffers}
-        <p id="filters-pending-change" class="filters-pending-change" role="status">Changes not applied</p>
-      {/if}
+      <p id="filters-pending-change" class="filters-pending-change" role="status">{formDiffers ? "Changes not applied" : ""}</p>
     </div>
   </div>
 {/snippet}
