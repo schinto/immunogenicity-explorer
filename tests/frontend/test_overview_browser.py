@@ -5693,16 +5693,30 @@ FIRST_VIEW_PROBE_SCRIPT = """(() => {
                     return style.visibility !== 'hidden' && style.display !== 'none'
                         && Number(style.opacity) !== 0;
                 };
-                // Effective painted SVG fill: resolved fill plus the product of
-                // the element's own and ancestor fill-opacity/opacity. Bars
-                // hidden with fill-opacity="0" are not evidence even when
-                // their geometry is exact.
+                // Effective painted SVG fill: resolved fill alpha plus the
+                // product of the element's own and ancestor
+                // fill-opacity/opacity. Chromium resolves SVG
+                // `fill="transparent"` to a zero-alpha colour, so the resolved
+                // alpha is parsed rather than the literal spelling.
+                const colorAlpha = (value) => {
+                    const text = (value || '').trim().toLowerCase();
+                    if (!text || text === 'none' || text === 'transparent') return 0;
+                    const match = text.match(/^(?:rgba?|hsla?)\\(([^)]*)\\)$/);
+                    if (!match) return 1;
+                    const parts = match[1].split(/[,\\s/]+/).filter(Boolean);
+                    if (parts.length >= 4) {
+                        const parsed = parseFloat(parts[3]);
+                        return Number.isFinite(parsed) ? parsed : 1;
+                    }
+                    return 1;
+                };
                 const paintedFillVisible = (node) => {
                     const style = getComputedStyle(node);
                     const fill = (style.fill || node.getAttribute('fill') || '')
                         .trim().toLowerCase();
-                    if (!fill || fill === 'none' || fill === 'transparent') return false;
-                    let alpha = 1;
+                    const fillAlpha = colorAlpha(fill);
+                    if (fillAlpha <= 0) return false;
+                    let alpha = fillAlpha;
                     let current = node;
                     const svg = node.ownerSVGElement;
                     while (current && current !== svg) {
@@ -6742,6 +6756,15 @@ C2_GEOMETRY_PROBE_SCRIPT = """(() => {
       for (const bar of positive) bar.setAttribute('fill-opacity', '0');
       const after = positive.map((bar) => getComputedStyle(bar).fillOpacity);
       report = {mode, before, after, count: positive.length};
+    } else if (mode === 'transparent-fill') {
+      // Only the solid paint spelling changes: geometry, labels, accepted
+      // metadata and KPIs stay untouched. Chromium resolves SVG
+      // `fill="transparent"` to a zero-alpha colour, not the literal keyword.
+      if (!positive.length) return;
+      const before = positive.map((bar) => getComputedStyle(bar).fill);
+      for (const bar of positive) bar.setAttribute('fill', 'transparent');
+      const after = positive.map((bar) => getComputedStyle(bar).fill);
+      report = {mode, before, after, count: positive.length};
     } else if (mode === 'log-zero') {
       const geometry = JSON.parse(chart.dataset.c2Geometry || '[]');
       const zeroIndex = geometry.findIndex((entry) => String(entry.cohorts) === '0');
@@ -6883,7 +6906,24 @@ def test_rendered_c2_geometry_rejects_displacement_height_and_zero_marks(
     assert "zero" in mutated["labels"] and "90-100" in mutated["labels"], mutated["labels"]
 
 
-@pytest.mark.parametrize("mode", ["fill-opacity", "log-zero"])
+def _resolved_color_alpha(value: str) -> float:
+    """Alpha channel of a resolved CSS colour, or 0 for none/transparent."""
+    text = (value or "").strip().lower()
+    if not text or text in {"none", "transparent"}:
+        return 0.0
+    match = re.match(r"^(?:rgba?|hsla?)\(([^)]*)\)$", text)
+    if not match:
+        return 1.0
+    parts = [part for part in re.split(r"[,\s/]+", match.group(1).strip()) if part]
+    if len(parts) >= 4:
+        try:
+            return float(parts[3])
+        except ValueError:
+            return 1.0
+    return 1.0
+
+
+@pytest.mark.parametrize("mode", ["fill-opacity", "transparent-fill", "log-zero"])
 def test_c2_readiness_rejects_unpainted_bars_and_log_zero_marks(
     chromium_browser: Any, overview_server: str, mode: str
 ) -> None:
@@ -6891,10 +6931,12 @@ def test_c2_readiness_rejects_unpainted_bars_and_log_zero_marks(
     mark on an accepted-zero class on a log axis.
 
     For `fill-opacity` every positive bar keeps its exact geometry but is made
-    transparent; for `log-zero` a visible positive bar is centred on the
-    accepted-zero `0-10` category at `?scale=log`. Neither may produce a
-    first-view mark or an observation request, and the public predicate must
-    report the chart as not populated.
+    transparent; for `transparent-fill` only the solid paint spelling changes to
+    an SVG `transparent` fill that Chromium resolves to a zero-alpha colour; for
+    `log-zero` a visible positive bar is centred on the accepted-zero `0-10`
+    category at `?scale=log`. None may produce a first-view mark or an
+    observation request, and the public predicate must report the chart as not
+    populated.
     """
     control_mode = "log-control" if mode == "log-zero" else "control"
     control = _run_c2_geometry_probe(chromium_browser, overview_server, control_mode)
@@ -6909,6 +6951,12 @@ def test_c2_readiness_rejects_unpainted_bars_and_log_zero_marks(
     if mode == "fill-opacity":
         assert report["count"] >= 4, report
         assert all(float(opacity) == 0 for opacity in report["after"]), report
+    elif mode == "transparent-fill":
+        assert report["count"] >= 4, report
+        # The mutation kept the resolved fill a solid colour but with zero
+        # alpha; the branching must be on that resolved alpha, not a literal
+        # `transparent` spelling.
+        assert all(_resolved_color_alpha(value) == 0 for value in report["after"]), report
     else:
         assert abs(report["markCentre"] - report["zeroX"]) <= 2.5, report
         assert report["markHeight"] > 2, report

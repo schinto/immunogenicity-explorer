@@ -698,14 +698,32 @@
     base: number | null;
   };
 
+  function resolvedColorAlpha(value: string): number {
+    // Alpha channel of a resolved CSS colour. Chromium resolves SVG
+    // `fill="transparent"` to e.g. `rgba(0, 0, 0, 0)`, so a literal keyword
+    // check is not enough; parse the resolved alpha instead.
+    const text = (value || "").trim().toLowerCase();
+    if (!text || text === "none" || text === "transparent") return 0;
+    const match = text.match(/^(?:rgba?|hsla?)\(([^)]*)\)$/);
+    if (!match) return 1;
+    const parts = match[1].split(/[,\s/]+/).filter(Boolean);
+    if (parts.length >= 4) {
+      const alpha = Number.parseFloat(parts[3]);
+      return Number.isFinite(alpha) ? alpha : 1;
+    }
+    return 1;
+  }
+
   function barFillIsPainted(node: Element): boolean {
-    // Effective painted fill: the resolved SVG fill and the product of the
-    // element's own (and ancestor) fill-opacity/opacity. A geometry-correct
-    // bar made invisible with `fill-opacity="0"` is not evidence.
+    // Effective painted fill: the resolved SVG fill's own alpha and the product
+    // of the element's own (and ancestor) fill-opacity/opacity. A
+    // geometry-correct bar made invisible with `fill-opacity="0"`, a
+    // zero-alpha `transparent` fill or an invisible ancestor is not evidence.
     const style = getComputedStyle(node);
     const fill = (style.fill || node.getAttribute("fill") || "").trim().toLowerCase();
-    if (!fill || fill === "none" || fill === "transparent") return false;
-    let alpha = 1;
+    const fillAlpha = resolvedColorAlpha(fill);
+    if (fillAlpha <= 0) return false;
+    let alpha = fillAlpha;
     const svg = (node as SVGElement).ownerSVGElement ?? null;
     let current: Element | null = node;
     while (current && current !== svg) {
