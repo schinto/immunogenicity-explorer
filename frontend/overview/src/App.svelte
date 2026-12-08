@@ -285,9 +285,9 @@
   // a newer request, Retry included, supersedes the previous destination.
   let pendingFocusDestination: string | null = null;
   let intendedDestination: string | null = null;
-  // An explicit section jump while a request is pending takes precedence over
-  // the request's earlier focus destination, including on failure.
-  let sectionJumpPreempted = false;
+  // A user-initiated load (Apply, Reset, Retry) owns recovery focus when it
+  // fails; a direct load or history traversal does not steal focus.
+  let focusOnFailure = false;
   // The phone filter form starts closed below 768 CSS px and is a plain visible
   // form at and above that boundary.
   let phoneLayout = false;
@@ -352,8 +352,8 @@
     return text ? `?${text}` : "";
   }
 
-  function queryFromUrl(): Record<string, string> {
-    const params = new URLSearchParams(window.location.search);
+  function queryFromSearch(search: string): Record<string, string> {
+    const params = new URLSearchParams(search);
     const result: Record<string, string> = {};
     for (const name of PARAM_ORDER) {
       if (params.has(name)) result[name] = params.get(name) ?? "";
@@ -361,8 +361,38 @@
     return result;
   }
 
+  function queryFromUrl(): Record<string, string> {
+    return queryFromSearch(window.location.search);
+  }
+
   function committedSearch(): string {
     return canonicalSearch(queryFromUrl());
+  }
+
+  function queryIdentity(search: string): string {
+    // Two spellings of the same accepted query share one identity (key order,
+    // encoding and defaults canonicalise away). Anything the typed contract
+    // rejects — an unknown or repeated key — is never equivalent to a valid
+    // query, so traversal cannot mistake it for a section-only move.
+    const params = new URLSearchParams(search);
+    for (const key of new Set(params.keys())) {
+      if (!(PARAM_ORDER as readonly string[]).includes(key)) return `invalid:${search}`;
+      if (params.getAll(key).length > 1) return `invalid:${search}`;
+    }
+    return canonicalSearch(queryFromSearch(search));
+  }
+
+  function isEffectivelyUnfilteredUrl(): boolean {
+    // True only for an address that denotes the bare, valid overview query:
+    // no unknown or repeated keys and every value is empty or a default.
+    const params = new URLSearchParams(window.location.search);
+    for (const key of new Set(params.keys())) {
+      if (!(PARAM_ORDER as readonly string[]).includes(key)) return false;
+      if (params.getAll(key).length > 1) return false;
+      const value = params.get(key) ?? "";
+      if (value !== "" && value !== DEFAULTS[key]) return false;
+    }
+    return true;
   }
 
   function isSectionFragment(fragment: string): boolean {
@@ -408,11 +438,26 @@
     target.scrollIntoView({ block: "start", behavior: "auto" });
   }
 
+  function currentFragment(): string | null {
+    // `location.hash` carries the raw fragment. A malformed percent escape is
+    // not a destination: it must resolve to nothing instead of throwing and
+    // turning a valid summary into a failure.
+    const raw = window.location.hash.slice(1);
+    if (!raw) return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    return isSectionFragment(decoded) ? decoded : null;
+  }
+
   async function restoreFragmentScroll(): Promise<void> {
     // Direct loads, reloads and history traversal restore a valid target after
     // rendering, without focusing it and without ever pulling an unfragmented
     // address back to C1/C2.
-    const fragment = decodeURIComponent(window.location.hash.slice(1));
+    const fragment = currentFragment();
     if (!fragment) return;
     await tick();
     const target = sectionTarget(fragment);
@@ -427,9 +472,10 @@
     // and disclosure state, and never starts a request.
     navigateHistory(committedSearch(), fragment, true);
     if (phase === "loading") {
-      // An explicit section jump outranks the pending request's focus target.
+      // An explicit section jump outranks the pending request's focus target,
+      // and a Retry after a failure keeps this destination too.
       pendingFocusDestination = fragment;
-      sectionJumpPreempted = true;
+      intendedDestination = fragment;
     } else {
       void focusDestination(fragment);
     }
@@ -542,9 +588,10 @@
   function failSummary(generation: number, recoveryId = "overview-unavailable"): void {
     if (generation !== summaryGeneration) return;
     phase = "unavailable";
-    // A user-initiated failure focuses its recovery heading unless an explicit
-    // section jump meanwhile took precedence over the earlier destination.
-    if (intendedDestination && !sectionJumpPreempted) {
+    // A user-initiated failure focuses its recovery heading; an explicit
+    // section jump meanwhile only changes which heading a *successful* reply
+    // would focus, never whether the failure becomes reachable.
+    if (focusOnFailure) {
       void focusRecovery(recoveryId);
     }
   }
@@ -558,6 +605,7 @@
     search: string,
     push: boolean,
     destination: string | null | undefined = undefined,
+    recoverFocus = false,
   ) {
     // A summary dataset-version conflict is latched: only an explicit page
     // reload may leave it. popstate and form actions must not resume fetching.
@@ -568,7 +616,7 @@
     // The accepted response owns this destination; a newer request replaces it.
     intendedDestination = destination ?? null;
     pendingFocusDestination = destination ?? null;
-    sectionJumpPreempted = false;
+    focusOnFailure = recoverFocus;
     summaryController?.abort();
     const controller = new AbortController();
     summaryController = controller;
@@ -593,7 +641,7 @@
         if (isInvalidFilters(body)) {
           invalidFields = [...body.fields].sort();
           phase = "invalid";
-          if (intendedDestination && !sectionJumpPreempted) {
+          if (focusOnFailure) {
             void focusRecovery("invalid-filters");
           }
           return;
@@ -1615,7 +1663,7 @@
       }
       return;
     }
-    void loadSummary(search, true, destination);
+    void loadSummary(search, true, destination, true);
   }
 
   // Single-facet actions (chart/table toggles, chip removal) act on the
@@ -1663,24 +1711,29 @@
       hide_small: "0",
       scale: "linear",
     };
-    if (committedSearch() === "") {
-      // Already unfiltered: only strip a stale fragment, without a new entry.
+    if (isEffectivelyUnfilteredUrl() && (phase === "ready" || phase === "empty")) {
+      // Already on a valid unfiltered address: only strip a stale fragment,
+      // without a new entry or a request.
       navigateHistory("", null, false);
       return;
     }
-    // Reset targets the bare /overview address: no destination fragment.
-    void loadSummary("", true, null);
+    // Reset targets the bare /overview address: no destination fragment. An
+    // invalid or failed filter state still needs a fresh request to recover.
+    void loadSummary("", true, null, true);
   }
 
   function retrySummary(event?: Event) {
     event?.preventDefault();
     if (retryPending) return;
     retryPending = true;
-    void loadSummary(lastRequestedSearch ?? initialQuery(), false, intendedDestination ?? undefined).finally(
-      () => {
-        retryPending = false;
-      },
-    );
+    void loadSummary(
+      lastRequestedSearch ?? initialQuery(),
+      false,
+      intendedDestination ?? undefined,
+      true,
+    ).finally(() => {
+      retryPending = false;
+    });
   }
 
   function retryDetails(event: Event) {
@@ -1704,17 +1757,31 @@
 
   function onPopState() {
     // Native fragment navigation and Back/Forward between entries of the same
-    // committed query fire popstate without changing the search. That is not a
-    // committed query change: the accepted summary, disclosure state, local
-    // page and observation details stay exactly as they were, and only a valid
-    // destination fragment is restored.
-    if (window.location.search === lastRequestedSearch) {
+    // committed query fire popstate without changing the query semantics. That
+    // is not a committed query change: the accepted summary, disclosure state,
+    // local page and observation details stay exactly as they were, and only a
+    // valid destination fragment is restored. Raw spelling differences
+    // (`?scale=linear` versus the canonical bare address) are the same query;
+    // a rejected or failed query is not.
+    const settled =
+      phase === "ready" || phase === "empty" || phase === "loading";
+    if (
+      settled &&
+      lastRequestedSearch !== null &&
+      queryIdentity(window.location.search) === queryIdentity(lastRequestedSearch)
+    ) {
+      // A traversal during a pending request retargets that request's focus to
+      // the address the user actually landed on, keeping focus consistent.
+      if (phase === "loading") {
+        pendingFocusDestination = currentFragment();
+        intendedDestination = currentFragment();
+      }
       void restoreFragmentScroll();
       return;
     }
     const params = queryFromUrl();
     syncForm(params);
-    void loadSummary(window.location.search, false, undefined);
+    void loadSummary(window.location.search, false, undefined, false);
   }
 
   function formatNumber(value: number | null): string {
@@ -3135,6 +3202,10 @@
       overflow-x: auto;
       overscroll-behavior-x: contain;
       -webkit-overflow-scrolling: touch;
+      /* Inline padding and scroll padding keep the 2px focus outline (3px
+         offset) inside the scrollport at either end of the row. */
+      padding-inline: 6px;
+      scroll-padding-inline: 6px;
       margin-bottom: 0.5rem;
     }
     #overview-rule {
@@ -3145,6 +3216,7 @@
       align-items: center;
       min-height: 44px;
       padding: 0.5rem 0.75rem;
+      scroll-margin-inline: 6px;
     }
     #phone-filters > summary {
       display: flex;
