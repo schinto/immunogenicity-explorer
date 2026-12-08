@@ -1391,20 +1391,40 @@ function chartNode() {
   if (mode !== "empty-chart") {
     for (const entry of geometry) {
       if (entry.cohorts > 0) {
+        // "wrong-bar" keeps the accepted labels and recorded metadata but
+        // displaces one drawn bar, so only the paint/geometry check rejects it.
+        const barRect = mode === "wrong-bar" && entry.x === 190
+          ? rect(entry.x + 40 - 10, entry.y, 20, entry.base - entry.y)
+          : rect(entry.x - 10, entry.y, 20, entry.base - entry.y);
+        // "unpainted-bars" draws the data bars at the correct geometry but
+        // with a transparent fill, so they are not painted evidence.
+        const computed = mode === "unpainted-bars"
+          ? {...barComputed(), fill: "transparent"}
+          : barComputed();
         bars.push(makeNode({
           attrs: {d: "M0 0 L1 1 Z"},
-          rect: rect(entry.x - 10, entry.y, 20, entry.base - entry.y),
-          computed: barComputed(),
+          rect: barRect,
+          computed,
         }));
       }
     }
   }
+  // "unpainted-bars" also carries a nonempty, painted, non-data path (an axis
+  // line without a close command): any-path witnesses accept the SVG, the real
+  // predicate does not treat it as a painted data bar.
+  const extras = mode === "unpainted-bars"
+    ? [makeNode({attrs: {d: "M0 200 L800 200"}, computed: barComputed()})]
+    : [];
   const texts = EXPECTED.bins.map(([key]) => makeNode({text: key, computed: textComputed()}));
-  const svg = makeNode({children: {text: texts, path: bars}});
+  const svg = makeNode({children: {text: texts, path: bars.concat(extras)}});
   for (const bar of bars) bar.ownerSVGElement = svg;
+  for (const extra of extras) extra.ownerSVGElement = svg;
   let bins = EXPECTED.bins.map(([key, cohorts]) => ({key, cohorts}));
   let recorded = geometry;
-  if (mode === "wrong-bin" || mode === "stale") {
+  // "wrong-bin" is a recorded-metadata mismatch. "stale" keeps the accepted
+  // metadata and instead moves a drawn bar after valid readiness callbacks, so
+  // the mark has to evaluate the current geometry rather than stale metadata.
+  if (mode === "wrong-bin") {
     bins = bins.map((entry, index) => (
       index === 3 ? {key: entry.key, cohorts: entry.cohorts + 1} : entry
     ));
@@ -1492,6 +1512,18 @@ clock = 10.1;
 schedule(() => {}, "ready-second");
 flush(); flush();
 clock = 10.15;
+if (mode === "stale") {
+  // The view was valid at both readiness callbacks; displace a drawn data bar
+  // before the mark so the mark must evaluate the current geometry instead of
+  // trusting the recorded metadata.
+  const chart = nodes["#c2-chart"];
+  const svg = chart.querySelector("svg");
+  const bars = svg.querySelectorAll("path");
+  if (bars.length) {
+    bars[0]._rect = rect(bars[0]._rect.left + 60, bars[0]._rect.top,
+      bars[0]._rect.width, bars[0]._rect.height);
+  }
+}
 if (mode === "request-before-mark") {
   globalThis.fetch("/overview/observations?dataset_version=1.0.0");
 }
@@ -1593,6 +1625,8 @@ def test_chart_init_fallback_is_accepted_without_opening_a_disclosure(tmp_path: 
     [
         "hidden-chart",
         "empty-chart",
+        "wrong-bar",
+        "unpainted-bars",
         "wrong-bin",
         "stale",
         "hidden-fallback",
@@ -1612,6 +1646,35 @@ def test_unaccepted_c2_evidence_never_qualifies(tmp_path: Path, mode: str) -> No
     assert measure.first_view_failure(trace, EXPECTED) == "visible-content", trace
     if mode == "table-only":
         assert trace["legacy_rows_ok"] is True
+
+
+@pytest.mark.parametrize("mode", ["wrong-bar", "unpainted-bars", "stale"])
+def test_painted_bin_geometry_at_the_mark_is_required(tmp_path: Path, mode: str) -> None:
+    """Accepted metadata and visible labels alone cannot prove the first view.
+
+    Each control keeps the exact accepted ``c2Bins``/``c2Geometry`` metadata and
+    the visible class labels, and fails only through the drawn-bar evidence:
+    ``wrong-bar`` displaces one painted data bar, ``unpainted-bars`` paints the
+    data bars transparent beside a painted non-data axis path, and ``stale``
+    starts valid and moves a bar before the mark.  A witness reduced to any SVG
+    path would accept all three, so the rejection must come from the real
+    paint/geometry predicate through ``first_view_failure``.
+    """
+    trace = _execute_injected_hook(tmp_path, mode)
+    snapshot = trace["snapshot"]
+    expected_bins = [
+        {"label": label, "count": str(count), "visible": True} for label, count in EXPECTED["bins"]
+    ]
+    # The recorded metadata and labels were accepted; only the painted bars fail.
+    assert snapshot["bins"] == expected_bins, trace
+    assert snapshot["chartPopulated"] is False, trace
+    assert snapshot["fallbackVisible"] is False, trace
+    assert snapshot["ok"] is False, trace
+    assert measure.first_view_failure(trace, EXPECTED) == "visible-content", trace
+    if mode == "stale":
+        # Both readiness callbacks ran while the view was still valid; the
+        # rejection is the geometry at the mark, not a metadata mismatch.
+        assert [frame["visible"] for frame in trace["frames"]] == [True, True], trace
 
 
 @pytest.mark.parametrize(
