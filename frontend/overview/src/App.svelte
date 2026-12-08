@@ -1746,11 +1746,19 @@
       : "No eligible Subcutaneous cohorts match the current filters.";
   }
 
+  function c4ChartAriaLabel(): string {
+    // The accessible name states exactly which routes the surviving chart
+    // plots, so a one-route view does not announce the removed route.
+    const arms = acrossStudies().map(([arm]) => arm);
+    if (arms.length === 2) return "SC and IV rates across studies";
+    return `${arms[0]} rates across studies`;
+  }
+
   function c4ContrastEmptyReason(): string {
     // Explanations derive from the committed route filter and the accepted
     // payload, never from a pending or failed detail request. The wording
     // never promises that removing a filter will produce a pair.
-    const route = queryFromUrl().route ?? "";
+    const route = summary?.query?.route ?? "";
     if (route === "Subcutaneous") {
       return "The current route filter only permits Subcutaneous; a within-trial contrast needs both SC and IV arms.";
     }
@@ -2308,7 +2316,12 @@
         symbol: row.symbol,
       }));
       const host = chartNodes.get("c4-chart");
-      if (host) host.dataset.coordinates = JSON.stringify(coordinates);
+      if (host) {
+        host.dataset.coordinates = JSON.stringify(coordinates);
+        // The applied category axis, exposed separately from the data points
+        // so a retained empty route tick cannot hide behind plotted rows.
+        host.dataset.categories = JSON.stringify(arms);
+      }
       c4.setOption(
         {
           animation: false,
@@ -2800,7 +2813,7 @@
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           {#if acrossStudies().length}
-            <div class="chart" id="c4-chart" use:chartHost role="img" aria-label="SC and IV rates across studies"></div>
+            <div class="chart" id="c4-chart" use:chartHost role="img" aria-label={c4ChartAriaLabel()}></div>
             {#if c4MissingRouteText()}
               <p id="c4-across-missing-route">{c4MissingRouteText()}</p>
             {/if}
@@ -2809,6 +2822,11 @@
           {/if}
           {#if summary.panels.c4.contrasts.length}
             <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+          {:else}
+            <div id="c4-contrast-empty" class="c4-contrast-empty">
+              <h3 id="c4-contrast-empty-title">Within-trial contrast</h3>
+              <p id="c4-no-contrasts">No eligible within-trial contrasts. {c4ContrastEmptyReason()}</p>
+            </div>
           {/if}
           {#if acrossStudies().length}
           <details class="chart-data" id="c4-across-data" bind:open={c4AcrossOpen}>
@@ -2858,6 +2876,7 @@
             {/if}
           </details>
           {/if}
+          {#if summary.panels.c4.contrasts.length}
           <details class="chart-data" id="c4-contrasts-data" bind:open={c4ContrastOpen}>
             <summary>View C4 within-trial contrast data</summary>
             {#if c4ContrastOpen}
@@ -2878,7 +2897,6 @@
               </div>
             {/if}
           </div>
-          {#if summary.panels.c4.contrasts.length}
             <table id="c4-contrasts-table">
               <caption>Within-trial SC minus IV median differences in percentage points</caption>
               <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
@@ -2888,11 +2906,9 @@
                 {/each}
               </tbody>
             </table>
-          {:else}
-            <p id="c4-no-contrasts">No eligible within-trial contrasts. {c4ContrastEmptyReason()}</p>
-          {/if}
             {/if}
           </details>
+          {/if}
           <details class="why"><summary>Why this view? — C4 Within trial vs across studies</summary><p>{WHY.c4} {#each WHY_REFS.c4 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
         </section>
 
