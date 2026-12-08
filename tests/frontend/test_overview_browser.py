@@ -9121,6 +9121,9 @@ def test_modified_section_activation_keeps_native_link_behaviour(
     with page.context.expect_page() as opened:
         link.click(modifiers=["Control"])
     new_page = opened.value
+    # A modified click first opens about:blank, then navigates; wait for the
+    # destination rather than the initial empty document's load state.
+    new_page.wait_for_url(re.compile(r"#panel-c6$"))
     new_page.wait_for_load_state("load")
     assert new_page.url.endswith("#panel-c6"), new_page.url
     new_page.close()
