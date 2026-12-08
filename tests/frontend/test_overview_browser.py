@@ -20,6 +20,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 import urllib.request
 import warnings
@@ -215,13 +216,15 @@ def _rows() -> list[dict[str, str]]:
     return rows
 
 
-def _write_dataset(directory: Path) -> None:
+def _write_dataset(directory: Path, rows: Sequence[dict[str, str]] | None = None) -> None:
     therapeutics = [
         _therapeutic(),
         _therapeutic(**{"Therapeutic ID": "T2", "Protein Modality": "Monoclonal antibody"}),
         _therapeutic(**{"Therapeutic ID": "T3", "Protein Modality": "Monoclonal Antibody"}),
     ]
-    (directory / "clinical_trials.csv").write_bytes(_csv_bytes(data_v2.CLINICAL_FIELDS, _rows()))
+    (directory / "clinical_trials.csv").write_bytes(
+        _csv_bytes(data_v2.CLINICAL_FIELDS, _rows() if rows is None else rows)
+    )
     (directory / "therapeutics.csv").write_bytes(
         _csv_bytes(data_v2.THERAPEUTIC_FIELDS, therapeutics)
     )
@@ -261,6 +264,36 @@ def _write_dataset(directory: Path) -> None:
             ],
         )
     )
+
+
+@contextlib.contextmanager
+def _scoped_dataset(directory: Path, rows: Sequence[dict[str, str]]) -> Iterator[None]:
+    """Serve one controlled source variant for a single test.
+
+    The session server reads the snapshot from ``IDA_DATA_DIR`` per request,
+    so a scoped dataset gives the nonmatching-route and neither-route cases a
+    real, internally consistent summary and observation payload instead of a
+    fabricated response.
+    """
+    _write_dataset(directory, rows)
+    digests = {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        for name in V2_RUNTIME_FILES
+    }
+    original_files = data_v2.FILES
+    previous = os.environ.get("IDA_DATA_DIR")
+    data_v2.FILES = {**data_v2.FILES, **digests}
+    os.environ["IDA_DATA_DIR"] = str(directory)
+    api_v2.reset_v2_cache()
+    try:
+        yield
+    finally:
+        data_v2.FILES = original_files
+        if previous is None:
+            os.environ.pop("IDA_DATA_DIR", None)
+        else:
+            os.environ["IDA_DATA_DIR"] = previous
+        api_v2.reset_v2_cache()
 
 
 def _controlled_cohorts() -> list[Cohort]:
@@ -4384,11 +4417,15 @@ def test_c4_scoped_failure_recovery_version_and_no_contrast(
     assert versioned.locator("#c4-across-data").get_attribute("open") is None
     versioned.context.close()
 
-    # The existing no-contrast message is preserved inside the contrasts
-    # disclosure only.
+    # The existing no-contrast message is preserved as a visible, scoped
+    # explanation in place of the empty contrast axes; no disclosure
+    # advertises contrast data that does not exist.
     def drop_contrasts(route: Any) -> None:
         def mutate(body: dict[str, Any]) -> None:
             body["panels"]["c4"]["contrasts"] = []
+            body["panels"]["c4"]["matched_trials"] = 0
+            body["panels"]["c4"]["matched_inns"] = 0
+            body["panels"]["c4"]["excluded_conflicting_arms"] = 0
 
         _mutated_summary(route, mutate)
 
@@ -4396,13 +4433,771 @@ def test_c4_scoped_failure_recovery_version_and_no_contrast(
     no_contrast.route("**/overview/data*", drop_contrasts)
     no_contrast.goto(f"{overview_server}/overview", wait_until="load")
     no_contrast.wait_for_selector("#c2-chart[data-c2-state='ready']")
-    no_contrast.locator("#c4-contrasts-data > summary").click()
     message = no_contrast.locator("#c4-no-contrasts")
     message.wait_for()
     assert message.is_visible()
     assert "no eligible within-trial contrasts" in message.inner_text().lower()
+    assert no_contrast.locator("#c4-contrast-empty-title").is_visible()
+    assert no_contrast.locator("#c4-contrasts-data").count() == 0
     assert no_contrast.locator("#c4-contrasts-table").count() == 0
+    assert no_contrast.locator("#c4-difference-chart").count() == 0
+    assert "0 matching trials" in no_contrast.locator("#c4-totals").inner_text()
     no_contrast.context.close()
+
+
+def _serve_payload(page: Any, payload: dict[str, Any], mutate: Any) -> None:
+    """Fulfil every summary request with one mutated copy of ``payload``."""
+
+    def handler(route: Any) -> None:
+        body = json.loads(json.dumps(payload))
+        mutate(body)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+    page.route("**/overview/data*", handler)
+
+
+def _summary_mutation(page: Any, mutate: Any) -> None:
+    """Fulfil the summary with the real response body, then mutate it."""
+
+    def handler(route: Any) -> None:
+        _mutated_summary(route, mutate)
+
+    page.route("**/overview/data*", handler)
+
+
+def _ensure_open(page: Any, selector: str) -> None:
+    """Open a native disclosure only when it is not already open."""
+    node = page.locator(selector)
+    if node.get_attribute("open") is None:
+        node.locator(":scope > summary").click()
+
+
+def _c4_axis_labels(page: Any, expected: list[str]) -> list[str]:
+    """Read the applied category axis from the rendered SVG, not a data attribute.
+
+    ECharts renders y-axis category labels as end-anchored SVG ``text`` nodes.
+    Reading those nodes observes the axis the chart actually applied, so an
+    extra empty route tick is visible even when it carries no plotted point.
+    """
+    page.wait_for_function(
+        """({selector, expected}) => {
+            const actual = [...document.querySelectorAll(selector)]
+                .map((node) => node.textContent.trim());
+            return actual.length === expected.length
+                && actual.every((label, index) => label === expected[index]);
+        }""",
+        arg={"selector": '#c4-chart svg text[text-anchor="end"]', "expected": expected},
+    )
+    return page.locator('#c4-chart svg text[text-anchor="end"]').evaluate_all(
+        "nodes => nodes.map((node) => node.textContent.trim())"
+    )
+
+
+def _wait_ready_view(page: Any) -> None:
+    """Wait for the accepted summary and its observation snapshot."""
+    page.wait_for_selector("#observations-table")
+
+
+def _open_filter_form(page: Any) -> None:
+    node = page.locator("#phone-filters")
+    if node.count() and node.get_attribute("open") is None:
+        page.locator("#phone-filters-summary").click()
+
+
+def _apply_route(page: Any, route_value: str, *, expected_search: str | None = None) -> None:
+    """Apply one route filter through the real form, as a user would."""
+    _open_filter_form(page)
+    page.select_option("#filter-route", route_value)
+    page.click("#apply-overview-filters")
+    search = expected_search or f"?route={route_value}"
+    page.wait_for_function("(q) => window.location.search === q", arg=search)
+    page.wait_for_selector("#c4-across-missing-route")
+    _wait_ready_view(page)
+
+
+def test_c4_route_filter_retains_one_route_and_explains_missing_contrast(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: an SC-only or IV-only filter removes the true pair by construction.
+
+    Each case starts from the genuine pair, applies the exact filter through the
+    form, then checks the applied axis, exact retained series and table
+    membership, the visible contrast explanation, zero totals and the copy.
+    """
+    reasons: list[str] = []
+    for route_filter, present_arm, missing_route, absent_arm in (
+        ("Subcutaneous", "SC", "Intravenous", "IV"),
+        ("Intravenous", "IV", "Subcutaneous", "SC"),
+    ):
+        page = open_page(chromium_browser)
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        _wait_ready_view(page)
+        # The true match exists before the filter: one SC/IV pair, one contrast.
+        page.wait_for_selector("#c4-difference-chart")
+        assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+            "SC across studies",
+            "IV across studies",
+        ]
+        assert page.locator("#c4-no-contrasts").count() == 0
+        assert page.locator("#c4-contrast-empty").count() == 0
+        assert page.locator("#c4-contrasts-data").count() == 1
+        assert page.locator("#c4-contrasts-table").count() == 0
+
+        _apply_route(page, route_filter)
+
+        payload = _summary_payload(overview_server, f"?route={route_filter}")
+        c4 = payload["panels"]["c4"]
+        assert payload["state"] == "ready", payload["state"]
+        assert c4["contrasts"] == [], c4["contrasts"]
+        assert c4["matched_trials"] == 0 and c4["matched_inns"] == 0, c4
+        assert c4["across_studies"][present_arm.lower()], c4["across_studies"]
+        assert c4["across_studies"][absent_arm.lower()] == [], c4["across_studies"]
+        expected = _c4_expected(payload)
+        assert expected and all(row["arm"] == present_arm for row in expected)
+
+        coordinates = json.loads(
+            page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
+        )
+        assert_c4_coordinate_mapping(coordinates, expected)
+        series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
+        assert_c4_rendered_series(series, expected)
+        # The applied axis carries only the retained route; no empty tick.
+        assert _c4_axis_labels(page, [f"{present_arm} across studies"]) == [
+            f"{present_arm} across studies"
+        ]
+
+        # Exact retained across-studies table membership, reached by opening
+        # only the populated disclosure.
+        _ensure_open(page, "#c4-across-data")
+        page.wait_for_selector("#c4-across-studies-table")
+        rendered_rows = page.locator("#c4-across-studies-table tbody tr").evaluate_all(
+            """(rows) => rows.map((row) => ({
+                arm: row.querySelector('th').textContent.trim(),
+                cohort: row.querySelectorAll('td')[0].textContent.trim(),
+            }))"""
+        )
+        observations = _observation_rows(overview_server, f"?route={route_filter}")
+        assert [(row["arm"], row["cohort"]) for row in rendered_rows] == [
+            (row["arm"], _observation_label(observations[row["ref"]])) for row in expected
+        ]
+
+        note = page.locator("#c4-across-missing-route")
+        assert note.is_visible()
+        assert missing_route in note.inner_text()
+        totals = page.locator("#c4-totals").inner_text()
+        assert "0 matching trials" in totals and "0 matching INNs" in totals, totals
+
+        # The empty contrast axes and their data equivalent are replaced by a
+        # visible, scoped explanation. Nothing advertises hidden contrast data.
+        assert page.locator("#c4-difference-chart").count() == 0
+        assert page.locator("#c4-contrasts-data").count() == 0
+        assert page.locator("#c4-contrasts-table").count() == 0
+        assert page.locator("#c4-contrast-empty-title").is_visible()
+        message = page.locator("#c4-no-contrasts")
+        assert message.is_visible()
+        text = message.inner_text()
+        assert "No eligible within-trial contrasts" in text
+        assert route_filter in text
+        assert "both SC and IV arms" in text
+        lowered = text.lower()
+        assert "reset" not in lowered and "clear" not in lowered and "guarantee" not in lowered
+        reasons.append(text)
+        page.context.close()
+
+    assert reasons[0] != reasons[1], reasons
+
+
+def test_c4_both_routes_without_eligible_pair_is_coherent(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: both routes exposed, no eligible pair, zero match totals."""
+    search = "?ada_bin=20-30"
+    payload = _summary_payload(overview_server, search)
+    c4 = payload["panels"]["c4"]
+    assert payload["state"] == "ready", payload["state"]
+    assert c4["across_studies"]["sc"] and c4["across_studies"]["iv"], c4["across_studies"]
+    assert c4["contrasts"] == [], c4["contrasts"]
+    assert c4["matched_trials"] == 0 and c4["matched_inns"] == 0, c4
+    expected = _c4_expected(payload)
+
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview{search}", wait_until="load")
+    _wait_ready_view(page)
+    assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+        "SC across studies",
+        "IV across studies",
+    ]
+    coordinates = json.loads(page.locator("#c4-chart").get_attribute("data-coordinates") or "[]")
+    assert_c4_coordinate_mapping(coordinates, expected)
+    series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
+    assert_c4_rendered_series(series, expected)
+
+    assert page.locator("#c4-across-missing-route").count() == 0
+    assert page.locator("#c4-across-empty").count() == 0
+    assert page.locator("#c4-difference-chart").count() == 0
+    assert page.locator("#c4-contrasts-data").count() == 0
+    totals = page.locator("#c4-totals").inner_text()
+    assert "0 matching trials" in totals and "0 matching INNs" in totals, totals
+    message = page.locator("#c4-no-contrasts")
+    assert message.is_visible()
+    text = message.inner_text()
+    assert "same trial" in text and "distinct arms" in text
+    lowered = text.lower()
+    assert "reset" not in lowered and "clear" not in lowered and "guarantee" not in lowered
+    page.context.close()
+
+
+def test_c4_nonmatching_route_replaces_axes_with_exact_route_reason(
+    chromium_browser: Any, overview_server: str, tmp_path: Path
+) -> None:
+    """AC28: a supported non-exact route exposes rows but no SC/IV C4 side."""
+    rows = [dict(row) for row in _rows()]
+    for row in rows:
+        if row["IDC Row identifier"] == "CT1003_A1_001":
+            row["Therapeutic Route of Administration"] = "Oral"
+    with _scoped_dataset(tmp_path, rows):
+        page = open_page(chromium_browser)
+        page.goto(f"{overview_server}/overview?route=Oral", wait_until="load")
+        _wait_ready_view(page)
+        payload = _summary_payload(overview_server, "?route=Oral")
+        c4 = payload["panels"]["c4"]
+        assert payload["state"] == "ready", payload["state"]
+        assert c4["across_studies"]["sc"] == [] and c4["across_studies"]["iv"] == [], c4
+        assert c4["contrasts"] == [], c4["contrasts"]
+        assert c4["matched_trials"] == 0 and c4["matched_inns"] == 0, c4
+        # Other exposed results remain: this is not an empty overview.
+        assert page.locator("#kpi-cohorts").inner_text().strip() == "1"
+        assert page.locator("#observations-table tbody tr").count() == 1
+
+        assert page.locator("#c4-chart").count() == 0
+        assert page.locator("#c4-difference-chart").count() == 0
+        assert page.locator("#c4-contrasts-data").count() == 0
+        empty = page.locator("#c4-across-empty")
+        assert empty.is_visible()
+        assert "No eligible Subcutaneous or Intravenous cohorts" in empty.inner_text()
+        message = page.locator("#c4-no-contrasts")
+        assert message.is_visible()
+        assert "exact Subcutaneous and Intravenous routes" in message.inner_text()
+        totals = page.locator("#c4-totals").inner_text()
+        assert "0 matching trials" in totals and "0 matching INNs" in totals, totals
+        page.context.close()
+
+
+def test_c4_neither_route_with_other_exposed_results_hides_empty_axes(
+    chromium_browser: Any, overview_server: str, tmp_path: Path
+) -> None:
+    """AC28: no SC/IV arm anywhere hides both empty axes and explains why."""
+    rows = [dict(row) for row in _rows()]
+    for row in rows:
+        row["Therapeutic Route of Administration"] = "Oral"
+    with _scoped_dataset(tmp_path, rows):
+        page = open_page(chromium_browser)
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        _wait_ready_view(page)
+        payload = _summary_payload(overview_server)
+        c4 = payload["panels"]["c4"]
+        assert payload["state"] == "ready", payload["state"]
+        assert c4["across_studies"]["sc"] == [] and c4["across_studies"]["iv"] == [], c4
+        assert c4["contrasts"] == [], c4["contrasts"]
+        assert c4["matched_trials"] == 0 and c4["matched_inns"] == 0, c4
+        assert int(page.locator("#kpi-cohorts").inner_text().strip()) > 0
+        assert page.locator("#observations-table tbody tr").count() > 0
+
+        assert page.locator("#c4-chart").count() == 0
+        assert page.locator("#c4-difference-chart").count() == 0
+        assert page.locator("#c4-contrasts-data").count() == 0
+        empty = page.locator("#c4-across-empty")
+        assert empty.is_visible()
+        assert "No eligible Subcutaneous or Intravenous cohorts" in empty.inner_text()
+        message = page.locator("#c4-no-contrasts")
+        assert message.is_visible()
+        assert "same trial" in message.inner_text()
+        totals = page.locator("#c4-totals").inner_text()
+        assert "0 matching trials" in totals and "0 matching INNs" in totals, totals
+        page.context.close()
+
+
+def test_c4_populated_summary_keeps_contrast_axes_when_observations_are_held_or_failed(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: pending or failed observations never become a scientific no-match."""
+    for mode in ("held", "failed"):
+        page = open_page(chromium_browser)
+        held: list[Any] = []
+        if mode == "held":
+            page.route("**/overview/observations*", _hold_routes(held))
+        else:
+            page.route("**/overview/observations*", lambda route: route.abort())
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        page.wait_for_selector("#c2-chart[data-c2-state='ready']")
+        page.wait_for_selector("#c4-difference-chart")
+        assert page.locator("#c4-no-contrasts").count() == 0, mode
+        assert page.locator("#c4-contrast-empty").count() == 0, mode
+        assert page.locator("#c4-contrasts-data").count() == 1, mode
+        assert page.locator("#c4-across-missing-route").count() == 0, mode
+        assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+            "SC across studies",
+            "IV across studies",
+        ], mode
+        if mode == "held":
+            assert page.locator("#loading-observations").count() == 1
+            for route in held:
+                route.abort()
+        else:
+            page.wait_for_selector("#observations-unavailable")
+        # The terminal detail state still does not fabricate a C4 no-match.
+        assert page.locator("#c4-no-contrasts").count() == 0, mode
+        assert page.locator("#c4-difference-chart").count() == 1, mode
+        page.context.close()
+
+
+def test_c4_true_match_keeps_contrast_axes_and_exact_group(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: the unchanged true match renders its contrast axes and group."""
+    payload = _summary_payload(overview_server)
+    c4 = payload["panels"]["c4"]
+    assert c4["contrasts"], "the controlled fixture must keep a true pair"
+    assert c4["matched_trials"] > 0 and c4["matched_inns"] > 0
+    expected = _c4_expected(payload)
+
+    page = open_page(chromium_browser)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    _wait_ready_view(page)
+    page.wait_for_selector("#c4-difference-chart")
+    assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+        "SC across studies",
+        "IV across studies",
+    ]
+    coordinates = json.loads(page.locator("#c4-chart").get_attribute("data-coordinates") or "[]")
+    assert_c4_coordinate_mapping(coordinates, expected)
+    series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
+    assert_c4_rendered_series(series, expected)
+    assert page.locator("#c4-contrast-empty").count() == 0
+    assert page.locator("#c4-no-contrasts").count() == 0
+    assert page.locator("#c4-across-missing-route").count() == 0
+    totals = page.locator("#c4-totals").inner_text()
+    assert f"{c4['matched_trials']} matching trials" in totals
+    assert "0 matching trials" not in totals
+    _ensure_open(page, "#c4-contrasts-data")
+    page.wait_for_selector("#c4-contrasts-table")
+    assert_c4_contrast_groups(page, c4["contrasts"])
+    page.context.close()
+
+
+def test_integrated_desktop_journeys_across_engines_and_themes(
+    all_browsers: dict[str, Any], overview_server: str
+) -> None:
+    """AC29: disclosure, Apply, C4 empty state and history parity on desktop."""
+    for engine_name, engine in all_browsers.items():
+        for scheme in ("light", "dark"):
+            page = open_page(engine, scheme=scheme)
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            _wait_ready_view(page)
+
+            # Keyboard opens the populated native disclosure and keeps focus.
+            summary = page.locator("#c4-contrasts-data > summary")
+            summary.focus()
+            page.keyboard.press("Enter")
+            page.wait_for_selector("#c4-contrasts-table")
+            assert page.locator("#c4-contrasts-table tbody tr").count() == 1, (
+                engine_name,
+                scheme,
+            )
+            assert (
+                page.evaluate(
+                    "() => document.activeElement === "
+                    "document.querySelector('#c4-contrasts-data > summary')"
+                )
+                is True
+            ), (engine_name, scheme)
+
+            # Real Apply through the form keeps the accepted chip group focused.
+            page.select_option("#filter-route", "Intravenous")
+            page.click("#apply-overview-filters")
+            page.wait_for_function(
+                "() => window.location.search === '?route=Intravenous&baseline=1'"
+            )
+            page.wait_for_selector("#c4-across-missing-route")
+            _wait_ready_view(page)
+            assert page.evaluate("() => document.activeElement.id") == (
+                "overview-active-filters"
+            ), (engine_name, scheme)
+            assert page.locator("#c4-no-contrasts").is_visible(), (engine_name, scheme)
+            assert page.locator("#c4-contrast-empty-title").is_visible(), (engine_name, scheme)
+            assert page.locator("#c4-difference-chart").count() == 0, (engine_name, scheme)
+            assert page.locator("#c4-contrasts-data").count() == 0, (engine_name, scheme)
+            assert _c4_axis_labels(page, ["IV across studies"]) == ["IV across studies"], (
+                engine_name,
+                scheme,
+            )
+            assert "0 matching trials" in page.locator("#c4-totals").inner_text()
+
+            report = layout_offenders(page)
+            assert report["offenders"] == [], (engine_name, scheme, report["offenders"])
+            assert report["intrinsic"] == [], (engine_name, scheme, report["intrinsic"])
+
+            # Back restores the genuine pair and its axes from history.
+            page.go_back()
+            page.wait_for_function("() => window.location.search === '?baseline=1'")
+            page.wait_for_selector("#c4-difference-chart")
+            _wait_ready_view(page)
+            assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+                "SC across studies",
+                "IV across studies",
+            ], (
+                engine_name,
+                scheme,
+            )
+            assert page.locator("#c4-no-contrasts").count() == 0, (engine_name, scheme)
+            page.context.close()
+
+
+def test_integrated_phone_journeys_across_profiles_and_themes(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+) -> None:
+    """AC29: closed filters, dirty close, Apply, C4 reason and touch targets."""
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            _wait_ready_view(page)
+            filters = page.locator("#phone-filters")
+            assert filters.get_attribute("open") is None, (name, scheme)
+            chips = page.locator("#filter-chips li").count()
+            assert page.locator("#phone-filters-summary").inner_text().strip() == (
+                f"Filters ({chips} active)"
+            ), (name, scheme)
+
+            # Tap opens the form; an edit without Apply plus a close attempt
+            # keeps the form and hint visible and leaves the chips unchanged.
+            page.locator("#phone-filters-summary").tap()
+            assert filters.get_attribute("open") is not None, (name, scheme)
+            page.select_option("#filter-route", "Intravenous")
+            page.wait_for_function(
+                "() => document.querySelector('#filters-pending-change')"
+                "?.textContent.trim() === 'Changes not applied'"
+            )
+            page.locator("#phone-filters-summary").tap()
+            page.wait_for_function("() => document.querySelector('#phone-filters')?.open === true")
+            assert page.locator("#phone-filters-summary").inner_text().strip() == (
+                f"Filters ({chips} active)"
+            ), (name, scheme)
+
+            page.click("#apply-overview-filters")
+            page.wait_for_function(
+                "() => window.location.search === '?route=Intravenous&baseline=1'"
+            )
+            page.wait_for_selector("#c4-across-missing-route")
+            _wait_ready_view(page)
+            page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+            page.wait_for_function(
+                "(n) => document.querySelectorAll('#filter-chips li').length === n",
+                arg=chips + 1,
+            )
+            assert page.locator("#phone-filters-summary").inner_text().strip() == (
+                f"Filters ({chips + 1} active)"
+            ), (name, scheme)
+
+            # Touch the C4 section link: the visible empty contrast explanation
+            # arrives without opening any disclosure.
+            page.locator("#overview-sections a[href='#panel-c4']").tap()
+            page.wait_for_function("() => document.activeElement.id === 'panel-c4-title'")
+            assert page.locator("#c4-contrast-empty-title").is_visible(), (name, scheme)
+            assert page.locator("#c4-no-contrasts").is_visible(), (name, scheme)
+            assert page.locator("#c4-difference-chart").count() == 0, (name, scheme)
+            assert page.locator("#c4-contrasts-data").count() == 0, (name, scheme)
+            assert _c4_axis_labels(page, ["IV across studies"]) == ["IV across studies"], (
+                name,
+                scheme,
+            )
+
+            report = layout_offenders(page)
+            assert report["offenders"] == [], (name, scheme, report["offenders"])
+            assert report["intrinsic"] == [], (name, scheme, report["intrinsic"])
+            assert_phone_state(page, {"filters": PHONE_FILTER_FORM})
+            page.context.close()
+
+
+def test_c4_exposed_empty_view_explains_both_routes(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: a valid exposed-empty C4 view names both absent routes and reasons.
+
+    Reproduces the real controlled fixture at the measured 390 CSS px Pixel 7
+    Chromium profile and reaches C4 through its real section link, not a
+    prefilled fragment, so the panel a user lands on is what is asserted.
+    """
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    page.goto(f"{overview_server}/overview?route=Intravenous&year=2002", wait_until="load")
+    page.wait_for_selector("#overview-empty")
+    page.locator("#overview-sections a[href='#panel-c4']").tap()
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c4-title'")
+
+    across = page.locator("#c4-across-empty")
+    assert across.is_visible()
+    assert across.inner_text().strip() == (
+        "No eligible Subcutaneous or Intravenous cohorts match the current filters."
+    )
+    totals = page.locator("#c4-totals").inner_text()
+    assert "0 matching trials" in totals
+    assert "0 matching INNs" in totals
+    assert "0 excluded conflicting arms" in totals
+
+    assert page.locator("#c4-contrast-empty-title").is_visible()
+    message = page.locator("#c4-no-contrasts")
+    assert message.is_visible()
+    reason = message.inner_text().strip()
+    assert reason.startswith("No eligible within-trial contrasts.")
+    assert "only permits Intravenous" in reason
+    assert "both SC and IV arms" in reason
+    assert "reset" not in reason.lower() and "clear" not in reason.lower()
+
+    # No empty axes or plot hosts, and accepted emptiness never claims that a
+    # filter change will produce a pair.
+    assert page.locator("#c4-chart").count() == 0
+    assert page.locator("#c4-difference-chart").count() == 0
+    assert page.locator("#c4-across-data").count() == 0
+    assert page.locator("#c4-contrasts-data").count() == 0
+
+    # The keyboard/touch filter form and Reset path stay usable in this state.
+    assert_phone_state(page, {"c4-recovery": ("#apply-overview-filters", "#reset-overview")})
+    page.context.close()
+
+
+def _assert_pager_rows(page: Any, refs: list[int]) -> None:
+    """Require the exact ordered exposed membership for one pager page."""
+    rows = page.locator("#observations-table tbody tr")
+    assert rows.count() == len(refs), (refs, rows.count())
+    for row, ref in zip(rows.all(), refs, strict=True):
+        assert row.get_attribute("data-ref") == str(ref), ref
+        assert row.locator("th").inner_text().strip() == _controlled_key(ref)
+
+
+def _assert_pager_step(
+    page: Any,
+    refs: list[int],
+    announcement: str,
+    *,
+    engine_name: str,
+    scheme: str,
+    expected_url: str,
+    history_length: int,
+    api_count: int,
+    requests: Sequence[str],
+) -> None:
+    """Assert one pager destination: rows, range, focus and unchanged history.
+
+    The focus announcement is the focused status itself; it must stay below
+    the sticky section row and inside the viewport, so a keyboard or touch
+    user is never left on an obscured target.
+    """
+    page.wait_for_function(
+        "(text) => document.querySelector('#observations-page-status')?.textContent === text",
+        arg=announcement,
+    )
+    _assert_pager_rows(page, refs)
+    status = page.locator("#observations-page-status")
+    assert status.inner_text().strip() == announcement, (engine_name, scheme)
+    focus = page.evaluate(
+        """() => {
+            const status = document.getElementById('observations-page-status');
+            const nav = document.getElementById('overview-sections');
+            const s = status.getBoundingClientRect();
+            const n = nav.getBoundingClientRect();
+            return {
+                active: document.activeElement?.id || '',
+                top: s.top,
+                bottom: s.bottom,
+                navBottom: n.bottom,
+                viewport: window.innerHeight,
+            };
+        }"""
+    )
+    assert focus["active"] == "observations-page-status", (engine_name, scheme, focus)
+    assert focus["top"] >= focus["navBottom"] - 1, (engine_name, scheme, focus)
+    assert focus["bottom"] <= focus["viewport"] + 1, (engine_name, scheme, focus)
+    assert page.url == expected_url, (engine_name, scheme, page.url, expected_url)
+    assert page.evaluate("() => history.length") == history_length, (engine_name, scheme)
+    assert len(_api_urls(requests)) == api_count, (engine_name, scheme, _api_urls(requests))
+
+
+def test_pager_membership_focus_and_history_parity_desktop(
+    all_browsers: dict[str, Any], overview_server: str
+) -> None:
+    """AC29: the 51-ref pager keeps exact rows and focus in every engine."""
+    for engine_name, engine in all_browsers.items():
+        for scheme in ("light", "dark"):
+            page = open_page(engine, scheme=scheme)
+            _install_fifty_one_routes(page, overview_server)
+            requests: list[str] = []
+            page.on("request", lambda request, sink=requests: sink.append(request.url))
+            page.goto(f"{overview_server}/overview", wait_until="load")
+            page.wait_for_selector("#observations-pager")
+            expected_url = page.url
+            history_length = page.evaluate("() => history.length")
+            page.wait_for_function(
+                "() => document.querySelector('#observations-page-status')"
+                "?.textContent === 'Showing cohorts 1–25 of 51. Page 1 of 3.'"
+            )
+            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
+            api_count = len(_api_urls(requests))
+
+            page.locator("#observations-next").focus()
+            page.keyboard.press("Enter")
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+
+            page.locator("#observations-next").focus()
+            page.keyboard.press("Enter")
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[50:],
+                "Showing cohorts 51–51 of 51. Page 3 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-next").is_disabled(), (engine_name, scheme)
+
+            page.locator("#observations-prev").focus()
+            page.keyboard.press("Enter")
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+
+            page.locator("#observations-prev").click()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[:25],
+                "Showing cohorts 1–25 of 51. Page 1 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-prev").is_disabled(), (engine_name, scheme)
+            report = layout_offenders(page)
+            assert report["offenders"] == [], (engine_name, scheme, report["offenders"])
+            assert report["intrinsic"] == [], (engine_name, scheme, report["intrinsic"])
+            page.context.close()
+
+
+def test_pager_membership_focus_and_history_parity_phone(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+) -> None:
+    """AC29: the 51-ref pager keeps exact rows, focus and targets on phones."""
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            _install_fifty_one_routes(page, overview_server)
+            requests: list[str] = []
+            page.on("request", lambda request, sink=requests: sink.append(request.url))
+            page.goto(f"{overview_server}/overview", wait_until="load")
+            page.wait_for_selector("#observations-pager")
+            expected_url = page.url
+            history_length = page.evaluate("() => history.length")
+            page.wait_for_function(
+                "() => document.querySelector('#observations-page-status')"
+                "?.textContent === 'Showing cohorts 1–25 of 51. Page 1 of 3.'"
+            )
+            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
+            api_count = len(_api_urls(requests))
+
+            page.locator("#observations-next").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            for selector in ("#observations-prev", "#observations-next"):
+                report = _control_probe(page, selector)
+                assert report["count"] == 1, (name, scheme, selector, report)
+                assert not report["undersized"] and not report["occluded"], (
+                    name,
+                    scheme,
+                    selector,
+                    report,
+                )
+
+            page.locator("#observations-next").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[50:],
+                "Showing cohorts 51–51 of 51. Page 3 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-next").is_disabled(), (name, scheme)
+
+            page.locator("#observations-prev").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+
+            page.locator("#observations-prev").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[:25],
+                "Showing cohorts 1–25 of 51. Page 1 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-prev").is_disabled(), (name, scheme)
+            report = layout_offenders(page)
+            assert report["offenders"] == [], (name, scheme, report["offenders"])
+            assert report["intrinsic"] == [], (name, scheme, report["intrinsic"])
+            page.context.close()
 
 
 def _observation_payload(origin: str, search: str = "") -> dict[str, Any]:
