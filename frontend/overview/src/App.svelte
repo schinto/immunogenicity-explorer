@@ -267,6 +267,35 @@
     scale: "linear",
   };
 
+  // The seven C1-C7 targets are reachable through real section anchors. They
+  // carry no scroll tracking and no `aria-current`: only the destination of an
+  // explicit activation, never the scroll position, decides history and focus.
+  const SECTIONS = [
+    { id: "panel-c1", label: "C1 Scope" },
+    { id: "panel-c2", label: "C2 ADA" },
+    { id: "panel-c3", label: "C3 Context" },
+    { id: "panel-c4", label: "C4 Comparisons" },
+    { id: "panel-c5", label: "C5 Year" },
+    { id: "panel-c6", label: "C6 Gaps" },
+    { id: "panel-c7", label: "C7 Filters" },
+  ] as const;
+  const ACTIVE_FILTERS_ID = "overview-active-filters";
+  // Destination of the latest summary request, consumed when that request is
+  // accepted. Only the generation that owns the accepted summary may apply it;
+  // a newer request, Retry included, supersedes the previous destination.
+  let pendingFocusDestination: string | null = null;
+  let intendedDestination: string | null = null;
+  // An explicit section jump while a request is pending takes precedence over
+  // the request's earlier focus destination, including on failure.
+  let sectionJumpPreempted = false;
+  // The phone filter form starts closed below 768 CSS px and is a plain visible
+  // form at and above that boundary.
+  let phoneLayout = false;
+  let filtersOpen = false;
+  // The `Changes not applied` hint compares the canonical form with the
+  // committed URL query; editing never re-renders accepted chips or results.
+  let formDiffers = false;
+
   const chartNodes = new Map<string, HTMLDivElement>();
   const charts = new Map<string, ReturnType<typeof init>>();
   const clickBound = new Set<string>();
@@ -332,6 +361,98 @@
     return result;
   }
 
+  function committedSearch(): string {
+    return canonicalSearch(queryFromUrl());
+  }
+
+  function isSectionFragment(fragment: string): boolean {
+    return [ACTIVE_FILTERS_ID, ...SECTIONS.map((section) => section.id)].includes(fragment);
+  }
+
+  function sectionTarget(fragment: string): HTMLElement | null {
+    // Unknown fragments are inert: they resolve to no element and never move
+    // focus, scroll or history on their own.
+    if (fragment === ACTIVE_FILTERS_ID) return document.getElementById(ACTIVE_FILTERS_ID);
+    if (!SECTIONS.some((section) => section.id === fragment)) return null;
+    return document.getElementById(`${fragment}-title`);
+  }
+
+  function navigateHistory(
+    search: string,
+    destination: string | null | undefined,
+    push: boolean,
+  ): void {
+    // `undefined` keeps the address fragment (direct load, reload, traversal);
+    // `null` deliberately drops it (Reset); a string sets the destination.
+    const hash =
+      destination === undefined
+        ? window.location.hash
+        : destination
+          ? `#${destination}`
+          : "";
+    // One changed query and its destination fragment are one history entry.
+    const url = `/overview${search}${hash}`;
+    const state = { overview: search, destination };
+    if (push) history.pushState(state, "", url);
+    else history.replaceState(state, "", url);
+  }
+
+  async function focusDestination(fragment: string | null): Promise<void> {
+    if (!fragment) return;
+    await tick();
+    const target = sectionTarget(fragment);
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    // `scroll-margin-top` on the target keeps the focused heading below the
+    // sticky section row instead of behind it.
+    target.scrollIntoView({ block: "start", behavior: "auto" });
+  }
+
+  async function restoreFragmentScroll(): Promise<void> {
+    // Direct loads, reloads and history traversal restore a valid target after
+    // rendering, without focusing it and without ever pulling an unfragmented
+    // address back to C1/C2.
+    const fragment = decodeURIComponent(window.location.hash.slice(1));
+    if (!fragment) return;
+    await tick();
+    const target = sectionTarget(fragment);
+    if (!target) return;
+    target.scrollIntoView({ block: "start", behavior: "auto" });
+  }
+
+  function onSectionLink(event: MouseEvent, fragment: string): void {
+    event.preventDefault();
+    if (!isSectionFragment(fragment) || fragment === ACTIVE_FILTERS_ID) return;
+    // Section-only movement keeps the committed query, membership, local page
+    // and disclosure state, and never starts a request.
+    navigateHistory(committedSearch(), fragment, true);
+    if (phase === "loading") {
+      // An explicit section jump outranks the pending request's focus target.
+      pendingFocusDestination = fragment;
+      sectionJumpPreempted = true;
+    } else {
+      void focusDestination(fragment);
+    }
+  }
+
+  function onFilterToggle(event: Event): void {
+    const node = event.currentTarget as HTMLDetailsElement;
+    if (!phoneLayout) {
+      // At and above the boundary the form is an always-open plain form.
+      node.open = true;
+      filtersOpen = true;
+      return;
+    }
+    if (!node.open && canonicalSearch(form) !== committedSearch()) {
+      // An attempted close while the draft differs from the committed query
+      // stays open; the hint and the controls remain together.
+      node.open = true;
+      filtersOpen = true;
+      return;
+    }
+    filtersOpen = node.open;
+  }
+
   function committedValue(name: string): string {
     return queryFromUrl()[name] ?? "";
   }
@@ -388,10 +509,12 @@
     resetDisclosures();
   }
 
-  function canonicalHistoryUpdate(search: string, push: boolean) {
-    const state = { overview: search };
-    if (push) history.pushState(state, "", `/overview${search}`);
-    else history.replaceState(state, "", `/overview${search}`);
+  function canonicalHistoryUpdate(
+    search: string,
+    destination: string | null | undefined,
+    push: boolean,
+  ) {
+    navigateHistory(search, destination, push);
   }
 
   function expectedObservationsUrl(datasetVersion: string, candidate: string): boolean {
@@ -416,13 +539,36 @@
     return param !== null && param !== "";
   }
 
-  async function loadSummary(search: string, push: boolean) {
+  function failSummary(generation: number, recoveryId = "overview-unavailable"): void {
+    if (generation !== summaryGeneration) return;
+    phase = "unavailable";
+    // A user-initiated failure focuses its recovery heading unless an explicit
+    // section jump meanwhile took precedence over the earlier destination.
+    if (intendedDestination && !sectionJumpPreempted) {
+      void focusRecovery(recoveryId);
+    }
+  }
+
+  async function focusRecovery(id: string): Promise<void> {
+    await tick();
+    document.getElementById(id)?.focus();
+  }
+
+  async function loadSummary(
+    search: string,
+    push: boolean,
+    destination: string | null | undefined = undefined,
+  ) {
     // A summary dataset-version conflict is latched: only an explicit page
     // reload may leave it. popstate and form actions must not resume fetching.
     if (summaryConflict) return;
     summaryGeneration += 1;
     const generation = summaryGeneration;
     lastRequestedSearch = search;
+    // The accepted response owns this destination; a newer request replaces it.
+    intendedDestination = destination ?? null;
+    pendingFocusDestination = destination ?? null;
+    sectionJumpPreempted = false;
     summaryController?.abort();
     const controller = new AbortController();
     summaryController = controller;
@@ -430,7 +576,7 @@
     phase = "loading";
     // The requested canonical address is committed before the request so a
     // failure, retry or version conflict keeps the query the user asked for.
-    canonicalHistoryUpdate(search, push);
+    canonicalHistoryUpdate(search, destination, push);
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch(`/overview/data${search}`, {
@@ -447,19 +593,22 @@
         if (isInvalidFilters(body)) {
           invalidFields = [...body.fields].sort();
           phase = "invalid";
+          if (intendedDestination && !sectionJumpPreempted) {
+            void focusRecovery("invalid-filters");
+          }
           return;
         }
-        phase = "unavailable";
+        failSummary(generation);
         return;
       }
       if (!response.ok) {
-        phase = "unavailable";
+        failSummary(generation);
         return;
       }
       const body = await response.json().catch(() => null);
       if (generation !== summaryGeneration) return;
       if (!isSummary(body)) {
-        phase = "unavailable";
+        failSummary(generation);
         return;
       }
       // The canonical query echoed by the response must describe the request
@@ -467,14 +616,14 @@
       // URL encoding and default values that canonicalise away; any other echo
       // would render a filter that contradicts the requested URL.
       if (!queryMatchesRequest(search, body.query)) {
-        phase = "unavailable";
+        failSummary(generation);
         return;
       }
       // The summary and its observation route must describe the same dataset
       // version before any version conflict can be classified; a mismatched
       // pair is a contract failure, not a dataset update.
       if (!expectedObservationsUrl(body.dataset_version, body.observations_url)) {
-        phase = "unavailable";
+        failSummary(generation);
         return;
       }
       if (pinnedVersion !== null && body.dataset_version !== pinnedVersion) {
@@ -491,11 +640,16 @@
       phase = body.state === "empty" ? "empty" : "ready";
       reconcileDetails();
       await tick();
+      const focusTarget = pendingFocusDestination;
+      pendingFocusDestination = null;
+      if (generation !== summaryGeneration) return;
+      if (focusTarget) await focusDestination(focusTarget);
+      else await restoreFragmentScroll();
       await firstMeaningfulView(generation);
     } catch (error) {
       if (generation !== summaryGeneration) return;
-      if (controller.signal.aborted) phase = "unavailable";
-      else phase = "unavailable";
+      if (controller.signal.aborted) failSummary(generation);
+      else failSummary(generation);
     } finally {
       clearTimeout(timer);
     }
@@ -1380,17 +1534,22 @@
     return Math.max(1, Math.ceil(exposedRefs().length / OBSERVATION_PAGE_SIZE));
   }
 
-  function observationPageBounds(): { first: number; last: number; total: number } {
-    const total = exposedRefs().length;
-    const first = total === 0 ? 0 : (observationPage - 1) * OBSERVATION_PAGE_SIZE + 1;
-    const last = Math.min(total, observationPage * OBSERVATION_PAGE_SIZE);
-    return { first, last, total };
-  }
-
-  function pagedExposedObservations(): Observation[] {
-    const start = (observationPage - 1) * OBSERVATION_PAGE_SIZE;
-    return observationsFor(exposedRefs().slice(start, start + OBSERVATION_PAGE_SIZE));
-  }
+  // The pager values are derived from explicit reads so the template tracks
+  // them in legacy reactivity: local paging must repaint the rows, the range
+  // announcement and the button bounds without any request.
+  $: pageTotal = summary?.plot_points.ref?.length ?? 0;
+  $: pageCount = Math.max(1, Math.ceil(pageTotal / OBSERVATION_PAGE_SIZE));
+  $: pageFirst = pageTotal === 0 ? 0 : (observationPage - 1) * OBSERVATION_PAGE_SIZE + 1;
+  $: pageLast = Math.min(pageTotal, observationPage * OBSERVATION_PAGE_SIZE);
+  $: pagedObservations = (() => {
+    void observations;
+    return observationsFor(
+      (summary?.plot_points.ref ?? []).slice(
+        (observationPage - 1) * OBSERVATION_PAGE_SIZE,
+        observationPage * OBSERVATION_PAGE_SIZE,
+      ),
+    );
+  })();
 
   async function changeObservationPage(delta: number): Promise<void> {
     const next = Math.min(observationPageCount(), Math.max(1, observationPage + delta));
@@ -1439,41 +1598,54 @@
     return rows;
   }
 
-  function commitFrom(base: Record<string, string>, overrides: Record<string, string>, push = true) {
+  function commitFrom(
+    base: Record<string, string>,
+    overrides: Record<string, string>,
+    destination: string | null = ACTIVE_FILTERS_ID,
+  ) {
     const params = { ...base, ...overrides };
     const search = canonicalSearch(params);
     syncForm(params);
-    void loadSummary(search, push);
+    if (search === committedSearch()) {
+      // An unchanged query neither fetches nor adds a history entry; it only
+      // reflects and focuses the requested destination.
+      if (destination) {
+        navigateHistory(search, destination, false);
+        void focusDestination(destination);
+      }
+      return;
+    }
+    void loadSummary(search, true, destination);
   }
 
   // Single-facet actions (chart/table toggles, chip removal) act on the
   // canonical committed query. Unsubmitted form drafts apply only when the
   // form itself is submitted.
-  function commitCommitted(overrides: Record<string, string>) {
-    commitFrom(queryFromUrl(), overrides);
+  function commitCommitted(overrides: Record<string, string>, destination: string) {
+    commitFrom(queryFromUrl(), overrides, destination);
   }
 
   function applyFilters(event: Event) {
     event.preventDefault();
-    commitFrom(form, {});
+    commitFrom(form, {}, ACTIVE_FILTERS_ID);
   }
 
   function onFilterKey(event: KeyboardEvent) {
     if (event.key === "Enter") {
       event.preventDefault();
-      commitFrom(form, {});
+      commitFrom(form, {}, ACTIVE_FILTERS_ID);
     }
   }
 
-  function toggleFacet(param: string, value: string) {
+  function toggleFacet(param: string, value: string, source: string = ACTIVE_FILTERS_ID) {
     const current = queryFromUrl()[param] ?? "";
-    commitCommitted({ [param]: current === value ? "" : value });
+    commitCommitted({ [param]: current === value ? "" : value }, source);
   }
 
   function removeChip(chip: Chip) {
-    if (chip.param === "baseline") commitCommitted({ baseline: "0" });
-    else if (chip.param === "hide_small") commitCommitted({ hide_small: "0" });
-    else commitCommitted({ [chip.param]: "" });
+    if (chip.param === "baseline") commitCommitted({ baseline: "0" }, ACTIVE_FILTERS_ID);
+    else if (chip.param === "hide_small") commitCommitted({ hide_small: "0" }, ACTIVE_FILTERS_ID);
+    else commitCommitted({ [chip.param]: "" }, ACTIVE_FILTERS_ID);
   }
 
   function resetOverview(event: Event) {
@@ -1491,16 +1663,24 @@
       hide_small: "0",
       scale: "linear",
     };
-    void loadSummary("", true);
+    if (committedSearch() === "") {
+      // Already unfiltered: only strip a stale fragment, without a new entry.
+      navigateHistory("", null, false);
+      return;
+    }
+    // Reset targets the bare /overview address: no destination fragment.
+    void loadSummary("", true, null);
   }
 
   function retrySummary(event?: Event) {
     event?.preventDefault();
     if (retryPending) return;
     retryPending = true;
-    void loadSummary(lastRequestedSearch ?? initialQuery(), false).finally(() => {
-      retryPending = false;
-    });
+    void loadSummary(lastRequestedSearch ?? initialQuery(), false, intendedDestination ?? undefined).finally(
+      () => {
+        retryPending = false;
+      },
+    );
   }
 
   function retryDetails(event: Event) {
@@ -1526,11 +1706,15 @@
     // Native fragment navigation and Back/Forward between entries of the same
     // committed query fire popstate without changing the search. That is not a
     // committed query change: the accepted summary, disclosure state, local
-    // page and observation details stay exactly as they were.
-    if (window.location.search === lastRequestedSearch) return;
+    // page and observation details stay exactly as they were, and only a valid
+    // destination fragment is restored.
+    if (window.location.search === lastRequestedSearch) {
+      void restoreFragmentScroll();
+      return;
+    }
     const params = queryFromUrl();
     syncForm(params);
-    void loadSummary(window.location.search, false);
+    void loadSummary(window.location.search, false, undefined);
   }
 
   function formatNumber(value: number | null): string {
@@ -1732,7 +1916,7 @@
               c2BarPixels(c2, summary.panels.c2.bins),
             );
           }
-          bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name));
+          bindChartClick("c2-chart", (name) => toggleFacet("ada_bin", name, "panel-c2"));
         }
       } catch {
         // A chart that cannot initialise must never host hidden evidence: drop
@@ -1835,7 +2019,7 @@
           })),
         );
       }
-      bindChartClick(`c3-chart-${facet.key}`, (name) => toggleFacet(facet.key, name));
+      bindChartClick(`c3-chart-${facet.key}`, (name) => toggleFacet(facet.key, name, "panel-c3"));
     }
 
     const c4 = chartFor("c4-chart");
@@ -2082,7 +2266,7 @@
         },
         true,
       );
-      bindChartClick("c5-chart", (name) => toggleFacet("year", name));
+      bindChartClick("c5-chart", (name) => toggleFacet("year", name, "panel-c5"));
       renderC5Segments(c5, years);
     }
 
@@ -2113,24 +2297,31 @@
         },
         true,
       );
-      bindChartClick("c5-unknown-chart", () => toggleFacet("year", "~missing"));
+      bindChartClick("c5-unknown-chart", () => toggleFacet("year", "~missing", "panel-c5"));
     }
   }
 
   function onResize() {
+    phoneLayout = window.matchMedia("(max-width: 767px)").matches;
     chartsDirty = true;
     renderCharts();
   }
 
+  // The hint is exactly the canonical difference between the draft form and the
+  // committed URL query; defaults and emptied controls canonicalise away.
+  $: formDiffers =
+    summary !== null && canonicalSearch(form) !== committedSearch();
+
   onMount(() => {
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeScheme = themeMedia.matches ? "dark" : "light";
+    phoneLayout = window.matchMedia("(max-width: 767px)").matches;
     themeMedia.addEventListener("change", matchesTheme);
     window.addEventListener("popstate", onPopState);
     window.addEventListener("resize", onResize);
     const initial = queryFromUrl();
     syncForm(initial);
-    void loadSummary(initialQuery(), false);
+    void loadSummary(initialQuery(), false, undefined);
     return () => {
       themeMedia?.removeEventListener("change", matchesTheme);
       window.removeEventListener("popstate", onPopState);
@@ -2147,6 +2338,60 @@
   });
 </script>
 
+{#snippet filterFields()}
+  <div class="filter-grid">
+    {#each FACETS as facet}
+      <label class="filter-field" for={`filter-${facet}`}>
+        <span>{PARAM_LABELS[facet]}</span>
+        <select id={`filter-${facet}`} bind:value={form[facet]} on:keydown={onFilterKey}>
+          <option value="">All</option>
+          {#each summary?.vocabulary[facet] ?? [] as value}
+            <option value={value}>{value === "~missing" ? (facet === "year" ? "Unknown year" : "Not reported") : value}</option>
+          {/each}
+        </select>
+      </label>
+    {/each}
+    <label class="filter-field" for="filter-ada-bin">
+      <span>ADA frequency class</span>
+      <select id="filter-ada-bin" bind:value={form.ada_bin} on:keydown={onFilterKey}>
+        <option value="">All</option>
+        {#each ADA_BINS as key}
+          <option value={key}>{key}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="filter-field" for="filter-has-assay">
+      <span>Assay description</span>
+      <select id="filter-has-assay" bind:value={form.has_assay} on:keydown={onFilterKey}>
+        <option value="">All</option>
+        <option value="1">Has description</option>
+        <option value="0">No description</option>
+      </select>
+    </label>
+    <label class="filter-field" for="filter-scale">
+      <span>Count axis</span>
+      <select id="filter-scale" bind:value={form.scale} on:keydown={onFilterKey}>
+        <option value="linear">Linear</option>
+        <option value="log">Logarithmic</option>
+      </select>
+    </label>
+    <label class="filter-check" for="filter-baseline">
+      <input id="filter-baseline" type="checkbox" checked={form.baseline === "1"} on:change={(event) => (form.baseline = event.currentTarget.checked ? "1" : "0")} />
+      <span>Therapeutic-naive baseline</span>
+    </label>
+    <label class="filter-check" for="filter-hide-small">
+      <input id="filter-hide-small" type="checkbox" checked={form.hide_small === "1"} on:change={(event) => (form.hide_small = event.currentTarget.checked ? "1" : "0")} />
+      <span>Hide small cohorts</span>
+    </label>
+    <div class="filter-submit">
+      <button type="submit" id="apply-overview-filters">Apply filters</button>
+      {#if formDiffers}
+        <p id="filters-pending-change" class="filters-pending-change" role="status">Changes not applied</p>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 <section id="overview" aria-label="Overview" data-scheme={themeScheme}>
   <div class="overview-heading">
     <p id="overview-rule">Highest reported value per cohort (IDC rule). Displayed maximum is count-derived.</p>
@@ -2155,7 +2400,7 @@
   {#if phase === "loading"}
     <p id="loading-overview" role="status">Loading overview</p>
   {:else if phase === "unavailable"}
-    <div id="overview-unavailable" role="alert">
+    <div id="overview-unavailable" role="alert" tabindex="-1">
       <p>Overview unavailable</p>
       <p>The overview could not be loaded. The requested address was kept.</p>
       <p class="recovery-links">
@@ -2165,7 +2410,7 @@
       </p>
     </div>
   {:else if phase === "invalid"}
-    <div id="invalid-filters" role="alert">
+    <div id="invalid-filters" role="alert" tabindex="-1">
       <p>Invalid overview filters</p>
       <ul id="invalid-field-list">
         {#each invalidFields as field}
@@ -2181,82 +2426,53 @@
     <div id="dataset-updated" role="alert">
       <p>Daten aktualisiert – bitte neu laden</p>
       <p>The dataset changed after this view was opened. Reload the current address to continue with the new dataset.</p>
-      <p class="recovery-links"><a href={window.location.pathname + window.location.search} id="reload-overview" on:click={reloadPage}>Reload overview</a></p>
+      <p class="recovery-links"><a href={window.location.pathname + window.location.search + window.location.hash} id="reload-overview" on:click={reloadPage}>Reload overview</a></p>
     </div>
   {:else if phase === "empty"}
     <p id="overview-empty" role="status">No matching exposed cohorts</p>
     <p><a href="/overview" id="empty-reset" on:click={resetOverview}>Reset filters</a></p>
   {/if}
 
+  <nav id="overview-sections" aria-label="Overview sections">
+    {#each SECTIONS as section}
+      <a
+        href={`#${section.id}`}
+        on:click={(event) => onSectionLink(event, section.id)}
+        on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
+      >{section.label}</a>
+    {/each}
+  </nav>
+
   {#if summary}
-    <form id="overview-filters" aria-label="Overview filters" on:submit={applyFilters}>
-      <div class="filter-grid">
-        {#each FACETS as facet}
-          <label class="filter-field" for={`filter-${facet}`}>
-            <span>{PARAM_LABELS[facet]}</span>
-            <select id={`filter-${facet}`} bind:value={form[facet]} on:keydown={onFilterKey}>
-              <option value="">All</option>
-              {#each summary.vocabulary[facet] ?? [] as value}
-                <option value={value}>{value === "~missing" ? (facet === "year" ? "Unknown year" : "Not reported") : value}</option>
-              {/each}
-            </select>
-          </label>
-        {/each}
-        <label class="filter-field" for="filter-ada-bin">
-          <span>ADA frequency class</span>
-          <select id="filter-ada-bin" bind:value={form.ada_bin} on:keydown={onFilterKey}>
-            <option value="">All</option>
-            {#each ADA_BINS as key}
-              <option value={key}>{key}</option>
-            {/each}
-          </select>
-        </label>
-        <label class="filter-field" for="filter-has-assay">
-          <span>Assay description</span>
-          <select id="filter-has-assay" bind:value={form.has_assay} on:keydown={onFilterKey}>
-            <option value="">All</option>
-            <option value="1">Has description</option>
-            <option value="0">No description</option>
-          </select>
-        </label>
-        <label class="filter-field" for="filter-scale">
-          <span>Count axis</span>
-          <select id="filter-scale" bind:value={form.scale} on:keydown={onFilterKey}>
-            <option value="linear">Linear</option>
-            <option value="log">Logarithmic</option>
-          </select>
-        </label>
-        <label class="filter-check" for="filter-baseline">
-          <input id="filter-baseline" type="checkbox" checked={form.baseline === "1"} on:change={(event) => (form.baseline = event.currentTarget.checked ? "1" : "0")} />
-          <span>Therapeutic-naive baseline</span>
-        </label>
-        <label class="filter-check" for="filter-hide-small">
-          <input id="filter-hide-small" type="checkbox" checked={form.hide_small === "1"} on:change={(event) => (form.hide_small = event.currentTarget.checked ? "1" : "0")} />
-          <span>Hide small cohorts</span>
-        </label>
-        <button type="submit" id="apply-overview-filters">Apply filters</button>
-      </div>
-    </form>
+    <details id="phone-filters" class="phone-filters" open={!phoneLayout || filtersOpen} on:toggle={onFilterToggle}>
+      <summary id="phone-filters-summary">Filters ({summary.panels.c7.chips.length} active)</summary>
+      <form id="overview-filters" aria-label="Overview filters" on:submit={applyFilters}>{@render filterFields()}</form>
+    </details>
 
     {#if summary.panels.c7.exploratory}
       <p id="exploratory-banner" role="status">Exploratory: many comparisons, not adjusted</p>
     {/if}
-    {#if summary.panels.c7.chips.length}
-      <ul id="filter-chips" aria-label="Active filters">
-        {#each summary.panels.c7.chips as chip}
-          <li>
-            <span>{chip.label}</span>
-            <button type="button" class="chip-remove" aria-label={`Remove ${chip.label}`} on:click={() => removeChip(chip)}>Remove</button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+    <div id="overview-active-filters" class="active-filters" tabindex="-1" aria-labelledby="active-filters-label">
+      <h3 id="active-filters-label">Active filters</h3>
+      {#if summary.panels.c7.chips.length}
+        <ul id="filter-chips" aria-label="Active filters">
+          {#each summary.panels.c7.chips as chip}
+            <li>
+              <span>{chip.label}</span>
+              <button type="button" class="chip-remove" aria-label={`Remove ${chip.label}`} on:click={() => removeChip(chip)}>Remove</button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p id="no-active-filters">No active filters</p>
+      {/if}
+    </div>
     <p><a href="/overview" id="reset-overview" on:click={resetOverview}>Reset</a></p>
 
     {#if phase === "ready"}
       <div id="overview-content">
         <section id="panel-c1" class="panel" aria-labelledby="panel-c1-title">
-          <h2 id="panel-c1-title">C1. Scope</h2>
+          <h2 id="panel-c1-title" tabindex="-1">C1. Scope</h2>
           <p class="tier">descriptive across products</p>
           <dl class="kpis">
             <div><dt>Trials</dt><dd id="kpi-trials">{summary.panels.c1.trials}</dd></div>
@@ -2270,7 +2486,7 @@
         </section>
 
         <section id="panel-c2" class="panel" aria-labelledby="panel-c2-title">
-          <h2 id="panel-c2-title">C2. ADA distribution</h2>
+          <h2 id="panel-c2-title" tabindex="-1">C2. ADA distribution</h2>
           <p class="tier">descriptive across products</p>
           <p>ADA frequency at a timepoint. Zero-positive cohorts: <span id="c2-zero-positive">{summary.panels.c2.zero_positive}</span></p>
           {#if !c2ChartFailed}
@@ -2291,7 +2507,7 @@
                 <thead><tr><th scope="col">Class</th><th scope="col">Cohorts</th><th scope="col">Small cohorts (n &lt; 10)</th><th scope="col">Filter</th></tr></thead>
                 <tbody>
                   {#each summary.panels.c2.bins as bin}
-                    <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("ada_bin", bin.key)} ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key)}>{actionLabel("ada_bin", bin.key)}</button></td></tr>
+                    <tr><th scope="row">{bin.key}</th><td>{bin.cohorts}</td><td>{bin.small_cohorts}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel("ada_bin", bin.key)} ADA frequency class ${bin.key}`} on:click={() => toggleFacet("ada_bin", bin.key, "panel-c2")}>{actionLabel("ada_bin", bin.key)}</button></td></tr>
                   {/each}
                 </tbody>
               </table>
@@ -2301,7 +2517,7 @@
         </section>
 
         <section id="panel-c3" class="panel" aria-labelledby="panel-c3-title">
-          <h2 id="panel-c3-title">C3. Context</h2>
+          <h2 id="panel-c3-title" tabindex="-1">C3. Context</h2>
           <p class="tier">descriptive across products</p>
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products.</p>
           {#each summary.panels.c3.facets as facet}
@@ -2336,7 +2552,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel(facet.key, group.value)} ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value)}>{actionLabel(facet.key, group.value)}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel(facet.key, group.value)} ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value, "panel-c3")}>{actionLabel(facet.key, group.value)}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -2346,7 +2562,7 @@
         </section>
 
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
-          <h2 id="panel-c4-title">C4. Within trial vs across studies</h2>
+          <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
           <p class="tier">within-trial contrast · descriptive across products</p>
           <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
@@ -2437,7 +2653,7 @@
         </section>
 
         <section id="panel-c5" class="panel" aria-labelledby="panel-c5-title">
-          <h2 id="panel-c5-title">C5. Trial start year</h2>
+          <h2 id="panel-c5-title" tabindex="-1">C5. Trial start year</h2>
           <p class="tier">descriptive across products</p>
           <p class="caveat">Newer drug-tolerant assays can detect more ADA; changes over calendar time may reflect measurement changes, not a clinical trend.</p>
           <div class="chart-overlay-wrap">
@@ -2504,7 +2720,7 @@
                       {/if}
                     </details>
                   </td>
-                  <td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year)}>{actionLabel("year", year.year)}</button></td>
+                  <td><button type="button" class="chart-action" aria-label={`${actionLabel("year", year.year)} trial start year ${yearLabel(year.year)}`} on:click={() => toggleFacet("year", year.year, "panel-c5")}>{actionLabel("year", year.year)}</button></td>
                 </tr>
               {/each}
             </tbody>
@@ -2515,7 +2731,7 @@
         </section>
 
         <section id="panel-c6" class="panel" aria-labelledby="panel-c6-title">
-          <h2 id="panel-c6-title">C6. Data gaps</h2>
+          <h2 id="panel-c6-title" tabindex="-1">C6. Data gaps</h2>
           <p class="tier">descriptive across products</p>
           <table id="c6-table">
             <caption>Reporting completeness over the selected exposed cohorts</caption>
@@ -2547,7 +2763,7 @@
         </section>
 
         <section id="panel-c7" class="panel" aria-labelledby="panel-c7-title">
-          <h2 id="panel-c7-title">C7. Linked filtering</h2>
+          <h2 id="panel-c7-title" tabindex="-1">C7. Linked filtering</h2>
           <p class="tier">exploratory</p>
           <p id="c7-summary">{summary.panels.c7.exploratory ? "Exploratory: many comparisons, not adjusted" : "No filters applied"}</p>
           <p>{summary.panels.c7.chips.length} active filters; <a href="/overview" id="c7-reset" on:click={resetOverview}>Reset</a></p>
@@ -2594,18 +2810,18 @@
 
           {#if detailsPhase === "ready"}
             <h3 id="observations-heading">Exposed cohort details</h3>
-            <p id="observations-page-status" role="status" tabindex="-1">Showing cohorts {observationPageBounds().first}–{observationPageBounds().last} of {observationPageBounds().total}. Page {observationPage} of {observationPageCount()}.</p>
-            {#if observationPageCount() > 1}
+            <p id="observations-page-status" role="status" tabindex="-1">Showing cohorts {pageFirst}–{pageLast} of {pageTotal}. Page {observationPage} of {pageCount}.</p>
+            {#if pageCount > 1}
               <nav id="observations-pager" aria-label="Cohort observation pages">
                 <button type="button" id="observations-prev" disabled={observationPage === 1} on:click={() => changeObservationPage(-1)}>Previous cohorts</button>
-                <button type="button" id="observations-next" disabled={observationPage === observationPageCount()} on:click={() => changeObservationPage(1)}>Next cohorts</button>
+                <button type="button" id="observations-next" disabled={observationPage === pageCount} on:click={() => changeObservationPage(1)}>Next cohorts</button>
               </nav>
             {/if}
             <table id="observations-table">
               <caption>Selected exposed observations for the current view</caption>
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Small cohort</th><th scope="col">Source</th></tr></thead>
               <tbody>
-                {#each pagedExposedObservations() as observation}
+                {#each pagedObservations as observation}
                   <tr class:small={observation.small} data-ref={observation.source_index}>
                     <th scope="row">{observationLabel(observation)}</th>
                     <td>{countText(observation)}</td>
@@ -2622,52 +2838,80 @@
         </section>
       </div>
     {:else if phase === "empty"}
-      <section id="empty-panels" aria-label="Empty view diagnostics">
-        <p>No matching exposed cohorts. Applicable diagnostics and any baseline remain visible.</p>
-        {#if summary.panels.c7.baseline}
-          <p id="baseline-count-empty">Therapeutic-naive baseline: {summary.panels.c7.baseline.cohorts} cohorts (kept separate)</p>
-        {/if}
-        {#if detailsPhase === "ready" && summary.panels.c7.baseline}
-          <h3>Therapeutic-naive baseline</h3>
-          <p>The therapeutic-naive baseline has {summary.panels.c7.baseline.cohorts} cohorts and is kept separate from exposed values.</p>
-          <details class="chart-data" id="baseline-data-empty" bind:open={baselineEmptyDataOpen}>
-            <summary>View therapeutic-naive baseline data</summary>
-            {#if baselineEmptyDataOpen}
-          <table id="baseline-table-empty">
-            <caption>Therapeutic-naive baseline observations</caption>
-            <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
-            <tbody>
-              {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
-              {/each}
-            </tbody>
-          </table>
-            {/if}
-          </details>
-        {:else if detailsPhase === "loading"}
-          <p id="loading-empty-observations" role="status">Loading the separate naive baseline</p>
-        {:else if detailsPhase === "unavailable"}
-          <div id="empty-observations-unavailable" role="alert">
-            <p>The separate naive baseline details could not be loaded.</p>
-            <button type="button" id="empty-observations-retry" on:click={retryDetails}>Retry observations</button>
-          </div>
-        {:else if detailsPhase === "updated"}
-          <div id="empty-detail-dataset-updated" role="alert">
-            <p>Daten aktualisiert – bitte neu laden</p>
-            <p>The observation data belongs to another dataset version.</p>
-            <a href={window.location.pathname + window.location.search} id="reload-details" on:click={reloadPage}>Reload overview</a>
-          </div>
-        {/if}
-        <table id="c6-table-empty">
-          <caption>Source rows before timepoint selection</caption>
-          <thead><tr><th scope="col">Diagnostic</th><th scope="col">Source rows</th></tr></thead>
-          <tbody>
-            {#each Object.entries(summary.panels.c6.source_rows) as [key, value]}
-              <tr><th scope="row">{SOURCE_ROWS[key] ?? key}</th><td>{value}</td></tr>
-            {/each}
-          </tbody>
-        </table>
-      </section>
+      <div id="overview-empty-content" class="empty-content">
+        <section id="panel-c1" class="panel" aria-labelledby="panel-c1-title">
+          <h2 id="panel-c1-title" tabindex="-1">C1. Scope</h2>
+          <p id="empty-scope-note">No exposed cohort matches the current filters. Applicable diagnostics and any separate naive baseline remain visible below.</p>
+        </section>
+        <section id="panel-c2" class="panel" aria-labelledby="panel-c2-title">
+          <h2 id="panel-c2-title" tabindex="-1">C2. ADA distribution</h2>
+          <p>No exposed cohort matches the current filters, so there is no ADA distribution to show.</p>
+        </section>
+        <section id="panel-c3" class="panel" aria-labelledby="panel-c3-title">
+          <h2 id="panel-c3-title" tabindex="-1">C3. Context</h2>
+          <p>No exposed cohort matches the current filters, so there is no clinical context to group.</p>
+        </section>
+        <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
+          <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
+          <p>No exposed cohort matches the current filters, so there is no within-trial contrast to show.</p>
+        </section>
+        <section id="panel-c5" class="panel" aria-labelledby="panel-c5-title">
+          <h2 id="panel-c5-title" tabindex="-1">C5. Trial start year</h2>
+          <p>No exposed cohort matches the current filters, so there is no start-year distribution to show.</p>
+        </section>
+        <section id="panel-c6" class="panel" aria-labelledby="panel-c6-title">
+          <h2 id="panel-c6-title" tabindex="-1">C6. Data gaps</h2>
+          <section id="empty-panels" aria-label="Empty view diagnostics">
+            <table id="c6-table-empty">
+              <caption>Source rows before timepoint selection</caption>
+              <thead><tr><th scope="col">Diagnostic</th><th scope="col">Source rows</th></tr></thead>
+              <tbody>
+                {#each Object.entries(summary.panels.c6.source_rows) as [key, value]}
+                  <tr><th scope="row">{SOURCE_ROWS[key] ?? key}</th><td>{value}</td></tr>
+                {/each}
+              </tbody>
+            </table>
+          </section>
+        </section>
+        <section id="panel-c7" class="panel" aria-labelledby="panel-c7-title">
+          <h2 id="panel-c7-title" tabindex="-1">C7. Linked filtering</h2>
+          <p>This empty view comes from the committed filters above; the therapeutic-naive baseline stays separate from exposed values.</p>
+          {#if summary.panels.c7.baseline}
+            <p id="baseline-count-empty">Therapeutic-naive baseline: {summary.panels.c7.baseline.cohorts} cohorts (kept separate)</p>
+          {/if}
+          {#if detailsPhase === "ready" && summary.panels.c7.baseline}
+            <h3>Therapeutic-naive baseline</h3>
+            <p>The therapeutic-naive baseline has {summary.panels.c7.baseline.cohorts} cohorts and is kept separate from exposed values.</p>
+            <details class="chart-data" id="baseline-data-empty" bind:open={baselineEmptyDataOpen}>
+              <summary>View therapeutic-naive baseline data</summary>
+              {#if baselineEmptyDataOpen}
+            <table id="baseline-table-empty">
+              <caption>Therapeutic-naive baseline observations</caption>
+              <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
+              <tbody>
+                {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
+                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                {/each}
+              </tbody>
+            </table>
+              {/if}
+            </details>
+          {:else if detailsPhase === "loading"}
+            <p id="loading-empty-observations" role="status">Loading the separate naive baseline</p>
+          {:else if detailsPhase === "unavailable"}
+            <div id="empty-observations-unavailable" role="alert">
+              <p>The separate naive baseline details could not be loaded.</p>
+              <button type="button" id="empty-observations-retry" on:click={retryDetails}>Retry observations</button>
+            </div>
+          {:else if detailsPhase === "updated"}
+            <div id="empty-detail-dataset-updated" role="alert">
+              <p>Daten aktualisiert – bitte neu laden</p>
+              <p>The observation data belongs to another dataset version.</p>
+              <a href={window.location.pathname + window.location.search + window.location.hash} id="reload-details" on:click={reloadPage}>Reload overview</a>
+            </div>
+          {/if}
+        </section>
+      </div>
     {/if}
   {/if}
 </section>
@@ -2809,6 +3053,121 @@
   }
   .panel h2 {
     margin-top: 0;
+  }
+  #overview-sections {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    align-items: stretch;
+    margin: 0 0 0.75rem;
+    padding: 0.25rem 0;
+    background: var(--surface);
+    border-bottom: 1px solid var(--divider);
+  }
+  #overview-sections a {
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 0.4rem 0.6rem;
+    white-space: nowrap;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--accent);
+    text-decoration: none;
+  }
+  #overview-sections a:hover {
+    text-decoration: underline;
+  }
+  #overview-sections a:focus,
+  #overview-active-filters:focus,
+  .panel h2:focus,
+  #overview-unavailable:focus,
+  #invalid-filters:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+  .panel h2,
+  #overview-active-filters,
+  #overview-unavailable,
+  #invalid-filters {
+    scroll-margin-top: 4.5rem;
+  }
+  #overview-active-filters {
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: 0.5rem;
+    padding: 0.5rem 0.75rem;
+    margin: 0 0 0.75rem;
+  }
+  #overview-active-filters h3 {
+    margin: 0 0 0.25rem;
+    font-size: 0.95rem;
+  }
+  #no-active-filters {
+    margin: 0;
+    color: var(--text-secondary);
+  }
+  .filter-submit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .filters-pending-change {
+    margin: 0;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  #phone-filters > summary {
+    cursor: pointer;
+  }
+  @media (min-width: 768px) {
+    #phone-filters > summary {
+      display: none;
+    }
+  }
+  @media (max-width: 767px) {
+    /* The phone navigation is one compact row; its horizontal scrolling is
+       confined to the row itself. */
+    #overview-sections {
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
+      margin-bottom: 0.5rem;
+    }
+    #overview-rule {
+      margin-bottom: 0.75rem;
+    }
+    #overview-sections a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0.5rem 0.75rem;
+    }
+    #phone-filters > summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 44px;
+      padding: 0 0.75rem;
+      font-weight: 600;
+      background: var(--surface);
+      border: 1px solid var(--divider);
+      border-radius: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    #phone-filters[open] > summary {
+      margin-bottom: 0;
+      border-bottom-left-radius: 0;
+      border-bottom-right-radius: 0;
+    }
+    #phone-filters[open] > form {
+      margin-top: 0;
+      border-top-left-radius: 0;
+      border-top-right-radius: 0;
+    }
   }
   .tier {
     font-size: 0.8rem;

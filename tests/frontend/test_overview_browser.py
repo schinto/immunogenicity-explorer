@@ -457,14 +457,20 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                 // covers HTML elements and the document width only.
                 if (element instanceof SVGElement) continue;
                 if (element.classList.contains('visually-hidden')) continue;
+                // The phone section row is the one permitted local horizontal
+                // scroller: its own rect stays in the viewport, its offscreen
+                // links live inside the row's scrollport.
+                const inSectionRow = element.closest('#overview-sections') !== null;
                 const rect = element.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) continue;
                 const named = element.tagName.toLowerCase()
                     + (element.id ? '#' + element.id : '');
-                if (rect.right > window.innerWidth + 0.5 || rect.left < -0.5) {
+                if (!inSectionRow
+                    && (rect.right > window.innerWidth + 0.5 || rect.left < -0.5)) {
                     offenders.push(named);
                 }
-                if (element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1) {
+                if (!inSectionRow
+                    && element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1) {
                     intrinsic.push(named);
                 }
             }
@@ -525,6 +531,7 @@ PHONE_CONTROLS = (
     'label[for="filter-hide-small"]',
     "#apply-overview-filters",
     "#overview-filters select",
+    "#phone-filters > summary",
     "#filter-chips button",
     "#reset-overview",
     "#c7-reset",
@@ -573,7 +580,10 @@ def expand_disclosures(page: Any) -> None:
     update from one toggle is flushed before the next, and a rapid synthetic
     burst cannot leave only the last of several keyed disclosures open.
     """
-    selector = "details.why, details.group-details, details.chart-data, details.c5-year-details"
+    selector = (
+        "details.why, details.group-details, details.chart-data, "
+        "details.c5-year-details, #phone-filters"
+    )
     # Opening one chart-data disclosure can mount new nested disclosures, which
     # shifts the node list. Repeat until every disclosure is open so a late
     # remount cannot leave the last ones closed.
@@ -1959,7 +1969,7 @@ def test_valid_new_dataset_summary_keeps_the_same_reload_address(
     page.wait_for_selector("#dataset-updated")
     assert page.locator("#overview-content").count() == 0
     assert page.locator("#reload-overview").get_attribute("href") == (
-        "/overview?route=Subcutaneous"
+        "/overview?route=Subcutaneous#overview-active-filters"
     )
     page.unroute("**/overview/data*")
 
@@ -2019,7 +2029,7 @@ def test_empty_summary_version_conflict_reloads_a_genuine_empty_b(
     assert page.locator("#invalid-filters").count() == 0
     assert page.locator("#overview-content").count() == 0
     assert page.locator("#reload-overview").get_attribute("href") == (
-        "/overview?ada_bin=10-20&baseline=1&hide_small=1"
+        "/overview?ada_bin=10-20&baseline=1&hide_small=1#overview-active-filters"
     )
     # No automatic reload or detail request follows the summary conflict.
     page.wait_for_function(
@@ -2320,7 +2330,7 @@ def test_ready_detail_conflict_reloads_the_same_query_to_version_b(
     page.click("#apply-overview-filters")
     page.wait_for_selector("#dataset-updated")
     assert page.locator("#reload-overview").get_attribute("href") == (
-        "/overview?route=Subcutaneous"
+        "/overview?route=Subcutaneous#overview-active-filters"
     )
     assert counts["data"] == 2
     with page.expect_request("**/overview/observations*") as request_info:
@@ -7697,4 +7707,648 @@ def test_empty_and_ready_baseline_disclosures_both_start_closed(
     page.keyboard.press("Enter")
     page.wait_for_selector("#baseline-table-empty")
     assert page.locator("#baseline-table-empty tbody tr").count() > 0
+    page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 004 revision 5, slice 2: sticky section navigation and filter drafts
+# ---------------------------------------------------------------------------
+
+
+SECTION_IDS = [f"panel-c{i}" for i in range(1, 8)]
+SECTION_LABELS = [
+    "C1 Scope",
+    "C2 ADA",
+    "C3 Context",
+    "C4 Comparisons",
+    "C5 Year",
+    "C6 Gaps",
+    "C7 Filters",
+]
+
+
+def _rect(page: Any, selector: str) -> dict[str, Any]:
+    box = page.locator(selector).first.bounding_box()
+    assert box is not None, selector
+    return box
+
+
+def _api_urls(requests: Sequence[str]) -> list[str]:
+    return [url for url in requests if "/overview/data" in url or "/overview/observations" in url]
+
+
+def _active_element_id(page: Any) -> str:
+    return page.evaluate("() => document.activeElement?.id || ''")
+
+
+def _heading_below_sticky_row(page: Any, heading_id: str) -> dict[str, Any]:
+    report = page.evaluate(
+        """(id) => {
+            const heading = document.getElementById(id);
+            const nav = document.getElementById('overview-sections');
+            if (!heading || !nav) return null;
+            const h = heading.getBoundingClientRect();
+            const n = nav.getBoundingClientRect();
+            return {
+                top: h.top,
+                navBottom: n.bottom,
+                inView: h.top >= n.bottom - 1 && h.top < window.innerHeight - 8,
+            };
+        }""",
+        heading_id,
+    )
+    assert report is not None, heading_id
+    return report
+
+
+def _pager_rows(page: Any) -> list[str]:
+    return [text.strip() for text in page.locator("#observations-table tbody th").all_inner_texts()]
+
+
+def sized_page(
+    engine: Any, width: int, height: int = 844, scheme: str = "light", **kwargs: Any
+) -> Any:
+    context = engine.new_context(
+        viewport={"width": width, "height": height}, color_scheme=scheme, **kwargs
+    )
+    return context.new_page()
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_section_row_is_sticky_labeled_anchors(
+    chromium_browser: Any, overview_server: str, scheme: str
+) -> None:
+    """AC26/AC29: labeled sticky native anchors, no scroll tracking."""
+    page = open_page(chromium_browser, scheme=scheme)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    nav = page.locator("#overview-sections")
+    assert nav.count() == 1
+    assert nav.get_attribute("aria-label") == "Overview sections"
+    links = nav.locator("a")
+    assert links.count() == 7
+    assert [links.nth(index).get_attribute("href") for index in range(7)] == [
+        f"#{section}" for section in SECTION_IDS
+    ]
+    assert [links.nth(index).inner_text().strip() for index in range(7)] == SECTION_LABELS
+    assert page.locator("#overview-sections a[aria-current]").count() == 0
+    assert page.locator("#overview-sections a[aria-selected]").count() == 0
+    assert (
+        page.evaluate(
+            "() => getComputedStyle(document.querySelector('#overview-sections')).position"
+        )
+        == "sticky"
+    )
+    for section in SECTION_IDS:
+        assert page.locator(f"#{section}").count() == 1
+        assert page.locator(f"#{section}-title").count() == 1
+    assert _rect(page, "#overview-sections")["y"] < _rect(page, "#panel-c1")["y"]
+    # Scrolling never marks a section: there is no scroll tracking.
+    page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+    page.wait_for_function("() => window.scrollY > 300")
+    assert page.locator("#overview-sections a[aria-current]").count() == 0
+    assert abs(_rect(page, "#overview-sections")["y"]) <= 1
+    page.context.close()
+
+
+def test_section_jump_keeps_membership_page_disclosure_and_draft(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: section-only movement keeps exact membership, page and local state."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    page.click("#observations-next")
+    page.wait_for_function(
+        "() => document.querySelector('#observations-page-status')?.textContent.includes('Page 2')"
+    )
+    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    open_chart_data(page, "c2-data")
+    page.wait_for_selector("#c2-table")
+    before_requests = len(requests)
+    before_history = page.evaluate("() => history.length")
+    page.select_option("#filter-route", "Intravenous")
+
+    page.locator("#overview-sections a[href='#panel-c5']").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => location.hash === '#panel-c5'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c5-title'")
+    assert page.evaluate("() => history.length") == before_history + 1
+    assert len(requests) == before_requests, _api_urls(requests[before_requests:])
+    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    assert page.locator("#c2-data").get_attribute("open") is not None
+    assert page.locator("#filter-route").input_value() == "Intravenous"
+    assert _heading_below_sticky_row(page, "panel-c5-title")["inView"]
+
+    # Back and Forward traverse only the section entry: no request, same state.
+    page.go_back()
+    page.wait_for_function("() => location.hash === ''")
+    assert len(requests) == before_requests
+    assert _pager_rows(page)[0] == _controlled_key(FIFTY_ONE_REFS[25])
+    assert page.locator("#filter-route").input_value() == "Intravenous"
+    page.go_forward()
+    page.wait_for_function("() => location.hash === '#panel-c5'")
+    assert _heading_below_sticky_row(page, "panel-c5-title")["inView"]
+    assert len(requests) == before_requests
+    page.context.close()
+
+
+def test_direct_load_and_reload_restore_the_fragment(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: deep links and version reloads keep a valid target after rendering."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    page.goto(f"{overview_server}/overview?modality=Protein#panel-c5", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    page.wait_for_function("() => window.scrollY > 100")
+    assert page.evaluate("() => location.hash") == "#panel-c5"
+    assert _heading_below_sticky_row(page, "panel-c5-title")["inView"]
+    # A direct load never auto-focuses a chip or a remembered panel.
+    assert _active_element_id(page) == ""
+    page.reload(wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    page.wait_for_function("() => window.scrollY > 100")
+    assert page.evaluate("() => location.hash") == "#panel-c5"
+    assert _heading_below_sticky_row(page, "panel-c5-title")["inView"]
+    page.context.close()
+
+    plain = open_page(chromium_browser)
+    plain.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(plain)
+    assert plain.evaluate("() => window.scrollY") == 0
+    plain.context.close()
+
+    empty = open_page(chromium_browser)
+    empty.goto(
+        f"{overview_server}/overview?route=Intravenous&year=2002#panel-c6", wait_until="load"
+    )
+    empty.wait_for_selector("#overview-empty")
+    empty.wait_for_function("() => window.scrollY > 100")
+    for section in SECTION_IDS:
+        assert empty.locator(f"#{section}").count() == 1
+    assert _heading_below_sticky_row(empty, "panel-c6-title")["inView"]
+    empty.context.close()
+
+
+def test_unknown_fragment_is_inert(chromium_browser: Any, overview_server: str) -> None:
+    """AC26: an unknown fragment moves nothing and never reaches the API."""
+    page = open_page(chromium_browser)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview#panel-z9", wait_until="load")
+    wait_ready(page)
+    assert page.evaluate("() => location.hash") == "#panel-z9"
+    assert _active_element_id(page) == ""
+    assert page.evaluate("() => window.scrollY") == 0
+    assert page.locator("#panel-z9").count() == 0
+    assert not [url for url in requests if "panel-z9" in url]
+    page.context.close()
+
+
+def test_row_action_focuses_its_source_heading_after_commit(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26/AC27: a row Filter/Clear commits one facet and returns to its heading."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    open_chart_data(page, "c2-data")
+    page.wait_for_selector("#c2-table .chart-action")
+    before_requests = len(_api_urls(requests))
+    before_history = page.evaluate("() => history.length")
+    action = page.locator("#c2-table .chart-action").first
+    assert action.inner_text().strip() == "Filter"
+    handle = action.element_handle()
+    bin_key = page.locator("#c2-table tbody th").first.inner_text().strip()
+    action.click()
+    expected = f"?modality=Protein&ada_bin={bin_key}"
+    page.wait_for_function(f"() => location.search === {json.dumps(expected)}")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert page.evaluate("() => location.hash") == "#panel-c2"
+    assert _heading_below_sticky_row(page, "panel-c2-title")["inView"]
+    assert page.evaluate("(node) => !node.isConnected", handle)
+    assert page.evaluate("() => history.length") == before_history + 1
+    assert len(_api_urls(requests)) == before_requests + 1
+
+    # Clearing the facet destroys the Clear row and still returns focus.
+    open_chart_data(page, "c2-data")
+    clear = page.locator("#c2-table .chart-action").first
+    assert clear.inner_text().strip() == "Clear"
+    clear.click()
+    page.wait_for_function("() => location.search === '?modality=Protein'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c2-title'")
+    assert len(_api_urls(requests)) == before_requests + 2
+
+    # Chip removal uses the committed query and targets the filters group.
+    page.locator("#filter-chips button").first.click()
+    page.wait_for_function("() => location.search === ''")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.evaluate("() => location.hash") == "#overview-active-filters"
+    assert page.locator("#no-active-filters").is_visible()
+    page.context.close()
+
+
+def test_apply_focuses_active_filters_without_a_new_request_when_unchanged(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: Apply and Enter focus the active-filters group, including no filters."""
+    page = open_page(chromium_browser)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    before_requests = len(_api_urls(requests))
+    before_history = page.evaluate("() => history.length")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.evaluate("() => history.length") == before_history
+    assert len(_api_urls(requests)) == before_requests
+    assert page.evaluate("() => location.hash") == "#overview-active-filters"
+    assert page.locator("#no-active-filters").is_visible()
+    page.locator("#filter-indication").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.evaluate("() => history.length") == before_history
+    assert len(_api_urls(requests)) == before_requests
+    page.context.close()
+
+
+def test_changes_not_applied_hint_tracks_the_draft_exactly(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC27: the hint mirrors the canonical draft difference without side effects."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    hint = page.locator("#filters-pending-change")
+    chips = page.locator("#filter-chips li")
+    accepted_cohorts = page.locator("#kpi-cohorts").inner_text().strip()
+    assert hint.count() == 0
+    assert chips.count() == 1 and "Protein" in chips.first.inner_text()
+    before_requests = len(_api_urls(requests))
+    before_history = page.evaluate("() => history.length")
+
+    def assert_draft_only() -> None:
+        assert hint.is_visible()
+        assert hint.inner_text().strip() == "Changes not applied"
+        assert hint.get_attribute("role") == "status"
+        assert chips.count() == 1 and "Protein" in chips.first.inner_text()
+        assert page.locator("#kpi-cohorts").inner_text().strip() == accepted_cohorts
+        assert len(_api_urls(requests)) == before_requests
+        assert page.evaluate("() => history.length") == before_history
+        assert page.evaluate("() => location.search") == "?modality=Protein"
+
+    page.select_option("#filter-route", "Intravenous")
+    assert_draft_only()
+    page.select_option("#filter-route", "")
+    assert hint.count() == 0
+
+    page.check("#filter-baseline")
+    assert_draft_only()
+    page.uncheck("#filter-baseline")
+    assert hint.count() == 0
+
+    page.select_option("#filter-scale", "log")
+    assert_draft_only()
+    page.select_option("#filter-scale", "linear")
+    assert hint.count() == 0
+
+    # Commit a route chip, then edit that same facet and an unrelated one.
+    page.select_option("#filter-route", "Subcutaneous")
+    assert_draft_only()
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => location.search === '?route=Subcutaneous&modality=Protein'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    assert hint.count() == 0
+    committed_chips = page.locator("#filter-chips li")
+    assert any("Subcutaneous" in text for text in committed_chips.all_inner_texts())
+    assert len(_api_urls(requests)) == before_requests + 1
+    assert page.evaluate("() => history.length") == before_history + 1
+
+    page.select_option("#filter-route", "Intravenous")
+    assert hint.is_visible()
+    assert committed_chips.count() == 2
+    assert any("Subcutaneous" in text for text in committed_chips.all_inner_texts())
+    page.select_option("#filter-route", "Subcutaneous")
+    assert hint.count() == 0
+
+    bins = page.locator("#filter-ada-bin option").evaluate_all(
+        "(nodes) => nodes.map((node) => node.value).filter(Boolean)"
+    )
+    page.select_option("#filter-ada-bin", bins[0])
+    assert hint.is_visible()
+    assert page.evaluate("() => location.search") == "?route=Subcutaneous&modality=Protein"
+    page.select_option("#filter-ada-bin", "")
+    assert hint.count() == 0
+    page.context.close()
+
+
+def test_row_action_resyncs_the_form_and_hides_stale_results(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC27: row actions use committed state; recovery hides stale results."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    held: list[Any] = []
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    open_chart_data(page, "c2-data")
+    page.wait_for_selector("#c2-table .chart-action")
+    page.select_option("#filter-route", "Intravenous")
+    assert page.locator("#filters-pending-change").is_visible()
+    page.route("**/overview/data*", lambda route: held.append(route))
+    page.locator("#c2-table .chart-action").first.click()
+    page.wait_for_selector("#loading-overview")
+    assert page.locator("#overview-content").count() == 0
+    assert page.locator("#filters-pending-change").count() == 0
+    assert page.locator("#overview-active-filters").count() == 0
+    held[0].continue_()
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    # The unsubmitted route draft did not enter the query and the form resynced.
+    assert page.evaluate("() => location.search.includes('route=')") is False
+    assert page.locator("#filter-route").input_value() == ""
+    assert page.locator("#filters-pending-change").count() == 0
+    page.context.close()
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_phone_filters_disclosure_and_compact_navigation(
+    playwright_instance: Any,
+    request: pytest.FixtureRequest,
+    overview_server: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC29: closed native Filters (N active) and one compact sticky row at 390 px."""
+    engine = request.getfixturevalue(
+        "chromium_browser" if profile == "chromium" else "webkit_browser"
+    )
+    page = phone_page(playwright_instance, engine, profile, scheme)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    details = page.locator("#phone-filters")
+    assert details.count() == 1
+    assert details.get_attribute("open") is None
+    assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (0 active)"
+    assert page.evaluate(
+        "() => !document.querySelector('#phone-filters').contains("
+        "document.querySelector('#overview-active-filters'))"
+    )
+    assert page.locator("#no-active-filters").is_visible()
+    # The populated first view shows data before the form is opened.
+    assert page.locator("#kpi-cohorts").is_visible()
+    assert page.locator("#kpi-cohorts").bounding_box()["y"] < 844
+
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (1 active)"
+    assert page.locator("#filter-chips li").count() == 1
+    assert page.evaluate(
+        "() => !document.querySelector('#phone-filters').contains("
+        "document.querySelector('#filter-chips'))"
+    )
+
+    # Keyboard opens the native disclosure.
+    page.locator("#phone-filters-summary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.querySelector('#phone-filters').open")
+    page.wait_for_selector("#filter-route")
+
+    # An attempted close while the draft is dirty stays open.
+    page.select_option("#filter-route", "Subcutaneous")
+    page.wait_for_selector("#filters-pending-change")
+    page.locator("#phone-filters-summary").click()
+    page.wait_for_function("() => document.querySelector('#phone-filters').open")
+
+    # Apply accepts the query, clears the hint and focuses the accepted group.
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => location.search.includes('route=Subcutaneous')")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    assert page.locator("#filters-pending-change").count() == 0
+    assert page.locator("#phone-filters-summary").inner_text().strip() == "Filters (2 active)"
+    # Once applied, closing is allowed again.
+    page.locator("#phone-filters-summary").click()
+    page.wait_for_function("() => !document.querySelector('#phone-filters').open")
+
+    # One compact, non-wrapping sticky row with confined horizontal scrolling.
+    assert page.locator("#overview-sections a").count() == 7
+    metrics = page.evaluate(
+        """() => {
+            const nav = document.querySelector('#overview-sections');
+            const navRect = nav.getBoundingClientRect();
+            const links = [...nav.querySelectorAll('a')];
+            return {
+                position: getComputedStyle(nav).position,
+                nowrap: getComputedStyle(nav).flexWrap,
+                scrolls: nav.scrollWidth > nav.clientWidth,
+                docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+                navRight: navRect.right,
+                viewport: window.innerWidth,
+                rows: new Set(links.map((l) => Math.round(l.getBoundingClientRect().top))).size,
+                undersized: links.filter((l) => {
+                    const r = l.getBoundingClientRect();
+                    return r.width < 44 || r.height < 44;
+                }).length,
+            };
+        }"""
+    )
+    assert metrics["position"] == "sticky"
+    assert metrics["nowrap"] == "nowrap"
+    assert metrics["scrolls"] is True
+    assert metrics["docOverflow"] is False
+    assert metrics["navRight"] <= metrics["viewport"] + 0.5
+    assert metrics["rows"] == 1
+    assert metrics["undersized"] == 0
+    page.evaluate("() => { document.querySelector('#overview-sections').scrollLeft = 60; }")
+    assert page.evaluate("() => window.scrollX") == 0
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Tab reaches all seven links and brings each offscreen one into the row.
+    page.locator("#overview-sections a").first.focus()
+    for index, section in enumerate(SECTION_IDS):
+        if index:
+            page.keyboard.press("Tab")
+        assert page.evaluate("() => document.activeElement?.getAttribute('href')") == f"#{section}"
+        assert page.evaluate(
+            """(href) => {
+                const link = document.querySelector(`#overview-sections a[href="${href}"]`);
+                const nav = document.querySelector('#overview-sections');
+                const l = link.getBoundingClientRect();
+                const n = nav.getBoundingClientRect();
+                return l.left >= n.left - 1 && l.right <= n.right + 1;
+            }""",
+            f"#{section}",
+        ), section
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => location.hash === '#panel-c7'")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c7-title'")
+    assert _heading_below_sticky_row(page, "panel-c7-title")["inView"]
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    page.context.close()
+
+
+def test_phone_filter_disclosure_boundary_at_768(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC29: 767 px is the closed phone form, 768 px is the visible desktop form."""
+    phone = sized_page(chromium_browser, 767, height=900)
+    phone.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(phone)
+    assert phone.locator("#phone-filters-summary").is_visible()
+    assert phone.locator("#phone-filters").get_attribute("open") is None
+    assert phone.locator("#overview-filters").is_visible() is False
+    phone.context.close()
+
+    desk = sized_page(chromium_browser, 768, height=900)
+    desk.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(desk)
+    assert desk.locator("#phone-filters").get_attribute("open") is not None
+    assert desk.locator("#phone-filters-summary").is_visible() is False
+    assert desk.locator("#overview-filters").is_visible()
+    assert desk.evaluate(
+        "() => { const nav = document.querySelector('#overview-sections');"
+        " return nav.scrollWidth <= nav.clientWidth + 1; }"
+    )
+    assert (
+        desk.evaluate(
+            "() => getComputedStyle(document.querySelector('.filter-grid')).gridTemplateColumns"
+        )
+        != "none"
+    )
+    desk.context.close()
+
+
+def test_phone_navigation_states_empty_and_error(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26/AC29: seven targets in a valid empty view; recovery stays unclipped."""
+    empty = phone_page(playwright_instance, chromium_browser, "chromium")
+    empty.goto(f"{overview_server}/overview?route=Intravenous&year=2002", wait_until="load")
+    empty.wait_for_selector("#overview-empty")
+    assert empty.locator("#phone-filters-summary").inner_text().strip() == (
+        f"Filters ({empty.locator('#filter-chips li').count()} active)"
+    )
+    for section in SECTION_IDS:
+        assert empty.locator(f"#{section}").count() == 1
+        assert empty.locator(f"#{section}-title").count() == 1
+    report = layout_offenders(empty)
+    assert report["offenders"] == [], report["offenders"]
+    assert report["intrinsic"] == [], report["intrinsic"]
+    empty.context.close()
+
+    context = chromium_browser.new_context(viewport=PHONE_VIEWPORT)
+    error = context.new_page()
+    error.route(
+        "**/overview/data*",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"error":"overview_unavailable"}',
+        ),
+    )
+    error.goto(f"{overview_server}/overview", wait_until="load")
+    error.wait_for_selector("#overview-unavailable")
+    report = layout_offenders(error)
+    assert report["offenders"] == [], report["offenders"]
+    assert report["intrinsic"] == [], report["intrinsic"]
+    assert undersized_controls(error, ["#summary-retry"]) == []
+    context.close()
+
+
+def test_pending_focus_precedence_retry_reset_and_section_override(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC26: failure/Retry focus, section precedence and Reset to bare /overview."""
+    page = open_page(chromium_browser)
+    _install_fifty_one_routes(page, overview_server)
+    requests: list[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    assert all("#" not in url for url in _api_urls(requests))
+
+    # A user-initiated failure focuses its recovery heading; Retry reuses the
+    # destination of the accepted query.
+    fail_next = [True]
+
+    def summary_route(route: Any) -> None:
+        if fail_next:
+            fail_next.pop()
+            route.fulfill(
+                status=503,
+                content_type="application/json",
+                body='{"error":"overview_unavailable"}',
+            )
+        else:
+            route.continue_()
+
+    page.route("**/overview/data*", summary_route)
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#overview-unavailable")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-unavailable'")
+    page.click("#summary-retry")
+    page.wait_for_function("() => location.search === '?route=Subcutaneous'")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 1")
+    page.unroute("**/overview/data*", summary_route)
+
+    # An explicit section jump while a request is pending outranks its earlier
+    # destination and never starts a second request.
+    held: list[Any] = []
+    page.route("**/overview/data*", lambda route: held.append(route))
+    before = len(_api_urls(requests))
+    bins = page.locator("#filter-ada-bin option").evaluate_all(
+        "(nodes) => nodes.map((node) => node.value).filter(Boolean)"
+    )
+    page.select_option("#filter-ada-bin", bins[0])
+    page.click("#apply-overview-filters")
+    page.wait_for_selector("#loading-overview")
+    page.locator("#overview-sections a[href='#panel-c6']").click()
+    page.wait_for_function("() => location.hash === '#panel-c6'")
+    # While the accepted request is still pending the content (and therefore
+    # the heading) is absent by design, so the earlier Apply destination must
+    # never be applied; the section jump wins when the request resolves.
+    assert page.evaluate("() => document.activeElement?.id") not in {"overview-active-filters"}
+    assert len(_api_urls(requests)) == before + 1
+    held[0].continue_()
+    page.wait_for_function("() => document.querySelector('#panel-c6') !== null")
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 2")
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c6-title'")
+    assert len(_api_urls(requests)) == before + 1
+    assert page.evaluate("() => document.activeElement?.id") == "panel-c6-title"
+    assert page.evaluate("() => location.hash") == "#panel-c6"
+    page.unroute("**/overview/data*")
+
+    # Reset targets the bare /overview address and clears the draft hint.
+    page.select_option("#filter-scale", "log")
+    page.wait_for_selector("#filters-pending-change")
+    page.click("#reset-overview")
+    page.wait_for_function(
+        "() => location.pathname === '/overview' && location.search === '' && location.hash === ''"
+    )
+    page.wait_for_function("() => document.querySelectorAll('#filter-chips li').length === 0")
+    page.wait_for_function("() => !document.querySelector('#filters-pending-change')")
+    assert page.locator("#filters-pending-change").count() == 0
     page.context.close()
