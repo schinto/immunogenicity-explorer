@@ -3113,7 +3113,14 @@
         </section>
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
           <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
-          <p>No exposed cohort matches the current filters, so there is no within-trial contrast to show.</p>
+          <p class="tier">within-trial contrast · descriptive across products</p>
+          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
+          <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
+          <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
+          <div id="c4-contrast-empty" class="c4-contrast-empty">
+            <h3 id="c4-contrast-empty-title">Within-trial contrast</h3>
+            <p id="c4-no-contrasts">No eligible within-trial contrasts. {c4ContrastEmptyReason()}</p>
+          </div>
         </section>
         <section id="panel-c5" class="panel" aria-labelledby="panel-c5-title">
           <h2 id="panel-c5-title" tabindex="-1">C5. Trial start year</h2>
@@ -3349,6 +3356,7 @@
     outline-offset: 3px;
   }
   .panel h2,
+  #observations-heading,
   #overview-active-filters,
   #overview-unavailable,
   #invalid-filters {

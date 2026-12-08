@@ -4472,14 +4472,25 @@ def _ensure_open(page: Any, selector: str) -> None:
         node.locator(":scope > summary").click()
 
 
-def _c4_categories(page: Any) -> list[str]:
-    """Read the applied category axis, not the plotted points.
+def _c4_axis_labels(page: Any, expected: list[str]) -> list[str]:
+    """Read the applied category axis from the rendered SVG, not a data attribute.
 
-    A retained empty route tick has no data point, so deriving categories from
-    the coordinates would miss exactly the regression these tests exist for.
+    ECharts renders y-axis category labels as end-anchored SVG ``text`` nodes.
+    Reading those nodes observes the axis the chart actually applied, so an
+    extra empty route tick is visible even when it carries no plotted point.
     """
-    page.wait_for_function("() => document.querySelector('#c4-chart')?.dataset.categories")
-    return json.loads(page.locator("#c4-chart").get_attribute("data-categories") or "[]")
+    page.wait_for_function(
+        """({selector, expected}) => {
+            const actual = [...document.querySelectorAll(selector)]
+                .map((node) => node.textContent.trim());
+            return actual.length === expected.length
+                && actual.every((label, index) => label === expected[index]);
+        }""",
+        arg={"selector": '#c4-chart svg text[text-anchor="end"]', "expected": expected},
+    )
+    return page.locator('#c4-chart svg text[text-anchor="end"]').evaluate_all(
+        "nodes => nodes.map((node) => node.textContent.trim())"
+    )
 
 
 def _wait_ready_view(page: Any) -> None:
@@ -4523,7 +4534,10 @@ def test_c4_route_filter_retains_one_route_and_explains_missing_contrast(
         _wait_ready_view(page)
         # The true match exists before the filter: one SC/IV pair, one contrast.
         page.wait_for_selector("#c4-difference-chart")
-        assert _c4_categories(page) == ["SC across studies", "IV across studies"]
+        assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+            "SC across studies",
+            "IV across studies",
+        ]
         assert page.locator("#c4-no-contrasts").count() == 0
         assert page.locator("#c4-contrast-empty").count() == 0
         assert page.locator("#c4-contrasts-data").count() == 1
@@ -4541,7 +4555,6 @@ def test_c4_route_filter_retains_one_route_and_explains_missing_contrast(
         expected = _c4_expected(payload)
         assert expected and all(row["arm"] == present_arm for row in expected)
 
-        page.wait_for_function("() => document.querySelector('#c4-chart')?.dataset.categories")
         coordinates = json.loads(
             page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
         )
@@ -4549,7 +4562,9 @@ def test_c4_route_filter_retains_one_route_and_explains_missing_contrast(
         series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
         assert_c4_rendered_series(series, expected)
         # The applied axis carries only the retained route; no empty tick.
-        assert _c4_categories(page) == [f"{present_arm} across studies"]
+        assert _c4_axis_labels(page, [f"{present_arm} across studies"]) == [
+            f"{present_arm} across studies"
+        ]
 
         # Exact retained across-studies table membership, reached by opening
         # only the populated disclosure.
@@ -4608,8 +4623,10 @@ def test_c4_both_routes_without_eligible_pair_is_coherent(
     page = open_page(chromium_browser)
     page.goto(f"{overview_server}/overview{search}", wait_until="load")
     _wait_ready_view(page)
-    page.wait_for_function("() => document.querySelector('#c4-chart')?.dataset.categories")
-    assert _c4_categories(page) == ["SC across studies", "IV across studies"]
+    assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+        "SC across studies",
+        "IV across studies",
+    ]
     coordinates = json.loads(page.locator("#c4-chart").get_attribute("data-coordinates") or "[]")
     assert_c4_coordinate_mapping(coordinates, expected)
     series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
@@ -4718,7 +4735,10 @@ def test_c4_populated_summary_keeps_contrast_axes_when_observations_are_held_or_
         assert page.locator("#c4-contrast-empty").count() == 0, mode
         assert page.locator("#c4-contrasts-data").count() == 1, mode
         assert page.locator("#c4-across-missing-route").count() == 0, mode
-        assert _c4_categories(page) == ["SC across studies", "IV across studies"], mode
+        assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+            "SC across studies",
+            "IV across studies",
+        ], mode
         if mode == "held":
             assert page.locator("#loading-observations").count() == 1
             for route in held:
@@ -4745,8 +4765,10 @@ def test_c4_true_match_keeps_contrast_axes_and_exact_group(
     page.goto(f"{overview_server}/overview", wait_until="load")
     _wait_ready_view(page)
     page.wait_for_selector("#c4-difference-chart")
-    page.wait_for_function("() => document.querySelector('#c4-chart')?.dataset.categories")
-    assert _c4_categories(page) == ["SC across studies", "IV across studies"]
+    assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+        "SC across studies",
+        "IV across studies",
+    ]
     coordinates = json.loads(page.locator("#c4-chart").get_attribute("data-coordinates") or "[]")
     assert_c4_coordinate_mapping(coordinates, expected)
     series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
@@ -4805,7 +4827,10 @@ def test_integrated_desktop_journeys_across_engines_and_themes(
             assert page.locator("#c4-contrast-empty-title").is_visible(), (engine_name, scheme)
             assert page.locator("#c4-difference-chart").count() == 0, (engine_name, scheme)
             assert page.locator("#c4-contrasts-data").count() == 0, (engine_name, scheme)
-            assert _c4_categories(page) == ["IV across studies"], (engine_name, scheme)
+            assert _c4_axis_labels(page, ["IV across studies"]) == ["IV across studies"], (
+                engine_name,
+                scheme,
+            )
             assert "0 matching trials" in page.locator("#c4-totals").inner_text()
 
             report = layout_offenders(page)
@@ -4817,7 +4842,10 @@ def test_integrated_desktop_journeys_across_engines_and_themes(
             page.wait_for_function("() => window.location.search === '?baseline=1'")
             page.wait_for_selector("#c4-difference-chart")
             _wait_ready_view(page)
-            assert _c4_categories(page) == ["SC across studies", "IV across studies"], (
+            assert _c4_axis_labels(page, ["SC across studies", "IV across studies"]) == [
+                "SC across studies",
+                "IV across studies",
+            ], (
                 engine_name,
                 scheme,
             )
@@ -4882,13 +4910,62 @@ def test_integrated_phone_journeys_across_profiles_and_themes(
             assert page.locator("#c4-no-contrasts").is_visible(), (name, scheme)
             assert page.locator("#c4-difference-chart").count() == 0, (name, scheme)
             assert page.locator("#c4-contrasts-data").count() == 0, (name, scheme)
-            assert _c4_categories(page) == ["IV across studies"], (name, scheme)
+            assert _c4_axis_labels(page, ["IV across studies"]) == ["IV across studies"], (
+                name,
+                scheme,
+            )
 
             report = layout_offenders(page)
             assert report["offenders"] == [], (name, scheme, report["offenders"])
             assert report["intrinsic"] == [], (name, scheme, report["intrinsic"])
             assert_phone_state(page, {"filters": PHONE_FILTER_FORM})
             page.context.close()
+
+
+def test_c4_exposed_empty_view_explains_both_routes(
+    playwright_instance: Any, chromium_browser: Any, overview_server: str
+) -> None:
+    """AC28: a valid exposed-empty C4 view names both absent routes and reasons.
+
+    Reproduces the real controlled fixture at the measured 390 CSS px Pixel 7
+    Chromium profile and reaches C4 through its real section link, not a
+    prefilled fragment, so the panel a user lands on is what is asserted.
+    """
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    page.goto(f"{overview_server}/overview?route=Intravenous&year=2002", wait_until="load")
+    page.wait_for_selector("#overview-empty")
+    page.locator("#overview-sections a[href='#panel-c4']").tap()
+    page.wait_for_function("() => document.activeElement?.id === 'panel-c4-title'")
+
+    across = page.locator("#c4-across-empty")
+    assert across.is_visible()
+    assert across.inner_text().strip() == (
+        "No eligible Subcutaneous or Intravenous cohorts match the current filters."
+    )
+    totals = page.locator("#c4-totals").inner_text()
+    assert "0 matching trials" in totals
+    assert "0 matching INNs" in totals
+    assert "0 excluded conflicting arms" in totals
+
+    assert page.locator("#c4-contrast-empty-title").is_visible()
+    message = page.locator("#c4-no-contrasts")
+    assert message.is_visible()
+    reason = message.inner_text().strip()
+    assert reason.startswith("No eligible within-trial contrasts.")
+    assert "only permits Intravenous" in reason
+    assert "both SC and IV arms" in reason
+    assert "reset" not in reason.lower() and "clear" not in reason.lower()
+
+    # No empty axes or plot hosts, and accepted emptiness never claims that a
+    # filter change will produce a pair.
+    assert page.locator("#c4-chart").count() == 0
+    assert page.locator("#c4-difference-chart").count() == 0
+    assert page.locator("#c4-across-data").count() == 0
+    assert page.locator("#c4-contrasts-data").count() == 0
+
+    # The keyboard/touch filter form and Reset path stay usable in this state.
+    assert_phone_state(page, {"c4-recovery": ("#apply-overview-filters", "#reset-overview")})
+    page.context.close()
 
 
 def _assert_pager_rows(page: Any, refs: list[int]) -> None:
@@ -4900,6 +4977,54 @@ def _assert_pager_rows(page: Any, refs: list[int]) -> None:
         assert row.locator("th").inner_text().strip() == _controlled_key(ref)
 
 
+def _assert_pager_step(
+    page: Any,
+    refs: list[int],
+    announcement: str,
+    *,
+    engine_name: str,
+    scheme: str,
+    expected_url: str,
+    history_length: int,
+    api_count: int,
+    requests: Sequence[str],
+) -> None:
+    """Assert one pager destination: rows, range, focus and unchanged history.
+
+    The focus announcement is the focused status itself; it must stay below
+    the sticky section row and inside the viewport, so a keyboard or touch
+    user is never left on an obscured target.
+    """
+    page.wait_for_function(
+        "(text) => document.querySelector('#observations-page-status')?.textContent === text",
+        arg=announcement,
+    )
+    _assert_pager_rows(page, refs)
+    status = page.locator("#observations-page-status")
+    assert status.inner_text().strip() == announcement, (engine_name, scheme)
+    focus = page.evaluate(
+        """() => {
+            const status = document.getElementById('observations-page-status');
+            const nav = document.getElementById('overview-sections');
+            const s = status.getBoundingClientRect();
+            const n = nav.getBoundingClientRect();
+            return {
+                active: document.activeElement?.id || '',
+                top: s.top,
+                bottom: s.bottom,
+                navBottom: n.bottom,
+                viewport: window.innerHeight,
+            };
+        }"""
+    )
+    assert focus["active"] == "observations-page-status", (engine_name, scheme, focus)
+    assert focus["top"] >= focus["navBottom"] - 1, (engine_name, scheme, focus)
+    assert focus["bottom"] <= focus["viewport"] + 1, (engine_name, scheme, focus)
+    assert page.url == expected_url, (engine_name, scheme, page.url, expected_url)
+    assert page.evaluate("() => history.length") == history_length, (engine_name, scheme)
+    assert len(_api_urls(requests)) == api_count, (engine_name, scheme, _api_urls(requests))
+
+
 def test_pager_membership_focus_and_history_parity_desktop(
     all_browsers: dict[str, Any], overview_server: str
 ) -> None:
@@ -4908,32 +5033,75 @@ def test_pager_membership_focus_and_history_parity_desktop(
         for scheme in ("light", "dark"):
             page = open_page(engine, scheme=scheme)
             _install_fifty_one_routes(page, overview_server)
+            requests: list[str] = []
+            page.on("request", lambda request, sink=requests: sink.append(request.url))
             page.goto(f"{overview_server}/overview", wait_until="load")
             page.wait_for_selector("#observations-pager")
-
-            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
-            status = page.locator("#observations-page-status")
-            assert status.inner_text() == "Showing cohorts 1–25 of 51. Page 1 of 3."
+            expected_url = page.url
             history_length = page.evaluate("() => history.length")
+            page.wait_for_function(
+                "() => document.querySelector('#observations-page-status')"
+                "?.textContent === 'Showing cohorts 1–25 of 51. Page 1 of 3.'"
+            )
+            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
+            api_count = len(_api_urls(requests))
+
             page.locator("#observations-next").focus()
             page.keyboard.press("Enter")
-            page.wait_for_function(
-                "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
             )
-            _assert_pager_rows(page, FIFTY_ONE_REFS[25:50])
-            assert status.inner_text() == "Showing cohorts 26–50 of 51. Page 2 of 3.", (
-                engine_name,
-                scheme,
+
+            page.locator("#observations-next").focus()
+            page.keyboard.press("Enter")
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[50:],
+                "Showing cohorts 51–51 of 51. Page 3 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
             )
-            assert page.evaluate("() => document.activeElement.id") == (
-                "observations-page-status"
-            ), (engine_name, scheme)
+            assert page.locator("#observations-next").is_disabled(), (engine_name, scheme)
+
+            page.locator("#observations-prev").focus()
+            page.keyboard.press("Enter")
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+
             page.locator("#observations-prev").click()
-            page.wait_for_function(
-                "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[:25],
+                "Showing cohorts 1–25 of 51. Page 1 of 3.",
+                engine_name=engine_name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
             )
-            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
-            assert page.evaluate("() => history.length") == history_length
+            assert page.locator("#observations-prev").is_disabled(), (engine_name, scheme)
             report = layout_offenders(page)
             assert report["offenders"] == [], (engine_name, scheme, report["offenders"])
             assert report["intrinsic"] == [], (engine_name, scheme, report["intrinsic"])
@@ -4951,22 +5119,31 @@ def test_pager_membership_focus_and_history_parity_phone(
         for scheme in ("light", "dark"):
             page = phone_page(playwright_instance, engine, name, scheme=scheme)
             _install_fifty_one_routes(page, overview_server)
+            requests: list[str] = []
+            page.on("request", lambda request, sink=requests: sink.append(request.url))
             page.goto(f"{overview_server}/overview", wait_until="load")
             page.wait_for_selector("#observations-pager")
-            page.locator("#observations-next").tap()
+            expected_url = page.url
+            history_length = page.evaluate("() => history.length")
             page.wait_for_function(
-                "() => document.querySelectorAll('#observations-table tbody tr').length === 25"
+                "() => document.querySelector('#observations-page-status')"
+                "?.textContent === 'Showing cohorts 1–25 of 51. Page 1 of 3.'"
             )
-            rows = page.locator("#observations-table tbody tr")
-            assert [row.get_attribute("data-ref") for row in rows.all()] == [
-                str(ref) for ref in FIFTY_ONE_REFS[25:50]
-            ], (name, scheme)
-            assert page.locator("#observations-page-status").inner_text() == (
-                "Showing cohorts 26–50 of 51. Page 2 of 3."
-            ), (name, scheme)
-            assert page.evaluate("() => document.activeElement.id") == (
-                "observations-page-status"
-            ), (name, scheme)
+            _assert_pager_rows(page, FIFTY_ONE_REFS[:25])
+            api_count = len(_api_urls(requests))
+
+            page.locator("#observations-next").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
             for selector in ("#observations-prev", "#observations-next"):
                 report = _control_probe(page, selector)
                 assert report["count"] == 1, (name, scheme, selector, report)
@@ -4976,6 +5153,47 @@ def test_pager_membership_focus_and_history_parity_phone(
                     selector,
                     report,
                 )
+
+            page.locator("#observations-next").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[50:],
+                "Showing cohorts 51–51 of 51. Page 3 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-next").is_disabled(), (name, scheme)
+
+            page.locator("#observations-prev").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[25:50],
+                "Showing cohorts 26–50 of 51. Page 2 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+
+            page.locator("#observations-prev").tap()
+            _assert_pager_step(
+                page,
+                FIFTY_ONE_REFS[:25],
+                "Showing cohorts 1–25 of 51. Page 1 of 3.",
+                engine_name=name,
+                scheme=scheme,
+                expected_url=expected_url,
+                history_length=history_length,
+                api_count=api_count,
+                requests=requests,
+            )
+            assert page.locator("#observations-prev").is_disabled(), (name, scheme)
             report = layout_offenders(page)
             assert report["offenders"] == [], (name, scheme, report["offenders"])
             assert report["intrinsic"] == [], (name, scheme, report["intrinsic"])
