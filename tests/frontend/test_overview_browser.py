@@ -3584,11 +3584,31 @@ def test_c5_renders_the_server_projected_frequency_distribution(
                 text,
                 observation,
             )
+            if observation["source_rate_pct"] is None:
+                # A null projected pair is benign: either the source reported
+                # exactly the count-derived rate (CT1002 reports 12.5 for 1/8)
+                # or the comparison is unavailable. The view must omit the
+                # comparison rather than claim the source rate is unreported.
+                assert "Source rate" not in text, (ref, text)
+                assert "Source-reported ADA frequency" not in text, (ref, text)
+            else:
+                assert (
+                    "Source-reported ADA frequency: "
+                    f"{observation['source_rate_pct']:.2f}% "
+                    f"({_number_text(observation['discrepancy_pp'])} pp)"
+                ) in text, (ref, text)
             anchor = item.locator("a")
             if observation["source_href"]:
                 assert anchor.count() == 1
                 assert anchor.get_attribute("href") == observation["source_href"]
                 assert anchor.get_attribute("target") == "_blank"
+                assert anchor.get_attribute("rel") == "noopener noreferrer"
+                anchor_text = (anchor.text_content() or "").strip()
+                assert anchor_text.startswith(observation["source_identifier"] or "Not reported"), (
+                    anchor_text,
+                    observation,
+                )
+                assert anchor_text.endswith("(opens in a new tab)"), (anchor_text, observation)
             else:
                 assert anchor.count() == 0
     # The year Filter is operable by keyboard and commits exactly that year.
@@ -3606,6 +3626,36 @@ def test_c5_renders_the_server_projected_frequency_distribution(
     )
     assert ready_page.input_value("#filter-year") == filter_year["year"]
     ready_page.context.close()
+
+    # Flagged control: a source-reported rate that differs from the counts must
+    # carry the specified comparison label and values; the same fixture row is
+    # unflagged in the accepted payload because its reported rate matches.
+    flagged_ref = next(
+        ref for ref, observation in observations.items() if observation["trial_id"] == "CT1002"
+    )
+    assert observations[flagged_ref]["source_rate_pct"] is None
+
+    def flag_c5_source(body: dict[str, Any]) -> None:
+        index = body["columns"]["source_index"].index(flagged_ref)
+        body["columns"]["source_rate_pct"][index] = 16.0
+        body["columns"]["discrepancy_pp"][index] = 3.5
+
+    flagged_page = open_page(chromium_browser)
+    flagged_page.route(
+        "**/overview/observations*",
+        _served_details_json(overview_server, "", flag_c5_source),
+    )
+    flagged_page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_details(flagged_page)
+    flagged_year = next(year for year in years if flagged_ref in year["observations"])
+    flagged_row = flagged_page.locator(f"#c5-table tbody tr[data-year='{flagged_year['year']}']")
+    flagged_row.locator(".c5-year-details > summary").click()
+    flagged_item = flagged_row.locator(f"li[data-ref='{flagged_ref}']")
+    flagged_item.first.wait_for()
+    flagged_text = flagged_item.inner_text()
+    assert "Source-reported ADA frequency: 16.00% (3.50 pp)" in flagged_text, flagged_text
+    assert "Source rate" not in flagged_text, flagged_text
+    flagged_page.context.close()
 
     split = [refs[0], refs[1]]
     other = [refs[2], refs[3]]
