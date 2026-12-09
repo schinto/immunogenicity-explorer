@@ -642,6 +642,13 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
     assert "Category" in probe["categoryLabel"] or "Product" in probe["categoryLabel"]
     assert probe["headerDisplay"] == "none"
 
+    timepoint_names = page.locator(".timepoints > summary").all_inner_texts()
+    e7_names = page.locator(".e7-source > summary").all_inner_texts()
+    assert len(set(timepoint_names)) == len(timepoint_names)
+    assert len(set(e7_names)) == len(e7_names)
+    assert all("CT" in name and "cohort" in name for name in timepoint_names)
+    assert all("CT" in name and "cohort" in name for name in e7_names)
+
     for selector in (
         ".timepoints > summary",
         ".e7-source > summary",
@@ -660,8 +667,26 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
 
     assert nested_overflow() == []
     assert_no_horizontal_scroll(layout(page), "detail evidence panels")
-    page.locator(".timepoints > summary").first.click()
-    page.locator(".e7-source > summary").first.click()
+    for index in range(page.locator(".timepoints > summary").count()):
+        page.locator(".timepoints > summary").nth(index).click()
+    for index in range(page.locator(".e7-source > summary").count()):
+        page.locator(".e7-source > summary").nth(index).click()
+
+    unlabelled = page.evaluate(
+        """() => {
+                const selectors = [
+                    '.evidence-table td[data-label]',
+                    '.evidence-table tbody th[data-label]',
+                    '.timepoint-table td[data-label]',
+                ].join(',');
+                return [...document.querySelectorAll(selectors)]
+                    .filter((el) => {
+                        const label = getComputedStyle(el, '::before').content;
+                        return label === 'none' || label === 'normal' || label === '';
+                    }).length;
+            }"""
+    )
+    assert unlabelled == 0
     assert nested_overflow() == []
     assert_no_horizontal_scroll(layout(page), "detail expanded evidence")
     page.close()

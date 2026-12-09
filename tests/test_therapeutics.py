@@ -1231,6 +1231,7 @@ def evidence_rows() -> list[ProjectedRow]:
                 trial_id="CT0002",
                 arm="A1",
                 x=20,
+                start_date="2019-06-14",
                 therapeutic=reference,
                 clinical_extra={
                     **base,
@@ -1239,6 +1240,7 @@ def evidence_rows() -> list[ProjectedRow]:
                     "Patient Population": "Adults with active disease",
                     "Dosing Description": "40 mg every other week",
                     "ADA detection assay used": "ELISA, validated",
+                    "ADA assay sensitivity or calculation": "Sensitivity ref one",
                 },
             ),
             validated_row(
@@ -1257,6 +1259,7 @@ def evidence_rows() -> list[ProjectedRow]:
                     "Trial Arm Description": "Weekly arm",
                     "Trial External Source": "EU Clinical Trials Register",
                     "External Source Identifier": "2004-001236-23",
+                    "ADA assay sensitivity or calculation": "Sensitivity ref two",
                 },
             ),
             # Same IDC row identifier as ref 1: duplicate source rows stay listed.
@@ -1966,6 +1969,10 @@ def test_e2_shows_the_real_selected_timepoint_horizon_and_original_context() -> 
     assert "Adults with active disease" in text
     assert "40 mg every other week" in text
     assert "ELISA, validated" in text
+    assert "Sensitivity ref one" in text
+    assert "Sensitivity ref two" in text
+    assert "2019-06-14" in text
+    assert "2020-01-01" in text
     assert 'data-horizon-days="168"' in text
     assert 'data-horizon-days="84"' in text
     assert "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23" in text
@@ -2099,7 +2106,44 @@ def test_e7_source_detail_discloses_values_references_and_original_context() -> 
             "efficacy_impact": "investigated_without_effect",
         },
     )
-    snapshot = make_snapshot([row])
+    hypersensitivity_field = (
+        "Frequency of patients with hypersensitivity or injection site reactions"
+    )
+    snapshot = make_snapshot(
+        [
+            row,
+            make_row(
+                2,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                therapeutic=therapeutic_metadata("PR_REF", biosimilar="No"),
+                clinical_extra={
+                    "Trial Arm Timepoint Description": "Week 48",
+                    "Immunogenicity Assessment Reported Up To (Days)": "336",
+                    "Trial External Source": "Clinicaltrials.gov",
+                    "External Source Identifier": "NCT00000009",
+                    "Number of patients analyzed for nADA": "40",
+                    "Number of patients with nADAs": "2",
+                    "Frequency nADA+ patients reported": "5.0",
+                    "nADAs detected": "Second detection",
+                    "Number of patients analyzed for ADA titers": "20",
+                    "Average ADA titers": "1:80",
+                    **{hypersensitivity_field: "0.0"},
+                    "ADA interpreted to impact PK": "No",
+                    "ADA interpreted to impact Efficacy": "Yes",
+                    "Trial Arm Description": "Second arm detail",
+                },
+                derived_extra={
+                    "nab_reporting": "reported",
+                    "pk_impact": "investigated_without_effect",
+                    "efficacy_impact": "documented",
+                },
+            ),
+        ]
+    )
     with served(snapshot) as controlled:
         html = controlled.get("/therapeutics/adalimumab").text
     assert "Trough levels were lower" in html
@@ -2111,10 +2155,19 @@ def test_e7_source_detail_discloses_values_references_and_original_context() -> 
     assert "80 mg every week" in html
     assert "Assay X" in html
     assert "https://clinicaltrials.gov/study/NCT00611208" in html
+    assert "Second detection" in html
+    assert "source 5.00%" in html
+    assert "n=20" in html
+    assert "1:80" in html
+    assert "Second arm detail" in html
+    assert "https://clinicaltrials.gov/study/NCT00000009" in html
     detail = re.search(r'id="e7-source-1".*?</details>', html, re.S)
     assert detail is not None
+    assert len(re.findall(r'data-evidence-ref="\d+"', detail.group(0))) == 2
     assert "reported up to 168 days" in detail.group(0)
+    assert "reported up to 336 days" in detail.group(0)
     assert "Trough levels were lower" in detail.group(0)
+    assert "Second detection" in detail.group(0)
 
 
 def test_e1_relates_parent_siblings_and_children_across_inns() -> None:
@@ -2163,10 +2216,34 @@ def test_case_variants_keep_unrelated_case_families_in_separate_groups() -> None
     """Two different trade names, each in two cases, stay two variant groups."""
     snapshot = make_snapshot(
         [
-            validated_row(1, "Mono", "PR_1", "HUMIRA"),
-            validated_row(2, "Mono", "PR_2", "humira"),
-            validated_row(3, "Mono", "PR_3", "Hyrimoz"),
-            validated_row(4, "Mono", "PR_4", "hyrimoz"),
+            validated_row(
+                1,
+                "Mono",
+                "PR_1",
+                "HUMIRA",
+                therapeutic=therapeutic_metadata("PR_1", modality="Protein"),
+            ),
+            validated_row(
+                2,
+                "Mono",
+                "PR_2",
+                "humira",
+                therapeutic=therapeutic_metadata("PR_2", modality="protein"),
+            ),
+            validated_row(
+                3,
+                "Mono",
+                "PR_3",
+                "Hyrimoz",
+                therapeutic=therapeutic_metadata("PR_3", modality="Other"),
+            ),
+            validated_row(
+                4,
+                "Mono",
+                "PR_4",
+                "hyrimoz",
+                therapeutic=therapeutic_metadata("PR_4", modality="other"),
+            ),
         ]
     )
     entry = build_identity_index(snapshot).resolve_slug("mono")
@@ -2178,6 +2255,8 @@ def test_case_variants_keep_unrelated_case_families_in_separate_groups() -> None
     assert variants == [
         {"field": "trade_names", "values": ["HUMIRA", "humira"]},
         {"field": "trade_names", "values": ["Hyrimoz", "hyrimoz"]},
+        {"field": "modality", "values": ["Other", "other"]},
+        {"field": "modality", "values": ["Protein", "protein"]},
     ]
     with served(snapshot) as controlled:
         html = controlled.get("/therapeutics/mono").text
