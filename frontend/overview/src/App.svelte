@@ -3830,15 +3830,16 @@
     }
     #section-scroll-cue {
       display: none;
-      position: sticky;
+      position: absolute;
+      top: 0;
       right: 0;
-      align-self: stretch;
+      height: 100%;
       align-items: center;
-      margin-left: auto;
       padding: 0 0.4rem 0 0.75rem;
       font-size: 0.8rem;
       font-weight: 600;
       color: var(--accent);
+      pointer-events: none;
       background: linear-gradient(to right, transparent, var(--surface) 45%);
     }
     #section-scroll-cue.visible {
