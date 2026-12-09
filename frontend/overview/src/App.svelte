@@ -2698,7 +2698,7 @@
     {#if summary.panels.c7.exploratory}
       <p id="exploratory-banner" role="status">Exploratory: many comparisons, not adjusted</p>
     {/if}
-    <div id="overview-active-filters" class="active-filters" tabindex="-1" aria-labelledby="active-filters-label">
+    <div id="overview-active-filters" class="active-filters" role="group" tabindex="-1" aria-labelledby="active-filters-label">
       <h3 id="active-filters-label">Active filters</h3>
       {#if summary.panels.c7.chips.length}
         <ul id="filter-chips" aria-label="Active filters">
@@ -2765,7 +2765,7 @@
         <section id="panel-c3" class="panel" aria-labelledby="panel-c3-title">
           <h2 id="panel-c3-title" tabindex="-1">C3. Context</h2>
           <p class="tier">descriptive across products</p>
-          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products.</p>
+          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
           {#each summary.panels.c3.facets as facet}
             <h3 id={`c3-${facet.key}-title`}>{CONTEXT_LABELS[facet.key]}</h3>
             <details class="why"><summary>Why this view? — C3 Context: {CONTEXT_LABELS[facet.key]}</summary><p>{WHY.c3} {#each WHY_REFS.c3 as n}<a href={`/about/methods#ref-${n}`}>[{n}]</a>{/each}</p></details>
