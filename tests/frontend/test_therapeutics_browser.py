@@ -183,7 +183,14 @@ def test_directory_search_follows_to_the_canonical_detail(
     assert page.locator("#identity-labels li").all_inner_texts() == ["Adalimumab"]
     assert page.locator("#identity-products li").count() == 2
     assert page.locator('#primary-navigation a[aria-current="page"]').count() == 1
-    assert page.locator("#evidence-pending").is_visible()
+    assert page.locator("#panel-e2").is_visible()
+    assert page.locator("#panel-e7").is_visible()
+    assert page.locator("#kpi-exposed-cohorts").get_attribute("data-value") == "2"
+    assert page.locator("#panel-e2 .cohort-row").count() == 2
+    assert page.locator("#e2-timepoints-3").count() == 1
+    assert page.locator("#panel-e2 .cohort-row").first.get_attribute("data-small") == "false"
+    assert page.locator("#panel-e3").is_visible()
+    assert page.locator("#e3-baseline-hint").is_visible()
     assert "<script" not in page.content().lower()
     assert_no_horizontal_scroll(layout(page), "therapeutic detail")
     page.close()

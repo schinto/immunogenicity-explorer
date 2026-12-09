@@ -1,11 +1,11 @@
-"""Shared therapeutic identity and state service (spec 005, slice 1).
+"""Shared therapeutic identity, state and native evidence service (spec 005).
 
 One server-owned resolver builds the assessed-INN index from A's verified
 snapshot and serves the directory, the detail routes and the cohort-table
-evidence links. Slice 1 fills the identity, navigation and native state
-boundary only; the cohort, source and evidence panels are added by later
-slices and are deliberately absent here, so no page claims evidence that does
-not exist yet.
+evidence links. Slice 2 projects the native KPI and panels E1, E2, E3, E5 and
+E7 from that same snapshot, including every original source row behind a
+selected timepoint. Panels E4, E6 and E8, the successful `/data` body and the
+enhanced view remain later slices and are deliberately absent here.
 
 The index is metadata about the assessed INN: it is independent of filters,
 exposure partitions, ADA availability and the success of the therapeutic join.
@@ -15,14 +15,29 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
-from urllib.parse import urlencode
+from decimal import Decimal
+from typing import Any, cast
+from urllib.parse import quote, urlencode
 
-from ida.data_v2 import ProjectedRow, Snapshot
+#: The 002 projection helpers are private to the data layer by convention but
+#: are the single frozen rule set; E reuses them instead of growing a second
+#: parser for counts, percentages, NAb and titer reporting.
+from ida.data_v2 import (
+    _TITER_RESULT,
+    ProjectedRow,
+    Snapshot,
+    _ada_counts,
+    _parse_ascii_count,
+    _parse_source_percent,
+)
 
 #: C's frozen trial-year rule lives in the overview service; E reuses it by
 #: reference so a four-digit year means exactly the same thing on both pages.
-from ida.overview import trial_year
+from ida.overview import (
+    _hypersensitivity_state,
+    _source,
+    trial_year,
+)
 
 #: Sentinel for a missing facet value, matching C's frozen convention.
 MISSING = "~missing"
@@ -523,10 +538,545 @@ def filter_chips(entry: TherapeuticIdentity, filters: DetailFilters) -> list[dic
     return chips
 
 
+def _text(value: str | None) -> str | None:
+    """Original source text when present, otherwise null; never trimmed in output."""
+    return value if value is not None and value.strip() else None
+
+
+def _trimmed(value: str | None) -> str | None:
+    """The exact trimmed key, or null when the field is blank."""
+    if value is None:
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _number(value: object) -> object:
+    """A JSON-compatible finite number for a projected Decimal/None."""
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, list):
+        return [_number(item) for item in value]
+    return value
+
+
+def _horizon_days(raw: str) -> int | None:
+    """Nonnegative whole days from the reported-up-to field; anything else null."""
+    text = raw.strip()
+    if not text.isascii() or not text.isdigit():
+        return None
+    return int(text)
+
+
+def _titer_object(row: ProjectedRow, denominator_field: str, average_field: str) -> dict[str, Any]:
+    """One titer field pair using A's reporting rule, never a derived titer."""
+    average = row.clinical.get(average_field, "")
+    raw = average.strip()
+    if raw and _TITER_RESULT.fullmatch(raw) is not None:
+        state = "reported"
+    elif raw.casefold() == "not tested":
+        state = "not_tested"
+    else:
+        state = "not_reported"
+    return {
+        "state": state,
+        "n": _parse_ascii_count(row.clinical.get(denominator_field, "")),
+        "average_text": _text(average),
+    }
+
+
+def _impact_object(row: ProjectedRow, field: str, key: str) -> dict[str, Any]:
+    return {
+        "state": str(row.derived.get(key) or "not_reported"),
+        "source_text": _text(row.clinical.get(field)),
+    }
+
+
+def observation_panel(row: ProjectedRow) -> dict[str, Any]:
+    """The frozen Observation table for one source row (native and wire shape)."""
+    clinical = row.clinical
+    derived = row.derived
+    flagged = derived.get("ada_discrepancy_flag") is True
+    nab_n = _ada_counts(
+        clinical.get("Number of patients analyzed for nADA", ""),
+        clinical.get("Number of patients with nADAs", ""),
+    )[1:3]
+    bounds = derived.get("wilson95")
+    wilson = bounds if isinstance(bounds, list) else [None, None]
+    ada_n = derived.get("ada_n")
+    return {
+        "source_index": row.source_index,
+        "x": derived.get("ada_x"),
+        "n": derived.get("ada_n"),
+        "rate_pct": _number(derived.get("ada_rate_percent")),
+        "wilson_lo_pct": _number(wilson[0]),
+        "wilson_hi_pct": _number(wilson[1]),
+        "cohort_key": derived.get("cohort_key"),
+        "exposure": derived.get("exposure"),
+        "product_id": _trimmed(clinical.get("Therapeutic Assessed for ADA ID")),
+        "trade_name": _text(clinical.get("Therapeutic Assessed for ADA Trade name")),
+        "trial_id": _trimmed(clinical.get("Trial ID")),
+        "trial_start_date": _text(clinical.get("Trial Start Date")),
+        "start_year": year_key(row),
+        "arm_description": _text(clinical.get("Trial Arm Description")),
+        "timepoint_text": _text(clinical.get("Trial Arm Timepoint Description")),
+        "horizon_days": _horizon_days(
+            clinical.get("Immunogenicity Assessment Reported Up To (Days)", "")
+        ),
+        "indication": facet_key(clinical.get("Disease Indication Category")),
+        "route": facet_key(clinical.get("Therapeutic Route of Administration")),
+        "indication_description": _text(clinical.get("Disease Indication Description")),
+        "population": _text(clinical.get("Patient Population")),
+        "dose_text": _text(clinical.get("Dosing Description")),
+        "schedule_text": _text(clinical.get("Therapeutic Dosing Schedule Description")),
+        "co_medication": _text(clinical.get("Co-administered drugs")),
+        "assay_description": _text(clinical.get("ADA detection assay used")),
+        "assay_sensitivity": _text(clinical.get("ADA assay sensitivity or calculation")),
+        "small": None if not isinstance(ada_n, int) else ada_n < 10,
+        "source": _source(clinical),
+        "source_rate_pct": _number(derived.get("source_ada_percent")) if flagged else None,
+        "discrepancy_pp": _number(derived.get("ada_discrepancy_pp")) if flagged else None,
+        "assay_state": str(derived.get("assay_reporting") or "not_reported"),
+        "nab": {
+            "state": str(derived.get("nab_reporting") or "not_reported"),
+            "x": nab_n[1],
+            "n": nab_n[0],
+            "source_pct": _number(
+                _parse_source_percent(clinical.get("Frequency nADA+ patients reported", ""))
+            ),
+            "detection_text": _text(clinical.get("nADAs detected")),
+        },
+        "ada_titer": _titer_object(
+            row, "Number of patients analyzed for ADA titers", "Average ADA titers"
+        ),
+        "nab_titer": _titer_object(
+            row, "Number of patients analyzed for nADAs titers", "Average nADA's titers"
+        ),
+        "hypersensitivity": {
+            "state": _hypersensitivity_state(row),
+            "source_pct": _number(
+                _parse_source_percent(
+                    clinical.get(
+                        "Frequency of patients with hypersensitivity or injection site reactions",
+                        "",
+                    )
+                )
+            ),
+        },
+        "pk_impact": _impact_object(row, "ADA interpreted to impact PK", "pk_impact"),
+        "efficacy_impact": _impact_object(
+            row, "ADA interpreted to impact Efficacy", "efficacy_impact"
+        ),
+    }
+
+
+#: Display order of the E1 product attributes and their joined A headers.
+E1_ATTRIBUTES: tuple[tuple[str, str], ...] = (
+    ("modality", "Protein Modality"),
+    ("species", "Species"),
+    ("backbone", "Antibody Backbone"),
+    ("fc_modifications", "Fc Modifications"),
+    ("conjugate_modification", "Conjugate Modification"),
+    ("conjugate_description", "Conjugate Description"),
+    ("target", "Target(s) (Protein/Molecule)"),
+    ("mechanism", "Mechanism of Action"),
+    ("fda_approved", "FDA approved"),
+    ("first_fda_approval", "First FDA approval"),
+    ("eu_approval", "EU approval"),
+    ("first_eu_approval", "First EU approval"),
+    ("biosimilar", "Labelled as Biosimilar?"),
+    ("progeny_of", "Progeny of"),
+)
+
+
+def _product_metadata(rows: list[ProjectedRow]) -> dict[str, str] | None:
+    """The one unambiguous joined therapeutic row for a product, else null."""
+    values: set[tuple[tuple[str, str], ...]] = set()
+    for row in rows:
+        if row.derived.get("therapeutic_join_issue") is not None:
+            return None
+        if row.therapeutic is not None:
+            values.add(tuple(sorted(row.therapeutic.items())))
+    if len(values) != 1:
+        return None
+    return dict(next(iter(values)))
+
+
+def _attribute(metadata: dict[str, str] | None, field: str) -> str | None:
+    if metadata is None:
+        return None
+    value = metadata.get(field)
+    return value if value is not None and value.strip() else None
+
+
+def _case_variants(groups: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+    """Case-only spelling variants per displayed field, exact ascending order."""
+    variants: list[dict[str, Any]] = []
+    for field_name, values in groups:
+        buckets: dict[str, set[str]] = {}
+        for value in values:
+            buckets.setdefault(value.casefold(), set()).add(value)
+        chosen = sorted(
+            {value for bucket in buckets.values() if len(bucket) > 1 for value in bucket}
+        )
+        if chosen:
+            variants.append({"field": field_name, "values": chosen})
+    return variants
+
+
+def _relation_href(
+    index: IdentityIndex, entry: TherapeuticIdentity, product_id: str, inn_by_product
+) -> str | None:
+    inns = inn_by_product.get(product_id, set())
+    if len(inns) != 1:
+        return None
+    target_inn = next(iter(inns))
+    if target_inn == entry.inn:
+        return f"{entry.href}?product={quote(product_id, safe='')}"
+    related = index.entry_for_inn(target_inn)
+    return related.href if related is not None else None
+
+
+def _relation_entries(rows: list[ProjectedRow]) -> dict[str, list[dict[str, Any]]]:
+    """Parent/sibling/child relations keyed by product, only when unambiguous."""
+    facts: dict[str, dict[str, set[str]]] = {}
+    ambiguous_products: set[str] = set()
+    for row in rows:
+        metadata = row.therapeutic
+        product_id = _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))
+        if product_id is None:
+            continue
+        if metadata is None or row.derived.get("therapeutic_join_issue") is not None:
+            ambiguous_products.add(product_id)
+            continue
+        facts.setdefault(product_id, {"biosimilar": set(), "progeny": set()})
+        facts[product_id]["biosimilar"].add(
+            metadata.get("Labelled as Biosimilar?", "").strip().casefold()
+        )
+        facts[product_id]["progeny"].add(metadata.get("Progeny of", "").strip())
+
+    parents: dict[str, str] = {}
+    children: dict[str, list[str]] = {}
+    ambiguous: set[str] = set(ambiguous_products)
+    for product_id, item in facts.items():
+        if len(item["biosimilar"]) != 1 or len(item["progeny"]) != 1:
+            ambiguous.add(product_id)
+            continue
+        biosimilar = next(iter(item["biosimilar"]))
+        progeny = next(iter(item["progeny"]))
+        if biosimilar == "yes" and progeny:
+            parents[product_id] = progeny
+            children.setdefault(progeny, []).append(product_id)
+
+    relations: dict[str, list[dict[str, Any]]] = {}
+    for product_id, item in facts.items():
+        if product_id in ambiguous:
+            continue
+        entries: list[tuple[str, str]] = []
+        biosimilar = next(iter(item["biosimilar"]))
+        progeny = next(iter(item["progeny"]))
+        if biosimilar == "yes" and product_id in parents:
+            entries.append((parents[product_id], "originator"))
+            for sibling in children.get(parents[product_id], []):
+                if sibling != product_id:
+                    entries.append((sibling, "biosimilar"))
+        elif biosimilar == "no":
+            for child in children.get(product_id, []):
+                entries.append((child, "biosimilar"))
+        seen: set[tuple[str, str]] = set()
+        unique = [entry for entry in entries if not (entry in seen or seen.add(entry))]
+        relations[product_id] = [
+            {"product_id": related_id, "role": role} for related_id, role in sorted(unique)
+        ]
+    return relations
+
+
+def _e1(entry: TherapeuticIdentity, snapshot: Snapshot, index: IdentityIndex) -> dict[str, Any]:
+    rows = [
+        row
+        for row in snapshot.rows
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() == entry.inn
+    ]
+    inn_by_product: dict[str, set[str]] = {}
+    for candidate in snapshot.rows:
+        product_id = _trimmed(candidate.clinical.get("Therapeutic Assessed for ADA ID"))
+        inn = _trimmed(candidate.clinical.get("Molecule Assessed for ADA INN Name"))
+        if product_id is not None and inn is not None:
+            inn_by_product.setdefault(product_id, set()).add(inn)
+    rows_by_product: dict[str, list[ProjectedRow]] = {}
+    for row in rows:
+        product_id = _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))
+        if product_id is None:
+            continue
+        rows_by_product.setdefault(product_id, []).append(row)
+
+    relations = _relation_entries(rows)
+    products: list[dict[str, Any]] = []
+    attribute_values: dict[str, list[str]] = {field_name: [] for field_name, _ in E1_ATTRIBUTES}
+    trade_names: list[str] = []
+    for product in entry.products:
+        metadata = _product_metadata(rows_by_product.get(product.product_id, []))
+        record: dict[str, Any] = {
+            "product_id": product.product_id,
+            "trade_names": sorted(set(product.trade_names)),
+        }
+        for field_name, header in E1_ATTRIBUTES:
+            value = _attribute(metadata, header)
+            record[field_name] = value
+            if value is not None:
+                attribute_values[field_name].append(value)
+        trade_names.extend(product.trade_names)
+        related = []
+        for relation in relations.get(product.product_id, []):
+            href = _relation_href(index, entry, relation["product_id"], inn_by_product)
+            related.append({**relation, "href": href})
+        record["related"] = related
+        products.append(record)
+
+    variants = _case_variants(
+        [("inn_labels", list(entry.labels)), ("trade_names", trade_names)]
+        + [(field_name, values) for field_name, values in attribute_values.items()]
+    )
+    return {
+        "inn": entry.inn,
+        "inn_labels": list(entry.labels),
+        "trade_names": sorted(set(trade_names)),
+        "products": products,
+        "case_variants": variants,
+    }
+
+
+def _cohort_order(rows: list[ProjectedRow]) -> list[ProjectedRow]:
+    """Trial year (unknown last), trial id, cohort key, exposed before naive."""
+    exposure_order = {"exposed": 0, "naive": 1}
+    trial_years: dict[str, str] = {}
+    for row in rows:
+        trial_id = str(row.clinical.get("Trial ID", ""))
+        year = year_key(row)
+        if year != MISSING and (trial_id not in trial_years or year < trial_years[trial_id]):
+            trial_years[trial_id] = year
+
+    def key(row: ProjectedRow) -> tuple[Any, ...]:
+        trial_id = str(row.clinical.get("Trial ID", ""))
+        year = trial_years.get(trial_id, MISSING)
+        year_part = (1, "") if year == MISSING else (0, year)
+        cohort = tuple(cast(list[str], row.derived.get("cohort_key") or []))
+        return (
+            *year_part,
+            trial_id,
+            cohort,
+            exposure_order.get(str(row.derived.get("exposure")), 2),
+        )
+
+    return sorted(rows, key=key)
+
+
+def _trial_year_label(rows: list[ProjectedRow]) -> str:
+    years = [year_key(row) for row in rows if year_key(row) != MISSING]
+    return min(years) if years else MISSING
+
+
+def _timepoint_index(snapshot: Snapshot, inn: str) -> dict[tuple[Any, ...], list[int]]:
+    """Every original source row for one INN cohort key and partition, in order."""
+    index: dict[tuple[Any, ...], list[int]] = {}
+    for row in snapshot.rows:
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() != inn:
+            continue
+        cohort_key = row.derived.get("cohort_key")
+        exposure = row.derived.get("exposure")
+        if not cohort_key or exposure not in {"exposed", "naive"}:
+            continue
+        index.setdefault((tuple(cast(list[str], cohort_key)), exposure), []).append(
+            row.source_index
+        )
+    for refs in index.values():
+        refs.sort()
+    return index
+
+
+def _e2(ordered: list[ProjectedRow], timepoints_by_ref: dict[int, list[int]]) -> dict[str, Any]:
+    by_trial: dict[str, list[ProjectedRow]] = {}
+    for row in ordered:
+        by_trial.setdefault(str(row.clinical.get("Trial ID", "")), []).append(row)
+    trials: list[dict[str, Any]] = []
+    trial_ids = sorted(
+        by_trial,
+        key=lambda trial_id: (
+            _trial_year_label(by_trial[trial_id]) == MISSING,
+            _trial_year_label(by_trial[trial_id])
+            if _trial_year_label(by_trial[trial_id]) != MISSING
+            else "",
+            trial_id,
+        ),
+    )
+    for trial_id in trial_ids:
+        rows = by_trial[trial_id]
+        cohorts = []
+        for row in rows:
+            cohorts.append(
+                {
+                    "selected": row.source_index,
+                    "timepoints": list(timepoints_by_ref.get(row.source_index, [row.source_index])),
+                }
+            )
+        trials.append(
+            {
+                "trial_id": trial_id,
+                "year": _trial_year_label(rows),
+                "cohorts": cohorts,
+            }
+        )
+    return {"trials": trials}
+
+
+def _e3(ordered: list[ProjectedRow], baseline: bool) -> dict[str, Any]:
+    exposed = [row for row in ordered if row.derived.get("exposure") == "exposed"]
+    naive = [row for row in ordered if row.derived.get("exposure") == "naive"]
+    return {
+        "baseline_enabled": baseline,
+        "exposed": {
+            "cohorts": len(exposed),
+            "observations": [row.source_index for row in exposed],
+        },
+        "naive": {
+            "cohorts": len(naive) if baseline else 0,
+            "observations": [row.source_index for row in naive] if baseline else [],
+        },
+        "pre_existing_observed": baseline
+        and any(
+            isinstance(row.derived.get("ada_x"), int) and cast(int, row.derived["ada_x"]) > 0
+            for row in naive
+        ),
+    }
+
+
+def _e5(
+    entry: TherapeuticIdentity, snapshot: Snapshot, ordered: list[ProjectedRow]
+) -> dict[str, Any] | None:
+    all_selected_exposed = [
+        row
+        for row in snapshot.rows
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() == entry.inn
+        and row.derived.get("selected_timepoint")
+        and row.derived.get("exposure") == "exposed"
+        and row.derived.get("cohort_key")
+        and row.derived.get("identity_issue") is None
+    ]
+    eligible_categories = {
+        facet_key(row.clinical.get("Disease Indication Category"))
+        for row in all_selected_exposed
+        if facet_key(row.clinical.get("Disease Indication Category")) != MISSING
+    }
+    if len(eligible_categories) < 2:
+        return None
+    groups: dict[str, dict[str, Any]] = {}
+    for row in ordered:
+        if row.derived.get("exposure") != "exposed":
+            continue
+        key = facet_key(row.clinical.get("Disease Indication Category"))
+        group = groups.setdefault(
+            key,
+            {
+                "key": key,
+                "label": MISSING_LABEL if key == MISSING else key,
+                "cohorts": 0,
+                "observations": [],
+            },
+        )
+        group["cohorts"] += 1
+        group["observations"].append(row.source_index)
+    categories = sorted(
+        groups.values(),
+        key=lambda item: (item["key"] == MISSING, item["label"], item["key"]),
+    )
+    return {"eligible": True, "categories": categories}
+
+
+def _e7(ordered: list[ProjectedRow]) -> dict[str, Any]:
+    """Selected cohorts in E2 order; expanded views read their timepoints."""
+    return {"cohorts": [row.source_index for row in ordered]}
+
+
+def _kpi(ordered: list[ProjectedRow], baseline: bool) -> dict[str, Any]:
+    exposed = [row for row in ordered if row.derived.get("exposure") == "exposed"]
+    naive = [row for row in ordered if row.derived.get("exposure") == "naive"]
+    return {
+        "trials": len({str(row.clinical.get("Trial ID", "")) for row in exposed}),
+        "exposed_cohorts": len(exposed),
+        "patients_analyzed": sum(
+            cast(int, row.derived["ada_n"])
+            for row in exposed
+            if isinstance(row.derived.get("ada_n"), int)
+        ),
+        "naive_cohorts": len(naive) if baseline else None,
+        "exposed": [row.source_index for row in sorted(exposed, key=lambda r: r.source_index)],
+        "naive": [row.source_index for row in sorted(naive, key=lambda r: r.source_index)]
+        if baseline
+        else [],
+    }
+
+
+def _tier(rows: list[ProjectedRow]) -> str:
+    """Within-product when at most one product is visible, else descriptive."""
+    products = {_trimmed(row.clinical.get("Therapeutic Assessed for ADA ID")) for row in rows}
+    return "within-product" if products <= {None} else "descriptive across products"
+
+
+def build_therapeutic_projection(
+    entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
+) -> dict[str, Any]:
+    """The native E projection for KPI and panels E1, E2, E3, E5 and E7.
+
+    Panels E4, E6 and E8, and the successful `/data` body, are later slices and
+    are deliberately absent. The observation map covers every original source
+    row for the INN so inline details can show unselected and invalid rows.
+    """
+    index = build_identity_index(snapshot)
+    observations = {
+        row.source_index: observation_panel(row)
+        for row in snapshot.rows
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() == entry.inn
+    }
+    visible = [
+        row
+        for row in selected_rows(snapshot, entry, filters)
+        if row.derived.get("cohort_key") and row.derived.get("identity_issue") is None
+    ]
+    ordered = _cohort_order(visible)
+    timepoint_index = _timepoint_index(snapshot, entry.inn)
+    timepoints_by_ref = {
+        row.source_index: timepoint_index.get(
+            (
+                tuple(cast(list[str], row.derived.get("cohort_key") or [])),
+                row.derived.get("exposure"),
+            ),
+            [row.source_index],
+        )
+        for row in ordered
+    }
+    panels = {
+        "kpi": _kpi(ordered, filters.baseline),
+        "e1": _e1(entry, snapshot, index),
+        "e2": _e2(ordered, timepoints_by_ref),
+        "e3": _e3(ordered, filters.baseline),
+        "e5": _e5(entry, snapshot, ordered),
+        "e7": _e7(ordered),
+    }
+    return {
+        "panels": panels,
+        "observations": observations,
+        "timepoints": timepoints_by_ref,
+        "tier": _tier(visible),
+        "descriptive_caveat": _tier(visible) != "within-product",
+    }
+
+
 def detail_controls(
     entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
 ) -> dict[str, Any]:
-    """Template-ready form vocabulary and chip actions for the detail page."""
+    """Template-ready form vocabulary, chip actions and native evidence projection."""
     indications = facet_values(snapshot, entry.inn, "Disease Indication Category")
     routes = facet_values(snapshot, entry.inn, "Therapeutic Route of Administration")
     return {
@@ -558,4 +1108,5 @@ def detail_controls(
         "chips": filter_chips(entry, filters),
         "reset_href": entry.href,
         "action": entry.href,
+        "projection": build_therapeutic_projection(entry, snapshot, filters),
     }
