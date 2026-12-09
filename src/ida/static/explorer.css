@@ -474,6 +474,18 @@ input:focus-visible {
     padding-inline: 16px;
   }
 
+  /* The shared navigation now carries four destinations. Keep them on one
+   * wrapped row so the approved shell height, and the overview first view,
+   * are unchanged from the three-link shell. */
+  #primary-navigation {
+    width: 100%;
+    gap: 2px;
+  }
+
+  #primary-navigation a {
+    padding-inline: 8px;
+  }
+
   main {
     padding: 16px;
   }
@@ -628,5 +640,156 @@ input:focus-visible {
 
   #cohorts td:nth-child(7)::before {
     content: "ADA rate (%)" / "";
+  }
+}
+
+/* Spec 005 slice 1: therapeutic directory, identity and native state. */
+
+#primary-navigation {
+  flex-wrap: wrap;
+}
+
+.inn-evidence-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+#directory-search,
+#therapeutic-search,
+#therapeutic-filters {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 20px;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+}
+
+#directory-results,
+#identity-labels,
+#identity-products,
+#active-filters {
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+#directory-results li,
+#identity-labels li,
+#identity-products li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+}
+
+.directory-link,
+.filter-chip {
+  color: var(--accent);
+}
+
+.product-id {
+  font-family: var(--font-figures);
+  font-size: 0.9em;
+  color: var(--text-secondary);
+}
+
+.trade-names {
+  color: var(--text);
+}
+
+#directory-diagnostics,
+#therapeutics-scope,
+#evidence-pending {
+  color: var(--text-secondary);
+}
+
+#identity-products li[data-product-id],
+#active-filters a {
+  overflow-wrap: anywhere;
+}
+
+.filter-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.filter-check span {
+  margin: 0;
+}
+
+/* Spec 005 slice 1: every directory/detail control is a real 44 x 44 CSS px
+ * touch target at the 390 px phone width, including checkbox labels, result
+ * links, active-filter chips and recovery actions. */
+#directory-search button,
+#therapeutic-search button,
+#therapeutic-filters button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#directory-search input,
+#therapeutic-search input,
+#therapeutic-filters input[type="number"],
+#therapeutic-filters select {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.inn-evidence-link,
+.directory-link,
+.filter-chip,
+.reset-link,
+#therapeutic-reset,
+#directory-clear,
+#recovery-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+#exploratory-banner {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--divider);
+  border-left: 4px solid var(--rate-mark);
+  border-radius: 4px;
+  background: var(--surface-secondary);
+  color: var(--text);
+}
+
+#therapeutic-empty {
+  padding: 12px 16px;
+  background: var(--surface-secondary);
+  border-left: 4px solid var(--rate-mark);
+}
+
+@media (min-width: 720px) {
+  #directory-search,
+  #therapeutic-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #directory-search button,
+  #therapeutic-filters button,
+  #therapeutic-filters .reset-link {
+    justify-self: start;
   }
 }

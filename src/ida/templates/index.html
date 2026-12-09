@@ -35,7 +35,7 @@
 {% for cohort in page.items %}
 <tr>
 <td headers="col-trial-id">{{ cohort.trial_id | dash }}</td>
-<td headers="col-active-substance">{{ cohort.inn_name | dash }}</td>
+<td headers="col-active-substance">{% if cohort.inn_name and inn_links.get(cohort.inn_name) %}<a class="inn-evidence-link" href="{{ inn_links[cohort.inn_name] }}" aria-label="{{ cohort.inn_name }} — therapeutic evidence">{{ cohort.inn_name }}</a>{% else %}{{ cohort.inn_name | dash }}{% endif %}</td>
 <td headers="col-indication-category">{{ cohort.indication_category | dash }}</td>
 <td headers="col-route">{{ cohort.route | dash }}</td>
 <td headers="col-patients-analyzed">{{ cohort.n_analyzed | count }}</td>

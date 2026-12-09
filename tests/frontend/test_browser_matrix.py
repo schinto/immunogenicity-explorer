@@ -71,6 +71,9 @@ DOI_TEXT = "10.3389/fimmu.2026.1816949"
 DESKTOP_STATES = list(STATE_PATHS)
 
 NAV = "#primary-navigation a"
+#: The Cohorts entry, targeted by exact href because the shared navigation is
+#: now ordered Overview, Cohorts, Therapeutics, Methods.
+COHORTS_LINK = '#primary-navigation a[href="/"]'
 FILTER_FIELDS = ("#inn", "#indication", "#route")
 SUBMIT = "#filters button"
 NEXT = '#pagination a[rel="next"]'
@@ -90,9 +93,9 @@ PHONE_STATE_CONTROLS = {
 
 #: One edge-activation case per control and state that needs direct evidence.
 EDGE_CASES = (
-    ("default", NAV, "navigation"),
-    ("filtered", NAV, "navigation"),
-    ("503", NAV, "navigation-503"),
+    ("default", COHORTS_LINK, "navigation"),
+    ("filtered", COHORTS_LINK, "navigation"),
+    ("503", COHORTS_LINK, "navigation-503"),
     ("default", "#inn", "focus"),
     ("default", "#indication", "focus"),
     ("default", "#route", "focus"),
@@ -356,8 +359,8 @@ def test_ac3_desktop_url_reload_history_and_primary_navigation(
     assert page.locator("#indication").input_value() == LONG_INDICATION
     assert page.locator("#route").input_value() == LONG_ROUTE
 
-    focus_by_keyboard(page, "#primary-navigation a")
-    outline = focus_outline(page, "#primary-navigation a")
+    focus_by_keyboard(page, COHORTS_LINK)
+    outline = focus_outline(page, COHORTS_LINK)
     assert outline["focusVisible"] is True
     assert outline["outlineStyle"] != "none" and outline["outlineWidth"] >= 2
     page.keyboard.press("Enter")
@@ -510,7 +513,7 @@ FOCUS_STATES = (
 
 FOCUS_CONTROLS = {
     "default": (
-        "#primary-navigation a",
+        COHORTS_LINK,
         "#inn",
         "#indication",
         "#route",
@@ -519,7 +522,7 @@ FOCUS_CONTROLS = {
         ".doi-link",
     ),
     "filtered": (
-        "#primary-navigation a",
+        COHORTS_LINK,
         "#inn",
         "#indication",
         "#route",
@@ -528,7 +531,7 @@ FOCUS_CONTROLS = {
         ".doi-link",
     ),
     "paginated": (
-        "#primary-navigation a",
+        COHORTS_LINK,
         "#inn",
         "#indication",
         "#route",
@@ -537,7 +540,7 @@ FOCUS_CONTROLS = {
         ".doi-link",
     ),
     "empty-page-1": (
-        "#primary-navigation a",
+        COHORTS_LINK,
         "#inn",
         "#indication",
         "#route",
@@ -546,7 +549,7 @@ FOCUS_CONTROLS = {
         ".doi-link",
     ),
     "empty-later-page": (
-        "#primary-navigation a",
+        COHORTS_LINK,
         "#inn",
         "#indication",
         "#route",
@@ -555,7 +558,7 @@ FOCUS_CONTROLS = {
         '#pagination a[rel="prev"]',
         ".doi-link",
     ),
-    "503": ("#primary-navigation a", ".doi-link"),
+    "503": (COHORTS_LINK, ".doi-link"),
 }
 
 

@@ -6042,7 +6042,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     loading_page.goto(f"{overview_server}/overview", wait_until="load")
     loading_page.wait_for_selector("#loading-overview")
     assert loading_page.locator("#loading-overview").is_visible()
-    assert loading_page.locator("#primary-navigation a").count() == 3
+    assert loading_page.locator("#primary-navigation a").count() == 4
     assert_phone_state(loading_page, {"shell": PHONE_SHELL})
     assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/"]')
     assert held, "the held summary request was never issued"
