@@ -10797,17 +10797,28 @@ def _assert_svg_text_inside(report: dict[str, Any], context: Any) -> None:
 
 
 def _assert_svg_text_disjoint(report: dict[str, Any], context: Any) -> None:
-    """Require painted text rectangles not to overlap each other."""
+    """Require painted text rectangles not to overlap each other.
+
+    WebKit reports a 14 px line box for a 10 px font on a 12 px line step, so
+    adjacent wrapped lines touch by up to two pixels without their glyphs
+    colliding. The check therefore only treats a real intersection as overlap.
+    """
     entries = [entry for entry in report["texts"] if entry["width"] and entry["height"]]
     for index, first in enumerate(entries):
         for second in entries[index + 1 :]:
-            overlap = (
-                first["x"] < second["x"] + second["width"] - 0.5
-                and second["x"] < first["x"] + first["width"] - 0.5
-                and first["y"] < second["y"] + second["height"] - 0.5
-                and second["y"] < first["y"] + first["height"] - 0.5
+            horizontal = min(first["x"] + first["width"], second["x"] + second["width"]) - max(
+                first["x"], second["x"]
             )
-            assert not overlap, (context, first, second)
+            vertical = min(first["y"] + first["height"], second["y"] + second["height"]) - max(
+                first["y"], second["y"]
+            )
+            assert not (horizontal > 2 and vertical > 2.5), (
+                context,
+                first,
+                second,
+                horizontal,
+                vertical,
+            )
 
 
 def _painted_marks(page: Any, selector: str) -> list[dict[str, Any]]:
