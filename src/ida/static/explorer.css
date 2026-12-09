@@ -966,15 +966,64 @@ input:focus-visible {
 }
 
 @media (max-width: 720px) {
+  /* Reflow the evidence tables into stacked blocks so no nested region can
+   * acquire an intrinsic horizontal overflow at the phone width. The table
+   * semantics stay in the DOM; only their display box changes. */
+  .evidence-table,
+  .timepoint-table,
+  .evidence-table thead,
+  .evidence-table tbody,
+  .evidence-table tr,
+  .evidence-table th,
+  .evidence-table td,
+  .timepoint-table thead,
+  .timepoint-table tbody,
+  .timepoint-table tr,
+  .timepoint-table th,
+  .timepoint-table td {
+    display: block;
+    width: auto;
+    max-width: 100%;
+  }
+
   .evidence-table,
   .timepoint-table {
     font-size: 14px;
+  }
+
+  .evidence-table thead,
+  .timepoint-table thead {
+    margin-bottom: 8px;
+    padding-bottom: 8px;
+    border-bottom: 2px solid var(--divider);
+  }
+
+  .evidence-table tr,
+  .timepoint-table tr {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--divider);
+    border-radius: 4px;
+    background: var(--surface);
   }
 
   .evidence-table th,
   .evidence-table td,
   .timepoint-table th,
   .timepoint-table td {
-    padding: 6px;
+    padding: 4px 0;
+    border: 0;
+  }
+
+  .timepoints-row,
+  .timepoints-row > td {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .evidence-table thead th,
+  .timepoint-table thead th {
+    background: none;
   }
 }
