@@ -53,6 +53,7 @@ def make_row(
     arm: str = "A1",
     target: str = "Anti-Testmab Antibodies",
     exposure: str = "Therapeutic Exposed",
+    indication: str = "Cancer and neoplasms",
     therapeutic: dict[str, str] | None = None,
 ) -> ProjectedRow:
     """One projected source row with only the fields the E pages read."""
@@ -67,7 +68,7 @@ def make_row(
             "IDC Row identifier": f"{trial}_{arm}_001",
             "Immunogenicity testing": target,
             "Therapeutic Exposure Status": exposure,
-            "Disease Indication Category": "Cancer and neoplasms",
+            "Disease Indication Category": indication,
             "Therapeutic Route of Administration": route,
             "Trial Start Date": start_date,
             "Number of Patients analyzed for ADA": str(n),
@@ -724,6 +725,7 @@ def test_accessible_names_identify_panels_and_distinguish_full_cohort_keys(
                 trial_id="CT0002",
                 arm="A1",
                 target="Anti-Adalimumab Antibodies",
+                indication="Cancer and neoplasms",
             ),
             make_row(
                 2,
@@ -733,6 +735,7 @@ def test_accessible_names_identify_panels_and_distinguish_full_cohort_keys(
                 trial_id="CT0002",
                 arm="A1",
                 target="Anti-Drug Antibodies",
+                indication="Inflammation",
             ),
             make_row(
                 3,
