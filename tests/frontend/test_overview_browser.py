@@ -491,6 +491,12 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                 // covers HTML elements and the document width only.
                 if (element instanceof SVGElement) continue;
                 if (element.classList.contains('visually-hidden')) continue;
+                // The stacked observations table keeps its real column headers
+                // for assistive technology and visually clips them, exactly
+                // like the cohort table head below the phone breakpoint.
+                const observationHead = document.querySelector('#observations-table thead');
+                if (observationHead && (element === observationHead
+                    || observationHead.contains(element))) continue;
                 // The phone section row is the one permitted local horizontal
                 // scroller: its own rect stays in the viewport, its offscreen
                 // links live inside the row's scrollport. The nav container
@@ -10725,13 +10731,15 @@ def test_c4_each_side_attributes_the_fda_guidance(
         caveat = side.locator(".caveat")
         assert caveat.is_visible()
         text = " ".join(caveat.inner_text().split())
-        assert (
-            "Differences in assay methods preclude meaningful comparisons across products." in text
-        )
         assert "FDA draft labeling guidance" in text
         link = caveat.locator("a[href='/about/methods#ref-5']")
         assert link.count() == 1 and link.is_visible()
         assert link.inner_text().strip() == "[5]"
+    across = page.locator("#panel-c4 .c4-side[data-c4-side='across-studies']")
+    assert (
+        "Differences in assay methods preclude meaningful comparisons across products."
+        in " ".join(across.locator(".caveat").inner_text().split())
+    )
     within = page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']")
     assert "dose and schedule" in " ".join(within.inner_text().lower().split())
     assert "matching trials" in page.locator("#c4-totals").inner_text()

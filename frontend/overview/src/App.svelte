@@ -318,6 +318,7 @@
   // decorative cue names the hidden remainder only while links are still
   // offscreen; it is never a second control and never carries aria-current.
   let sectionNav: HTMLElement | null = null;
+  let sectionOverflowing = false;
   // The `Changes not applied` hint compares the canonical form with the
   // committed URL query; editing never re-renders accepted chips or results.
   let formDiffers = false;
@@ -2340,7 +2341,7 @@
             name: "ADA frequency at a timepoint (%)",
             nameLocation: "middle",
             nameGap: 32,
-            nameTextStyle: { color: colors.secondary },
+            nameTextStyle: { color: colors.secondary, fontSize: 10 },
             axisLabel: { color: colors.secondary },
             splitLine: { lineStyle: { color: colors.divider } },
           },
@@ -2398,7 +2399,7 @@
             name: "SC minus IV difference (pp)",
             nameLocation: "middle",
             nameGap: 40,
-            nameTextStyle: { color: colors.secondary },
+            nameTextStyle: { color: colors.secondary, fontSize: 10 },
             axisLabel: {
               color: colors.secondary,
               hideOverlap: true,
@@ -2581,6 +2582,7 @@
     const overflowing = node.scrollWidth > node.clientWidth + 1;
     const atEnd = node.scrollLeft + node.clientWidth >= node.scrollWidth - 1;
     node.dataset.overflowing = overflowing && !atEnd ? "true" : "false";
+    sectionOverflowing = overflowing && !atEnd && node.clientWidth < 768;
   }
 
   function onResize() {
@@ -2730,7 +2732,7 @@
         on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
       >{section.label}</a>
     {/each}
-    <span id="section-scroll-cue" aria-hidden="true">More sections →</span>
+    <span id="section-scroll-cue" aria-hidden="true" class:visible={sectionOverflowing}>More sections →</span>
   </nav>
 
   {#if summary}
@@ -3835,7 +3837,7 @@
       color: var(--accent);
       background: linear-gradient(to right, transparent, var(--surface) 45%);
     }
-    #overview-sections[data-overflowing="true"] #section-scroll-cue {
+    #section-scroll-cue.visible {
       display: inline-flex;
     }
     #observations-table {
@@ -3865,15 +3867,14 @@
     }
     #observations-table th[scope="row"],
     #observations-table td {
-      display: grid;
-      grid-template-columns: 9.5rem minmax(0, 1fr);
-      gap: 0.5rem;
+      display: block;
       border: 0;
       padding: 0.15rem 0;
     }
     #observations-table th[scope="row"]::before,
     #observations-table td::before {
       content: attr(data-label);
+      display: block;
       color: var(--text-secondary);
       font-weight: 600;
     }
