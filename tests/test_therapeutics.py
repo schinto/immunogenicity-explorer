@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import ida.app as app_module
-from ida.app import app, get_cohorts
+from ida.app import DataUnavailableError, app, get_cohorts
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
 from ida.therapeutics import (
@@ -28,9 +28,11 @@ from ida.therapeutics import (
     InvalidDetailFilters,
     build_identity_index,
     canonical_query,
+    filter_chips,
     inn_slug,
     parse_detail_query,
     selected_rows,
+    year_key,
 )
 
 client = TestClient(app)
@@ -371,30 +373,42 @@ def test_unknown_noncanonical_and_colliding_slugs_return_404(
         assert data.json() == {"error": "unknown_therapeutic"}
 
 
-def test_detail_query_defaults_are_omitted_from_the_canonical_payload(
+SUCCESS_KEYS = {
+    "view_version",
+    "dataset_version",
+    "slug",
+    "query",
+    "state",
+    "identity",
+    "panels",
+    "observations",
+}
+
+
+def test_valid_ready_data_request_exposes_no_partial_success(
     catalogue_client: TestClient,
 ) -> None:
-    """The success envelope keeps identity and the canonical query state."""
+    """A valid ready request is deferred, not a partial or placeholder `200`."""
     response = catalogue_client.get("/therapeutics/adalimumab/data")
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["view_version"] == 1
-    assert payload["dataset_version"] == "1.0.0"
-    assert payload["slug"] == "adalimumab"
-    assert payload["query"] == {}
-    assert payload["state"] == "ready"
-    assert payload["identity"]["inn"] == "Adalimumab"
-    assert payload["identity"]["labels"] == [" Adalimumab ", "Adalimumab"]
-    assert payload["identity"]["products"] == [
-        {"product_id": "PR_0003", "trade_names": ["HUMIRA"]},
-        {"product_id": "PR_0004", "trade_names": ["Hyrimoz", "humira"]},
-        {"product_id": "PR_SHARED", "trade_names": ["HUMIRA"]},
-    ]
+    assert response.status_code == 503
+    assert response.json() == {"error": "therapeutic_evidence_unavailable"}
+    assert not SUCCESS_KEYS.intersection(response.json())
+
+
+def test_valid_empty_data_request_exposes_no_partial_success(
+    catalogue_client: TestClient,
+) -> None:
+    """A valid no-match request is deferred the same way, never a `200` stub."""
+    response = catalogue_client.get("/therapeutics/adalimumab/data?year_to=2000")
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "therapeutic_evidence_unavailable"}
+    assert not SUCCESS_KEYS.intersection(response.json())
 
 
 def test_detail_filters_are_canonical_and_select_the_exposed_partition() -> None:
-    """Active filters survive in canonical order and default values are omitted."""
+    """Active scientific filters survive in canonical order with defaults omitted."""
     snapshot = make_snapshot(catalogue_rows())
     entry = identity(snapshot).entry_for_inn("Adalimumab")
     assert entry is not None
@@ -404,7 +418,6 @@ def test_detail_filters_are_canonical_and_select_the_exposed_partition() -> None
             ("baseline", "1"),
             ("hide_small", "1"),
             ("year_from", "2019"),
-            ("comparison", "head-to-head"),
         ],
         entry,
         snapshot,
@@ -414,27 +427,52 @@ def test_detail_filters_are_canonical_and_select_the_exposed_partition() -> None
         "baseline": "1",
         "hide_small": "1",
         "year_from": "2019",
-        "comparison": "head-to-head",
     }
 
 
-def test_valid_empty_detail_and_data_are_200_without_retry(
+@pytest.mark.parametrize("mode", ["head-to-head", "originator-only", "both", " "])
+def test_only_the_default_or_blank_comparison_mode_is_accepted(mode: str) -> None:
+    """Without eligible E4, a nondefault mode is rejected; blank and default pass."""
+    snapshot = make_snapshot(catalogue_rows())
+    entry = identity(snapshot).entry_for_inn("Adalimumab")
+    assert entry is not None
+
+    if mode.strip() and mode != "both":
+        with pytest.raises(InvalidDetailFilters):
+            parse_detail_query([("comparison", mode)], entry, snapshot)
+    else:
+        filters = parse_detail_query([("comparison", mode)], entry, snapshot)
+        # Defaults (including the default comparison mode) never enter the URL.
+        assert canonical_query(filters) == {}
+
+
+@pytest.mark.parametrize("mode", ["head-to-head", "originator-only"])
+def test_nondefault_comparison_modes_are_rejected_on_both_routes(
+    catalogue_client: TestClient, mode: str
+) -> None:
+    """A nondefault comparison mode is 422 on HTML and JSON, never exposed."""
+    html = catalogue_client.get(f"/therapeutics/adalimumab?comparison={mode}")
+    data = catalogue_client.get(f"/therapeutics/adalimumab/data?comparison={mode}")
+
+    assert html.status_code == 422
+    assert 'data-invalid-field="comparison"' in html.text
+    # The rejected value is named by field only and never echoed back.
+    assert mode not in html.text
+    assert data.status_code == 422
+    assert data.json() == {"error": "invalid_filters", "fields": ["comparison"]}
+
+
+def test_valid_empty_detail_is_200_and_offers_reset_not_retry(
     catalogue_client: TestClient,
 ) -> None:
-    """A valid no-match combination is an empty state with Reset, not Retry."""
+    """A valid no-match combination is an empty native state with Reset."""
     html = catalogue_client.get("/therapeutics/adalimumab?year_to=2000")
-    data = catalogue_client.get("/therapeutics/adalimumab/data?year_to=2000")
 
     assert html.status_code == 200
     assert 'id="therapeutic-empty"' in html.text
     assert 'id="therapeutic-reset"' in html.text
     assert 'id="recovery-link"' not in html.text
     assert "Retry" not in html.text
-    assert data.status_code == 200
-    payload = data.json()
-    assert payload["state"] == "empty"
-    assert payload["query"] == {"year_to": "2000"}
-    assert payload["identity"]["inn"] == "Adalimumab"
 
 
 @pytest.mark.parametrize(
@@ -476,13 +514,21 @@ def test_invalid_detail_filters_return_422_with_field_names_only(
 
 def test_blank_optional_detail_fields_mean_unset(catalogue_client: TestClient) -> None:
     """Blank form fields are the default state, not invalid values."""
-    response = catalogue_client.get(
+    html = catalogue_client.get(
+        "/therapeutics/adalimumab?product=&baseline=&year_from=&comparison="
+    )
+    data = catalogue_client.get(
         "/therapeutics/adalimumab/data?product=&baseline=&year_from=&comparison="
     )
 
-    assert response.status_code == 200
-    assert response.json()["query"] == {}
-    assert response.json()["state"] == "ready"
+    # The native page treats the blanks as unset, not a 422 and not an R11 filter.
+    assert html.status_code == 200
+    assert 'id="therapeutic-ready"' in html.text
+    assert 'id="invalid-fields"' not in html.text
+    assert 'id="exploratory-banner"' not in html.text
+    # The JSON route still validates and still exposes no success projection.
+    assert data.status_code == 503
+    assert data.json() == {"error": "therapeutic_evidence_unavailable"}
 
 
 def test_parse_detail_query_rejects_without_a_snapshot() -> None:
@@ -650,3 +696,295 @@ def test_selected_rows_counts_only_selected_rows_and_visible_partitions() -> Non
     baseline = parse_detail_query([("baseline", "1")], entry, snapshot)
     with_baseline = selected_rows(snapshot, entry, baseline)
     assert [row.source_index for row in with_baseline] == [4, 5, 6, 7]
+
+
+# ---------------------------------------------------------------------------
+# Rework regressions (round 1 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_native_form_defaults_redirect_to_the_canonical_url(
+    catalogue_client: TestClient,
+) -> None:
+    """Blank native form fields 303 to the omitted-default canonical URL."""
+    response = catalogue_client.get(
+        "/therapeutics/adalimumab"
+        "?product=&indication=&route=&baseline=&hide_small=&year_from=&year_to=&comparison="
+    )
+
+    assert [hop.status_code for hop in response.history] == [303]
+    assert response.history[0].headers["location"] == "/therapeutics/adalimumab"
+    assert response.status_code == 200
+    assert 'id="exploratory-banner"' not in response.text
+
+
+def test_native_commit_preserves_active_state_and_omits_defaults(
+    catalogue_client: TestClient,
+) -> None:
+    """A native commit keeps permitted state, orders it canonically and drops blanks."""
+    response = catalogue_client.get(
+        "/therapeutics/adalimumab"
+        "?product=&indication=&route=&baseline=1&hide_small=1&year_from=2019"
+        "&year_to=&comparison="
+    )
+
+    assert [hop.status_code for hop in response.history] == [303]
+    assert response.history[0].headers["location"] == (
+        "/therapeutics/adalimumab?baseline=1&hide_small=1&year_from=2019"
+    )
+    assert response.status_code == 200
+    assert 'id="exploratory-banner"' in response.text
+    assert 'id="filter-baseline" name="baseline" value="1" checked' in response.text
+    assert 'class="filter-chip" data-filter="baseline"' in response.text
+    assert 'class="filter-chip" data-filter="year"' in response.text
+
+
+def test_explicit_default_comparison_is_canonicalized_away(
+    catalogue_client: TestClient,
+) -> None:
+    """The explicit default presentation mode is omitted from the canonical URL."""
+    response = catalogue_client.get("/therapeutics/adalimumab?comparison=both")
+
+    assert [hop.status_code for hop in response.history] == [303]
+    assert response.history[0].headers["location"] == "/therapeutics/adalimumab"
+
+
+def test_trade_label_literal_is_preserved_while_search_and_keys_normalize() -> None:
+    """A padded trade label stays literal; the key is trimmed and search folds case."""
+    snapshot = make_snapshot([make_row(1, "Padded", " PR_X ", "  HUMIRA  ")])
+    entry = identity(snapshot).entry_for_inn("Padded")
+    assert entry is not None
+
+    product = entry.products[0]
+    assert product.product_id == "PR_X"
+    assert product.trade_names == ("  HUMIRA  ",)
+
+    with served(snapshot) as controlled:
+        for query in ("%20HUMIRA%20", "humira", "Humira"):
+            results = _directory_results(controlled.get(f"/therapeutics?q={query}").text)
+            assert list(results) == ["Padded"], query
+
+
+def test_year_key_reuses_cs_exact_trial_year_rule() -> None:
+    """E delegates to C's rule: first four characters, literal 19xx/20xx only."""
+    assert year_key(make_row(1, "X", "P", start_date="2020-01-01")) == "2020"
+    assert year_key(make_row(1, "X", "P", start_date="2019")) == "2019"
+    assert year_key(make_row(1, "X", "P", start_date="1899-01-01")) == "~missing"
+    assert year_key(make_row(1, "X", "P", start_date=" 2020-01-01")) == "~missing"
+    assert year_key(make_row(1, "X", "P", start_date="")) == "~missing"
+
+
+def test_year_range_is_one_removable_chip_and_removal_keeps_other_active_state() -> None:
+    """The two year bounds remove as one chip; every other active value survives."""
+    snapshot = make_snapshot(catalogue_rows())
+    entry = identity(snapshot).entry_for_inn("Adalimumab")
+    assert entry is not None
+    filters = parse_detail_query(
+        [
+            ("product", "PR_0003"),
+            ("baseline", "1"),
+            ("hide_small", "1"),
+            ("year_from", "2019"),
+            ("year_to", "2021"),
+        ],
+        entry,
+        snapshot,
+    )
+
+    chips = filter_chips(entry, filters)
+    assert [chip["name"] for chip in chips].count("year") == 1
+    assert "year_from" not in {chip["name"] for chip in chips}
+    year_chip = next(chip for chip in chips if chip["name"] == "year")
+    assert year_chip["label"] == "Years: 2019\u20132021"
+    assert year_chip["remove_href"] == (
+        "/therapeutics/adalimumab?product=PR_0003&baseline=1&hide_small=1"
+    )
+
+    product_chip = next(chip for chip in chips if chip["name"] == "product")
+    assert product_chip["remove_href"] == (
+        "/therapeutics/adalimumab?baseline=1&hide_small=1&year_from=2019&year_to=2021"
+    )
+
+
+def test_single_year_bound_is_still_one_removable_range_chip() -> None:
+    """A one-sided range is one chip that drops whichever bound is set."""
+    snapshot = make_snapshot(catalogue_rows())
+    entry = identity(snapshot).entry_for_inn("Adalimumab")
+    assert entry is not None
+    filters = parse_detail_query([("year_from", "2019")], entry, snapshot)
+
+    chips = filter_chips(entry, filters)
+    assert len(chips) == 1
+    assert chips[0]["name"] == "year"
+    assert chips[0]["label"] == "Years: from 2019"
+    assert chips[0]["remove_href"] == "/therapeutics/adalimumab"
+
+
+def test_r11_banner_tracks_scientific_filters_including_valid_empty_results(
+    catalogue_client: TestClient,
+) -> None:
+    """R11 shows for any active scientific filter, even a valid no-match state."""
+    default = catalogue_client.get("/therapeutics/adalimumab")
+    assert 'id="exploratory-banner"' not in default.text
+
+    ready = catalogue_client.get("/therapeutics/adalimumab?baseline=1")
+    assert ready.status_code == 200
+    assert 'id="therapeutic-ready"' in ready.text
+    assert 'id="exploratory-banner"' in ready.text
+    assert "Exploratory: many comparisons, not adjusted" in ready.text
+    # The baseline partition is labelled accurately and separately.
+    assert "Therapeutic-naive baseline" in ready.text
+    assert "Include therapeutic-naive baseline" in ready.text
+
+    empty = catalogue_client.get("/therapeutics/adalimumab?year_to=2000")
+    assert empty.status_code == 200
+    assert 'id="therapeutic-empty"' in empty.text
+    assert 'id="exploratory-banner"' in empty.text
+
+    # Reset returns to the bare canonical URL and clears the banner.
+    assert 'class="reset-link" href="/therapeutics/adalimumab"' in ready.text
+    assert 'id="exploratory-banner"' not in default.text
+
+
+def test_colliding_slug_is_404_while_unaffected_detail_and_directory_are_200() -> None:
+    """A real slug collision never hides the remaining directory or detail routes."""
+    rows = [
+        make_row(1, "A B", "PR_1"),
+        make_row(2, "A-B", "PR_2"),
+        make_row(3, "Kept", "PR_4"),
+        make_row(4, "Adalimumab", "PR_0003"),
+    ]
+    with served(make_snapshot(rows)) as controlled:
+        directory = controlled.get("/therapeutics")
+        colliding = controlled.get("/therapeutics/a-b")
+        colliding_data = controlled.get("/therapeutics/a-b/data")
+        kept = controlled.get("/therapeutics/kept")
+        adalimumab = controlled.get("/therapeutics/adalimumab")
+
+    assert directory.status_code == 200
+    assert set(_directory_results(directory.text)) == {"Adalimumab", "Kept"}
+    assert 'href="/therapeutics/a-b"' not in directory.text
+    assert colliding.status_code == 404
+    assert 'id="recovery-link"' in colliding.text
+    assert colliding_data.status_code == 404
+    assert colliding_data.json() == {"error": "unknown_therapeutic"}
+    assert kept.status_code == 200
+    assert 'id="therapeutic-name">Kept<' in kept.text
+    assert adalimumab.status_code == 200
+
+
+def _cohort(index: int, inn: str) -> Cohort:
+    return Cohort(
+        row_id=f"CT{index:04d}_A1_001",
+        trial_id=f"CT{index:04d}",
+        inn_name=inn,
+        indication_category="Inflammation",
+        route="Subcutaneous",
+        n_analyzed=100,
+        n_ada_positive=5,
+        ada_frequency_percent=5.0,
+    )
+
+
+def _assert_exact_root_navigation(html: str) -> None:
+    links = _nav_links(html)
+    assert [(link["text"], link["href"]) for link in links] == list(EXPECTED_NAV)
+    assert [link["text"] for link in links if link["current"]] == ["Cohorts"]
+    assert sum(1 for link in links if link["current"]) == 1
+
+
+def test_root_filtered_and_paginated_states_keep_exact_links_and_navigation() -> None:
+    """Real filtered and paginated roots link only rendered INNs and mark Cohorts."""
+    snapshot = make_snapshot(catalogue_rows())
+    cohorts = [_cohort(index, "Adalimumab") for index in range(1, 51)] + [_cohort(999, "Beta")]
+    with served(snapshot, cohorts) as controlled:
+        filtered = controlled.get("/?inn=Adalimumab")
+        second = controlled.get("/?page=2")
+
+    assert filtered.status_code == 200
+    assert 'href="/therapeutics/adalimumab"' in filtered.text
+    assert 'href="/therapeutics/beta"' not in filtered.text
+    _assert_exact_root_navigation(filtered.text)
+
+    assert second.status_code == 200
+    assert 'href="/therapeutics/beta"' in second.text
+    assert 'href="/therapeutics/adalimumab"' not in second.text
+    _assert_exact_root_navigation(second.text)
+
+
+def test_root_503_keeps_exact_navigation_and_no_evidence_links() -> None:
+    """An unavailable cohort table is 503 with exactly one current Cohorts link."""
+    snapshot = make_snapshot(catalogue_rows())
+
+    def unavailable() -> list[Cohort]:
+        raise DataUnavailableError("controlled failure")
+
+    original = app.dependency_overrides.get(get_cohorts)
+    app.dependency_overrides[get_cohorts] = unavailable
+    try:
+        with served(snapshot) as controlled:
+            response = controlled.get("/")
+    finally:
+        if original is None:
+            app.dependency_overrides.pop(get_cohorts, None)
+        else:
+            app.dependency_overrides[get_cohorts] = original
+
+    assert response.status_code == 503
+    assert 'id="unavailable"' in response.text
+    assert "inn-evidence-link" not in response.text
+    _assert_exact_root_navigation(response.text)
+
+
+def _visible_text(html: str) -> str:
+    import re
+
+    return " ".join(re.sub(r"<[^>]+>", " ", html).split())
+
+
+def _unescape(value: str) -> str:
+    import html as html_module
+
+    return html_module.unescape(value)
+
+
+def test_detail_retry_keeps_same_origin_path_and_query_and_recovers_state() -> None:
+    """Retry carries the original query in the link but never renders it as text."""
+    import re
+
+    with served(None) as controlled:
+        response = controlled.get("/therapeutics/adalimumab?baseline=1&product=PR_0003")
+    assert response.status_code == 503
+    match = re.search(r'id="recovery-link" href="([^"]+)"', response.text)
+    assert match is not None
+    retry_href = _unescape(match.group(1))
+    assert retry_href == "/therapeutics/adalimumab?baseline=1&product=PR_0003"
+    visible = _visible_text(response.text)
+    assert "PR_0003" not in visible
+    assert "baseline=1" not in visible
+
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        recovered = controlled.get(retry_href)
+    assert recovered.status_code == 200
+    assert 'id="therapeutic-ready"' in recovered.text
+    assert 'value="PR_0003" selected' in recovered.text
+    assert 'id="filter-baseline" name="baseline" value="1" checked' in recovered.text
+
+
+def test_directory_retry_keeps_same_origin_path_and_query_and_recovers_search() -> None:
+    """The directory Retry keeps `q` in the link and restores the searched state."""
+    import re
+
+    with served(None) as controlled:
+        response = controlled.get("/therapeutics?q=humira")
+    assert response.status_code == 503
+    match = re.search(r'id="recovery-link" href="([^"]+)"', response.text)
+    assert match is not None
+    assert match.group(1) == "/therapeutics?q=humira"
+    assert "humira" not in _visible_text(response.text)
+
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        recovered = controlled.get(match.group(1))
+    assert recovered.status_code == 200
+    assert list(_directory_results(recovered.text)) == ["Adalimumab"]
+    assert 'value="humira"' in recovered.text

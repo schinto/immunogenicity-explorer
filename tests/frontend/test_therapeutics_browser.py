@@ -238,3 +238,121 @@ def test_unavailable_snapshot_renders_retry(
         assert page.locator("#recovery-link").inner_text().strip() == "Retry"
         assert page.locator("#context-notice").is_visible()
     page.close()
+
+
+# ---------------------------------------------------------------------------
+# Rework regressions: real 44 x 44 hit areas, keyboard and touch at 390 px
+# ---------------------------------------------------------------------------
+
+PHONE = {"width": 390, "height": 844}
+MIN_TOUCH = 44.0 - 0.5  # tolerate device-pixel rounding of a real 44 px box
+
+
+def _boxes(page: Any, selector: str) -> list[dict[str, Any]]:
+    return page.evaluate(
+        """(selector) => [...document.querySelectorAll(selector)].map((el) => {
+            const rect = el.getBoundingClientRect();
+            return {
+                text: (el.textContent || '').trim().slice(0, 24),
+                width: rect.width,
+                height: rect.height,
+            };
+        })""",
+        selector,
+    )
+
+
+def _assert_hit_areas(page: Any, selector: str) -> None:
+    boxes = _boxes(page, selector)
+    assert boxes, f"no rendered element for {selector}"
+    for box in boxes:
+        assert box["width"] >= MIN_TOUCH and box["height"] >= MIN_TOUCH, (
+            selector,
+            box,
+        )
+
+
+def test_every_phone_control_and_link_reaches_a_real_44_pixel_target(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """Directory controls, results, labels, chips and recovery are 44 x 44 at 390."""
+    page = page_for(browser, open_page, "light", viewport=PHONE)
+
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    for selector in (
+        "#primary-navigation a",
+        "#directory-search input",
+        "#directory-search button",
+        "#directory-clear",
+        "#directory-results a",
+    ):
+        _assert_hit_areas(page, selector)
+    assert_no_horizontal_scroll(layout(page), "directory 44 px targets")
+    page.close()
+
+    page = page_for(browser, open_page, "light", viewport=PHONE)
+    page.goto(
+        f"{live_server}/therapeutics/adalimumab"
+        "?product=PR_0003&baseline=1&year_from=2019&year_to=2021",
+        wait_until="load",
+    )
+    assert page.locator("#exploratory-banner").is_visible()
+    for selector in (
+        "#primary-navigation a",
+        "#therapeutic-search input",
+        "#therapeutic-search button",
+        "#therapeutic-filters select",
+        "#therapeutic-filters input[type=number]",
+        "#therapeutic-filters button",
+        ".filter-check label",
+        "#active-filters .filter-chip",
+        "#therapeutic-filters .reset-link",
+    ):
+        _assert_hit_areas(page, selector)
+    assert_no_horizontal_scroll(layout(page), "detail 44 px targets")
+    page.close()
+
+    page = page_for(browser, open_page, "light", viewport=PHONE)
+    page.goto(f"{live_server}/therapeutics/adalimumab?year_to=2000", wait_until="load")
+    _assert_hit_areas(page, "#therapeutic-reset")
+    assert page.locator("#exploratory-banner").is_visible()
+    page.close()
+
+    page = page_for(browser, open_page, "light", viewport=PHONE)
+    not_found = page.goto(f"{live_server}/therapeutics/unknown-molecule", wait_until="load")
+    assert not_found is not None and not_found.status == 404
+    _assert_hit_areas(page, "#recovery-link")
+    page.close()
+
+
+def test_phone_keyboard_activates_a_directory_result(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """A keyboard user can Tab to a result and Enter follows it to the detail page."""
+    page = page_for(browser, open_page, "light", viewport=PHONE)
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    focus_by_keyboard(page, "#directory-results a:first-child")
+    with page.expect_navigation(wait_until="load"):
+        page.keyboard.press("Enter")
+    assert page.url.endswith("/therapeutics/adalimumab")
+    assert page.locator("#therapeutic-name").inner_text().strip() == "Adalimumab"
+    page.close()
+
+
+def test_phone_touch_removes_the_year_chip_and_clears_the_banner(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """A real touch tap on the range chip drops both bounds and the R11 banner."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/adalimumab?year_to=2021", wait_until="load")
+    assert page.locator("#exploratory-banner").is_visible()
+    chip = page.locator('#active-filters .filter-chip[data-filter="year"]')
+    assert chip.count() == 1
+    _assert_hit_areas(page, '#active-filters .filter-chip[data-filter="year"]')
+
+    with page.expect_navigation(wait_until="load"):
+        chip.tap()
+    assert page.url.endswith("/therapeutics/adalimumab")
+    assert page.locator("#exploratory-banner").count() == 0
+    assert page.locator("#therapeutic-ready").is_visible()
+    page.close()

@@ -2,6 +2,7 @@
 {% block content %}
 <h1 id="therapeutic-name">{{ entry.inn }}</h1>
 <p id="context-notice">{{ context_notice_text }}</p>
+{% if exploratory %}<p id="exploratory-banner" role="note">Exploratory: many comparisons, not adjusted</p>{% endif %}
 <section id="therapeutic-identity" aria-labelledby="identity-heading">
 <h2 id="identity-heading">Assessed identity</h2>
 <p>Assessed INN: <strong>{{ entry.inn }}</strong></p>
@@ -59,7 +60,7 @@
 </div>
 <div class="filter-field filter-check">
 <input type="checkbox" id="filter-baseline" name="baseline" value="1"{% if filters.baseline %} checked{% endif %}>
-<label for="filter-baseline">Include naive and other partitions</label>
+<label for="filter-baseline">Include therapeutic-naive baseline</label>
 </div>
 <div class="filter-field filter-check">
 <input type="checkbox" id="filter-hide-small" name="hide_small" value="1"{% if filters.hide_small %} checked{% endif %}>

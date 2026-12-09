@@ -20,6 +20,10 @@ from urllib.parse import urlencode
 
 from ida.data_v2 import ProjectedRow, Snapshot
 
+#: C's frozen trial-year rule lives in the overview service; E reuses it by
+#: reference so a four-digit year means exactly the same thing on both pages.
+from ida.overview import trial_year
+
 #: Sentinel for a missing facet value, matching C's frozen convention.
 MISSING = "~missing"
 
@@ -164,10 +168,13 @@ def build_identity_index(snapshot: Snapshot) -> IdentityIndex:
         if not inn:
             continue
         labels.setdefault(inn, set()).add(raw)
+        # The product ID is a key and is boundary-trimmed. The trade label is
+        # display text: keep the literal nonblank source spelling (including any
+        # surrounding whitespace) and normalize only for search.
         product_id = row.clinical.get("Therapeutic Assessed for ADA ID", "").strip()
-        trade_name = row.clinical.get("Therapeutic Assessed for ADA Trade name", "").strip()
+        trade_name = row.clinical.get("Therapeutic Assessed for ADA Trade name", "")
         product_set = products.setdefault(inn, {}).setdefault(product_id, set())
-        if trade_name:
+        if trade_name.strip():
             product_set.add(trade_name)
 
     slug_groups: dict[str, list[str]] = {}
@@ -251,9 +258,13 @@ def facet_values(snapshot: Snapshot, inn: str, field: str) -> tuple[str, ...]:
 
 
 def year_key(row: ProjectedRow) -> str:
-    """A four-digit year from the first four characters, or `~missing`."""
-    prefix = row.clinical.get("Trial Start Date", "").strip()[:4]
-    return prefix if _YEAR.fullmatch(prefix) else MISSING
+    """Reuse C's trial-year rule: first four characters of `Trial Start Date`.
+
+    The rule does not trim the field and accepts only a literal `19xx`/`20xx`
+    prefix; anything else is the shared `~missing` sentinel. Delegating keeps E
+    and C identical instead of maintaining a second year parser.
+    """
+    return trial_year(row.clinical.get("Trial Start Date", ""))
 
 
 @dataclass(frozen=True)
@@ -268,6 +279,26 @@ class DetailFilters:
     year_from: str | None = None
     year_to: str | None = None
     comparison: str = DEFAULT_COMPARISON
+
+    @property
+    def has_active_filters(self) -> bool:
+        """Whether any scientific filter is active, so R11's banner must show.
+
+        Comparison mode is presentation state and never triggers R11 alone; a
+        nondefault mode is rejected outright until E4 exists, so it is excluded
+        here rather than silently treated as a filter.
+        """
+        return any(
+            (
+                self.product,
+                self.indication,
+                self.route,
+                self.baseline,
+                self.hide_small,
+                self.year_from,
+                self.year_to,
+            )
+        )
 
     def as_query(self) -> dict[str, str]:
         """Return only non-default values, in the frozen parameter order."""
@@ -361,7 +392,9 @@ def parse_detail_query(
         invalid.update({"year_from", "year_to"})
 
     comparison = values.get("comparison", "").strip() or DEFAULT_COMPARISON
-    if comparison not in COMPARISON_MODES:
+    # No E4 eligibility exists in this slice, so only the default presentation
+    # mode is accepted. A nondefault mode is rejected and never exposed.
+    if comparison not in COMPARISON_MODES or comparison != DEFAULT_COMPARISON:
         invalid.add("comparison")
 
     if invalid:
@@ -442,39 +475,17 @@ def detail_url(entry: TherapeuticIdentity, filters: DetailFilters | None = None)
     return f"{entry.href}?{urlencode(query)}"
 
 
-def detail_payload(
-    entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
-) -> dict[str, Any]:
-    """The bounded slice-1 success envelope of `/therapeutics/<slug>/data`.
-
-    It carries the dataset version, canonical slug and query, native state and
-    the identity panel. Cohort projections and evidence panels arrive in later
-    slices; this envelope must not imply they are present or complete.
-    """
-    rows = selected_rows(snapshot, entry, filters)
-    return {
-        "view_version": 1,
-        "dataset_version": snapshot.dataset_version,
-        "slug": entry.slug,
-        "query": filters.as_query(),
-        "state": detail_state(rows),
-        "identity": {
-            "inn": entry.inn,
-            "labels": list(entry.labels),
-            "products": [
-                {"product_id": item.product_id, "trade_names": list(item.trade_names)}
-                for item in entry.products
-            ],
-        },
-    }
-
-
 def filter_chips(entry: TherapeuticIdentity, filters: DetailFilters) -> list[dict[str, str]]:
-    """One removable chip per active filter, in canonical order."""
-    labels: list[tuple[str, str]] = []
+    """One removable chip per active filter, in canonical order.
+
+    The start/end years are a single removable range chip: removing it drops
+    both bounds while every other active filter (and any permitted presentation
+    state) stays in the canonical target URL.
+    """
+    labels: list[tuple[str, tuple[str, ...]]] = []
     for item in entry.products:
         if item.product_id == filters.product:
-            labels.append(("product", item.label))
+            labels.append((item.label, ("product",)))
             break
     for name, label in (
         ("indication", "Indication"),
@@ -483,23 +494,32 @@ def filter_chips(entry: TherapeuticIdentity, filters: DetailFilters) -> list[dic
         value = getattr(filters, name)
         if value:
             shown = MISSING_LABEL if value == MISSING else value
-            labels.append((name, f"{label}: {shown}"))
+            labels.append((f"{label}: {shown}", (name,)))
     if filters.baseline:
-        labels.append(("baseline", "Include naive/other partitions"))
+        labels.append(("Therapeutic-naive baseline", ("baseline",)))
     if filters.hide_small:
-        labels.append(("hide_small", "Hide small cohorts"))
-    if filters.year_from:
-        labels.append(("year_from", f"From {filters.year_from}"))
-    if filters.year_to:
-        labels.append(("year_to", f"To {filters.year_to}"))
-    if filters.comparison != DEFAULT_COMPARISON:
-        labels.append(("comparison", filters.comparison.replace("-", " ").capitalize()))
+        labels.append(("Hide small cohorts", ("hide_small",)))
+    if filters.year_from and filters.year_to:
+        labels.append(
+            (f"Years: {filters.year_from}\u2013{filters.year_to}", ("year_from", "year_to"))
+        )
+    elif filters.year_from:
+        labels.append((f"Years: from {filters.year_from}", ("year_from", "year_to")))
+    elif filters.year_to:
+        labels.append((f"Years: to {filters.year_to}", ("year_from", "year_to")))
     chips = []
-    for name, label in labels:
+    for label, names in labels:
         query = filters.as_query()
-        query.pop(name, None)
+        for name in names:
+            query.pop(name, None)
         href = entry.href + ("?" + urlencode(query) if query else "")
-        chips.append({"name": name, "label": label, "remove_href": href})
+        chips.append(
+            {
+                "name": names[0] if len(names) == 1 else "year",
+                "label": label,
+                "remove_href": href,
+            }
+        )
     return chips
 
 

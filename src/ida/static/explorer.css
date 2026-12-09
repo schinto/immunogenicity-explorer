@@ -718,6 +718,69 @@ input:focus-visible {
   margin: 0;
 }
 
+/* Spec 005 slice 1: every directory/detail control is a real 44 x 44 CSS px
+ * touch target at the 390 px phone width, including checkbox labels, result
+ * links, active-filter chips and recovery actions. */
+#directory-search button,
+#therapeutic-search button,
+#therapeutic-filters button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#directory-search input,
+#therapeutic-search input,
+#therapeutic-filters input,
+#therapeutic-filters select {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.directory-link,
+.filter-chip,
+.reset-link,
+#therapeutic-reset,
+#directory-clear,
+#recovery-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.filter-check {
+  align-items: flex-start;
+}
+
+.filter-check label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+#exploratory-banner {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--divider);
+  border-left: 4px solid var(--rate-mark);
+  border-radius: 4px;
+  background: var(--surface-secondary);
+  color: var(--text);
+}
+
 #therapeutic-empty {
   padding: 12px 16px;
   background: var(--surface-secondary);
