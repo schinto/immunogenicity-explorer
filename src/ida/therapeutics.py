@@ -1017,6 +1017,81 @@ def _e7(ordered: list[ProjectedRow]) -> dict[str, Any]:
     return {"cohorts": [row.source_index for row in ordered]}
 
 
+#: The four molecules named as examples in the IDC paper's Figure 1C. The
+#: publication lists elevated pre-existing ADA for these molecules; the values
+#: are recomputed from the snapshot instead of quoting the published figures.
+FIG1C_EXAMPLES: tuple[tuple[str, str], ...] = (
+    ("Brolucizumab", "brolucizumab"),
+    ("Otelixizumab", "otelixizumab"),
+    ("Utomilumab", "utomilumab"),
+    ("Denileukin difitox", "denileukin difitox"),
+)
+
+
+def _fig1c_name(label: str, alias: str, inn: str) -> bool:
+    """Match an INN to a Figure 1C example, including the source's own spelling.
+
+    The dataset spells denileukin as `Denileukin difitox`, so that example is
+    identified by the molecule word and any spelling that follows it.
+    """
+    folded = inn.strip().casefold()
+    if folded == alias:
+        return True
+    return label.startswith("Denileukin") and folded.startswith("denileukin ")
+
+
+def _fig1c(snapshot: Snapshot, index: IdentityIndex):
+    """Recompute the four Figure 1C examples from the validated snapshot.
+
+    Each example carries the selected therapeutic-naive baseline cohorts and
+    their own source context. Nothing is quoted from the paper and nothing is
+    pooled across cohorts.
+    """
+    examples: list[dict[str, Any]] = []
+    for label, alias in FIG1C_EXAMPLES:
+        matched_inn: str | None = None
+        naive: list[dict[str, Any]] = []
+        exposed = 0
+        for row in snapshot.rows:
+            inn = _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name"))
+            if inn is None or not _fig1c_name(label, alias, inn):
+                continue
+            matched_inn = inn
+            derived = row.derived
+            if not derived.get("selected_timepoint") or derived.get("identity_issue") is not None:
+                continue
+            if derived.get("exposure") == "exposed":
+                exposed += 1
+            elif derived.get("exposure") == "naive" and derived.get("cohort_key"):
+                observation = observation_panel(row)
+                naive.append(
+                    {
+                        "ref": row.source_index,
+                        "trial_id": observation["trial_id"],
+                        "cohort_key": observation["cohort_key"],
+                        "x": observation["x"],
+                        "n": observation["n"],
+                        "rate_pct": observation["rate_pct"],
+                        "wilson_lo_pct": observation["wilson_lo_pct"],
+                        "wilson_hi_pct": observation["wilson_hi_pct"],
+                        "small": observation["small"],
+                        "source": observation["source"],
+                    }
+                )
+        naive.sort(key=lambda item: item["ref"])
+        target = index.entry_for_inn(matched_inn) if matched_inn is not None else None
+        examples.append(
+            {
+                "label": label,
+                "inn": matched_inn,
+                "href": f"{target.href}?baseline=1" if target is not None else None,
+                "exposed_cohorts": exposed,
+                "naive": naive,
+            }
+        )
+    return examples
+
+
 def _kpi(ordered: list[ProjectedRow], baseline: bool) -> dict[str, Any]:
     exposed = [row for row in ordered if row.derived.get("exposure") == "exposed"]
     naive = [row for row in ordered if row.derived.get("exposure") == "naive"]
@@ -1090,6 +1165,7 @@ def build_therapeutic_projection(
         "panels": panels,
         "observations": observations,
         "timepoints": timepoints_by_ref,
+        "fig1c": _fig1c(snapshot, index),
         "tier": _tier(visible),
         "descriptive_caveat": _tier(visible) != "within-product",
     }

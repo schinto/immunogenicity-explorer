@@ -49,19 +49,24 @@ def make_row(
     start_date: str = "2020-01-01",
     x: int = 5,
     n: int = 100,
+    trial_id: str | None = None,
+    arm: str = "A1",
+    target: str = "Anti-Testmab Antibodies",
+    exposure: str = "Therapeutic Exposed",
     therapeutic: dict[str, str] | None = None,
 ) -> ProjectedRow:
     """One projected source row with only the fields the E pages read."""
+    trial = trial_id or f"CT{index:04d}"
     clinical = dict.fromkeys(CLINICAL_FIELDS, "")
     clinical.update(
         {
-            "Trial ID": f"CT{index:04d}",
+            "Trial ID": trial,
             "Molecule Assessed for ADA INN Name": inn,
             "Therapeutic Assessed for ADA Trade name": trade_name,
             "Therapeutic Assessed for ADA ID": product_id,
-            "IDC Row identifier": f"CT{index:04d}_A1_001",
-            "Immunogenicity testing": "Anti-Testmab Antibodies",
-            "Therapeutic Exposure Status": "Therapeutic Exposed",
+            "IDC Row identifier": f"{trial}_{arm}_001",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
             "Disease Indication Category": "Cancer and neoplasms",
             "Therapeutic Route of Administration": route,
             "Trial Start Date": start_date,
@@ -72,9 +77,11 @@ def make_row(
         }
     )
     derived: dict[str, object] = {
-        "cohort_key": [f"CT{index:04d}", "A1", "Anti-Testmab Antibodies"],
+        "cohort_key": [trial, arm, target],
         "selected_timepoint": True,
-        "exposure": "exposed",
+        "exposure": "naive"
+        if exposure.strip().casefold().startswith("therapeutic n")
+        else "exposed",
         "ada_n": n,
         "ada_x": x,
         "count_issue": None,
@@ -625,7 +632,7 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
     probe = page.evaluate(
         """() => {
             const rate = document.querySelector(
-                '.e2-cohorts .cohort-row td[data-label="ADA rate"]');
+                '.e2-cohorts .cohort-row td[data-label="ADA frequency at a timepoint"]');
             const category = document.querySelector('#panel-e1 tbody th[data-label="Product"]');
             const rateLabel = getComputedStyle(rate, '::before');
             return {
@@ -637,7 +644,7 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
             };
         }"""
     )
-    assert "ADA rate" in probe["rateLabel"]
+    assert "ADA frequency at a timepoint" in probe["rateLabel"]
     assert probe["rateDisplay"] != "none"
     assert "Category" in probe["categoryLabel"] or "Product" in probe["categoryLabel"]
     assert probe["headerDisplay"] == "none"
@@ -646,8 +653,10 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
     e7_names = page.locator(".e7-source > summary").all_inner_texts()
     assert len(set(timepoint_names)) == len(timepoint_names)
     assert len(set(e7_names)) == len(e7_names)
-    assert all("CT" in name and "cohort" in name for name in timepoint_names)
-    assert all("CT" in name and "cohort" in name for name in e7_names)
+    for name in timepoint_names + e7_names:
+        assert "CT" in name and "cohort" in name
+        assert "/" in name
+        assert "therapeutic exposed" in name or "therapeutic-naive baseline" in name
 
     for selector in (
         ".timepoints > summary",
@@ -689,4 +698,85 @@ def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
     assert unlabelled == 0
     assert nested_overflow() == []
     assert_no_horizontal_scroll(layout(page), "detail expanded evidence")
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: actual browser-accessible names
+# ---------------------------------------------------------------------------
+
+
+def test_accessible_names_identify_panels_and_distinguish_full_cohort_keys(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chromium computes panel-specific Why names and full cohort-key names."""
+    from playwright.sync_api import expect as expect_locator
+
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(
+                1,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Adalimumab Antibodies",
+            ),
+            make_row(
+                2,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Drug Antibodies",
+            ),
+            make_row(
+                3,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Adalimumab Antibodies",
+                exposure="Therapeutic Naive",
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+
+    panels = {
+        "e1": "Why this view? Panel E1 identity and relations",
+        "e2": "Why this view? Panel E2 cohorts and timepoints",
+        "e3": "Why this view? Panel E3 exposed and therapeutic-naive baseline",
+        "e5": "Why this view? Panel E5 indication categories",
+        "e7": "Why this view? Panel E7 other immunogenicity evidence",
+    }
+    for panel, name in panels.items():
+        expect_locator(page.locator(f"#why-{panel} > summary")).to_have_accessible_name(name)
+
+    for selector in (".timepoints > summary", ".e7-source > summary"):
+        summaries = page.locator(selector)
+        assert summaries.count() == 3
+        names = []
+        for index in range(summaries.count()):
+            summary = summaries.nth(index)
+            visible = summary.inner_text().strip()
+            # The browser-computed accessible name equals the visible wording,
+            # which carries the complete trial/arm/ADA-target key and partition.
+            expect_locator(summary).to_have_accessible_name(visible)
+            assert "CT0002" in visible and "A1" in visible
+            assert "therapeutic exposed" in visible or "therapeutic-naive baseline" in visible
+            names.append(visible)
+        assert len(set(names)) == 3
+        assert any("Anti-Adalimumab Antibodies" in name for name in names)
+        assert any("Anti-Drug Antibodies" in name for name in names)
     page.close()
