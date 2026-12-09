@@ -10745,88 +10745,366 @@ def test_c4_each_side_attributes_the_fda_guidance(
     assert "matching trials" in page.locator("#c4-totals").inner_text()
 
     # The single-route view keeps the across-studies side and its citation even
-    # though no within-trial contrast remains.
+    # though no within-trial contrast remains; the within-trial side must keep
+    # its own visible tier, dose/schedule limitation and attribution.
     page.goto(f"{overview_server}/overview?route=Intravenous&baseline=1", wait_until="load")
     wait_ready(page)
-    across = page.locator("#panel-c4 .c4-side[data-c4-side='across-studies']")
-    assert across.count() == 1 and across.locator(".caveat").is_visible()
-    assert across.locator(".caveat a[href='/about/methods#ref-5']").count() == 1
-    assert page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']").count() == 0
+    sides = page.locator("#panel-c4 .c4-side[data-c4-side]")
+    assert sides.count() == 2
+    for side in sides.all():
+        assert side.locator(".tier").is_visible()
+        caveat = side.locator(".caveat")
+        assert caveat.is_visible()
+        assert "FDA draft labeling guidance" in " ".join(caveat.inner_text().split())
+        assert caveat.locator("a[href='/about/methods#ref-5']").count() == 1
+    assert page.locator("#c4-contrast-empty").is_visible()
+    assert page.locator("#c4-no-contrasts").is_visible()
+    assert "matching trials" in page.locator("#c4-totals").inner_text()
+
+    # The exposed-empty view keeps the reasons, counts and both attributed
+    # sides; a bare caveat without the local FDA citation is a regression.
+    page.goto(f"{overview_server}/overview?route=Intravenous&year=2002", wait_until="load")
+    page.wait_for_selector("#panel-c4")
+    assert page.locator("#overview-empty").count() == 1
+    sides = page.locator("#panel-c4 .c4-side[data-c4-side]")
+    assert sides.count() == 2
+    for side in sides.all():
+        assert side.locator(".tier").is_visible()
+        caveat = side.locator(".caveat")
+        assert caveat.is_visible()
+        assert "FDA draft labeling guidance" in " ".join(caveat.inner_text().split())
+        link = caveat.locator("a[href='/about/methods#ref-5']")
+        assert link.count() == 1 and link.is_visible()
+        assert link.inner_text().strip() == "[5]"
+    assert page.locator("#c4-across-empty").is_visible()
+    assert page.locator("#c4-contrast-empty").is_visible()
+    assert page.locator("#c4-no-contrasts").is_visible()
+    assert "matching trials" in page.locator("#c4-totals").inner_text()
     assert loopback_guard.blocked == []
     page.context.close()
 
 
-def test_phone_charts_paint_signed_ticks_units_and_series_keys(
+def _assert_svg_text_inside(report: dict[str, Any], context: Any) -> None:
+    """Require every painted SVG text box to sit inside the chart host."""
+    box = report["box"]
+    assert report["texts"], context
+    for entry in report["texts"]:
+        assert entry["width"] > 0 and entry["height"] > 0, (context, entry)
+        assert entry["x"] >= box["x"] - 1, (context, entry, box)
+        assert entry["y"] >= box["y"] - 1, (context, entry, box)
+        assert entry["x"] + entry["width"] <= box["x"] + box["width"] + 1, (context, entry, box)
+        assert entry["y"] + entry["height"] <= box["y"] + box["height"] + 1, (context, entry, box)
+
+
+def _assert_svg_text_disjoint(report: dict[str, Any], context: Any) -> None:
+    """Require painted text rectangles not to overlap each other."""
+    entries = [entry for entry in report["texts"] if entry["width"] and entry["height"]]
+    for index, first in enumerate(entries):
+        for second in entries[index + 1 :]:
+            overlap = (
+                first["x"] < second["x"] + second["width"] - 0.5
+                and second["x"] < first["x"] + first["width"] - 0.5
+                and first["y"] < second["y"] + second["height"] - 0.5
+                and second["y"] < first["y"] + first["height"] - 0.5
+            )
+            assert not overlap, (context, first, second)
+
+
+def _painted_marks(page: Any, selector: str) -> list[dict[str, Any]]:
+    """Return the actually painted symbol paths of one rendered chart."""
+    marks = page.evaluate(
+        """(sel) => [...document.querySelectorAll(sel + ' svg path')].map((path) => {
+            const rect = path.getBoundingClientRect();
+            return {
+                d: path.getAttribute('d') || '',
+                fill: path.getAttribute('fill'),
+                stroke: path.getAttribute('stroke'),
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                cx: rect.x + rect.width / 2, cy: rect.y + rect.height / 2,
+            };
+        })""",
+        selector,
+    )
+    return [mark for mark in marks if mark["fill"] not in (None, "none") and mark["width"] > 0]
+
+
+def test_phone_charts_paint_axis_units_bounds_and_series_keys(
     playwright_instance: Any,
     chromium_browser: Any,
     webkit_browser: Any,
     overview_server: str,
+    loopback_guard: Any,
 ) -> None:
-    """R4/R6/AC14: readable painted axes, signed ticks and visible shape keys."""
+    """R4/R6/AC14: painted axes, units, bounds, keys and rendered marks."""
     for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
         for scheme in ("light", "dark"):
             page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            loopback_guard.install(page.context)
             page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
             wait_ready(page)
+            page.evaluate("() => document.fonts.ready")
+            context = (name, scheme)
 
             diff = _svg_text_report(page, "#c4-difference-chart")
+            _assert_svg_text_inside(diff, ("diff bounds", *context))
+            _assert_svg_text_disjoint(diff, ("diff overlap", *context))
             title = [t for t in diff["texts"] if t["text"] == "SC minus IV difference (pp)"]
-            assert len(title) == 1, (name, scheme, diff["texts"])
-            assert title[0]["width"] > 0 and title[0]["height"] > 0, (name, scheme)
-            assert title[0]["x"] >= diff["box"]["x"] - 1, (name, scheme)
-            assert (
-                title[0]["x"] + title[0]["width"] <= diff["box"]["x"] + diff["box"]["width"] + 1
-            ), (name, scheme)
+            assert len(title) == 1, (*context, diff["texts"])
             ticks = [t for t in diff["texts"] if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", t["text"])]
-            assert len(ticks) >= 2, (name, scheme, diff["texts"])
-            for tick in ticks:
-                assert tick["width"] > 0, (name, scheme, tick)
-            for index, first in enumerate(ticks):
-                for second in ticks[index + 1 :]:
-                    overlap = not (
+            assert len(ticks) >= 2, (*context, diff["texts"])
+            for first_index, first in enumerate(ticks):
+                for second in ticks[first_index + 1 :]:
+                    assert (
                         first["x"] + first["width"] <= second["x"] + 0.5
                         or second["x"] + second["width"] <= first["x"] + 0.5
-                    )
-                    assert not overlap, (name, scheme, first, second)
-            assert page.evaluate(
-                "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
-            ), (name, scheme)
+                    ), (*context, first, second)
 
             strip = _svg_text_report(page, "#c4-chart")
+            _assert_svg_text_inside(strip, ("strip bounds", *context))
+            _assert_svg_text_disjoint(strip, ("strip overlap", *context))
             unit = [t for t in strip["texts"] if t["text"] == "ADA frequency at a timepoint (%)"]
-            assert len(unit) == 1 and unit[0]["width"] > 0, (name, scheme, strip["texts"])
-            assert (
-                unit[0]["x"] >= strip["box"]["x"] - 1
-                and unit[0]["x"] + unit[0]["width"] <= strip["box"]["x"] + strip["box"]["width"] + 1
-            ), (name, scheme)
+            assert len(unit) == 1, (*context, strip["texts"])
+            coordinates = json.loads(
+                page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
+            )
+            shapes = _painted_marks(page, "#c4-chart")
+            triangles = [mark for mark in shapes if "Z" in mark["d"] and "A" not in mark["d"]]
+            circles = [mark for mark in shapes if "A" in mark["d"]]
+            expected_small = sum(1 for point in coordinates if point["small"])
+            expected_other = len(coordinates) - expected_small
+            assert len(triangles) == expected_small and len(circles) == expected_other, (
+                *context,
+                len(triangles),
+                expected_small,
+                len(circles),
+                expected_other,
+            )
+            assert expected_small >= 1 and expected_other >= 1, (*context, coordinates)
+            for mark in triangles + circles:
+                assert mark["width"] <= 12 and mark["height"] <= 12, (*context, mark)
             key = page.locator("#c4-shape-key")
-            assert key.is_visible(), (name, scheme)
+            assert key.is_visible(), (*context,)
             key_text = " ".join(key.inner_text().split())
             assert "Small cohort (n < 10)" in key_text and "Other cohort" in key_text
-            assert key.locator("svg.key-triangle path").count() == 1
-            assert key.locator("svg.key-circle circle").count() == 1
-            series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
-            assert any(entry["symbol"] == "triangle" and entry["data"] for entry in series), (
-                name,
-                scheme,
-            )
-            assert any(entry["symbol"] == "circle" and entry["data"] for entry in series), (
-                name,
-                scheme,
-            )
+            for shape in (key.locator("svg.key-triangle"), key.locator("svg.key-circle")):
+                assert shape.is_visible(), (*context,)
+                box = shape.bounding_box()
+                assert box is not None and box["width"] > 0 and box["height"] > 0, (*context, box)
 
             c5 = _svg_text_report(page, "#c5-chart")
+            _assert_svg_text_inside(c5, ("c5 bounds", *context))
+            _assert_svg_text_disjoint(c5, ("c5 overlap", *context))
             painted = {t["text"] for t in c5["texts"] if t["width"] > 0}
-            assert "Cohort count" in painted, (name, scheme, painted)
-            assert "Median ADA frequency at a timepoint (%)" in painted, (name, scheme, painted)
+            assert "Cohort count" in painted, (*context, painted)
+            assert "Median ADA frequency at a timepoint (%)" in painted, (*context, painted)
+            c5_marks = _painted_marks(page, "#c5-chart")
+            bars = [mark for mark in c5_marks if "Z" in mark["d"] and mark["width"] > 10]
+            assert len(bars) == 3, (*context, len(bars))
             c5_key = page.locator("#c5-series-key")
-            assert c5_key.is_visible(), (name, scheme)
+            assert c5_key.is_visible(), (*context,)
             c5_text = " ".join(c5_key.inner_text().split())
-            assert "Cohort count" in c5_text and "Median ADA frequency" in c5_text
-            assert c5_key.locator(".key-bar").is_visible(), (name, scheme)
-            assert c5_key.locator(".key-dot").is_visible(), (name, scheme)
+            assert "Cohort count (bars, left axis)" in c5_text, (*context, c5_text)
+            assert "Median ADA frequency (points, right axis)" in c5_text, (*context, c5_text)
+            for swatch in (c5_key.locator(".key-bar"), c5_key.locator(".key-dot")):
+                assert swatch.is_visible(), (*context,)
+                box = swatch.bounding_box()
+                assert box is not None and box["width"] > 0 and box["height"] > 0, (*context, box)
             assert "* zu wenige Kohorten" in page.locator("#c5-sparse-note").inner_text()
+            assert page.evaluate(
+                "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
+            )
             page.context.close()
+
+    # Desktop keeps the same painted axis names and units.
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_ready(page)
+    page.evaluate("() => document.fonts.ready")
+    for selector, texts in (
+        ("#c4-chart", {"ADA frequency at a timepoint (%)"}),
+        ("#c4-difference-chart", {"SC minus IV difference (pp)"}),
+        ("#c5-chart", {"Cohort count", "Median ADA frequency at a timepoint (%)"}),
+    ):
+        report = _svg_text_report(page, selector)
+        _assert_svg_text_inside(report, ("desktop bounds", selector))
+        _assert_svg_text_disjoint(report, ("desktop overlap", selector))
+        assert texts <= {t["text"] for t in report["texts"]}, (selector, report["texts"])
+    assert loopback_guard.blocked == []
+    page.context.close()
+
+
+def test_phone_c4_difference_chart_paints_long_signed_categories(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+    loopback_guard: Any,
+) -> None:
+    """R4/AC14/AC28-29: long contrast labels and both signs stay readable."""
+    summary = _summary_payload(overview_server)
+    template = dict(summary["panels"]["c4"]["contrasts"][0])
+    longs = [
+        (
+            "CT2001-LONG-ENROLLMENT-2024",
+            "A long nonproprietary active substance name",
+            "Anti-Drug Antibodies Against The Long Target",
+            12.0,
+        ),
+        (
+            "CT2002-NEGATIVE-CONTRAST",
+            "Another long active substance name",
+            "Anti-Target Antibodies With A Long Label",
+            -8.0,
+        ),
+    ]
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            loopback_guard.install(page.context)
+
+            def mutate(body: dict[str, Any]) -> None:
+                contrasts = []
+                for trial, inn, target, difference in longs:
+                    contrasts.append(
+                        {
+                            **template,
+                            "trial_id": trial,
+                            "inn": inn,
+                            "ada_target": target,
+                            "sc_median_pct": max(0.0, difference + 20.0),
+                            "iv_median_pct": 20.0,
+                            "difference_pp": difference,
+                        }
+                    )
+                body["panels"]["c4"]["contrasts"] = contrasts
+                body["panels"]["c4"]["matched_trials"] = len(contrasts)
+                body["panels"]["c4"]["matched_inns"] = len(contrasts)
+
+            page.route("**/overview/data*", lambda route: _mutated_summary(route, mutate))
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_ready(page)
+            page.evaluate("() => document.fonts.ready")
+            context = (name, scheme)
+            report = _svg_text_report(page, "#c4-difference-chart")
+            _assert_svg_text_inside(report, ("long bounds", *context))
+            _assert_svg_text_disjoint(report, ("long overlap", *context))
+            title = [t for t in report["texts"] if t["text"] == "SC minus IV difference (pp)"]
+            assert len(title) == 1, (*context, report["texts"])
+            painted_text = "".join(entry["text"] for entry in report["texts"])
+            for trial, inn, target, _ in longs:
+                for token in (trial, inn, target):
+                    assert re.sub(r"\s+", "", token) in re.sub(r"\s+", "", painted_text), (
+                        *context,
+                        token,
+                        painted_text,
+                    )
+            ticks = [t for t in report["texts"] if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", t["text"])]
+            assert any(tick["text"].startswith("+") for tick in ticks), (*context, ticks)
+            assert any(tick["text"].startswith("-") for tick in ticks), (*context, ticks)
+            for first_index, first in enumerate(ticks):
+                for second in ticks[first_index + 1 :]:
+                    assert (
+                        first["x"] + first["width"] <= second["x"] + 0.5
+                        or second["x"] + second["width"] <= first["x"] + 0.5
+                    ), (*context, first, second)
+            categories = json.loads(
+                page.locator("#c4-difference-chart").get_attribute("data-difference-categories")
+                or "[]"
+            )
+            assert categories == ["c4-0", "c4-1"], (*context, categories)
+            zeros = [tick for tick in ticks if tick["text"] == "0"]
+            assert len(zeros) == 1, (*context, ticks)
+            zero_x = zeros[0]["x"] + zeros[0]["width"] / 2
+            marks = _painted_marks(page, "#c4-difference-chart")
+            assert len(marks) == 2, (*context, marks)
+            centres = sorted(mark["cx"] for mark in marks)
+            assert centres[0] < zero_x < centres[1], (*context, centres, zero_x, marks)
+            assert page.evaluate(
+                "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
+            )
+            page.context.close()
+
+
+def test_c5_paints_count_bars_and_median_points_against_both_axes(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+    loopback_guard: Any,
+) -> None:
+    """AC14/AC18/AC25: rendered bars and median points follow their axes."""
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            loopback_guard.install(page.context)
+
+            def mutate(body: dict[str, Any]) -> None:
+                years = body["panels"]["c5"]["years"]
+                assert len(years) >= 3
+                years[0]["median_pct"] = 42.0
+
+            page.route("**/overview/data*", lambda route: _mutated_summary(route, mutate))
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_ready(page)
+            page.evaluate("() => document.fonts.ready")
+            context = (name, scheme)
+            report = _svg_text_report(page, "#c5-chart")
+            _assert_svg_text_inside(report, ("c5 mark bounds", *context))
+            _assert_svg_text_disjoint(report, ("c5 mark overlap", *context))
+            texts = report["texts"]
+            names = {t["text"] for t in texts}
+            assert "Cohort count" in names
+            assert "Median ADA frequency at a timepoint (%)" in names
+            marks = _painted_marks(page, "#c5-chart")
+            bars = [mark for mark in marks if "Z" in mark["d"] and mark["width"] > 10]
+            points = [mark for mark in marks if "A" in mark["d"]]
+            assert len(bars) == 3, (*context, marks)
+            assert len(points) == 1, (*context, marks)
+            heights = [round(mark["height"]) for mark in bars]
+            assert heights[0] > heights[1] == heights[2], (*context, heights)
+            for bar in bars:
+                assert bar["height"] > 0 and bar["width"] < report["box"]["width"], (*context, bar)
+            tick40 = [t for t in texts if t["text"] == "40"]
+            tick60 = [t for t in texts if t["text"] == "60"]
+            assert len(tick40) == 1 and len(tick60) == 1, (*context, texts)
+            upper = tick40[0]["y"] + tick40[0]["height"] / 2
+            lower = tick60[0]["y"] + tick60[0]["height"] / 2
+            assert lower < points[0]["cy"] < upper, (*context, points[0], upper, lower)
+            c5_key = page.locator("#c5-series-key")
+            assert c5_key.is_visible()
+            assert c5_key.locator(".key-bar").is_visible()
+            assert c5_key.locator(".key-dot").is_visible()
+            page.context.close()
+
+
+def _install_long_observation_rows(page: Any, origin: str) -> None:
+    """Serve the controlled 51 rows with long late-row fields and mixed markers."""
+    observations = _fifty_one_observations(origin)
+    columns = observations["columns"]
+    dictionaries = observations["dictionaries"]
+    refs = [*FIFTY_ONE_REFS, *CONTROLLED_BASELINE_REFS]
+    position = {ref: index for index, ref in enumerate(refs)}
+
+    def set_dictionary(field: str, ref: int, text: str) -> None:
+        dictionary = dictionaries[field]
+        dictionary.append(text)
+        columns[field][position[ref]] = len(dictionary) - 1
+
+    set_dictionary("trial_id", 1, "CT-LONG-TRIAL-IDENTIFIER-WITH-MANY-CHARACTERS")
+    set_dictionary("inn", 1, "A deliberately long nonproprietary active substance name")
+    set_dictionary("ada_target", 1, "Anti-Drug Antibodies Against A Long ADA Target")
+    set_dictionary("trial_id", 50, "CT-LATER-PAGE-TRIAL-WITH-A-LONG-IDENTIFIER")
+    set_dictionary("ada_target", 50, "Anti-Later-Page-Target Antibodies With A Long Label")
+    columns["source_rate_pct"][position[2]] = 37.5
+    columns["discrepancy_pp"][position[2]] = 2.5
+    columns["small"][position[4]] = True
+
+    served = json.dumps(observations)
+    page.route(
+        "**/overview/observations*",
+        lambda route: route.fulfill(status=200, content_type="application/json", body=served),
+    )
 
 
 def test_phone_observations_stack_with_readable_markers(
@@ -10834,15 +11112,86 @@ def test_phone_observations_stack_with_readable_markers(
     chromium_browser: Any,
     webkit_browser: Any,
     overview_server: str,
+    loopback_guard: Any,
 ) -> None:
-    """AC14/AC24/AC29: stacked single table, painted labels, honest markers."""
-    observations = _observation_rows(overview_server)
+    """AC14/AC24/AC29: stacked painted labels, long/later rows, markers, pager."""
+    labels = [
+        "Cohort",
+        "x/n",
+        "ADA frequency",
+        "95% Wilson interval",
+        "Source-reported ADA frequency",
+        "Small cohort",
+        "Source",
+    ]
+
+    def row_report(page: Any) -> list[dict[str, Any]]:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('#observations-table tbody tr')].map(
+                (tr) => {
+                    const box = tr.getBoundingClientRect();
+                    return {
+                        ref: tr.dataset.ref,
+                        top: box.top,
+                        bottom: box.bottom,
+                        cells: [...tr.querySelectorAll('th, td')].map((cell) => {
+                            const r = cell.getBoundingClientRect();
+                            return {
+                                label: getComputedStyle(cell, '::before').content,
+                                top: r.top, bottom: r.bottom,
+                                left: r.left, right: r.right,
+                                width: r.width, height: r.height,
+                                scrollWidth: cell.scrollWidth,
+                                clientWidth: cell.clientWidth,
+                                scrollHeight: cell.scrollHeight,
+                                clientHeight: cell.clientHeight,
+                                text: cell.innerText.trim(),
+                            };
+                        }),
+                    };
+                }
+            )"""
+        )
+
+    def assert_rows(rows: list[dict[str, Any]], context: Any) -> None:
+        for index, row in enumerate(rows):
+            if index:
+                assert row["top"] >= rows[index - 1]["bottom"] - 0.5, (context, row)
+            for cell_index, cell in enumerate(row["cells"]):
+                assert cell["label"].strip('"') == labels[cell_index], (
+                    context,
+                    cell_index,
+                    cell,
+                )
+                assert cell["width"] > 0 and cell["height"] > 0, (context, cell)
+                assert cell["left"] >= row["cells"][0]["left"] - 0.5, (context, cell)
+                assert cell["right"] <= row["cells"][0]["right"] + 0.5, (context, cell)
+                assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (context, cell)
+                assert cell["scrollHeight"] <= cell["clientHeight"] + 1, (context, cell)
+            count_cell = row["cells"][1]
+            assert re.fullmatch(r"\d+/\d+", count_cell["text"]), (context, count_cell)
+            rate_cell = row["cells"][2]
+            assert re.fullmatch(r"\d+\.\d{2}%", rate_cell["text"]), (context, rate_cell)
+            assert count_cell["top"] != rate_cell["top"], (context, row)
+
     for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
         for scheme in ("light", "dark"):
             page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            loopback_guard.install(page.context)
+            page.context.route(
+                "https://example.test/**",
+                lambda route: route.fulfill(
+                    status=200, content_type="text/html", body="<title>Source</title>"
+                ),
+            )
+            _install_fifty_one_routes(page, overview_server)
+            _install_long_observation_rows(page, overview_server)
             page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_ready(page)
             wait_details(page)
-            assert page.locator("#observations-table").count() == 1, (name, scheme)
+            context = (name, scheme)
+            assert page.viewport_size == PHONE_VIEWPORT, context
+            assert page.locator("#observations-table").count() == 1
             assert page.evaluate(
                 """() => {
                     let node = document.querySelector('#observations-table');
@@ -10853,50 +11202,92 @@ def test_phone_observations_stack_with_readable_markers(
                     }
                     return document.documentElement.scrollWidth <= window.innerWidth + 1;
                 }"""
-            ), (name, scheme)
+            ), context
             headers = page.locator("#observations-table thead th")
-            assert headers.count() == 7, (name, scheme)
-            for header in headers.all():
-                assert header.get_attribute("scope") == "col", (name, scheme)
+            assert headers.count() == 7, context
+            for index, header in enumerate(headers.all()):
+                assert header.get_attribute("scope") == "col"
+                assert header.inner_text().strip() == labels[index]
 
-            rendered = page.evaluate(
-                """() => [...document.querySelectorAll('#observations-table tbody tr')].map(
-                    (tr) => ({
-                        ref: tr.dataset.ref,
-                        cells: [...tr.querySelectorAll('th, td')].map((cell) => {
-                            const r = cell.getBoundingClientRect();
-                            return {
-                                label: getComputedStyle(cell, '::before').content,
-                                top: r.top, left: r.left, right: r.right,
-                                text: cell.textContent.trim(),
-                            };
-                        }),
-                    })
-                )"""
+            page1 = row_report(page)
+            assert len(page1) == 25, context
+            assert [row["ref"] for row in page1] == [str(ref) for ref in FIFTY_ONE_REFS[:25]]
+            assert_rows(page1, context)
+            first = {int(row["ref"]): row for row in page1}
+            assert "37.50%" in first[2]["cells"][4]["text"], context
+            assert "No flagged comparison" in first[3]["cells"][4]["text"], context
+            assert "Small cohort (n < 10)" in first[4]["cells"][5]["text"], context
+            assert "Not a small cohort" in first[5]["cells"][5]["text"], context
+            long_first = first[1]["cells"][0]["text"]
+            for token in (
+                "CT-LONG-TRIAL-IDENTIFIER-WITH-MANY-CHARACTERS",
+                "Anti-Drug Antibodies Against A Long ADA Target",
+            ):
+                assert token in long_first, (context, token, long_first)
+            assert first[1]["cells"][0]["height"] > 18, (context, first[1])
+
+            pager = page.locator("#observations-next")
+            if name == "chromium":
+                pager.tap()
+            else:
+                pager.focus()
+                page.keyboard.press("Enter")
+            page.wait_for_function(
+                "() => document.querySelector('#observations-page-status')"
+                ".textContent.includes('Page 2')"
             )
-            assert rendered, (name, scheme)
-            for row in rendered:
-                tops = [cell["top"] for cell in row["cells"]]
-                assert tops == sorted(tops) and len(set(tops)) == len(tops), (name, scheme, row)
-                for cell in row["cells"]:
-                    assert cell["label"] not in ("none", "normal", '""'), (name, scheme, cell)
-                ref = int(row["ref"])
-                wanted = observations[ref]
-                source_cell = row["cells"][4]
-                small_cell = row["cells"][5]
-                if wanted["source_rate_pct"] is None:
-                    assert "No flagged comparison" in source_cell["text"], (name, scheme, row)
+            assert page.evaluate(
+                "() => document.activeElement?.id === 'observations-page-status'"
+            ), context
+            page2 = row_report(page)
+            assert page2[0]["ref"] == "26" and page2[-1]["ref"] == "50", (context, page2)
+            assert_rows(page2, context)
+            late = page2[-1]
+            for token in (
+                "CT-LATER-PAGE-TRIAL-WITH-A-LONG-IDENTIFIER",
+                "Anti-Later-Page-Target Antibodies With A Long Label",
+            ):
+                assert token in late["cells"][0]["text"], (context, token, late)
+            assert late["cells"][0]["height"] > 18, (context, late)
+
+            link = page.locator("#observations-table tbody tr td:last-child a").last
+            link.scroll_into_view_if_needed()
+            assert link.get_attribute("href") == _controlled_href(50), context
+            assert link.get_attribute("target") == "_blank"
+            assert link.get_attribute("rel") == "noopener noreferrer"
+            with page.context.expect_page() as popup_info:
+                if name == "chromium":
+                    link.tap()
                 else:
-                    assert f"{wanted['source_rate_pct']:.2f}%" in source_cell["text"], (
-                        name,
-                        scheme,
-                        row,
-                    )
-                if wanted["small"]:
-                    assert "Small cohort (n < 10)" in small_cell["text"], (name, scheme, row)
-                else:
-                    assert "Not a small cohort" in small_cell["text"], (name, scheme, row)
+                    link.focus()
+                    page.keyboard.press("Enter")
+            popup = popup_info.value
+            popup.wait_for_load_state()
+            assert popup.url == _controlled_href(50), (context, popup.url)
+            popup.close()
+            assert loopback_guard.blocked == [], (context, loopback_guard.blocked)
             page.context.close()
+
+    # Desktop keeps the semantic table and does not clip a long later row.
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    _install_fifty_one_routes(page, overview_server)
+    _install_long_observation_rows(page, overview_server)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    headers = page.locator("#observations-table thead th")
+    assert headers.count() == 7
+    assert page.locator("#observations-table tbody tr").count() == 25
+    assert page.evaluate(
+        """() => {
+            const table = document.querySelector('#observations-table');
+            const box = table.getBoundingClientRect();
+            return box.x >= -0.5 && box.right <= window.innerWidth + 0.5
+                && document.documentElement.scrollWidth <= window.innerWidth + 1;
+        }"""
+    )
+    page.context.close()
 
 
 def test_phone_section_row_cue_appears_and_clears_at_the_end(
@@ -10904,45 +11295,130 @@ def test_phone_section_row_cue_appears_and_clears_at_the_end(
     chromium_browser: Any,
     webkit_browser: Any,
     overview_server: str,
+    loopback_guard: Any,
 ) -> None:
     """AC26/AC29: a visible affordance names offscreen sections and retreats."""
     for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
-        page = phone_page(playwright_instance, engine, name)
-        page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
-        wait_ready(page)
-        metrics = page.evaluate(
-            """() => {
-                const n = document.getElementById('overview-sections');
-                return {scrollWidth: n.scrollWidth, clientWidth: n.clientWidth,
-                        overflowing: n.dataset.overflowing};
-            }"""
-        )
-        assert metrics["scrollWidth"] > metrics["clientWidth"], (name, metrics)
-        assert metrics["overflowing"] == "true", (name, metrics)
-        cue = page.locator("#section-scroll-cue")
-        assert cue.is_visible(), name
-        assert cue.get_attribute("aria-hidden") == "true"
-        assert page.locator("#overview-sections [aria-current]").count() == 0
-        page.evaluate(
-            """() => {
-                const n = document.getElementById('overview-sections');
-                n.scrollLeft = n.scrollWidth;
-                n.dispatchEvent(new Event('scroll'));
-            }"""
-        )
-        page.wait_for_function(
-            "() => document.querySelector('#overview-sections').dataset.overflowing === 'false'"
-        )
-        assert not cue.is_visible(), (name, "the cue must retreat at the scroll end")
-        link = page.locator("#overview-sections a[href='#panel-c7']")
-        link.scroll_into_view_if_needed()
-        link.focus()
-        page.keyboard.press("Enter")
-        page.wait_for_function("() => document.activeElement.id === 'panel-c7-title'")
-        assert page.evaluate(
-            "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
-        ), name
-        page.context.close()
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            loopback_guard.install(page.context)
+            requests: list[str] = []
+            page.on("request", lambda request, sink=requests: sink.append(request.url))
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_ready(page)
+            context = (name, scheme)
+            history_before = page.evaluate("() => history.length")
+            data_requests_before = len([url for url in requests if "/overview/data" in url])
+            metrics = page.evaluate(
+                """() => {
+                    const n = document.getElementById('overview-sections');
+                    return {scrollWidth: n.scrollWidth, clientWidth: n.clientWidth,
+                            overflowing: n.dataset.overflowing};
+                }"""
+            )
+            assert metrics["scrollWidth"] > metrics["clientWidth"], (context, metrics)
+            assert metrics["overflowing"] == "true", (context, metrics)
+            cue = page.locator("#section-scroll-cue")
+            assert cue.is_visible(), context
+            assert cue.get_attribute("aria-hidden") == "true"
+            assert page.locator("#overview-sections a[aria-current]").count() == 0
+            assert page.locator("#overview-sections a[aria-selected]").count() == 0
+            nav_box = page.locator("#overview-sections").bounding_box()
+            cue_box = cue.bounding_box()
+            assert nav_box is not None and cue_box is not None
+            assert nav_box["x"] + nav_box["width"] <= PHONE_VIEWPORT["width"] + 0.5
+            assert cue_box["x"] >= nav_box["x"] + nav_box["width"] - 0.5, (
+                context,
+                cue_box,
+                nav_box,
+            )
+
+            def focus_report(current: Any = page) -> dict[str, Any]:
+                return current.evaluate(
+                    """() => {
+                        const nav = document.querySelector('#overview-sections');
+                        const link = document.activeElement;
+                        const rect = link.getBoundingClientRect();
+                        const row = nav.getBoundingClientRect();
+                        const style = getComputedStyle(link);
+                        const outline = parseFloat(style.outlineWidth) || 0;
+                        const offset = parseFloat(style.outlineOffset) || 0;
+                        const centre = document.elementFromPoint(
+                            rect.left + rect.width / 2, rect.top + rect.height / 2);
+                        return {
+                            id: link.getAttribute('href'),
+                            inside: rect.left - outline - offset >= row.left - 0.5
+                                && rect.right + outline + offset <= row.right + 0.5,
+                            painted: centre === link || link.contains(centre),
+                            left: rect.left, right: rect.right,
+                        };
+                    }"""
+                )
+
+            page.locator("#overview-sections a[href='#panel-c3']").focus()
+            page.keyboard.press("Tab")
+            report = focus_report()
+            assert report["id"] == "#panel-c4", (context, report)
+            assert report["inside"] and report["painted"], (context, report)
+
+            # Cue stays visible while intermediate links take focus and never
+            # covers them, their focus outline or their touch target.
+            for section in ("#panel-c4", "#panel-c5", "#panel-c6"):
+                page.locator(f"#overview-sections a[href='{section}']").focus()
+                report = focus_report()
+                assert report["inside"] and report["painted"], (context, report)
+                cue_box = cue.bounding_box()
+                assert cue_box is not None
+                assert cue_box["x"] >= report["right"] - 0.5, (context, cue_box, report)
+
+            link = page.locator("#overview-sections a[href='#panel-c7']")
+            link.focus()
+            assert focus_report()["inside"], context
+            page.keyboard.press("Enter")
+            page.wait_for_function("() => document.activeElement.id === 'panel-c7-title'")
+            assert page.evaluate("() => location.hash") == "#panel-c7"
+            assert page.evaluate("() => history.length") == history_before + 1
+            assert page.locator("#overview-sections a[aria-current]").count() == 0
+            # Touch reaches another offscreen section and lands on its heading.
+            if name == "chromium":
+                page.locator("#overview-sections a[href='#panel-c5']").tap()
+                page.wait_for_function("() => document.activeElement.id === 'panel-c5-title'")
+                assert page.evaluate("() => location.hash") == "#panel-c5"
+                assert page.evaluate("() => history.length") == history_before + 2
+            assert page.evaluate(
+                "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
+            ), context
+            assert (
+                len([url for url in requests if "/overview/data" in url]) == data_requests_before
+            ), (
+                context,
+                requests,
+            )
+
+            # Scrolling the row to its end removes the affordance and keeps
+            # every link reachable, without touching the page position.
+            scroll_y = page.evaluate("() => window.scrollY")
+            page.evaluate(
+                """() => {
+                    const n = document.getElementById('overview-sections');
+                    n.scrollLeft = n.scrollWidth;
+                    n.dispatchEvent(new Event('scroll'));
+                }"""
+            )
+            page.wait_for_function(
+                "() => document.querySelector('#overview-sections').dataset.overflowing === 'false'"
+            )
+            assert not cue.is_visible(), (context, "the cue must retreat at the scroll end")
+            assert page.evaluate("() => window.scrollY") == scroll_y, context
+            for section in ("#panel-c1", "#panel-c7"):
+                page.locator(f"#overview-sections a[href='{section}']").focus()
+                assert focus_report()["inside"], (context, section)
+            last = page.locator("#overview-sections a").last
+            last.focus()
+            page.keyboard.press("Enter")
+            page.wait_for_function("() => document.activeElement.id === 'panel-c7-title'")
+            assert loopback_guard.blocked == [], (context, loopback_guard.blocked)
+            page.context.close()
 
 
 def test_overview_external_links_paint_a_local_new_tab_cue(
@@ -10957,16 +11433,30 @@ def test_overview_external_links_paint_a_local_new_tab_cue(
     assert anchors.count() >= 1
     for index in range(anchors.count()):
         anchor = anchors.nth(index)
-        assert anchor.get_attribute("rel") == "noopener noreferrer"
+        assert anchor.get_attribute("target") == "_blank", index
+        assert anchor.get_attribute("rel") == "noopener noreferrer", index
+        href = anchor.get_attribute("href")
+        assert href is not None and urlsplit(href).scheme in ("http", "https"), index
         icon = anchor.locator("svg.new-tab-icon")
         assert icon.count() == 1, index
         assert icon.is_visible(), index
-        assert icon.get_attribute("aria-hidden") == "true"
+        assert icon.get_attribute("aria-hidden") == "true", index
+        assert icon.get_attribute("focusable") == "false", index
         hint = anchor.locator("span.visually-hidden")
         assert hint.count() == 1, index
         box = hint.bounding_box()
         assert box is not None and box["width"] <= 1 and box["height"] <= 1, (index, box)
         assert "opens in a new tab" in hint.inner_text()
+        visible = " ".join(anchor.inner_text().split())
+        assert visible.endswith("(opens in a new tab)"), (index, visible)
+        assert visible != "(opens in a new tab)", index
+        assert anchor.evaluate("(node) => node.contains(node.querySelector('svg'))")
+        snapshot = anchor.aria_snapshot()
+        assert "opens in a new tab" in snapshot, (index, snapshot)
+        assert visible.removesuffix("(opens in a new tab)").strip() in snapshot, (
+            index,
+            snapshot,
+        )
     named = page.get_by_role("link", name=re.compile(r"\(opens in a new tab\)$"))
     assert named.count() >= 1
     assert loopback_guard.blocked == []

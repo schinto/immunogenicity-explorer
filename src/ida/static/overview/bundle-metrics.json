@@ -1,34 +1,34 @@
 {
   "gate": "spec 004 revision 4 early production bundle gate",
-  "node": "v26.12.1",
-  "zlib": "1.3.2.1-motley-456ae73",
+  "node": "v24.22.3",
+  "zlib": "1.3.2.1-motley-285e94b",
   "entry": "src/main.ts",
-  "entry_file": "entry--Fa6crnD.js",
-  "entry_url": "/assets/overview/entry--Fa6crnD.js",
+  "entry_file": "entry-DZS3k9uf.js",
+  "entry_url": "/assets/overview/entry-DZS3k9uf.js",
   "files": [
     {
       "key": "src/main.ts",
-      "file": "entry--Fa6crnD.js",
-      "url": "/assets/overview/entry--Fa6crnD.js",
+      "file": "entry-DZS3k9uf.js",
+      "url": "/assets/overview/entry-DZS3k9uf.js",
       "lazy": false,
-      "bytes": 645551,
-      "gzipBytes": 209604,
-      "sha256": "13fefda731a24d8a7bfb49b7b9b37bbbfa70b154b6242a2c255b9c134283d977"
+      "bytes": 647841,
+      "gzipBytes": 210251,
+      "sha256": "715e941914edf6b8cc9b0169796422b4ccd5712e2585cc913e83462e53e8f952"
     }
   ],
   "css": [
     {
       "key": "src/main.ts",
-      "file": "assets/main-Dq0HpE4p.css",
-      "url": "/assets/overview/assets/main-Dq0HpE4p.css",
+      "file": "assets/main-Bgf-kUN4.css",
+      "url": "/assets/overview/assets/main-Bgf-kUN4.css",
       "lazy": false,
-      "bytes": 13768,
-      "sha256": "881bf00dd9930601c5dfbaa287711d0673dde8c69ae3638830c066060f7639bf"
+      "bytes": 14001,
+      "sha256": "e11cc8467608f9c084f5f60ec99787a114f4240bedc1d3f17295ea8e6f6e619c"
     }
   ],
-  "decodedJsBytes": 645551,
-  "gzipJsBytes": 209604,
-  "decodedCssBytes": 13768,
+  "decodedJsBytes": 647841,
+  "gzipJsBytes": 210251,
+  "decodedCssBytes": 14001,
   "caps": {
     "decodedJsBytes": 655360,
     "gzipJsBytes": 229376,

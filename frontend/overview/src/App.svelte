@@ -1975,6 +1975,25 @@
     return `${observation.x_text}/${observation.n_text}`;
   }
 
+  // The contrast chart's wrapped category labels need their own vertical band:
+  // ECharts does not grow a fixed-height host, so a long trial/INN/target can
+  // otherwise paint over the neighbouring category. The width estimate matches
+  // the wrapping width configured below, with a readable minimum per row.
+  function c4DiffChartHeight(): number {
+    const rows = summary?.panels.c4.contrasts ?? [];
+    const lineHeight = phoneLayout ? 12 : 14;
+    const charsPerLine = phoneLayout ? 18 : 42;
+    const minimum = phoneLayout ? 220 : 260;
+    if (!rows.length) return minimum;
+    let height = 88;
+    for (const row of rows) {
+      const label = `${row.trial_id} · ${row.inn} · ${row.ada_target}`;
+      const lines = Math.ceil(label.length / charsPerLine);
+      height += Math.max(phoneLayout ? 44 : 32, lines * lineHeight + 10);
+    }
+    return Math.max(minimum, height);
+  }
+
   // The first response carries every plotted cohort's rate and small flag, so
   // a semantic table equivalent exists before (or without) the observations.
   function groupRates(refs: Ref[]): { ref: Ref; rate: number; small: boolean }[] {
@@ -2341,7 +2360,7 @@
             name: "ADA frequency at a timepoint (%)",
             nameLocation: "middle",
             nameGap: 32,
-            nameTextStyle: { color: colors.secondary, fontSize: 10 },
+            nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 10 },
             axisLabel: { color: colors.secondary },
             splitLine: { lineStyle: { color: colors.divider } },
           },
@@ -2392,17 +2411,23 @@
           animation: false,
           backgroundColor: "transparent",
           textStyle: { color: colors.text },
-          grid: { left: 56, right: 16, top: 24, bottom: 64 },
+          grid: {
+            left: phoneLayout ? 8 : 56,
+            right: phoneLayout ? 12 : 16,
+            top: 24,
+            bottom: 64,
+          },
           tooltip: { trigger: "item" },
           xAxis: {
             type: "value",
             name: "SC minus IV difference (pp)",
             nameLocation: "middle",
-            nameGap: 40,
-            nameTextStyle: { color: colors.secondary, fontSize: 10 },
+            nameGap: phoneLayout ? 46 : 40,
+            nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 10 },
             axisLabel: {
               color: colors.secondary,
               hideOverlap: true,
+              fontSize: phoneLayout ? 10 : 12,
               formatter: (value: number) => `${value > 0 ? "+" : ""}${value}`,
             },
             splitNumber: phoneLayout ? 3 : 5,
@@ -2413,6 +2438,11 @@
             data: diffRows.map((row) => row.key),
             axisLabel: {
               color: colors.secondary,
+              interval: 0,
+              width: phoneLayout ? 116 : 240,
+              overflow: "break",
+              lineHeight: phoneLayout ? 12 : 14,
+              fontSize: phoneLayout ? 10 : 12,
               formatter: (value: string) => diffByKey.get(value)?.label ?? value,
             },
           },
@@ -2504,7 +2534,7 @@
               name: "Cohort count",
               nameLocation: "middle",
               nameGap: 40,
-              nameTextStyle: { color: colors.secondary },
+              nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 12 },
               axisLabel: { color: colors.secondary },
               splitLine: { lineStyle: { color: colors.divider } },
             },
@@ -2514,8 +2544,8 @@
               max: 100,
               name: "Median ADA frequency at a timepoint (%)",
               nameLocation: "middle",
-              nameGap: 48,
-              nameTextStyle: { color: colors.secondary },
+              nameGap: phoneLayout ? 40 : 48,
+              nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 12 },
               axisLabel: { color: colors.secondary },
               splitLine: { show: false },
             },
@@ -2719,21 +2749,23 @@
     <p><a href="/overview" id="empty-reset" on:click={resetOverview}>Reset filters</a></p>
   {/if}
 
-  <nav
-    id="overview-sections"
-    aria-label="Overview sections"
-    bind:this={sectionNav}
-    on:scroll={updateSectionCue}
-  >
-    {#each SECTIONS as section}
-      <a
-        href={`#${section.id}`}
-        on:click={(event) => onSectionLink(event, section.id)}
-        on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
-      >{section.label}</a>
-    {/each}
+  <div id="overview-sections-bar">
+    <nav
+      id="overview-sections"
+      aria-label="Overview sections"
+      bind:this={sectionNav}
+      on:scroll={updateSectionCue}
+    >
+      {#each SECTIONS as section}
+        <a
+          href={`#${section.id}`}
+          on:click={(event) => onSectionLink(event, section.id)}
+          on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
+        >{section.label}</a>
+      {/each}
+    </nav>
     <span id="section-scroll-cue" aria-hidden="true" class:visible={sectionOverflowing}>More sections →</span>
-  </nav>
+  </div>
 
   {#if summary}
     <details id="phone-filters" class="phone-filters" open={!phoneLayout || filtersOpen} on:toggle={onFilterToggle}>
@@ -2861,6 +2893,10 @@
             <p class="tier">descriptive across products</p>
             <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
           </div>
+          <div class="c4-side" data-c4-side="within-trial">
+            <p class="tier">within-trial contrast</p>
+            <p class="caveat">Arms can differ in dose and schedule; the comparison does not imply causation. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+          </div>
           {#if acrossStudies().length}
             <div class="chart" id="c4-chart" use:chartHost role="img" aria-label={c4ChartAriaLabel()}></div>
             <p class="chart-key" id="c4-shape-key">
@@ -2874,11 +2910,7 @@
             <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
           {/if}
           {#if summary.panels.c4.contrasts.length}
-            <div class="c4-side" data-c4-side="within-trial">
-              <p class="tier">within-trial contrast</p>
-              <p class="caveat">Arms can differ in dose and schedule; the comparison does not imply causation. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
-            </div>
-            <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+            <div class="chart" id="c4-difference-chart" use:chartHost role="img" style={`height: ${c4DiffChartHeight()}px`} aria-label="Within-trial SC minus IV median differences in percentage points"></div>
           {:else}
             <div id="c4-contrast-empty" class="c4-contrast-empty">
               <h3 id="c4-contrast-empty-title">Within-trial contrast</h3>
@@ -3174,8 +3206,14 @@
         </section>
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
           <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
-          <p class="tier">within-trial contrast · descriptive across products</p>
-          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
+          <div class="c4-side" data-c4-side="across-studies">
+            <p class="tier">descriptive across products</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+          </div>
+          <div class="c4-side" data-c4-side="within-trial">
+            <p class="tier">within-trial contrast</p>
+            <p class="caveat">Arms can differ in dose and schedule; the comparison does not imply causation. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+          </div>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
           <div id="c4-contrast-empty" class="c4-contrast-empty">
@@ -3382,18 +3420,30 @@
   .panel h2 {
     margin-top: 0;
   }
-  #overview-sections {
+  #overview-sections-bar {
     position: sticky;
     top: 0;
     z-index: 20;
     display: flex;
     flex-wrap: nowrap;
-    gap: 0.25rem;
     align-items: stretch;
     margin: 0 0 0.75rem;
-    padding: 0.25rem 0;
     background: var(--surface);
     border-bottom: 1px solid var(--divider);
+  }
+  #overview-sections {
+    position: sticky;
+    top: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    align-items: stretch;
+    padding: 0.25rem 0;
+  }
+  #section-scroll-cue {
+    display: none;
   }
   #overview-sections a {
     flex: 0 0 auto;
@@ -3458,8 +3508,9 @@
     }
   }
   @media (max-width: 767px) {
-    /* The phone navigation is one compact row; its horizontal scrolling is
-       confined to the row itself. */
+    #overview-sections-bar {
+      margin-bottom: 0.5rem;
+    }
     #overview-sections {
       overflow-x: auto;
       overscroll-behavior-x: contain;
@@ -3468,7 +3519,6 @@
          offset) inside the scrollport at either end of the row. */
       padding-inline: 6px;
       scroll-padding-inline: 6px;
-      margin-bottom: 0.5rem;
     }
     #overview-rule {
       margin-bottom: 0.75rem;
@@ -3830,17 +3880,17 @@
     }
     #section-scroll-cue {
       display: none;
-      position: absolute;
-      top: 0;
-      right: 0;
-      height: 100%;
+      flex: 0 0 auto;
       align-items: center;
       padding: 0 0.4rem 0 0.75rem;
       font-size: 0.8rem;
       font-weight: 600;
+      white-space: nowrap;
       color: var(--accent);
       pointer-events: none;
-      background: linear-gradient(to right, transparent, var(--surface) 45%);
+      background: var(--surface);
+      border-left: 1px solid var(--divider);
+      box-shadow: -6px 0 8px -8px rgb(0 0 0 / 45%);
     }
     #section-scroll-cue.visible {
       display: inline-flex;

@@ -1367,6 +1367,7 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     browser: Any,
     playwright_session: Any,
     live_server: str,
+    loopback_guard: Any,
 ) -> None:
     """AC19: shared footer and Methods anchors paint an icon and are named."""
     for path in ("/", "/about/methods"):
@@ -1379,19 +1380,59 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
         assert anchors.count() >= 1, path
         for index in range(anchors.count()):
             anchor = anchors.nth(index)
+            href = anchor.get_attribute("href")
+            assert href is not None and urlsplit(href).scheme in ("http", "https"), (path, index)
+            assert anchor.get_attribute("target") == "_blank", (path, index)
+            assert anchor.get_attribute("rel") == "noopener noreferrer", (path, index)
             icon = anchor.locator("svg.new-tab-icon")
             assert icon.count() == 1, (path, index)
             assert icon.is_visible(), (path, index)
             assert icon.get_attribute("aria-hidden") == "true", (path, index)
+            assert icon.get_attribute("focusable") == "false", (path, index)
             hidden = anchor.locator(".methods-new-tab")
             assert hidden.count() == 1, (path, index)
             box = hidden.bounding_box()
             assert box is not None and box["width"] <= 1 and box["height"] <= 1, (path, index, box)
+            text = " ".join(anchor.inner_text().split())
+            assert text.endswith("(opens in a new tab)"), (path, index, text)
+            assert text != "(opens in a new tab)", (path, index, text)
+            snapshot = anchor.aria_snapshot()
+            assert "opens in a new tab" in snapshot, (path, index, snapshot)
+            assert text.removesuffix("(opens in a new tab)").strip() in snapshot, (
+                path,
+                index,
+                snapshot,
+            )
             node = aria_node(phone_page, "a[target='_blank']", index)
             assert node is not None, (path, index)
             assert node["role"] == "link", (path, index, node)
             assert node["name"].endswith("(opens in a new tab)"), (path, index, node)
+            assert node["name"] != "(opens in a new tab)", (path, index, node)
         assert_no_horizontal_scroll(layout(phone_page), f"{path} new-tab cue")
+    assert loopback_guard.blocked == []
+
+    # Stub the first bibliography destination and prove the anchor still opens
+    # its new tab without escaping the controlled network.
+    goto(phone_page, f"{live_server}/about/methods")
+    phone_page.wait_for_selector("#bibliography")
+    first = phone_page.locator("#bibliography a[target='_blank']").first
+    first.scroll_into_view_if_needed()
+    destination = first.get_attribute("href")
+    assert destination is not None
+    parts = urlsplit(destination)
+    phone_page.context.route(
+        f"{parts.scheme}://{parts.netloc}/**",
+        lambda route: route.fulfill(
+            status=200, content_type="text/html", body="<title>Stubbed source</title>"
+        ),
+    )
+    with phone_page.context.expect_page() as popup_info:
+        first.tap()
+    popup = popup_info.value
+    popup.wait_for_load_state()
+    assert popup.url == destination
+    popup.close()
+    assert loopback_guard.blocked == []
 
     # The 503 shell renders the same shared footer cue and computed name.
     page = phone_page_for(browser, playwright_session, open_page, "chromium", unavailable=True)
@@ -1399,6 +1440,9 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     page.wait_for_selector("#unavailable")
     assert page.locator(".doi-link svg.new-tab-icon").count() == 1
     assert page.locator(".doi-link svg.new-tab-icon").is_visible()
+    assert page.locator(".doi-link").get_attribute("target") == "_blank"
+    assert page.locator(".doi-link").get_attribute("rel") == "noopener noreferrer"
     node = aria_node(page, ".doi-link")
-    assert node is not None and "opens in a new tab" in node["name"]
+    assert node is not None and node["name"].endswith("(opens in a new tab)")
+    assert page.locator(".doi-link .methods-new-tab").count() == 1
     page.context.close()
