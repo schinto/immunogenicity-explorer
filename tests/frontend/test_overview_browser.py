@@ -10839,6 +10839,95 @@ def _painted_marks(page: Any, selector: str) -> list[dict[str, Any]]:
     return [mark for mark in marks if mark["fill"] not in (None, "none") and mark["width"] > 0]
 
 
+def _painted_shape(mark: dict[str, Any]) -> str:
+    """Name the painted ECharts symbol of one strip-plot path."""
+    if "A" in mark["d"]:
+        return "circle"
+    if "Z" in mark["d"]:
+        return "triangle"
+    return ""
+
+
+def _c4_strip_shape_assignment(page: Any, context: Any) -> None:
+    """Prove every painted C4 mark sits at its datum's rate with its own symbol.
+
+    The value-axis tick labels give the pixel mapping, the category labels give
+    each route's row, and the small cohort flag in the exposed coordinates gives
+    the required triangle/circle. A mark assigned to the wrong datum or drawn
+    with the wrong symbol therefore fails at its own point, not only in a count.
+    """
+    coordinates = json.loads(page.locator("#c4-chart").get_attribute("data-coordinates") or "[]")
+    assert coordinates, (*context, "no c4 coordinates")
+    report = _svg_text_report(page, "#c4-chart")
+    texts = report["texts"]
+    ticks = [
+        (float(entry["text"]), entry["x"] + entry["width"] / 2)
+        for entry in texts
+        if re.fullmatch(r"\d+(?:\.\d+)?", entry["text"])
+    ]
+    assert len(ticks) >= 2, (*context, ticks)
+    count = len(ticks)
+    sum_v = sum(value for value, _ in ticks)
+    sum_x = sum(x for _, x in ticks)
+    sum_vv = sum(value * value for value, _ in ticks)
+    sum_vx = sum(value * x for value, x in ticks)
+    denominator = count * sum_vv - sum_v * sum_v
+    assert denominator != 0, (*context, ticks)
+    slope = (count * sum_vx - sum_v * sum_x) / denominator
+    intercept = (sum_x - slope * sum_v) / count
+    assert slope > 0, (*context, ticks)
+
+    marks = _painted_marks(page, "#c4-chart")
+    assert marks, (*context, "no c4 marks")
+    rows: list[list[dict[str, Any]]] = []
+    for mark in sorted(marks, key=lambda entry: entry["cy"]):
+        for row in rows:
+            if abs(row[0]["cy"] - mark["cy"]) <= 1.0:
+                row.append(mark)
+                break
+        else:
+            rows.append([mark])
+
+    used: set[int] = set()
+    categories = sorted({point["category"] for point in coordinates})
+    assert len(rows) == len(categories), (*context, len(rows), categories, marks)
+    for category in categories:
+        label = [entry for entry in texts if entry["text"] == category]
+        assert len(label) == 1, (
+            *context,
+            category,
+            sorted({entry["text"] for entry in texts if "across" in entry["text"]}),
+        )
+        label_y = label[0]["y"] + label[0]["height"] / 2
+        row = min(rows, key=lambda entry: abs(sum(m["cy"] for m in entry) / len(entry) - label_y))
+        row_center = sum(m["cy"] for m in row) / len(row)
+        assert abs(row_center - label_y) <= 8, (*context, category, row_center, label_y)
+        # Group the data by rendered x position so coincident rates compare as a
+        # symbol multiset, while every distinct rate gets its own painted marks.
+        positions: dict[float, list[dict[str, Any]]] = {}
+        for point in (entry for entry in coordinates if entry["category"] == category):
+            key = round((slope * point["rate"] + intercept) * 2) / 2
+            positions.setdefault(key, []).append(point)
+        for expected_x, points in sorted(positions.items()):
+            nearby = [
+                mark for mark in row if id(mark) not in used and abs(mark["cx"] - expected_x) <= 3.0
+            ]
+            assert len(nearby) == len(points), (
+                *context,
+                category,
+                expected_x,
+                points,
+                nearby,
+            )
+            assert sorted(_painted_shape(mark) for mark in nearby) == sorted(
+                point["symbol"] for point in points
+            ), (*context, category, expected_x, points, nearby)
+            for mark in nearby:
+                used.add(id(mark))
+        assert all(id(mark) in used for mark in row), (*context, category, row)
+    assert len(used) == len(marks), (*context, len(used), len(marks))
+
+
 def test_phone_charts_paint_axis_units_bounds_and_series_keys(
     playwright_instance: Any,
     chromium_browser: Any,
@@ -10901,6 +10990,7 @@ def test_phone_charts_paint_axis_units_bounds_and_series_keys(
                 assert shape.is_visible(), (*context,)
                 box = shape.bounding_box()
                 assert box is not None and box["width"] > 0 and box["height"] > 0, (*context, box)
+            _c4_strip_shape_assignment(page, ("strip assignment", *context))
 
             c5 = _svg_text_report(page, "#c5-chart")
             _assert_svg_text_inside(c5, ("c5 bounds", *context))
@@ -10924,6 +11014,42 @@ def test_phone_charts_paint_axis_units_bounds_and_series_keys(
             assert page.evaluate(
                 "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
             )
+
+            # The selected single-route view keeps the across-studies strip, its
+            # unit, shape key and per-point shapes for the one surviving route.
+            page.goto(
+                f"{overview_server}/overview?route=Intravenous&baseline=1",
+                wait_until="load",
+            )
+            wait_ready(page)
+            page.evaluate("() => document.fonts.ready")
+            assert page.locator("#c4-chart").count() == 1, (*context, "single route chart")
+            single = _svg_text_report(page, "#c4-chart")
+            _assert_svg_text_inside(single, ("single bounds", *context))
+            _assert_svg_text_disjoint(single, ("single overlap", *context))
+            single_names = {entry["text"] for entry in single["texts"]}
+            assert "ADA frequency at a timepoint (%)" in single_names, (*context, single_names)
+            assert "IV across studies" in single_names, (*context, single_names)
+            assert "SC across studies" not in single_names, (*context, single_names)
+            single_key = page.locator("#c4-shape-key")
+            assert single_key.is_visible(), (*context,)
+            single_key_text = " ".join(single_key.inner_text().split())
+            assert "Small cohort (n < 10)" in single_key_text, (*context, single_key_text)
+            assert "Other cohort" in single_key_text, (*context, single_key_text)
+            for shape in (
+                single_key.locator("svg.key-triangle"),
+                single_key.locator("svg.key-circle"),
+            ):
+                assert shape.is_visible(), (*context,)
+                box = shape.bounding_box()
+                assert box is not None and box["width"] > 0 and box["height"] > 0, (*context, box)
+            single_coordinates = json.loads(
+                page.locator("#c4-chart").get_attribute("data-coordinates") or "[]"
+            )
+            assert single_coordinates and {point["category"] for point in single_coordinates} == {
+                "IV across studies"
+            }, (*context, single_coordinates)
+            _c4_strip_shape_assignment(page, ("single assignment", *context))
             page.context.close()
 
     # Desktop keeps the same painted axis names and units.
@@ -11147,8 +11273,43 @@ def test_phone_observations_stack_with_readable_markers(
                         bottom: box.bottom,
                         cells: [...tr.querySelectorAll('th, td')].map((cell) => {
                             const r = cell.getBoundingClientRect();
+                            const pseudo = getComputedStyle(cell, '::before');
+                            // The painted range of the first real text node proves that
+                            // the value is visible and whether a short token was split
+                            // across lines by the stacked layout.
+                            const walker = document.createTreeWalker(
+                                cell, NodeFilter.SHOW_TEXT
+                            );
+                            let value = null;
+                            while (walker.nextNode()) {
+                                if (walker.currentNode.textContent.trim()) {
+                                    const range = document.createRange();
+                                    range.selectNodeContents(walker.currentNode);
+                                    const rects = [...range.getClientRects()];
+                                    if (rects.length) {
+                                        value = {
+                                            text: range.toString().trim(),
+                                            fragments: rects.length,
+                                            left: Math.min(...rects.map((q) => q.left)),
+                                            right: Math.max(...rects.map((q) => q.right)),
+                                            top: Math.min(...rects.map((q) => q.top)),
+                                            bottom: Math.max(...rects.map((q) => q.bottom)),
+                                            width: Math.max(...rects.map((q) => q.right))
+                                                - Math.min(...rects.map((q) => q.left)),
+                                            height: Math.max(...rects.map((q) => q.bottom))
+                                                - Math.min(...rects.map((q) => q.top)),
+                                        };
+                                    }
+                                    break;
+                                }
+                            }
                             return {
-                                label: getComputedStyle(cell, '::before').content,
+                                label: pseudo.content,
+                                labelDisplay: pseudo.display,
+                                labelVisibility: pseudo.visibility,
+                                labelOpacity: pseudo.opacity,
+                                labelFontSize: pseudo.fontSize,
+                                labelColor: pseudo.color,
                                 top: r.top, bottom: r.bottom,
                                 left: r.left, right: r.right,
                                 width: r.width, height: r.height,
@@ -11157,6 +11318,7 @@ def test_phone_observations_stack_with_readable_markers(
                                 scrollHeight: cell.scrollHeight,
                                 clientHeight: cell.clientHeight,
                                 text: cell.innerText.trim(),
+                                value,
                             };
                         }),
                     };
@@ -11174,15 +11336,59 @@ def test_phone_observations_stack_with_readable_markers(
                     cell_index,
                     cell,
                 )
+                # The generated label must actually paint above the value, not
+                # merely exist in computed style: a collapsed/edge pseudo label
+                # leaves the value at the top of the cell.
+                assert cell["labelDisplay"] != "none", (context, cell)
+                assert cell["labelVisibility"] != "hidden", (context, cell)
+                assert float(cell["labelOpacity"] or 0) > 0, (context, cell)
+                assert re.fullmatch(r"[\d.]+px", cell["labelFontSize"] or ""), (context, cell)
+                assert cell["labelColor"] not in ("", "transparent", "rgba(0, 0, 0, 0)"), (
+                    context,
+                    cell,
+                )
+                value = cell["value"]
+                assert value is not None and value["width"] > 0 and value["height"] > 0, (
+                    context,
+                    cell_index,
+                    cell,
+                )
+                assert value["top"] - cell["top"] >= 6, (context, cell_index, cell, value)
+                assert value["bottom"] <= cell["bottom"] + 0.5, (context, cell_index, cell, value)
                 assert cell["width"] > 0 and cell["height"] > 0, (context, cell)
                 assert cell["left"] >= row["cells"][0]["left"] - 0.5, (context, cell)
                 assert cell["right"] <= row["cells"][0]["right"] + 0.5, (context, cell)
                 assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (context, cell)
                 assert cell["scrollHeight"] <= cell["clientHeight"] + 1, (context, cell)
+            # Every field keeps its own band: stacked rows must never let one
+            # cell's text overlap the next field's label or value.
+            for first_index, first in enumerate(row["cells"]):
+                for second in row["cells"][first_index + 1 :]:
+                    separated = (
+                        first["bottom"] <= second["top"] + 0.5
+                        or second["bottom"] <= first["top"] + 0.5
+                        or first["right"] <= second["left"] + 0.5
+                        or second["right"] <= first["left"] + 0.5
+                    )
+                    assert separated, (context, first, second)
             count_cell = row["cells"][1]
             assert re.fullmatch(r"\d+/\d+", count_cell["text"]), (context, count_cell)
             rate_cell = row["cells"][2]
             assert re.fullmatch(r"\d+\.\d{2}%", rate_cell["text"]), (context, rate_cell)
+            # A short x/n or percentage token must stay on one painted line;
+            # a split token means the phone user sees a broken count or rate.
+            for cell_index in (1, 2):
+                value = row["cells"][cell_index]["value"]
+                assert value is not None and value["fragments"] == 1, (
+                    context,
+                    cell_index,
+                    value,
+                )
+                assert value["text"] == row["cells"][cell_index]["text"], (
+                    context,
+                    cell_index,
+                    value,
+                )
             assert count_cell["top"] != rate_cell["top"], (context, row)
 
     for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
