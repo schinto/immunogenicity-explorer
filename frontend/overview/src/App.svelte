@@ -314,6 +314,11 @@
   // form at and above that boundary.
   let phoneLayout = false;
   let filtersOpen = false;
+  // The compact section row is horizontally scrollable at phone width. The
+  // decorative cue names the hidden remainder only while links are still
+  // offscreen; it is never a second control and never carries aria-current.
+  let sectionNav: HTMLElement | null = null;
+  let sectionOverflowing = false;
   // The `Changes not applied` hint compares the canonical form with the
   // committed URL query; editing never re-renders accepted chips or results.
   let formDiffers = false;
@@ -1970,6 +1975,25 @@
     return `${observation.x_text}/${observation.n_text}`;
   }
 
+  // The contrast chart's wrapped category labels need their own vertical band:
+  // ECharts does not grow a fixed-height host, so a long trial/INN/target can
+  // otherwise paint over the neighbouring category. The width estimate matches
+  // the wrapping width configured below, with a readable minimum per row.
+  function c4DiffChartHeight(): number {
+    const rows = summary?.panels.c4.contrasts ?? [];
+    const lineHeight = phoneLayout ? 12 : 14;
+    const charsPerLine = phoneLayout ? 18 : 42;
+    const minimum = phoneLayout ? 220 : 260;
+    if (!rows.length) return minimum;
+    let height = 88;
+    for (const row of rows) {
+      const label = `${row.trial_id} · ${row.inn} · ${row.ada_target}`;
+      const lines = Math.ceil(label.length / charsPerLine);
+      height += Math.max(phoneLayout ? 44 : 32, lines * lineHeight + 10);
+    }
+    return Math.max(minimum, height);
+  }
+
   // The first response carries every plotted cohort's rate and small flag, so
   // a semantic table equivalent exists before (or without) the observations.
   function groupRates(refs: Ref[]): { ref: Ref; rate: number; small: boolean }[] {
@@ -2327,12 +2351,16 @@
           animation: false,
           backgroundColor: "transparent",
           textStyle: { color: colors.text },
-          grid: { left: 72, right: 16, top: 24, bottom: 32 },
+          grid: { left: 72, right: 16, top: 24, bottom: 56 },
           tooltip: { trigger: "item" },
           xAxis: {
             type: "value",
             min: 0,
             max: 100,
+            name: "ADA frequency at a timepoint (%)",
+            nameLocation: "middle",
+            nameGap: 32,
+            nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 10 },
             axisLabel: { color: colors.secondary },
             splitLine: { lineStyle: { color: colors.divider } },
           },
@@ -2383,12 +2411,26 @@
           animation: false,
           backgroundColor: "transparent",
           textStyle: { color: colors.text },
-          grid: { left: 56, right: 16, top: 24, bottom: 32 },
+          grid: {
+            left: phoneLayout ? 8 : 56,
+            right: phoneLayout ? 12 : 16,
+            top: 24,
+            bottom: 64,
+          },
           tooltip: { trigger: "item" },
           xAxis: {
             type: "value",
-            name: "difference (pp)",
-            axisLabel: { color: colors.secondary },
+            name: "SC minus IV difference (pp)",
+            nameLocation: "middle",
+            nameGap: phoneLayout ? 46 : 40,
+            nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 10 },
+            axisLabel: {
+              color: colors.secondary,
+              hideOverlap: true,
+              fontSize: phoneLayout ? 10 : 12,
+              formatter: (value: number) => `${value > 0 ? "+" : ""}${value}`,
+            },
+            splitNumber: phoneLayout ? 3 : 5,
             splitLine: { lineStyle: { color: colors.divider } },
           },
           yAxis: {
@@ -2396,6 +2438,11 @@
             data: diffRows.map((row) => row.key),
             axisLabel: {
               color: colors.secondary,
+              interval: 0,
+              width: phoneLayout ? 116 : 240,
+              overflow: "break",
+              lineHeight: phoneLayout ? 12 : 14,
+              fontSize: phoneLayout ? 10 : 12,
               formatter: (value: string) => diffByKey.get(value)?.label ?? value,
             },
           },
@@ -2467,7 +2514,7 @@
           animation: false,
           backgroundColor: "transparent",
           textStyle: { color: colors.text },
-          grid: { left: 48, right: 16, top: 24, bottom: 32 },
+          grid: { left: 64, right: 56, top: 24, bottom: 32 },
           tooltip: { trigger: "axis" },
           xAxis: {
             type: "category",
@@ -2484,6 +2531,10 @@
           yAxis: [
             {
               type: "value",
+              name: "Cohort count",
+              nameLocation: "middle",
+              nameGap: 40,
+              nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 12 },
               axisLabel: { color: colors.secondary },
               splitLine: { lineStyle: { color: colors.divider } },
             },
@@ -2491,17 +2542,23 @@
               type: "value",
               min: 0,
               max: 100,
+              name: "Median ADA frequency at a timepoint (%)",
+              nameLocation: "middle",
+              nameGap: phoneLayout ? 40 : 48,
+              nameTextStyle: { color: colors.secondary, fontSize: phoneLayout ? 9 : 12 },
               axisLabel: { color: colors.secondary },
               splitLine: { show: false },
             },
           ],
           series: [
             {
+              name: "Cohort count",
               type: "bar",
               data: years.map((year) => year.cohorts),
               itemStyle: { color: colors.quantity },
             },
             {
+              name: "Median ADA frequency",
               type: "scatter",
               yAxisIndex: 1,
               symbolSize: 7,
@@ -2549,8 +2606,18 @@
     }
   }
 
+  function updateSectionCue() {
+    const node = sectionNav;
+    if (!node) return;
+    const overflowing = node.scrollWidth > node.clientWidth + 1;
+    const atEnd = node.scrollLeft + node.clientWidth >= node.scrollWidth - 1;
+    node.dataset.overflowing = overflowing && !atEnd ? "true" : "false";
+    sectionOverflowing = overflowing && !atEnd && node.clientWidth < 768;
+  }
+
   function onResize() {
     phoneLayout = window.matchMedia("(max-width: 767px)").matches;
+    updateSectionCue();
     chartsDirty = true;
     renderCharts();
   }
@@ -2564,6 +2631,7 @@
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeScheme = themeMedia.matches ? "dark" : "light";
     phoneLayout = window.matchMedia("(max-width: 767px)").matches;
+    updateSectionCue();
     themeMedia.addEventListener("change", matchesTheme);
     window.addEventListener("popstate", onPopState);
     window.addEventListener("resize", onResize);
@@ -2638,6 +2706,8 @@
   </div>
 {/snippet}
 
+{#snippet newTabCue()}<span class="visually-hidden"> (opens in a new tab)</span><svg class="new-tab-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg>{/snippet}
+
 <section id="overview" aria-label="Overview" data-scheme={themeScheme}>
   <div class="overview-heading">
     <p id="overview-rule">Highest reported value per cohort (IDC rule). Displayed maximum is count-derived.</p>
@@ -2679,15 +2749,23 @@
     <p><a href="/overview" id="empty-reset" on:click={resetOverview}>Reset filters</a></p>
   {/if}
 
-  <nav id="overview-sections" aria-label="Overview sections">
-    {#each SECTIONS as section}
-      <a
-        href={`#${section.id}`}
-        on:click={(event) => onSectionLink(event, section.id)}
-        on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
-      >{section.label}</a>
-    {/each}
-  </nav>
+  <div id="overview-sections-bar">
+    <nav
+      id="overview-sections"
+      aria-label="Overview sections"
+      bind:this={sectionNav}
+      on:scroll={updateSectionCue}
+    >
+      {#each SECTIONS as section}
+        <a
+          href={`#${section.id}`}
+          on:click={(event) => onSectionLink(event, section.id)}
+          on:focus={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })}
+        >{section.label}</a>
+      {/each}
+    </nav>
+    <span id="section-scroll-cue" aria-hidden="true" class:visible={sectionOverflowing}>More sections →</span>
+  </div>
 
   {#if summary}
     <details id="phone-filters" class="phone-filters" open={!phoneLayout || filtersOpen} on:toggle={onFilterToggle}>
@@ -2798,7 +2876,7 @@
               <thead><tr><th scope="col">Category</th><th scope="col">Cohorts</th><th scope="col">Observations</th><th scope="col">ADA frequency detail</th><th scope="col">Filter</th></tr></thead>
               <tbody>
                 {#each facet.groups as group}
-                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel(facet.key, group.value)} ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value, "panel-c3")}>{actionLabel(facet.key, group.value)}</button></td></tr>
+                  <tr><th scope="row">{groupLabel(facet, group)}</th><td>{group.cohorts}</td><td>{group.observations.length}</td><td>{#if detailsPhase === "ready"}<details class="group-details"><summary>{groupLabel(facet, group)} observation details</summary><ul>{#each observationsFor(group.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""} · Source rate: {observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul></details>{:else}<div class="c3-rate-values"><p>ADA frequency per cohort (load details for x/n):</p><ul>{#each groupRates(group.observations) as point}<li data-ref={point.ref}>#{point.ref}: {formatPct(point.rate)}{point.small ? " · small cohort (n < 10)" : ""}</li>{/each}</ul></div>{/if}</td><td><button type="button" class="chart-action" aria-label={`${actionLabel(facet.key, group.value)} ${CONTEXT_LABELS[facet.key]} ${groupLabel(facet, group)}`} on:click={() => toggleFacet(facet.key, group.value, "panel-c3")}>{actionLabel(facet.key, group.value)}</button></td></tr>
                 {/each}
               </tbody>
             </table>
@@ -2810,10 +2888,21 @@
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
           <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
           <p class="tier">within-trial contrast · descriptive across products</p>
-          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
+          <div class="c4-side" data-c4-side="across-studies">
+            <p class="tier">descriptive across products</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+          </div>
+          <div class="c4-side" data-c4-side="within-trial">
+            <p class="tier">within-trial contrast</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>. Arms can differ in dose and schedule; the comparison does not imply causation.</p>
+          </div>
           {#if acrossStudies().length}
             <div class="chart" id="c4-chart" use:chartHost role="img" aria-label={c4ChartAriaLabel()}></div>
+            <p class="chart-key" id="c4-shape-key">
+              <span class="chart-key-item"><svg class="key-triangle" aria-hidden="true" focusable="false" viewBox="0 0 12 11"><path d="M6 1 11 10 1 10Z" /></svg> Small cohort (n &lt; 10)</span>
+              <span class="chart-key-item"><svg class="key-circle" aria-hidden="true" focusable="false" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5" /></svg> Other cohort</span>
+            </p>
             {#if c4MissingRouteText()}
               <p id="c4-across-missing-route">{c4MissingRouteText()}</p>
             {/if}
@@ -2821,7 +2910,7 @@
             <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
           {/if}
           {#if summary.panels.c4.contrasts.length}
-            <div class="chart" id="c4-difference-chart" use:chartHost role="img" aria-label="Within-trial SC minus IV median differences in percentage points"></div>
+            <div class="chart" id="c4-difference-chart" use:chartHost role="img" style={`height: ${c4DiffChartHeight()}px`} aria-label="Within-trial SC minus IV median differences in percentage points"></div>
           {:else}
             <div id="c4-contrast-empty" class="c4-contrast-empty">
               <h3 id="c4-contrast-empty-title">Within-trial contrast</h3>
@@ -2867,7 +2956,7 @@
               <tbody>
                 {#each acrossStudies() as [arm, refs]}
                   {#each observationsFor(refs) as observation}
-                    <tr><th scope="row">{arm}</th><td>{observationLabel(observation)}</td><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.small ? "n < 10" : ""}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                    <tr><th scope="row">{arm}</th><td>{observationLabel(observation)}</td><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.small ? "n < 10" : ""}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</td></tr>
                   {/each}
                 {/each}
               </tbody>
@@ -2902,7 +2991,7 @@
               <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr data-trial={contrast.trial_id} data-inn={contrast.inn} data-ada-target={contrast.ada_target}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr data-trial={contrast.trial_id} data-inn={contrast.inn} data-ada-target={contrast.ada_target}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -2924,6 +3013,10 @@
               {/each}
             </svg>
           </div>
+          <p class="chart-key" id="c5-series-key">
+            <span class="chart-key-item"><span class="key-bar" aria-hidden="true"></span> Cohort count (bars, left axis)</span>
+            <span class="chart-key-item"><span class="key-dot" aria-hidden="true"></span> Median ADA frequency (points, right axis)</span>
+          </p>
           <p id="c5-sparse-note" class="sparse-note">* zu wenige Kohorten: years with fewer than 10 cohorts have no median point.</p>
           <h3>Unknown year (separate from the time axis)</h3>
           <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
@@ -2962,7 +3055,7 @@
                           {/if}
                         </div>
                         {#if detailsPhase === "ready"}
-                          <ul class="c5-rate-values">{#each observationsFor(year.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""}{#if observation.source_rate_pct !== null} · Source-reported ADA frequency: {formatPct(observation.source_rate_pct)} ({formatNumber(observation.discrepancy_pp)} pp){/if} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul>
+                          <ul class="c5-rate-values">{#each observationsFor(year.observations) as observation}<li data-ref={observation.source_index}>{observationLabel(observation)}: {countText(observation)} ({formatPct(observation.rate_pct)}, 95% Wilson {formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}){observation.small ? " · small cohort (n < 10)" : ""}{#if observation.source_rate_pct !== null} · Source-reported ADA frequency: {formatPct(observation.source_rate_pct)} ({formatNumber(observation.discrepancy_pp)} pp){/if} · {observation.source_type ?? "Source not reported"}: {#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</li>{/each}</ul>
                         {:else}
                           <p class="c5-plot-note">
                             {#if detailsPhase === "loading"}
@@ -3060,7 +3153,7 @@
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -3083,13 +3176,13 @@
               <tbody>
                 {#each pagedObservations as observation}
                   <tr class:small={observation.small} data-ref={observation.source_index}>
-                    <th scope="row">{observationLabel(observation)}</th>
-                    <td>{countText(observation)}</td>
-                    <td>{formatPct(observation.rate_pct)}</td>
-                    <td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td>
-                    <td>{observation.source_rate_pct === null ? "·" : formatPct(observation.source_rate_pct)}{#if observation.discrepancy_pp !== null} ({formatNumber(observation.discrepancy_pp)} pp){/if}</td>
-                    <td>{observation.small ? "Small cohort (n < 10)" : "·"}</td>
-                    <td>{#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td>
+                    <th scope="row" data-label="Cohort">{observationLabel(observation)}</th>
+                    <td data-label="x/n">{countText(observation)}</td>
+                    <td data-label="ADA frequency">{formatPct(observation.rate_pct)}</td>
+                    <td data-label="95% Wilson interval">{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td>
+                    <td data-label="Source-reported ADA frequency"><span class="cell-marker">{observation.source_rate_pct === null ? "No flagged comparison" : formatPct(observation.source_rate_pct)}</span>{#if observation.discrepancy_pp !== null} ({formatNumber(observation.discrepancy_pp)} pp){/if}</td>
+                    <td data-label="Small cohort"><span class="cell-marker">{observation.small ? "Small cohort (n < 10)" : "Not a small cohort"}</span></td>
+                    <td data-label="Source">{#if observation.source_type}{observation.source_type}: {/if}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -3113,8 +3206,14 @@
         </section>
         <section id="panel-c4" class="panel" aria-labelledby="panel-c4-title">
           <h2 id="panel-c4-title" tabindex="-1">C4. Within trial vs across studies</h2>
-          <p class="tier">within-trial contrast · descriptive across products</p>
-          <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Arms can differ in dose and schedule.</p>
+          <div class="c4-side" data-c4-side="across-studies">
+            <p class="tier">descriptive across products</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+          </div>
+          <div class="c4-side" data-c4-side="within-trial">
+            <p class="tier">within-trial contrast</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>. Arms can differ in dose and schedule; the comparison does not imply causation.</p>
+          </div>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
           <div id="c4-contrast-empty" class="c4-contrast-empty">
@@ -3157,7 +3256,7 @@
               <thead><tr><th scope="col">Cohort</th><th scope="col">x/n</th><th scope="col">ADA frequency</th><th scope="col">95% Wilson interval</th><th scope="col">Source-reported ADA frequency</th><th scope="col">Source type</th><th scope="col">Source</th></tr></thead>
               <tbody>
                 {#each observationsFor(summary.panels.c7.baseline.observations) as observation}
-                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}<span class="visually-hidden"> (opens in a new tab)</span></a>{:else}{sourceText(observation)}{/if}</td></tr>
+                  <tr><th scope="row">{observationLabel(observation)}</th><td>{countText(observation)}</td><td>{formatPct(observation.rate_pct)}</td><td>{formatPct(observation.wilson_lo_pct)} – {formatPct(observation.wilson_hi_pct)}</td><td>{observation.source_rate_pct === null ? "Not reported" : `${formatPct(observation.source_rate_pct)} (${formatNumber(observation.discrepancy_pp)} pp)`}</td><td>{observation.source_type ?? "Not reported"}</td><td>{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</td></tr>
                 {/each}
               </tbody>
             </table>
@@ -3321,18 +3420,30 @@
   .panel h2 {
     margin-top: 0;
   }
-  #overview-sections {
+  #overview-sections-bar {
     position: sticky;
     top: 0;
     z-index: 20;
     display: flex;
     flex-wrap: nowrap;
-    gap: 0.25rem;
     align-items: stretch;
     margin: 0 0 0.75rem;
-    padding: 0.25rem 0;
     background: var(--surface);
     border-bottom: 1px solid var(--divider);
+  }
+  #overview-sections {
+    position: sticky;
+    top: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    align-items: stretch;
+    padding: 0.25rem 0;
+  }
+  #section-scroll-cue {
+    display: none;
   }
   #overview-sections a {
     flex: 0 0 auto;
@@ -3397,8 +3508,9 @@
     }
   }
   @media (max-width: 767px) {
-    /* The phone navigation is one compact row; its horizontal scrolling is
-       confined to the row itself. */
+    #overview-sections-bar {
+      margin-bottom: 0.5rem;
+    }
     #overview-sections {
       overflow-x: auto;
       overscroll-behavior-x: contain;
@@ -3407,7 +3519,6 @@
          offset) inside the scrollport at either end of the row. */
       padding-inline: 6px;
       scroll-padding-inline: 6px;
-      margin-bottom: 0.5rem;
     }
     #overview-rule {
       margin-bottom: 0.75rem;
@@ -3704,6 +3815,127 @@
     border-left: 4px solid var(--error);
     padding: 0.75rem;
     margin-bottom: 1rem;
+  }
+  .new-tab-icon {
+    width: 0.72em;
+    height: 0.72em;
+    margin-left: 0.25em;
+    flex: 0 0 auto;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .chart-key {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 0 0 0.75rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+  .chart-key-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .chart-key-item svg {
+    width: 0.8rem;
+    height: 0.8rem;
+    flex: 0 0 auto;
+  }
+  .key-triangle path {
+    fill: var(--rate);
+    stroke: var(--rate);
+  }
+  .key-circle circle {
+    fill: var(--rate);
+    stroke: var(--rate);
+  }
+  .key-bar {
+    display: inline-block;
+    width: 0.55rem;
+    height: 0.8rem;
+    background: var(--quantity);
+    border-radius: 2px;
+    flex: 0 0 auto;
+  }
+  .key-dot {
+    display: inline-block;
+    width: 0.7rem;
+    height: 0.7rem;
+    background: var(--rate);
+    border-radius: 50%;
+    flex: 0 0 auto;
+  }
+  @media (max-width: 767px) {
+    #overview-sections {
+      overflow-x: auto;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    #overview-sections::-webkit-scrollbar {
+      display: none;
+    }
+    #section-scroll-cue {
+      display: none;
+      flex: 0 0 auto;
+      align-items: center;
+      padding: 0 0.4rem 0 0.75rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--accent);
+      pointer-events: none;
+      background: var(--surface);
+      border-left: 1px solid var(--divider);
+      box-shadow: -6px 0 8px -8px rgb(0 0 0 / 45%);
+    }
+    #section-scroll-cue.visible {
+      display: inline-flex;
+    }
+    #observations-table {
+      display: block;
+      table-layout: auto;
+    }
+    #observations-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    #observations-table tbody,
+    #observations-table tr {
+      display: block;
+    }
+    #observations-table tr {
+      border: 1px solid var(--divider);
+      border-radius: 0.4rem;
+      padding: 0.35rem 0.5rem;
+      margin-bottom: 0.6rem;
+    }
+    #observations-table th[scope="row"],
+    #observations-table td {
+      display: block;
+      border: 0;
+      padding: 0.15rem 0;
+    }
+    #observations-table th[scope="row"]::before,
+    #observations-table td::before {
+      content: attr(data-label);
+      display: block;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+    tr.small th[scope="row"]::after {
+      content: none;
+    }
   }
   @media (max-width: 600px) {
     #overview {
