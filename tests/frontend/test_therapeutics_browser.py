@@ -49,47 +49,79 @@ def make_row(
     start_date: str = "2020-01-01",
     x: int = 5,
     n: int = 100,
+    trial_id: str | None = None,
+    arm: str = "A1",
+    target: str = "Anti-Testmab Antibodies",
+    exposure: str = "Therapeutic Exposed",
+    indication: str = "Cancer and neoplasms",
+    therapeutic: dict[str, str] | None = None,
 ) -> ProjectedRow:
     """One projected source row with only the fields the E pages read."""
+    trial = trial_id or f"CT{index:04d}"
     clinical = dict.fromkeys(CLINICAL_FIELDS, "")
     clinical.update(
         {
-            "Trial ID": f"CT{index:04d}",
+            "Trial ID": trial,
             "Molecule Assessed for ADA INN Name": inn,
             "Therapeutic Assessed for ADA Trade name": trade_name,
             "Therapeutic Assessed for ADA ID": product_id,
-            "IDC Row identifier": f"CT{index:04d}_A1_001",
-            "Immunogenicity testing": "Anti-Testmab Antibodies",
-            "Therapeutic Exposure Status": "Therapeutic Exposed",
-            "Disease Indication Category": "Cancer and neoplasms",
+            "IDC Row identifier": f"{trial}_{arm}_001",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
+            "Disease Indication Category": indication,
             "Therapeutic Route of Administration": route,
             "Trial Start Date": start_date,
             "Number of Patients analyzed for ADA": str(n),
             "Number of ADA+ patients": str(x),
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{index:08d}",
         }
     )
     derived: dict[str, object] = {
-        "cohort_key": [f"CT{index:04d}", "A1", "Anti-Testmab Antibodies"],
+        "cohort_key": [trial, arm, target],
         "selected_timepoint": True,
-        "exposure": "exposed",
+        "exposure": "naive"
+        if exposure.strip().casefold().startswith("therapeutic n")
+        else "exposed",
         "ada_n": n,
         "ada_x": x,
         "count_issue": None,
         "identity_issue": None,
     }
-    return ProjectedRow(source_index=index, clinical=clinical, therapeutic=None, derived=derived)
+    return ProjectedRow(
+        source_index=index, clinical=clinical, therapeutic=therapeutic, derived=derived
+    )
 
 
 def controlled_snapshot() -> Snapshot:
     """A three-INN snapshot in code-point order with two Adalimumab products."""
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
     return Snapshot(
         dataset_version="1.0.0",
         source_commit=PINNED_COMMIT,
         rows=(
             make_row(1, "Zeta", "PR_Z", "Zeta brand"),
             make_row(2, "Beta", "PR_B", "Beta brand"),
-            make_row(3, "Adalimumab", "PR_0003", "HUMIRA"),
-            make_row(4, "Adalimumab", "PR_0004", "humira", route="Intravenous"),
+            make_row(3, "Adalimumab", "PR_0003", "HUMIRA", therapeutic=originator),
+            make_row(
+                4,
+                "Adalimumab",
+                "PR_0004",
+                "humira",
+                route="Intravenous",
+                therapeutic=biosimilar,
+            ),
         ),
         controlled_values={},
         column_definitions={},
@@ -183,7 +215,14 @@ def test_directory_search_follows_to_the_canonical_detail(
     assert page.locator("#identity-labels li").all_inner_texts() == ["Adalimumab"]
     assert page.locator("#identity-products li").count() == 2
     assert page.locator('#primary-navigation a[aria-current="page"]').count() == 1
-    assert page.locator("#evidence-pending").is_visible()
+    assert page.locator("#panel-e2").is_visible()
+    assert page.locator("#panel-e7").is_visible()
+    assert page.locator("#kpi-exposed-cohorts").get_attribute("data-value") == "2"
+    assert page.locator("#panel-e2 .cohort-row").count() == 2
+    assert page.locator("#e2-timepoints-3").count() == 1
+    assert page.locator("#panel-e2 .cohort-row").first.get_attribute("data-small") == "false"
+    assert page.locator("#panel-e3").is_visible()
+    assert page.locator("#e3-baseline-hint").is_visible()
     assert "<script" not in page.content().lower()
     assert_no_horizontal_scroll(layout(page), "therapeutic detail")
     page.close()
@@ -575,4 +614,222 @@ def test_blank_search_on_both_forms_lands_on_the_bare_directory(
         "() => Object.fromEntries(new URLSearchParams(window.location.search))"
     ) == {"q": " HUMIRA "}
     assert page.locator("#directory-results a").all_inner_texts() == ["Adalimumab"]
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: labelled stacked cells, 44 px targets and no nested overflow
+# ---------------------------------------------------------------------------
+
+
+def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """Every stacked value keeps a visible label, controls keep 44 px, no nested overflow."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+    assert response is not None and response.status == 200
+
+    probe = page.evaluate(
+        """() => {
+            const rate = document.querySelector(
+                '.e2-cohorts .cohort-row td[data-label="ADA frequency at a timepoint"]');
+            const category = document.querySelector('#panel-e1 tbody th[data-label="Product"]');
+            const rateLabel = getComputedStyle(rate, '::before');
+            return {
+                rateLabel: rateLabel.content,
+                rateDisplay: rateLabel.display,
+                categoryLabel: getComputedStyle(category, '::before').content,
+                headerDisplay: getComputedStyle(
+                    document.querySelector('.e2-cohorts thead')).display,
+            };
+        }"""
+    )
+    assert "ADA frequency at a timepoint" in probe["rateLabel"]
+    assert probe["rateDisplay"] != "none"
+    assert "Category" in probe["categoryLabel"] or "Product" in probe["categoryLabel"]
+    assert probe["headerDisplay"] == "none"
+
+    timepoint_names = page.locator(".timepoints > summary").all_inner_texts()
+    e7_names = page.locator(".e7-source > summary").all_inner_texts()
+    assert len(set(timepoint_names)) == len(timepoint_names)
+    assert len(set(e7_names)) == len(e7_names)
+    for name in timepoint_names + e7_names:
+        assert "CT" in name and "cohort" in name
+        assert "/" in name
+        assert "therapeutic exposed" in name or "therapeutic-naive baseline" in name
+
+    for selector in (
+        ".timepoints > summary",
+        ".e7-source > summary",
+        ".why-view > summary",
+        "a.e1-relation-link",
+        "a.cohort-source-link",
+    ):
+        _assert_hit_areas(page, selector)
+
+    def nested_overflow() -> list[Any]:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('.evidence-table, .timepoint-table')]
+                .filter((el) => el.scrollWidth > el.clientWidth + 1)
+                .map((el) => [el.id || el.className, el.scrollWidth, el.clientWidth])"""
+        )
+
+    assert nested_overflow() == []
+    assert_no_horizontal_scroll(layout(page), "detail evidence panels")
+    for index in range(page.locator(".timepoints > summary").count()):
+        page.locator(".timepoints > summary").nth(index).click()
+    for index in range(page.locator(".e7-source > summary").count()):
+        page.locator(".e7-source > summary").nth(index).click()
+
+    unlabelled = page.evaluate(
+        """() => {
+                const selectors = [
+                    '.evidence-table td[data-label]',
+                    '.evidence-table tbody th[data-label]',
+                    '.timepoint-table td[data-label]',
+                ].join(',');
+                return [...document.querySelectorAll(selectors)]
+                    .filter((el) => {
+                        const label = getComputedStyle(el, '::before').content;
+                        return label === 'none' || label === 'normal' || label === '';
+                    }).length;
+            }"""
+    )
+    assert unlabelled == 0
+    assert nested_overflow() == []
+    assert_no_horizontal_scroll(layout(page), "detail expanded evidence")
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: actual browser-accessible names
+# ---------------------------------------------------------------------------
+
+
+def test_accessible_names_identify_panels_and_distinguish_full_cohort_keys(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chromium computes panel-specific Why names and full cohort-key names."""
+    from playwright.sync_api import expect as expect_locator
+
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(
+                1,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Adalimumab Antibodies",
+                indication="Cancer and neoplasms",
+            ),
+            make_row(
+                2,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Drug Antibodies",
+                indication="Inflammation",
+            ),
+            make_row(
+                3,
+                "Adalimumab",
+                "PR_0003",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                target="Anti-Adalimumab Antibodies",
+                exposure="Therapeutic Naive",
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+
+    panels = {
+        "e1": "Why this view? Panel E1 identity and relations",
+        "e2": "Why this view? Panel E2 cohorts and timepoints",
+        "e3": "Why this view? Panel E3 exposed and therapeutic-naive baseline",
+        "e5": "Why this view? Panel E5 indication categories",
+        "e7": "Why this view? Panel E7 other immunogenicity evidence",
+    }
+    for panel, name in panels.items():
+        expect_locator(page.locator(f"#why-{panel} > summary")).to_have_accessible_name(name)
+
+    for selector in (".timepoints > summary", ".e7-source > summary"):
+        summaries = page.locator(selector)
+        assert summaries.count() == 3
+        names = []
+        for index in range(summaries.count()):
+            summary = summaries.nth(index)
+            visible = summary.inner_text().strip()
+            # The browser-computed accessible name equals the visible wording,
+            # which carries the complete trial/arm/ADA-target key and partition.
+            expect_locator(summary).to_have_accessible_name(visible)
+            assert "CT0002" in visible and "A1" in visible
+            assert "therapeutic exposed" in visible or "therapeutic-naive baseline" in visible
+            names.append(visible)
+        assert len(set(names)) == 3
+        assert any("Anti-Adalimumab Antibodies" in name for name in names)
+        assert any("Anti-Drug Antibodies" in name for name in names)
+    page.close()
+
+
+def test_fig1c_example_links_are_44_px_and_activate_by_touch_and_keyboard(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A foreign Figure 1C reference is a real 44 px target that activates both ways."""
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(1, "Adalimumab", "PR_0003", "HUMIRA", x=2, n=20),
+            make_row(
+                2,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                x=1,
+                n=3,
+                trial_id="CT0065",
+                exposure="Therapeutic Naive",
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert_no_horizontal_scroll(layout(page), "fig1c 44 px targets")
+
+    link = page.locator('a.fig1c-detail-link[href="/therapeutics/brolucizumab?baseline=1"]')
+    assert link.count() == 1
+    # The Adalimumab page shows the reference by name only.
+    block = page.locator("#e3-fig1c").inner_text()
+    assert "Brolucizumab" in block
+    assert "1 / 3" not in block
+
+    _assert_hit_areas(page, "a.fig1c-detail-link")
+
+    with page.expect_navigation(wait_until="load"):
+        link.tap()
+    assert page.url.endswith("/therapeutics/brolucizumab?baseline=1")
+
+    page.go_back(wait_until="load")
+    focus_by_keyboard(page, "a.fig1c-detail-link", limit=200)
+    with page.expect_navigation(wait_until="load"):
+        page.keyboard.press("Enter")
+    assert page.url.endswith("/therapeutics/brolucizumab?baseline=1")
     page.close()

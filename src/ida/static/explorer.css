@@ -793,3 +793,309 @@ input:focus-visible {
     justify-self: start;
   }
 }
+
+/* Spec 005 slice 2: native KPI, cohort, partition, category and evidence panels. */
+
+#therapeutic-kpi,
+#panel-e1,
+#panel-e2,
+#panel-e3,
+#panel-e5,
+#panel-e7 {
+  margin: 0 0 32px;
+}
+
+.kpi-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.kpi-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 16px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.kpi-label {
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.kpi-value {
+  color: var(--rate);
+  font-family: var(--font-figures);
+  font-size: 24px;
+}
+
+.trial-group {
+  margin: 0 0 24px;
+}
+
+/* Tabular data inherits the C table treatment: fixed layout and anywhere
+ * wrapping keep every panel inside the 390 px content column without a
+ * horizontal scrollbar. */
+.evidence-table,
+.timepoint-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  background: var(--surface);
+}
+
+.evidence-table caption,
+.timepoint-table caption {
+  padding: 0 0 8px;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.evidence-table th,
+.evidence-table td,
+.timepoint-table th,
+.timepoint-table td {
+  padding: 8px 10px;
+  border: 1px solid var(--divider);
+  overflow-wrap: anywhere;
+  text-align: left;
+  vertical-align: top;
+}
+
+.evidence-table thead th,
+.timepoint-table thead th {
+  background: var(--surface-secondary);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.evidence-table th[scope="row"] {
+  font-weight: 600;
+}
+
+.timepoint-table {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+
+.timepoint-row[data-selected="true"] {
+  background: var(--surface-secondary);
+  box-shadow: inset 3px 0 0 var(--rate-mark);
+}
+
+.small-flag,
+.design-caveat,
+#e3-baseline-hint {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.source-type {
+  color: var(--text-secondary);
+}
+
+.source-identifier,
+.relation-id,
+.variant-field {
+  overflow-wrap: anywhere;
+}
+
+.missing-value {
+  color: var(--text-secondary);
+}
+
+.e1-attributes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+}
+
+.e1-attributes dt {
+  color: var(--text-secondary);
+}
+
+.e1-attributes dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.e1-relations {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.cohort-marks {
+  margin: 0;
+}
+
+.selection-rule {
+  font-weight: 600;
+}
+
+.selected-horizon,
+.evidence-context dt {
+  color: var(--text-secondary);
+}
+
+.evidence-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+}
+
+.evidence-context dt {
+  font-size: 13px;
+}
+
+.evidence-context dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.relation-role {
+  color: var(--text-secondary);
+}
+
+.why-view {
+  margin: 12px 0 0;
+  padding: 8px 0;
+}
+
+.why-view summary {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.why-view summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.e1-relation-link,
+.cohort-source-link,
+.fig1c-detail-link {
+  color: var(--accent);
+}
+
+.context-assay {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.fig1c-detail-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 2px 4px;
+}
+
+@media (max-width: 720px) {
+  /* Reflow the evidence tables into stacked blocks so no nested region can
+   * acquire an intrinsic horizontal overflow at the phone width. The table
+   * semantics stay in the DOM; only their display box changes. Each stacked
+   * cell carries its own visible label, so no value loses its column name. */
+  .evidence-table,
+  .timepoint-table,
+  .evidence-table thead,
+  .evidence-table tbody,
+  .evidence-table tr,
+  .evidence-table th,
+  .evidence-table td,
+  .timepoint-table thead,
+  .timepoint-table tbody,
+  .timepoint-table tr,
+  .timepoint-table th,
+  .timepoint-table td {
+    display: block;
+    width: auto;
+    max-width: 100%;
+  }
+
+  .evidence-table thead,
+  .timepoint-table thead {
+    display: none;
+  }
+
+  .evidence-table td::before,
+  .evidence-table tbody th::before,
+  .timepoint-table td::before,
+  .timepoint-table tbody th::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .evidence-table,
+  .timepoint-table {
+    font-size: 14px;
+  }
+
+  /* Disclosure summaries and inline evidence links need a 44 by 44 CSS px
+   * touch target at the phone width. */
+  .timepoints > summary,
+  .e7-source > summary,
+  .why-view > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+
+  .e1-relation-link,
+  .cohort-source-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .evidence-table thead,
+  .timepoint-table thead {
+    margin-bottom: 8px;
+    padding-bottom: 8px;
+    border-bottom: 2px solid var(--divider);
+  }
+
+  .evidence-table tr,
+  .timepoint-table tr {
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--divider);
+    border-radius: 4px;
+    background: var(--surface);
+  }
+
+  .evidence-table th,
+  .evidence-table td,
+  .timepoint-table th,
+  .timepoint-table td {
+    padding: 4px 0;
+    border: 0;
+  }
+
+  .timepoints-row,
+  .timepoints-row > td {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .evidence-table thead th,
+  .timepoint-table thead th {
+    background: none;
+  }
+}
