@@ -2786,6 +2786,32 @@ def test_e3_fig1c_examples_are_recomputed_from_the_snapshot_not_quoted() -> None
     assert all(example["naive"] == [] for example in examples)
     assert examples[0]["href"] == "/therapeutics/brolucizumab?baseline=1"
 
+    # Projection-level exact x/n per eligible own-INN page, plus an explicit
+    # negative: no other page's projection carries a foreign measurement.
+    index = build_identity_index(snapshot)
+    eligible = {
+        "brolucizumab": ("Brolucizumab", 1, 3),
+        "otelixizumab": ("Otelixizumab", 2, 5),
+        "utomilumab": ("Utomilumab", 2, 8),
+        "denileukin-difitox": ("Denileukin difitox", 5, 9),
+    }
+    for slug, (inn, x, n) in eligible.items():
+        own_entry = index.resolve_slug(slug)
+        assert own_entry is not None, slug
+        assert own_entry.inn == inn, slug
+        own_filters = parse_detail_query([("baseline", "1")], own_entry, snapshot)
+        own_examples = build_therapeutic_projection(own_entry, snapshot, own_filters)["fig1c"]
+        measured = [
+            (example["inn"], example["naive"][0]["x"], example["naive"][0]["n"])
+            for example in own_examples
+            if example["naive"]
+        ]
+        assert measured == [(inn, x, n)], slug
+        # Every other Figure 1C reference stays name-only on this page.
+        for example in own_examples:
+            if example["inn"] != inn:
+                assert example["naive"] == [], (slug, example["label"])
+
     with served(snapshot) as controlled:
         html = controlled.get("/therapeutics/adalimumab").text
     block = re.search(r'id="e3-fig1c".*?</table>', html, re.S)
@@ -2849,6 +2875,108 @@ def test_e3_fig1c_examples_are_recomputed_from_the_snapshot_not_quoted() -> None
     assert "5 / 9" not in hidden_block.group(0)
     assert "55.56%" not in hidden_block.group(0)
     assert "The therapeutic-naive baseline is hidden." in hidden_block.group(0)
+
+
+def test_e3_fig1c_exact_identity_does_not_conflate_prefix_identities() -> None:
+    """A prefix-sharing, independently routable INN is never folded into an example.
+
+    `Denileukin difitox` (the Figure 1C reference, 5/9) and a distinct exact INN
+    `Denileukin other` (3/10) both resolve to their own detail routes. On the
+    baseline-enabled reference page the example must show its own eligible 5/9
+    and context, never the other INN's measurement; unrelated pages keep only
+    the unambiguous canonical reference by name.
+    """
+    rows = select_timepoints(
+        [
+            validated_row(1, "Adalimumab", "PR_REF", "HUMIRA", x=2, n=20),
+            validated_row(
+                2,
+                "Denileukin difitox",
+                "PR_0111",
+                "ONTAK",
+                exposure="Therapeutic Naive",
+                n=9,
+                x=5,
+                trial_id="CT0670",
+                arm="A1",
+                indication="Cutaneous T-cell lymphoma",
+                route="Intravenous",
+                clinical_extra={
+                    "Trial External Source": "FDA Label",
+                    "External Source Identifier": "4558164-Study1",
+                },
+            ),
+            validated_row(
+                3,
+                "Denileukin other",
+                "PR_0999",
+                "OTHERBRAND",
+                exposure="Therapeutic Naive",
+                n=10,
+                x=3,
+                trial_id="CT0777",
+                arm="B9",
+                indication="Unrelated indication",
+                route="Subcutaneous",
+                clinical_extra={
+                    "Trial External Source": "Clinicaltrials.gov",
+                    "External Source Identifier": "NCT09999999",
+                },
+            ),
+        ]
+    )
+    snapshot = make_snapshot(rows)
+    index = build_identity_index(snapshot)
+    # Both identities are independently routable and must stay distinct.
+    assert index.resolve_slug("denileukin-difitox") is not None
+    assert index.resolve_slug("denileukin-other") is not None
+
+    with served(snapshot) as controlled:
+        assert controlled.get("/therapeutics/denileukin-difitox?baseline=1").status_code == 200
+        assert controlled.get("/therapeutics/denileukin-other?baseline=1").status_code == 200
+        own = controlled.get("/therapeutics/denileukin-difitox?baseline=1").text
+    own_block = re.search(r'id="e3-fig1c".*?</table>', own, re.S)
+    assert own_block is not None
+    own_text = own_block.group(0)
+    row = re.search(
+        r'<tr class="fig1c-row" data-molecule="Denileukin difitox".*?</tr>', own_text, re.S
+    )
+    assert row is not None
+    # The exact reference is measured, not suppressed, and never rendered as an
+    # ambiguous names-only reference.
+    assert 'data-measured="true"' in row.group(0)
+    assert 'data-ambiguous="true"' not in own_text
+    assert 'data-inn="Denileukin difitox"' in row.group(0)
+    assert "Denileukin other" not in row.group(0)
+    assert "5 / 9" in row.group(0) and "55.56%" in row.group(0)
+    assert "3 / 10" not in own_text and "30.00%" not in own_text
+    assert "NCT09999999" not in own_text
+    assert "Cutaneous T-cell lymphoma" in row.group(0)
+    assert 'href="/therapeutics/denileukin-difitox?baseline=1"' in row.group(0)
+
+    # An unrelated page keeps the unambiguous canonical reference by name only.
+    with served(snapshot) as controlled:
+        foreign = controlled.get("/therapeutics/adalimumab").text
+    foreign_block = re.search(r'id="e3-fig1c".*?</table>', foreign, re.S)
+    assert foreign_block is not None
+    foreign_text = foreign_block.group(0)
+    foreign_row = re.search(
+        r'<tr class="fig1c-row" data-molecule="Denileukin difitox".*?</tr>', foreign_text, re.S
+    )
+    assert foreign_row is not None
+    assert 'data-ambiguous="false"' in foreign_row.group(0)
+    assert 'data-measured="false"' in foreign_row.group(0)
+    assert "Denileukin other" not in foreign_text
+    assert "5 / 9" not in foreign_text and "3 / 10" not in foreign_text
+    assert 'href="/therapeutics/denileukin-difitox?baseline=1"' in foreign_row.group(0)
+
+    # The other INN's own page never gains a Figure 1C measurement it is not in.
+    with served(snapshot) as controlled:
+        other = controlled.get("/therapeutics/denileukin-other?baseline=1").text
+    other_block = re.search(r'id="e3-fig1c".*?</table>', other, re.S)
+    assert other_block is not None
+    assert "3 / 10" not in other_block.group(0)
+    assert "30.00%" not in other_block.group(0)
 
 
 def fig1c_counterexample_rows() -> list[ProjectedRow]:

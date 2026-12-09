@@ -1017,27 +1017,34 @@ def _e7(ordered: list[ProjectedRow]) -> dict[str, Any]:
     return {"cohorts": [row.source_index for row in ordered]}
 
 
-#: The four molecules named as examples in the IDC paper's Figure 1C. The
-#: publication lists elevated pre-existing ADA for these molecules; the values
-#: are recomputed from the snapshot instead of quoting the published figures.
+#: The four molecules named as examples in the IDC paper's Figure 1C. Each
+#: alias is the exact assessed INN the reference names; values are recomputed
+#: from the snapshot instead of quoting the published figures.
 FIG1C_EXAMPLES: tuple[tuple[str, str], ...] = (
-    ("Brolucizumab", "brolucizumab"),
-    ("Otelixizumab", "otelixizumab"),
-    ("Utomilumab", "utomilumab"),
-    ("Denileukin difitox", "denileukin difitox"),
+    ("Brolucizumab", "Brolucizumab"),
+    ("Otelixizumab", "Otelixizumab"),
+    ("Utomilumab", "Utomilumab"),
+    ("Denileukin difitox", "Denileukin difitox"),
 )
 
 
-def _fig1c_name(label: str, alias: str, inn: str) -> bool:
-    """Match an INN to a Figure 1C example, including the source's own spelling.
+def _fig1c_identities(alias: str, inns: set[str]) -> tuple[list[str], bool]:
+    """Resolve one Figure 1C reference to its exact assessed INN, or flag ambiguity.
 
-    The dataset spells denileukin as `Denileukin difitox`, so that example is
-    identified by the molecule word and any spelling that follows it.
+    Identity keys are compared case exactly: the reference names one assessed
+    INN and never absorbs a different molecule that merely shares a name prefix.
+    A second INN that differs only by case is a genuine ambiguity (distinct keys
+    that collapse to one slug), so the reference becomes names-only with no
+    measurement and no guessed URL. Returns `(names, ambiguous)`; empty `names`
+    with `ambiguous` false means no assessed INN matches the reference.
     """
-    folded = inn.strip().casefold()
-    if folded == alias:
-        return True
-    return label.startswith("Denileukin") and folded.startswith("denileukin ")
+    exact = sorted(inn for inn in inns if inn == alias)
+    variants = sorted(inn for inn in inns if inn != alias and inn.casefold() == alias.casefold())
+    if not exact and not variants:
+        return [], False
+    if exact and not variants:
+        return exact, False
+    return sorted(set(exact) | set(variants)), True
 
 
 def _fig1c(
@@ -1056,23 +1063,20 @@ def _fig1c(
     therefore no measurement and no link. Nothing is quoted from the paper and
     nothing is pooled across cohorts.
     """
+    inns = {
+        inn
+        for row in snapshot.rows
+        if (inn := _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name"))) is not None
+    }
     examples: list[dict[str, Any]] = []
     for label, alias in FIG1C_EXAMPLES:
-        matches = sorted(
-            {
-                inn
-                for row in snapshot.rows
-                if (inn := _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name")))
-                is not None
-                and _fig1c_name(label, alias, inn)
-            }
-        )
-        if len(matches) > 1:
+        names, ambiguous = _fig1c_identities(alias, inns)
+        if ambiguous:
             examples.append(
                 {
                     "label": label,
                     "inn": None,
-                    "names": matches,
+                    "names": names,
                     "ambiguous": True,
                     "own": False,
                     "href": None,
@@ -1082,7 +1086,7 @@ def _fig1c(
                 }
             )
             continue
-        inn = matches[0] if matches else None
+        inn = names[0] if names else None
         target = index.entry_for_inn(inn) if inn is not None else None
         own = inn is not None and inn == entry.inn
         naive = (
