@@ -474,6 +474,18 @@ input:focus-visible {
     padding-inline: 16px;
   }
 
+  /* The shared navigation now carries four destinations. Keep them on one
+   * wrapped row so the approved shell height, and the overview first view,
+   * are unchanged from the three-link shell. */
+  #primary-navigation {
+    width: 100%;
+    gap: 2px;
+  }
+
+  #primary-navigation a {
+    padding-inline: 8px;
+  }
+
   main {
     padding: 16px;
   }
