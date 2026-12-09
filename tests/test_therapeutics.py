@@ -2371,6 +2371,73 @@ def test_e7_renders_each_present_nab_count_without_a_reporting_state_guard() -> 
                     "Number of patients with nADAs": "3",
                 },
             ),
+            # Nonselected original rows of the same cohort key as ref 1. Each
+            # keeps one independently parsed case: missing denominator, missing
+            # numerator, explicit zero and a discordant numerator.
+            validated_row(
+                6,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                arm="A1",
+                x=1,
+                n=100,
+                clinical_extra={
+                    "Trial Arm Timepoint Description": "Week 8",
+                    "Immunogenicity Assessment Reported Up To (Days)": "56",
+                    "Number of patients analyzed for nADA": "",
+                    "Number of patients with nADAs": "7",
+                },
+            ),
+            validated_row(
+                7,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                arm="A1",
+                x=1,
+                n=100,
+                clinical_extra={
+                    "Trial Arm Timepoint Description": "Week 12",
+                    "Immunogenicity Assessment Reported Up To (Days)": "84",
+                    "Number of patients analyzed for nADA": "60",
+                    "Number of patients with nADAs": "",
+                },
+            ),
+            validated_row(
+                8,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                arm="A1",
+                x=1,
+                n=100,
+                clinical_extra={
+                    "Trial Arm Timepoint Description": "Week 16",
+                    "Immunogenicity Assessment Reported Up To (Days)": "112",
+                    "Number of patients analyzed for nADA": "0",
+                    "Number of patients with nADAs": "0",
+                },
+            ),
+            validated_row(
+                9,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                arm="A1",
+                x=1,
+                n=100,
+                clinical_extra={
+                    "Trial Arm Timepoint Description": "Week 20",
+                    "Immunogenicity Assessment Reported Up To (Days)": "140",
+                    "Number of patients analyzed for nADA": "2",
+                    "Number of patients with nADAs": "5",
+                },
+            ),
         ]
     )
     snapshot = make_snapshot(rows)
@@ -2406,11 +2473,34 @@ def test_e7_renders_each_present_nab_count_without_a_reporting_state_guard() -> 
     discordant = re.search(r'<tr class="e7-cohort-row" data-ref="5".*?</tr>', block, re.S)
     assert discordant is not None
     assert "nADA analyzed 2" in discordant.group(0)
+    # The discordant numerator is still present evidence on its own.
+    assert "nADA-positive 3" in discordant.group(0)
     assert "3 / 2" not in discordant.group(0)
 
     nonselected = re.search(r'<tr data-evidence-ref="2".*?</tr>', block, re.S)
     assert nonselected is not None
     assert "nADA analyzed 50" in nonselected.group(0)
+    assert "nADA-positive" not in nonselected.group(0)
+
+    # Nonselected rows must also keep every independently parsed field. Each
+    # present numerator and denominator is asserted, and no pair is combined
+    # into a ratio when it is missing or discordant.
+    cases = {
+        6: (["nADA-positive 7"], ["nADA analyzed"]),
+        7: (["nADA analyzed 60"], ["nADA-positive"]),
+        8: (["nADA-positive 0", "nADA analyzed 0"], []),
+        9: (["nADA-positive 5", "nADA analyzed 2"], []),
+    }
+    for ref, (present_values, absent_values) in cases.items():
+        detail = re.search(rf'<tr data-evidence-ref="{ref}".*?</tr>', block, re.S)
+        assert detail is not None, ref
+        for value in present_values:
+            assert value in detail.group(0), (ref, value)
+        for value in absent_values:
+            assert value not in detail.group(0), (ref, value)
+    assert "5 / 2" not in block
+    assert "7 / 0" not in block
+    assert "0 / 0" not in block
 
 
 def test_cohort_disclosure_names_distinguish_target_and_exposure_partition() -> None:
@@ -2690,12 +2780,10 @@ def test_e3_fig1c_examples_are_recomputed_from_the_snapshot_not_quoted() -> None
         "Utomilumab",
         "Denileukin difitox",
     ]
-    assert [(example["naive"][0]["x"], example["naive"][0]["n"]) for example in examples] == [
-        (1, 3),
-        (2, 5),
-        (2, 8),
-        (5, 9),
-    ]
+    # On the Adalimumab page none of the four is the page's own exact identity,
+    # so they are name-only references with no measurement and no pooled value.
+    assert all(example["own"] is False for example in examples)
+    assert all(example["naive"] == [] for example in examples)
     assert examples[0]["href"] == "/therapeutics/brolucizumab?baseline=1"
 
     with served(snapshot) as controlled:
@@ -2705,12 +2793,307 @@ def test_e3_fig1c_examples_are_recomputed_from_the_snapshot_not_quoted() -> None
     text = block.group(0)
     assert text.count('class="fig1c-row"') == 4
     assert 'data-molecule="Brolucizumab"' in text
-    assert "2 / 5" in text and "40.00%" in text
-    # The paper quotes 33.3% for utomilumab; the snapshot count 2/8 must win.
-    assert "2 / 8" in text and "25.00%" in text
-    # The paper quotes 66% for denileukin; 5/9 is recomputed from the snapshot.
-    assert "5 / 9" in text and "55.56%" in text
+    # The Adalimumab page never displays another INN's measurements or source.
+    for leaked in ("1 / 3", "2 / 5", "2 / 8", "5 / 9", "33.33%", "40.00%", "25.00%", "55.56%"):
+        assert leaked not in text, leaked
+    assert "NCT02179918" not in text
+    assert "4558164-Study1" not in text
+    assert "Measurements for this molecule are shown only on its own assessed INN page." in text
     assert "not quoted from the publication" in text
-    assert "NCT02179918" in text
-    assert "4558164-Study1" in text
-    assert 'href="/therapeutics/denileukin-difitox?baseline=1"' in text
+
+    # Each recomputed value appears on its own exact INN page, with its source.
+    own_pages = {
+        "/therapeutics/brolucizumab?baseline=1": (
+            "1 / 3",
+            "33.33%",
+            "2018-001842-33",
+        ),
+        "/therapeutics/otelixizumab?baseline=1": (
+            "2 / 5",
+            "40.00%",
+            "NCT02000817",
+        ),
+        # The paper quotes 33.3% for utomilumab; the snapshot count 2/8 wins.
+        "/therapeutics/utomilumab?baseline=1": (
+            "2 / 8",
+            "25.00%",
+            "NCT02179918",
+        ),
+        # The paper quotes 66% for denileukin; 5/9 is recomputed.
+        "/therapeutics/denileukin-difitox?baseline=1": (
+            "5 / 9",
+            "55.56%",
+            "4558164-Study1",
+        ),
+    }
+    for path, (ratio_text, rate_text, source_text) in own_pages.items():
+        with served(snapshot) as controlled:
+            own_html = controlled.get(path).text
+        own_block = re.search(r'id="e3-fig1c".*?</table>', own_html, re.S)
+        assert own_block is not None, path
+        own_text = own_block.group(0)
+        assert ratio_text in own_text, path
+        assert rate_text in own_text, path
+        assert source_text in own_text, path
+        assert "not quoted from the publication" in own_text
+        assert own_text.count('data-measured="true"') == 1, path
+
+    with served(snapshot) as controlled:
+        denileukin = controlled.get("/therapeutics/denileukin-difitox?baseline=1").text
+    assert 'href="/therapeutics/denileukin-difitox?baseline=1"' in denileukin
+    # The default (baseline-off) view of the same page shows no naive value.
+    with served(snapshot) as controlled:
+        hidden = controlled.get("/therapeutics/denileukin-difitox").text
+    hidden_block = re.search(r'id="e3-fig1c".*?</table>', hidden, re.S)
+    assert hidden_block is not None
+    assert "5 / 9" not in hidden_block.group(0)
+    assert "55.56%" not in hidden_block.group(0)
+    assert "The therapeutic-naive baseline is hidden." in hidden_block.group(0)
+
+
+def fig1c_counterexample_rows() -> list[ProjectedRow]:
+    """Adalimumab plus a small and a large therapeutic-naive Brolucizumab cohort.
+
+    The Adalimumab page must not display the foreign Brolucizumab measurement,
+    and the Brolucizumab page must hide the n=3 cohort under `hide_small` while
+    keeping the n=12 one. Two products let a product filter select a subset.
+    """
+    return select_timepoints(
+        [
+            validated_row(
+                1,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                x=2,
+                n=20,
+            ),
+            validated_row(
+                2,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                exposure="Therapeutic Naive",
+                x=1,
+                n=3,
+                trial_id="CT0065",
+                arm="A1",
+                indication="Inflammation",
+                route="Subcutaneous",
+                clinical_extra={
+                    "Trial External Source": "EU Clinical Trials Register",
+                    "External Source Identifier": "2018-001842-33",
+                },
+            ),
+            validated_row(
+                3,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                exposure="Therapeutic Exposed",
+                x=1,
+                n=10,
+                trial_id="CT0065",
+                arm="A2",
+                indication="Inflammation",
+                route="Subcutaneous",
+            ),
+            validated_row(
+                4,
+                "Brolucizumab",
+                "PR_0081",
+                "BEOVU high dose",
+                exposure="Therapeutic Naive",
+                x=6,
+                n=12,
+                trial_id="CT0065",
+                arm="A3",
+                indication="Inflammation",
+                route="Subcutaneous",
+            ),
+        ]
+    )
+
+
+def test_e3_fig1c_measurements_respect_identity_filters_and_partitions() -> None:
+    """A page shows only its own exact INN and only surviving selected rows."""
+    snapshot = make_snapshot(fig1c_counterexample_rows())
+
+    # The reproduced comment 209 counterexample: the Adalimumab page must not
+    # render the foreign Brolucizumab 1/3 row, with or without hide_small.
+    for path in (
+        "/therapeutics/adalimumab",
+        "/therapeutics/adalimumab?hide_small=1",
+        "/therapeutics/adalimumab?baseline=1",
+    ):
+        with served(snapshot) as controlled:
+            html = controlled.get(path).text
+        block = re.search(r'id="e3-fig1c".*?</table>', html, re.S)
+        assert block is not None, path
+        text = block.group(0)
+        assert "1 / 3" not in text, path
+        assert "33.33%" not in text, path
+        assert 'data-molecule="Brolucizumab"' in text
+        assert 'data-measured="false"' in text
+
+    # Baseline-off on the owning page shows no naive measurement at all.
+    with served(snapshot) as controlled:
+        default_html = controlled.get("/therapeutics/brolucizumab").text
+    default_block = re.search(r'id="e3-fig1c".*?</table>', default_html, re.S)
+    assert default_block is not None
+    assert "1 / 3" not in default_block.group(0)
+    assert "6 / 12" not in default_block.group(0)
+    assert "The therapeutic-naive baseline is hidden." in default_block.group(0)
+
+    # Baseline-on shows the selected native cohorts with recomputed values.
+    with served(snapshot) as controlled:
+        baseline_html = controlled.get("/therapeutics/brolucizumab?baseline=1").text
+    baseline_block = re.search(r'id="e3-fig1c".*?</table>', baseline_html, re.S)
+    assert baseline_block is not None
+    baseline = baseline_block.group(0)
+    assert "1 / 3" in baseline and "33.33%" in baseline
+    assert "6 / 12" in baseline and "50.00%" in baseline
+    assert baseline.count('data-measured="true"') == 2
+
+    # hide_small must drop n=3 while keeping the n=12 cohort.
+    with served(snapshot) as controlled:
+        small_hidden = controlled.get("/therapeutics/brolucizumab?baseline=1&hide_small=1").text
+    small_block = re.search(r'id="e3-fig1c".*?</table>', small_hidden, re.S)
+    assert small_block is not None
+    assert "1 / 3" not in small_block.group(0)
+    assert "6 / 12" in small_block.group(0) and "50.00%" in small_block.group(0)
+    assert small_block.group(0).count('data-measured="true"') == 1
+
+    # A product filter selects the permitted partition, not the whole molecule.
+    with served(snapshot) as controlled:
+        product_html = controlled.get("/therapeutics/brolucizumab?baseline=1&product=PR_0081").text
+    product_block = re.search(r'id="e3-fig1c".*?</table>', product_html, re.S)
+    assert product_block is not None
+    assert "1 / 3" not in product_block.group(0)
+    assert "6 / 12" in product_block.group(0)
+    assert "PR_0081" in product_block.group(0)
+
+    # An excluded window must not leak the measurement from the full snapshot.
+    with served(snapshot) as controlled:
+        window = controlled.get(
+            "/therapeutics/brolucizumab?baseline=1&year_from=2021&year_to=2021"
+        ).text
+    window_block = re.search(r'id="e3-fig1c".*?</table>', window, re.S)
+    assert window_block is not None
+    assert "1 / 3" not in window_block.group(0)
+    assert "6 / 12" not in window_block.group(0)
+    assert "No selected therapeutic-naive baseline cohort is shown" in window_block.group(0)
+
+
+def test_e3_fig1c_never_merges_distinct_exact_case_identities() -> None:
+    """Case variants stay separate and get no measurement and no link."""
+    rows = select_timepoints(
+        [
+            validated_row(1, "Adalimumab", "PR_REF", "HUMIRA", x=2, n=20),
+            validated_row(
+                2,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                exposure="Therapeutic Naive",
+                x=1,
+                n=3,
+                trial_id="CT0065",
+                arm="A1",
+            ),
+            validated_row(
+                3,
+                "brolucizumab",
+                "PR_0081",
+                "BEOVU",
+                exposure="Therapeutic Naive",
+                x=2,
+                n=7,
+                trial_id="CT0066",
+                arm="A1",
+            ),
+        ]
+    )
+    snapshot = make_snapshot(rows)
+    assert build_identity_index(snapshot).entry_for_inn("Brolucizumab") is None
+    assert build_identity_index(snapshot).entry_for_inn("brolucizumab") is None
+
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab").text
+        assert controlled.get("/therapeutics/brolucizumab").status_code == 404
+    block = re.search(r'id="e3-fig1c".*?</table>', html, re.S)
+    assert block is not None
+    text = block.group(0)
+    row = re.search(r'<tr class="fig1c-row" data-molecule="Brolucizumab".*?</tr>', text, re.S)
+    assert row is not None
+    assert 'data-ambiguous="true"' in row.group(0)
+    assert "Brolucizumab" in row.group(0) and "brolucizumab" in row.group(0)
+    assert "Distinct exact-case source spellings are not merged" in row.group(0)
+    assert "1 / 3" not in row.group(0)
+    assert "2 / 7" not in row.group(0)
+    assert "fig1c-detail-link" not in row.group(0)
+    assert "Not linkable" in row.group(0)
+
+
+def test_e3_fig1c_keeps_source_discrepancy_and_clinical_assay_context() -> None:
+    """Displayed example values retain source, R4 flag and clinical context."""
+    rows = select_timepoints(
+        [
+            validated_row(1, "Adalimumab", "PR_REF", "HUMIRA", x=2, n=20),
+            validated_row(
+                2,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                exposure="Therapeutic Naive",
+                x=1,
+                n=3,
+                trial_id="CT0065",
+                arm="A1",
+                indication="Inflammation",
+                route="Subcutaneous",
+                clinical_extra={
+                    "Trial External Source": "Clinicaltrials.gov",
+                    "External Source Identifier": "NCT01234567",
+                    "Patient Population": "Adults with active disease",
+                    "Dosing Description": "6 mg every 8 weeks",
+                    "ADA detection assay used": "ELISA",
+                    "ADA assay sensitivity or calculation": "0.5 ng/mL",
+                    "Frequency of ADA+ patients": "50",
+                },
+            ),
+        ]
+    )
+    snapshot = make_snapshot(rows)
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/brolucizumab?baseline=1").text
+    block = re.search(r'id="e3-fig1c".*?</table>', html, re.S)
+    assert block is not None
+    text = block.group(0)
+    assert "1 / 3" in text and "33.33%" in text
+    assert "PR_0080" in text and "BEOVU" in text
+    assert "Inflammation" in text and "Subcutaneous" in text
+    assert "Adults with active disease" in text
+    assert "6 mg every 8 weeks" in text
+    assert "ELISA" in text and "0.5 ng/mL" in text
+    # The snapshot count 1/3 disagrees with the reported 50%; R4 must show it.
+    assert "Source 50.00%" in text
+    assert "difference 16.67 pp" in text
+    assert "NCT01234567" in text
+
+    # The same molecule on the Adalimumab page is name-only: no value, no
+    # discrepancy and no clinical context leak, but a canonical link remains.
+    with served(snapshot) as controlled:
+        foreign = controlled.get("/therapeutics/adalimumab").text
+    foreign_block = re.search(r'id="e3-fig1c".*?</table>', foreign, re.S)
+    assert foreign_block is not None
+    foreign_text = foreign_block.group(0)
+    assert "1 / 3" not in foreign_text
+    assert "Source 50.00%" not in foreign_text
+    assert "NCT01234567" not in foreign_text
+    row = re.search(
+        r'<tr class="fig1c-row" data-molecule="Brolucizumab".*?</tr>', foreign_text, re.S
+    )
+    assert row is not None
+    assert 'href="/therapeutics/brolucizumab?baseline=1"' in row.group(0)

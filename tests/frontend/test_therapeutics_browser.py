@@ -783,3 +783,53 @@ def test_accessible_names_identify_panels_and_distinguish_full_cohort_keys(
         assert any("Anti-Adalimumab Antibodies" in name for name in names)
         assert any("Anti-Drug Antibodies" in name for name in names)
     page.close()
+
+
+def test_fig1c_example_links_are_44_px_and_activate_by_touch_and_keyboard(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A foreign Figure 1C reference is a real 44 px target that activates both ways."""
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(1, "Adalimumab", "PR_0003", "HUMIRA", x=2, n=20),
+            make_row(
+                2,
+                "Brolucizumab",
+                "PR_0080",
+                "BEOVU",
+                x=1,
+                n=3,
+                trial_id="CT0065",
+                exposure="Therapeutic Naive",
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert_no_horizontal_scroll(layout(page), "fig1c 44 px targets")
+
+    link = page.locator('a.fig1c-detail-link[href="/therapeutics/brolucizumab?baseline=1"]')
+    assert link.count() == 1
+    # The Adalimumab page shows the reference by name only.
+    block = page.locator("#e3-fig1c").inner_text()
+    assert "Brolucizumab" in block
+    assert "1 / 3" not in block
+
+    _assert_hit_areas(page, "a.fig1c-detail-link")
+
+    with page.expect_navigation(wait_until="load"):
+        link.tap()
+    assert page.url.endswith("/therapeutics/brolucizumab?baseline=1")
+
+    page.go_back(wait_until="load")
+    focus_by_keyboard(page, "a.fig1c-detail-link", limit=200)
+    with page.expect_navigation(wait_until="load"):
+        page.keyboard.press("Enter")
+    assert page.url.endswith("/therapeutics/brolucizumab?baseline=1")
+    page.close()

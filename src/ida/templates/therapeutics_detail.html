@@ -344,27 +344,31 @@
 {% endif %}
 <section id="e3-fig1c" aria-labelledby="e3-fig1c-heading">
 <h3 id="e3-fig1c-heading">Traceable Figure 1C examples</h3>
-<p id="e3-fig1c-intro">These four molecules are the examples the IDC paper names for elevated pre-existing ADA in Figure 1C. Every value below is recomputed from this validated snapshot, not quoted from the publication. Each naive baseline cohort is shown on its own; no rates are pooled.</p>
+<p id="e3-fig1c-intro">These four molecules are the examples the IDC paper names for elevated pre-existing ADA in Figure 1C. Every value below is recomputed from this validated snapshot, not quoted from the publication. A measurement appears only on its own exact assessed INN page, only for selected records that survive the active scientific filters and the permitted exposure partition; other molecules are listed by name only and no rates are pooled.</p>
 <table class="evidence-table" id="e3-fig1c-table">
-<caption>Selected therapeutic-naive baseline cohorts for the four Figure 1C molecules</caption>
-<thead><tr><th scope="col">Molecule and cohort</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Source</th><th scope="col">Detail</th></tr></thead>
+<caption>Recomputed snapshot measurements for the four Figure 1C molecules, each only on its own exact assessed INN page</caption>
+<thead><tr><th scope="col">Molecule and cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th><th scope="col">Detail</th></tr></thead>
 <tbody>
 {% for example in p.fig1c %}
 {% if example.naive %}
-{% for cohort in example.naive %}
-<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn }}" data-ref="{{ cohort.ref }}" data-x="{{ cohort.x if cohort.x is not none else '' }}" data-n="{{ cohort.n if cohort.n is not none else '' }}">
-<td data-label="Molecule and cohort">{{ example.inn }} {{ cohort.trial_id }} {{ cohort.cohort_key | join(' / ') }}{{ small_flag(cohort) }}</td>
-<td data-label="ADA x / n">{{ ratio(cohort.x, cohort.n) }}</td>
-<td data-label="ADA frequency at a timepoint">{{ pct(cohort.rate_pct) }}</td>
-<td data-label="Wilson 95%">{{ interval(cohort.wilson_lo_pct, cohort.wilson_hi_pct) }}</td>
-<td data-label="Source">{{ source_cell(cohort.source) }}</td>
+{% for o in example.naive %}
+<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn }}" data-ref="{{ o.source_index }}" data-own="true" data-measured="true" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}">
+<td data-label="Molecule and cohort">{{ example.inn }} {{ o.trial_id }} {{ o.cohort_key | join(' / ') }}{{ small_flag(o) }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}{% if o.assay_description or o.assay_sensitivity %}<span class="context-assay">ADA assay: {{ o.assay_description or "Not reported" }}{% if o.assay_sensitivity %}; sensitivity or calculation {{ o.assay_sensitivity }}{% endif %}</span>{% endif %}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
 <td data-label="Detail">{% if example.href %}<a class="fig1c-detail-link" href="{{ example.href }}">{{ example.inn }} baseline detail</a>{% else %}<span class="missing-value">Not linkable</span>{% endif %}</td>
 </tr>
 {% endfor %}
 {% else %}
-<tr class="fig1c-row" data-molecule="{{ example.label }}">
-<td data-label="Molecule and cohort">{{ example.label }}</td>
-<td data-label="ADA x / n" colspan="5">No selected therapeutic-naive baseline cohort for this molecule in this snapshot.</td>
+<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn or '' }}" data-own="{{ 'true' if example.own else 'false' }}" data-ambiguous="{{ 'true' if example.ambiguous else 'false' }}" data-measured="false">
+<td data-label="Molecule and cohort">{% if example.names %}{{ example.names | join(" / ") }}{% else %}{{ example.label }}{% endif %}</td>
+<td data-label="Product" colspan="7">{% if example.ambiguous %}Distinct exact-case source spellings are not merged; this Figure 1C reference has no single assessed identity, so no measurement or link is shown.{% elif example.own and example.baseline_hidden %}The therapeutic-naive baseline is hidden. Enable "Include therapeutic-naive baseline" to review this molecule's selected cohorts.{% elif example.own %}No selected therapeutic-naive baseline cohort is shown for this molecule under the active filters.{% elif example.names %}Measurements for this molecule are shown only on its own assessed INN page.{% else %}No assessed INN matches this Figure 1C name in this snapshot.{% endif %}</td>
+<td data-label="Detail">{% if example.href %}<a class="fig1c-detail-link" href="{{ example.href }}">Open {{ example.inn }} baseline detail</a>{% else %}<span class="missing-value">Not linkable</span>{% endif %}</td>
 </tr>
 {% endif %}
 {% endfor %}

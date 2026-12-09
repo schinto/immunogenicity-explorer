@@ -984,8 +984,23 @@ input:focus-visible {
 }
 
 .e1-relation-link,
-.cohort-source-link {
+.cohort-source-link,
+.fig1c-detail-link {
   color: var(--accent);
+}
+
+.context-assay {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.fig1c-detail-link {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 2px 4px;
 }
 
 @media (max-width: 720px) {

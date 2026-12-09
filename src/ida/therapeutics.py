@@ -1040,53 +1040,67 @@ def _fig1c_name(label: str, alias: str, inn: str) -> bool:
     return label.startswith("Denileukin") and folded.startswith("denileukin ")
 
 
-def _fig1c(snapshot: Snapshot, index: IdentityIndex):
-    """Recompute the four Figure 1C examples from the validated snapshot.
+def _fig1c(
+    snapshot: Snapshot,
+    index: IdentityIndex,
+    entry: TherapeuticIdentity,
+    ordered: list[ProjectedRow],
+    baseline_enabled: bool,
+) -> list[dict[str, Any]]:
+    """Recompute the four Figure 1C examples for this page without leakage.
 
-    Each example carries the selected therapeutic-naive baseline cohorts and
-    their own source context. Nothing is quoted from the paper and nothing is
-    pooled across cohorts.
+    A measurement is attached only when the example names exactly one assessed
+    INN, that INN is this page's exact identity, and the row survives the
+    active filters and the permitted partition. Other molecules stay name-only
+    references. Case variants and slug collisions have no single identity and
+    therefore no measurement and no link. Nothing is quoted from the paper and
+    nothing is pooled across cohorts.
     """
     examples: list[dict[str, Any]] = []
     for label, alias in FIG1C_EXAMPLES:
-        matched_inn: str | None = None
-        naive: list[dict[str, Any]] = []
-        exposed = 0
-        for row in snapshot.rows:
-            inn = _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name"))
-            if inn is None or not _fig1c_name(label, alias, inn):
-                continue
-            matched_inn = inn
-            derived = row.derived
-            if not derived.get("selected_timepoint") or derived.get("identity_issue") is not None:
-                continue
-            if derived.get("exposure") == "exposed":
-                exposed += 1
-            elif derived.get("exposure") == "naive" and derived.get("cohort_key"):
-                observation = observation_panel(row)
-                naive.append(
-                    {
-                        "ref": row.source_index,
-                        "trial_id": observation["trial_id"],
-                        "cohort_key": observation["cohort_key"],
-                        "x": observation["x"],
-                        "n": observation["n"],
-                        "rate_pct": observation["rate_pct"],
-                        "wilson_lo_pct": observation["wilson_lo_pct"],
-                        "wilson_hi_pct": observation["wilson_hi_pct"],
-                        "small": observation["small"],
-                        "source": observation["source"],
-                    }
-                )
-        naive.sort(key=lambda item: item["ref"])
-        target = index.entry_for_inn(matched_inn) if matched_inn is not None else None
+        matches = sorted(
+            {
+                inn
+                for row in snapshot.rows
+                if (inn := _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name")))
+                is not None
+                and _fig1c_name(label, alias, inn)
+            }
+        )
+        if len(matches) > 1:
+            examples.append(
+                {
+                    "label": label,
+                    "inn": None,
+                    "names": matches,
+                    "ambiguous": True,
+                    "own": False,
+                    "href": None,
+                    "naive": [],
+                    "baseline_hidden": False,
+                    "filtered_empty": False,
+                }
+            )
+            continue
+        inn = matches[0] if matches else None
+        target = index.entry_for_inn(inn) if inn is not None else None
+        own = inn is not None and inn == entry.inn
+        naive = (
+            [observation_panel(row) for row in ordered if row.derived.get("exposure") == "naive"]
+            if own
+            else []
+        )
         examples.append(
             {
                 "label": label,
-                "inn": matched_inn,
+                "inn": inn,
+                "names": [inn] if inn is not None else [],
+                "ambiguous": False,
+                "own": own,
                 "href": f"{target.href}?baseline=1" if target is not None else None,
-                "exposed_cohorts": exposed,
                 "naive": naive,
+                "baseline_hidden": own and not baseline_enabled,
+                "filtered_empty": own and baseline_enabled and not naive,
             }
         )
     return examples
@@ -1165,7 +1179,7 @@ def build_therapeutic_projection(
         "panels": panels,
         "observations": observations,
         "timepoints": timepoints_by_ref,
-        "fig1c": _fig1c(snapshot, index),
+        "fig1c": _fig1c(snapshot, index, entry, ordered, filters.baseline),
         "tier": _tier(visible),
         "descriptive_caveat": _tier(visible) != "within-product",
     }
