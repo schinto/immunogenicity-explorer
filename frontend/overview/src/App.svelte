@@ -3822,7 +3822,11 @@
   @media (max-width: 767px) {
     #overview-sections {
       overflow-x: auto;
-      scrollbar-width: thin;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    #overview-sections::-webkit-scrollbar {
+      display: none;
     }
     #section-scroll-cue {
       display: none;

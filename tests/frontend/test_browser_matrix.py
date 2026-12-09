@@ -178,7 +178,10 @@ def assert_common_state(page: Any, state: str, width: int) -> None:
 def assert_control_names(names: dict[str, Any], state: str) -> None:
     """Assert the engine-computed roles and names of the controls of one state."""
     assert names["navigation"] == {"role": "link", "name": "Cohorts"}
-    assert names["doi"] == {"role": "link", "name": DOI_TEXT}
+    assert names["doi"] == {
+        "role": "link",
+        "name": f"{DOI_TEXT} (opens in a new tab)",
+    }
     if state == "503":
         assert names["inn"] is None
         assert names["reset"] is None
