@@ -93,5 +93,6 @@ src/ida/        application code (package "ida")
 tests/          pytest; tests/fixtures/ contains small CSV excerpts
 scripts/        helper scripts (data retrieval)
 specs/          specs, frozen. specs/TEMPLATE.md is the template.
+docs/research/  background research notes. Not binding; a spec is never derived from them.
 data/idc/       raw data, not in the repo
 ```
