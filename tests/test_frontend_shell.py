@@ -182,7 +182,7 @@ def doi_links(html: str) -> list[dict[str, str]]:
     return [
         {"text": text.strip(), **tag_attributes(raw)}
         for raw, text in re.findall(r"<a\b([^>]*)>(.*?)</a>", without_comments(html), re.S)
-        if text.strip() == DOI
+        if text.strip().startswith(DOI)
     ]
 
 
@@ -408,7 +408,7 @@ def test_ac19_footer_doi_link_follows_the_external_link_contract(
     anchors = [
         (tag_attributes(raw), text)
         for raw, text in re.findall(r"<a\b([^>]*)>(.*?)</a>", inner, re.S)
-        if text.strip() == DOI
+        if text.strip().startswith(DOI)
     ]
     assert len(anchors) == 1, "the footer links the DOI exactly once"
     attributes, _ = anchors[0]
@@ -416,12 +416,23 @@ def test_ac19_footer_doi_link_follows_the_external_link_contract(
     assert attributes["target"] == "_blank"
     assert attributes["rel"] == "noopener noreferrer"
 
-    anchor = (
-        f'<a class="doi-link" href="{DOI_URL}" target="_blank" rel="noopener noreferrer">{DOI}</a>'
+    # The fixed destination and visible identifier are checked above; the cue
+    # now lives inside the same anchor (asserted below).
+    # The cue lives inside the existing anchor: a local decorative icon plus
+    # visually hidden wording, never a second focusable control or an adjacent
+    # long hint text.
+    cue_match = re.search(r'<a class="doi-link"[^>]*>(.*?)</a>', inner, re.S)
+    assert cue_match is not None
+    anchor_inner = cue_match.group(1)
+    assert DOI in anchor_inner
+    assert '<svg class="new-tab-icon" aria-hidden="true"' in anchor_inner, (
+        "the footer anchor carries the compact local new-tab icon"
     )
-    assert anchor in inner, "the footer keeps the fixed destination and visible identifier"
-    assert f'{anchor}<span class="methods-new-tab"> {NEW_TAB_CUE}</span>' in inner, (
-        "the new-tab wording must follow the DOI link"
+    assert f'<span class="methods-new-tab"> {NEW_TAB_CUE}</span>' in anchor_inner, (
+        "the new-tab wording must live inside the DOI anchor"
+    )
+    assert f'</a><span class="methods-new-tab"> {NEW_TAB_CUE}</span>' not in inner, (
+        "the cue must not sit beside the anchor as a second element"
     )
     assert NEW_TAB_CUE in footer_text(html)
 

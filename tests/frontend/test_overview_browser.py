@@ -10647,8 +10647,11 @@ def _assert_c3_comparison_caveat(page: Any) -> None:
     parsed = urlsplit(href)
     assert parsed.path == "/about/methods"
     assert parsed.fragment == "ref-5"
-    # A citation elsewhere (C4, or the Methods document itself) is not C3 evidence.
-    assert page.locator("#panel-c4 .caveat a[href='/about/methods#ref-5']").count() == 0
+    # A citation elsewhere (C4, or the Methods document itself) is not C3
+    # evidence: C3 owns exactly this one link, and the C4 sides carry their own.
+    assert c3.locator("a[href='/about/methods#ref-5']").count() == 1
+    for side in page.locator("#panel-c4 .c4-side[data-c4-side]").all():
+        assert side.locator(".caveat a[href='/about/methods#ref-5']").count() == 1
 
 
 def test_c3_comparison_caveat_attributes_the_fda_guidance_when_viewed_filtered(
@@ -10675,5 +10678,288 @@ def test_c3_comparison_caveat_attributes_the_fda_guidance_when_viewed_filtered(
     assert chip_text.count() == 1
     assert chip_text.inner_text().strip() == chip_label
     _assert_c3_comparison_caveat(page)
+    assert loopback_guard.blocked == []
+    page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Revision 5 owner-reported iPhone display defects
+# ---------------------------------------------------------------------------
+
+
+def _svg_text_report(page: Any, selector: str) -> dict[str, Any]:
+    """Painted SVG text bounds of one chart host, in CSS pixels."""
+    report = page.evaluate(
+        """(sel) => {
+            const host = document.querySelector(sel);
+            if (!host) return null;
+            const box = host.getBoundingClientRect();
+            const texts = [...host.querySelectorAll('svg text')].map((node) => {
+                const r = node.getBoundingClientRect();
+                return {
+                    text: node.textContent.trim(),
+                    x: r.x, y: r.y, width: r.width, height: r.height,
+                    transform: node.getAttribute('transform'),
+                };
+            });
+            return {box: {x: box.x, y: box.y, width: box.width, height: box.height}, texts};
+        }""",
+        selector,
+    )
+    assert report is not None, selector
+    return report
+
+
+def test_c4_each_side_attributes_the_fda_guidance(
+    chromium_browser: Any, overview_server: str, loopback_guard: Any
+) -> None:
+    """R10/AC14: both C4 sides carry a visible, panel-scoped FDA citation."""
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_ready(page)
+    sides = page.locator("#panel-c4 .c4-side[data-c4-side]")
+    assert sides.count() == 2
+    for side in sides.all():
+        assert side.locator(".tier").is_visible()
+        caveat = side.locator(".caveat")
+        assert caveat.is_visible()
+        text = " ".join(caveat.inner_text().split())
+        assert (
+            "Differences in assay methods preclude meaningful comparisons across products." in text
+        )
+        assert "FDA draft labeling guidance" in text
+        link = caveat.locator("a[href='/about/methods#ref-5']")
+        assert link.count() == 1 and link.is_visible()
+        assert link.inner_text().strip() == "[5]"
+    within = page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']")
+    assert "dose and schedule" in " ".join(within.inner_text().lower().split())
+    assert "matching trials" in page.locator("#c4-totals").inner_text()
+
+    # The single-route view keeps the across-studies side and its citation even
+    # though no within-trial contrast remains.
+    page.goto(f"{overview_server}/overview?route=Intravenous&baseline=1", wait_until="load")
+    wait_ready(page)
+    across = page.locator("#panel-c4 .c4-side[data-c4-side='across-studies']")
+    assert across.count() == 1 and across.locator(".caveat").is_visible()
+    assert across.locator(".caveat a[href='/about/methods#ref-5']").count() == 1
+    assert page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']").count() == 0
+    assert loopback_guard.blocked == []
+    page.context.close()
+
+
+def test_phone_charts_paint_signed_ticks_units_and_series_keys(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+) -> None:
+    """R4/R6/AC14: readable painted axes, signed ticks and visible shape keys."""
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_ready(page)
+
+            diff = _svg_text_report(page, "#c4-difference-chart")
+            title = [t for t in diff["texts"] if t["text"] == "SC minus IV difference (pp)"]
+            assert len(title) == 1, (name, scheme, diff["texts"])
+            assert title[0]["width"] > 0 and title[0]["height"] > 0, (name, scheme)
+            assert title[0]["x"] >= diff["box"]["x"] - 1, (name, scheme)
+            assert (
+                title[0]["x"] + title[0]["width"] <= diff["box"]["x"] + diff["box"]["width"] + 1
+            ), (name, scheme)
+            ticks = [t for t in diff["texts"] if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", t["text"])]
+            assert len(ticks) >= 2, (name, scheme, diff["texts"])
+            for tick in ticks:
+                assert tick["width"] > 0, (name, scheme, tick)
+            for index, first in enumerate(ticks):
+                for second in ticks[index + 1 :]:
+                    overlap = not (
+                        first["x"] + first["width"] <= second["x"] + 0.5
+                        or second["x"] + second["width"] <= first["x"] + 0.5
+                    )
+                    assert not overlap, (name, scheme, first, second)
+            assert page.evaluate(
+                "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
+            ), (name, scheme)
+
+            strip = _svg_text_report(page, "#c4-chart")
+            unit = [t for t in strip["texts"] if t["text"] == "ADA frequency at a timepoint (%)"]
+            assert len(unit) == 1 and unit[0]["width"] > 0, (name, scheme, strip["texts"])
+            assert (
+                unit[0]["x"] >= strip["box"]["x"] - 1
+                and unit[0]["x"] + unit[0]["width"] <= strip["box"]["x"] + strip["box"]["width"] + 1
+            ), (name, scheme)
+            key = page.locator("#c4-shape-key")
+            assert key.is_visible(), (name, scheme)
+            key_text = " ".join(key.inner_text().split())
+            assert "Small cohort (n < 10)" in key_text and "Other cohort" in key_text
+            assert key.locator("svg.key-triangle path").count() == 1
+            assert key.locator("svg.key-circle circle").count() == 1
+            series = json.loads(page.locator("#c4-chart").get_attribute("data-series") or "[]")
+            assert any(entry["symbol"] == "triangle" and entry["data"] for entry in series), (
+                name,
+                scheme,
+            )
+            assert any(entry["symbol"] == "circle" and entry["data"] for entry in series), (
+                name,
+                scheme,
+            )
+
+            c5 = _svg_text_report(page, "#c5-chart")
+            painted = {t["text"] for t in c5["texts"] if t["width"] > 0}
+            assert "Cohort count" in painted, (name, scheme, painted)
+            assert "Median ADA frequency at a timepoint (%)" in painted, (name, scheme, painted)
+            c5_key = page.locator("#c5-series-key")
+            assert c5_key.is_visible(), (name, scheme)
+            c5_text = " ".join(c5_key.inner_text().split())
+            assert "Cohort count" in c5_text and "Median ADA frequency" in c5_text
+            assert c5_key.locator(".key-bar").is_visible(), (name, scheme)
+            assert c5_key.locator(".key-dot").is_visible(), (name, scheme)
+            assert "* zu wenige Kohorten" in page.locator("#c5-sparse-note").inner_text()
+            page.context.close()
+
+
+def test_phone_observations_stack_with_readable_markers(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+) -> None:
+    """AC14/AC24/AC29: stacked single table, painted labels, honest markers."""
+    observations = _observation_rows(overview_server)
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        for scheme in ("light", "dark"):
+            page = phone_page(playwright_instance, engine, name, scheme=scheme)
+            page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+            wait_details(page)
+            assert page.locator("#observations-table").count() == 1, (name, scheme)
+            assert page.evaluate(
+                """() => {
+                    let node = document.querySelector('#observations-table');
+                    while (node) {
+                        if (node.scrollWidth > node.clientWidth + 1
+                            && getComputedStyle(node).overflowX !== 'visible') return false;
+                        node = node.parentElement;
+                    }
+                    return document.documentElement.scrollWidth <= window.innerWidth + 1;
+                }"""
+            ), (name, scheme)
+            headers = page.locator("#observations-table thead th")
+            assert headers.count() == 7, (name, scheme)
+            for header in headers.all():
+                assert header.get_attribute("scope") == "col", (name, scheme)
+
+            rendered = page.evaluate(
+                """() => [...document.querySelectorAll('#observations-table tbody tr')].map(
+                    (tr) => ({
+                        ref: tr.dataset.ref,
+                        cells: [...tr.querySelectorAll('th, td')].map((cell) => {
+                            const r = cell.getBoundingClientRect();
+                            return {
+                                label: getComputedStyle(cell, '::before').content,
+                                top: r.top, left: r.left, right: r.right,
+                                text: cell.textContent.trim(),
+                            };
+                        }),
+                    })
+                )"""
+            )
+            assert rendered, (name, scheme)
+            for row in rendered:
+                tops = [cell["top"] for cell in row["cells"]]
+                assert tops == sorted(tops) and len(set(tops)) == len(tops), (name, scheme, row)
+                for cell in row["cells"]:
+                    assert cell["label"] not in ("none", "normal", '""'), (name, scheme, cell)
+                ref = int(row["ref"])
+                wanted = observations[ref]
+                source_cell = row["cells"][4]
+                small_cell = row["cells"][5]
+                if wanted["source_rate_pct"] is None:
+                    assert "No flagged comparison" in source_cell["text"], (name, scheme, row)
+                else:
+                    assert f"{wanted['source_rate_pct']:.2f}%" in source_cell["text"], (
+                        name,
+                        scheme,
+                        row,
+                    )
+                if wanted["small"]:
+                    assert "Small cohort (n < 10)" in small_cell["text"], (name, scheme, row)
+                else:
+                    assert "Not a small cohort" in small_cell["text"], (name, scheme, row)
+            page.context.close()
+
+
+def test_phone_section_row_cue_appears_and_clears_at_the_end(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+) -> None:
+    """AC26/AC29: a visible affordance names offscreen sections and retreats."""
+    for name, engine in (("chromium", chromium_browser), ("webkit", webkit_browser)):
+        page = phone_page(playwright_instance, engine, name)
+        page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+        wait_ready(page)
+        metrics = page.evaluate(
+            """() => {
+                const n = document.getElementById('overview-sections');
+                return {scrollWidth: n.scrollWidth, clientWidth: n.clientWidth,
+                        overflowing: n.dataset.overflowing};
+            }"""
+        )
+        assert metrics["scrollWidth"] > metrics["clientWidth"], (name, metrics)
+        assert metrics["overflowing"] == "true", (name, metrics)
+        cue = page.locator("#section-scroll-cue")
+        assert cue.is_visible(), name
+        assert cue.get_attribute("aria-hidden") == "true"
+        assert page.locator("#overview-sections [aria-current]").count() == 0
+        page.evaluate(
+            """() => {
+                const n = document.getElementById('overview-sections');
+                n.scrollLeft = n.scrollWidth;
+                n.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        page.wait_for_function(
+            "() => document.querySelector('#overview-sections').dataset.overflowing === 'false'"
+        )
+        assert not cue.is_visible(), (name, "the cue must retreat at the scroll end")
+        link = page.locator("#overview-sections a[href='#panel-c7']")
+        link.scroll_into_view_if_needed()
+        link.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => document.activeElement.id === 'panel-c7-title'")
+        assert page.evaluate(
+            "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
+        ), name
+        page.context.close()
+
+
+def test_overview_external_links_paint_a_local_new_tab_cue(
+    chromium_browser: Any, overview_server: str, loopback_guard: Any
+) -> None:
+    """AC19: visible decorative icon, hidden wording, computed accessible name."""
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_details(page)
+    anchors = page.locator("#panel-c4 a[target='_blank']")
+    assert anchors.count() >= 1
+    for index in range(anchors.count()):
+        anchor = anchors.nth(index)
+        assert anchor.get_attribute("rel") == "noopener noreferrer"
+        icon = anchor.locator("svg.new-tab-icon")
+        assert icon.count() == 1, index
+        assert icon.is_visible(), index
+        assert icon.get_attribute("aria-hidden") == "true"
+        hint = anchor.locator("span.visually-hidden")
+        assert hint.count() == 1, index
+        box = hint.bounding_box()
+        assert box is not None and box["width"] <= 1 and box["height"] <= 1, (index, box)
+        assert "opens in a new tab" in hint.inner_text()
+    named = page.get_by_role("link", name=re.compile(r"\(opens in a new tab\)$"))
+    assert named.count() >= 1
     assert loopback_guard.blocked == []
     page.context.close()

@@ -1356,3 +1356,46 @@ def test_ac4_phone_filter_names_labels_and_placeholders(
         locator = page.locator(f"#{field}")
         assert locator.get_attribute("placeholder") == placeholder
         assert locator.get_attribute("name") == field
+
+
+def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
+    phone_page: Any,
+    open_page: Any,
+    browser: Any,
+    playwright_session: Any,
+    live_server: str,
+) -> None:
+    """AC19: shared footer and Methods anchors paint an icon and are named."""
+    for path in ("/", "/about/methods"):
+        goto(phone_page, f"{live_server}{path}")
+        if path == "/":
+            wait_for_state(phone_page)
+        else:
+            phone_page.wait_for_selector("#bibliography")
+        anchors = phone_page.locator("a[target='_blank']")
+        assert anchors.count() >= 1, path
+        for index in range(anchors.count()):
+            anchor = anchors.nth(index)
+            icon = anchor.locator("svg.new-tab-icon")
+            assert icon.count() == 1, (path, index)
+            assert icon.is_visible(), (path, index)
+            assert icon.get_attribute("aria-hidden") == "true", (path, index)
+            hidden = anchor.locator(".methods-new-tab")
+            assert hidden.count() == 1, (path, index)
+            box = hidden.bounding_box()
+            assert box is not None and box["width"] <= 1 and box["height"] <= 1, (path, index, box)
+            node = aria_node(phone_page, "a[target='_blank']", index)
+            assert node is not None, (path, index)
+            assert node["role"] == "link", (path, index, node)
+            assert node["name"].endswith("(opens in a new tab)"), (path, index, node)
+        assert_no_horizontal_scroll(layout(phone_page), f"{path} new-tab cue")
+
+    # The 503 shell renders the same shared footer cue and computed name.
+    page = phone_page_for(browser, playwright_session, open_page, "chromium", unavailable=True)
+    goto(page, f"{live_server}/")
+    page.wait_for_selector("#unavailable")
+    assert page.locator(".doi-link svg.new-tab-icon").count() == 1
+    assert page.locator(".doi-link svg.new-tab-icon").is_visible()
+    node = aria_node(page, ".doi-link")
+    assert node is not None and "opens in a new tab" in node["name"]
+    page.context.close()
