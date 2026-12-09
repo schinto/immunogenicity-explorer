@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+{# The image build replaces this token with the manifest-selected stylesheet;
+   without a built bundle the whole link is removed rather than left broken. #}
+<link id="overview-styles" rel="stylesheet" href="/assets/overview/__OVERVIEW_CSS_FILE__">
+<h1>Overview</h1>
+<p id="context-notice">{{ context_notice_text }}</p>
+<div id="overview-dashboard" data-overview-shell="js-first"></div>
+{# The image build replaces this token with the content-addressed entry file
+   resolved from the installed Vite manifest, so the shell never hardcodes a
+   chunk name. See the manifest step in Dockerfile. #}
+<script type="module" src="/assets/overview/__OVERVIEW_ENTRY_FILE__"></script>
+<noscript>
+<p id="no-script-notice">The overview dashboard requires JavaScript. Without it, use the cohort table or download the pinned IDC archive.</p>
+<p id="no-script-links"><a id="cohort-table-link" href="/">Open the cohort table</a> · <a id="dataset-download-link" href="https://codeload.github.com/Immunogenicity-Database-Collaborative/IDC-DB/zip/f5a381206c37585b1fd2f120d9b188c86360534a">Pinned IDC archive download</a></p>
+</noscript>
+{% endblock %}
