@@ -144,6 +144,16 @@
 <label for="filter-year-to">Year to</label>
 <input type="number" id="filter-year-to" name="year_to" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_to or '' }}" placeholder="All years">
 </div>
+{% if p.panels.e4 %}
+<div class="filter-field">
+<label for="filter-comparison">E4 presentation</label>
+<select id="filter-comparison" name="comparison">
+<option value="both"{% if filters.comparison == "both" %} selected{% endif %}>Both</option>
+<option value="head-to-head"{% if filters.comparison == "head-to-head" %} selected{% endif %}>Head-to-head only</option>
+<option value="originator-only"{% if filters.comparison == "originator-only" %} selected{% endif %}>Originator only</option>
+</select>
+</div>
+{% endif %}
 <button type="submit">Apply filters</button>
 <a class="reset-link" href="{{ controls.reset_href }}">Reset</a>
 </form>
@@ -377,6 +387,64 @@
 </section>
 <details id="why-e3" class="why-view"><summary aria-label="Why this view? Panel E3 exposed and therapeutic-naive baseline">Why this view?</summary><p>Exposed and therapeutic-naive baseline observations are separate partitions and are never pooled. Each member is an observed timepoint proportion with `x/n` and a Wilson interval; where naive positivity is recorded it is described as pre-existing ADA, without any `elevated` cutoff, ordering or clinical threshold. This view cannot establish treatment-emergent incidence, a causal effect or a cross-molecule ordering. Traceable to IDC Fig. 1C; see <a href="/about/methods#methods-terms">Methods: Terms</a> and <a href="/about/methods#methods-xn">Methods: How to read x/n</a>.</p></details>
 </section>
+{% if p.panels.e4 %}
+<section id="panel-e4" aria-labelledby="e4-heading">
+<h2 id="e4-heading">E4 Reference and biosimilars</h2>
+<p id="e4-mode" data-mode="{{ p.panels.e4.mode }}">Presentation: {{ p.panels.e4.mode }}.</p>
+<p id="e4-caveat" class="design-caveat">These are within-trial observations, not a prediction of immunogenicity and not an equivalence or biosimilarity conclusion. Assay design, antigen source, dose, schedule and population differ between arms and trials; early trials sit in a different era. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+<section id="e4-head-to-head" aria-labelledby="e4-head-to-head-heading">
+<h3 id="e4-head-to-head-heading">Biosimilar versus its reference product</h3>
+<p id="e4-head-to-head-tier" data-tier="{{ p.panels.e4.head_to_head_tier }}">Design tier: {{ p.panels.e4.head_to_head_tier }}.</p>
+{% if p.panels.e4.head_to_head %}
+<table class="evidence-table" id="e4-pairs">
+<caption>Eligible same-trial, same-ADA-target product pairs in distinct parsed arms; the difference is biosimilar minus reference in percentage points</caption>
+<thead><tr><th scope="col">Trial and year</th><th scope="col">ADA target</th><th scope="col">Biosimilar arm</th><th scope="col">Reference arm</th><th scope="col">Difference (pp)</th></tr></thead>
+<tbody>
+{% for pair in p.panels.e4.head_to_head %}{% set bio = p.observations[pair.biosimilar] %}{% set ref = p.observations[pair.reference] %}
+<tr class="e4-pair-row" data-trial-id="{{ pair.trial_id }}" data-year="{{ pair.year }}" data-ada-target="{{ pair.ada_target }}" data-biosimilar-id="{{ pair.biosimilar_id }}" data-reference-id="{{ pair.reference_id }}" data-biosimilar="{{ pair.biosimilar }}" data-reference="{{ pair.reference }}" data-difference-pp="{{ pair.difference_pp }}">
+<th scope="row" data-label="Trial and year">{{ pair.trial_id }}{% if pair.year != "~missing" %} ({{ pair.year }}){% endif %}</th>
+<td data-label="ADA target">{{ pair.ada_target }}</td>
+<td data-label="Biosimilar arm"><span class="e4-product" data-product-id="{{ pair.biosimilar_id }}">{{ pair.biosimilar_id }}</span> {{ ratio(bio.x, bio.n) }}{{ small_flag(bio) }}; {{ pct(bio.rate_pct) }}; Wilson {{ interval(bio.wilson_lo_pct, bio.wilson_hi_pct) }}; {{ source_cell(bio.source) }}</td>
+<td data-label="Reference arm"><span class="e4-product" data-product-id="{{ pair.reference_id }}">{{ pair.reference_id }}</span> {{ ratio(ref.x, ref.n) }}{{ small_flag(ref) }}; {{ pct(ref.rate_pct) }}; Wilson {{ interval(ref.wilson_lo_pct, ref.wilson_hi_pct) }}; {{ source_cell(ref.source) }}</td>
+<td data-label="Difference (pp)"><span class="e4-difference{% if pair.difference_pp == 0 %} e4-zero{% endif %}">{{ "%.2f"|format(pair.difference_pp) }} pp{% if pair.difference_pp == 0 %} (zero){% endif %}</span></td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p id="e4-difference-note" class="design-caveat">A pair is eligible only when both arms carry an exact count-derived rate; no difference interval is drawn. A zero difference is marked and is still only this trial's observation.</p>
+{% else %}
+<p id="e4-head-to-head-empty">No eligible head-to-head pair matches these filters. Eligibility itself is decided on the unfiltered snapshot, so filtering never reclassifies a trial.</p>
+{% endif %}
+</section>
+<section id="e4-originator" aria-labelledby="e4-originator-heading">
+<h3 id="e4-originator-heading">Originator-only trials</h3>
+<p id="e4-originator-tier" data-tier="{{ p.panels.e4.originator_only_tier }}">Design tier: {{ p.panels.e4.originator_only_tier }}.</p>
+{% if p.panels.e4.originator_only %}
+<table class="evidence-table" id="e4-originator-cohorts">
+<caption>Selected reference-product cohorts in trials where no biosimilar of that reference is recorded</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source</th></tr></thead>
+<tbody>
+{% for ref in p.panels.e4.originator_only %}{% set o = p.observations[ref] %}
+<tr class="e4-originator-row" data-ref="{{ ref }}" data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p id="e4-originator-note" class="design-caveat">Originator-only means no biosimilar of that reference product is recorded in the trial in the unfiltered snapshot. A missing or filtered-out rate never reclassifies the trial.</p>
+{% else %}
+<p id="e4-originator-empty">No originator-only cohort is shown for this presentation.</p>
+{% endif %}
+</section>
+<details id="why-e4" class="why-view"><summary aria-label="Why this view? Panel E4 reference and biosimilars">Why this view?</summary><p>Only a biosimilar labelled Yes whose joined progeny is a reference labelled No in the same assessed INN, trial and exact ADA target, in distinct parsed arms, forms a pair. Different products, trials and ADA targets are never pooled, and no cross-trial matching happens. The difference is biosimilar minus reference in percentage points, computed from exact counts; the result describes this trial's arms and is not a causal, era, equivalence or biosimilarity estimate. Traceable to IDC Figs. 5B&#8211;5I; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
+</section>
+{% endif %}
 {% if p.panels.e5 %}
 <section id="panel-e5" aria-labelledby="e5-heading">
 <h2 id="e5-heading">E5 Indication categories</h2>
@@ -405,6 +473,35 @@
 </table>
 <p id="e5-limitations" class="design-caveat">Indication category, immune status and co-medication can overlap across these cohorts, so category differences are descriptive and are not an indication effect estimate. Categories are taken from the unfiltered selected exposed cohorts; the missing category stays visible but never satisfies the two-category threshold on its own. IDC references <a href="/about/methods#ref-1">[1]</a> <a href="/about/methods#ref-2">[2]</a>; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p>
 <details id="why-e5" class="why-view"><summary aria-label="Why this view? Panel E5 indication categories">Why this view?</summary><p>This view shows selected exposed cohorts grouped by exact indication category, missing last. Indication, immune status and co-medication overlap across cohorts, so it cannot establish an indication effect, a category ordering or a pooled rate; it is a descriptive distribution only. Traceable to IDC Figs. 4D&#8211;E; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
+</section>
+{% endif %}
+{% if p.panels.e6 %}
+<section id="panel-e6" aria-labelledby="e6-heading">
+<h2 id="e6-heading">E6 Route within trial</h2>
+<p id="e6-tier" data-tier="{{ p.panels.e6.tier }}">Design tier: {{ p.panels.e6.tier }}.</p>
+<p id="e6-caveat" class="design-caveat">Within-trial route groups reuse the overview's C4 matching, conflict exclusion, membership, order and exact percentage-point difference; this panel neither adds a new estimator nor pools arms across trials. Even within a trial the arms can differ in dose, schedule and product, so the contrast is descriptive and not causal. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+{% if p.panels.e6.contrasts %}
+<table class="evidence-table" id="e6-contrasts">
+<caption>Within-trial route contrasts from C4's own rule: each side lists its contributing arms with x / n, and the difference is SC minus IV in percentage points</caption>
+<thead><tr><th scope="col">Trial and ADA target</th><th scope="col">Subcutaneous arms</th><th scope="col">Intravenous arms</th><th scope="col">SC median (%)</th><th scope="col">IV median (%)</th><th scope="col">Difference (pp)</th><th scope="col">Group note</th></tr></thead>
+<tbody>
+{% for contrast in p.panels.e6.contrasts %}
+<tr class="e6-contrast-row" data-trial-id="{{ contrast.trial_id }}" data-inn="{{ contrast.inn }}" data-ada-target="{{ contrast.ada_target }}" data-sc="{{ contrast.sc | join(',') }}" data-iv="{{ contrast.iv | join(',') }}" data-difference-pp="{{ contrast.difference_pp }}" data-all-arms-small="{{ 'true' if contrast.all_arms_small else 'false' }}">
+<th scope="row" data-label="Trial and ADA target">{{ contrast.trial_id }} · {{ contrast.ada_target }}</th>
+<td data-label="Subcutaneous arms">{% for ref in contrast.sc %}{% set o = p.observations[ref] %}<span class="e6-arm" data-ref="{{ ref }}" data-n="{{ o.n if o.n is not none else '' }}">{{ product_cell(o) }} {{ ratio(o.x, o.n) }}{{ small_flag(o) }} {{ source_cell(o.source) }}{% if not loop.last %}; {% endif %}</span>{% endfor %}</td>
+<td data-label="Intravenous arms">{% for ref in contrast.iv %}{% set o = p.observations[ref] %}<span class="e6-arm" data-ref="{{ ref }}" data-n="{{ o.n if o.n is not none else '' }}">{{ product_cell(o) }} {{ ratio(o.x, o.n) }}{{ small_flag(o) }} {{ source_cell(o.source) }}{% if not loop.last %}; {% endif %}</span>{% endfor %}</td>
+<td data-label="SC median (%)">{{ "%.2f"|format(contrast.sc_median_pct) }}</td>
+<td data-label="IV median (%)">{{ "%.2f"|format(contrast.iv_median_pct) }}</td>
+<td data-label="Difference (pp)">{{ "%.2f"|format(contrast.difference_pp) }}</td>
+<td data-label="Group note">{% if contrast.all_arms_small %}<span class="small-group-label" id="e6-small-{{ loop.index }}">Small cohorts (all arms n &lt; 10)</span>{% else %}<span class="not-small-group">Not all arms below 10 patients</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p id="e6-no-match">No eligible within-trial route contrast matches these filters. Matching uses only the exact Subcutaneous and Intravenous routes; a route disagreement excludes its arm from matching even when the disagreeing row is hidden.</p>
+{% endif %}
+<details id="why-e6" class="why-view"><summary aria-label="Why this view? Panel E6 route within trial">Why this view?</summary><p>This panel renders the same C4 comparison list the overview uses, scoped to this assessed INN and the current scientific filters. C4's matching, global pre-filter conflicts, membership, order, medians and exact percentage-point difference are reused unchanged; no separate estimator is introduced. The small-group note appears only when every contributing SC and IV arm has fewer than 10 patients. Traceable to IDC Figs. 2 and 5; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
 </section>
 {% endif %}
 <section id="panel-e7" aria-labelledby="e7-heading">

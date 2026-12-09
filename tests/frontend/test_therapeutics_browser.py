@@ -833,3 +833,119 @@ def test_fig1c_example_links_are_44_px_and_activate_by_touch_and_keyboard(
         page.keyboard.press("Enter")
     assert page.url.endswith("/therapeutics/brolucizumab?baseline=1")
     page.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 3: E4/E6 native evidence and the shared small-group label
+# ---------------------------------------------------------------------------
+
+
+def pair_browser_snapshot() -> Snapshot:
+    """One reference/biosimilar INN with a mixed and an all-small trial."""
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
+
+    def row(
+        index: int, trial: str, arm: str, product: str, route: str, x: int, n: int
+    ) -> ProjectedRow:
+        return make_row(
+            index,
+            "Pairmab",
+            product,
+            "Pair brand",
+            trial_id=trial,
+            arm=arm,
+            route=route,
+            x=x,
+            n=n,
+            therapeutic=originator if product == "PR_0003" else biosimilar,
+        )
+
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            row(1, "CT0100", "A1", "PR_0003", "Subcutaneous", 2, 20),
+            row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 3, 9),
+            row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 9),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 9),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 8),
+            row(7, "CT0200", "A3", "PR_0003", "Intravenous", 1, 9),
+            row(8, "CT0200", "A4", "PR_0004", "Intravenous", 2, 8),
+            row(9, "CT0300", "A1", "PR_0003", "Subcutaneous", 10, 100),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def paired_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    value = pair_browser_snapshot()
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """E4 pairs, E6 C4 reuse and the single shared label are server-rendered."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert response is not None and response.status == 200
+
+    assert page.locator("#panel-e4").is_visible()
+    assert page.locator("#e4-pairs").is_visible()
+    assert page.locator("#e4-pairs tbody tr").count() == 8
+    assert page.locator("#panel-e6").is_visible()
+    assert page.locator("#e6-contrasts tbody tr").count() == 2
+
+    # Both arms expose their own x / n and a real source link.
+    assert page.locator("#e4-pairs .e4-product").count() == 16
+    assert "2 / 20" in page.locator("#e4-pairs").inner_text()
+    assert "3 / 9" in page.locator("#e4-pairs").inner_text()
+
+    # The shared label appears once, only for the all-small trial, with the
+    # same visible and accessible text used by the overview C4 list.
+    labels = page.locator("#e6-contrasts .small-group-label")
+    assert labels.count() == 1
+    assert labels.inner_text().strip() == "Small cohorts (all arms n < 10)"
+    rows = page.locator("#e6-contrasts tbody tr")
+    assert rows.nth(0).get_attribute("data-all-arms-small") == "false"
+    assert rows.nth(1).get_attribute("data-all-arms-small") == "true"
+
+    _assert_hit_areas(page, "#e4-pairs a")
+    _assert_hit_areas(page, "#e6-contrasts a")
+    assert_no_horizontal_scroll(page)
+
+
+def test_e4_mode_control_is_a_real_44_pixel_touch_target(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Changing E4's presentation keeps the URL state and every other panel."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+
+    select = page.locator("#filter-comparison")
+    box = select.bounding_box()
+    assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
+    select.select_option("originator-only")
+    with page.expect_navigation(wait_until="load"):
+        page.locator("#therapeutic-filters button[type='submit']").tap()
+    assert "comparison=originator-only" in page.url
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+    assert page.locator("#e4-pairs").count() == 0
+    assert page.locator("#e4-originator-cohorts").is_visible()
+    assert page.locator("#panel-e6").is_visible()
+    assert page.locator("#filter-comparison").input_value() == "originator-only"

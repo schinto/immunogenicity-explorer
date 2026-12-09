@@ -897,6 +897,36 @@ input:focus-visible {
   font-size: 13px;
 }
 
+/* Spec 005 slice 3: shared "all arms small" presentation and E4 zero mark. */
+.small-group-label {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.not-small-group {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.e4-zero,
+.e4-difference {
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-zero {
+  font-weight: 600;
+}
+
+.e4-product {
+  font-variant-numeric: tabular-nums;
+}
+
+.e6-arm {
+  display: inline;
+}
+
 .source-type {
   color: var(--text-secondary);
 }

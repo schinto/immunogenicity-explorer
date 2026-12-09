@@ -236,6 +236,20 @@ def _inn_evidence_links(cohorts: list[Cohort]) -> dict[str, str]:
     return links
 
 
+def _therapeutic_link_context() -> dict[str, str]:
+    """The bounded INN-to-evidence map embedded in the overview shell.
+
+    It is the same authoritative resolver output the cohort table uses: one
+    canonical same-origin URL per linkable assessed INN, no label variants and no
+    overview wire field. An unavailable snapshot only removes the optional links;
+    the shell still renders and the dashboard's own error path is unchanged.
+    """
+    index = _identity_index_or_none()
+    if index is None:
+        return {}
+    return {entry.inn: entry.href for entry in index.entries}
+
+
 def _therapeutic_snapshot() -> tuple[Snapshot | None, JSONResponse | None]:
     """Load the shared verified snapshot; a failure is the route's 503 JSON."""
     try:
@@ -496,7 +510,7 @@ def overview_page(request: Request) -> Response:
     artifact both tags are dropped and only the no-JS notice remains.
     """
     template = templates.get_template("overview.html")
-    html = template.render({"request": request})
+    html = template.render({"request": request, "therapeutic_links": _therapeutic_link_context()})
     try:
         bundle = overview_bundle()
     except OverviewBundleError:

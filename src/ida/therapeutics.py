@@ -2,10 +2,9 @@
 
 One server-owned resolver builds the assessed-INN index from A's verified
 snapshot and serves the directory, the detail routes and the cohort-table
-evidence links. Slice 2 projects the native KPI and panels E1, E2, E3, E5 and
-E7 from that same snapshot, including every original source row behind a
-selected timepoint. Panels E4, E6 and E8, the successful `/data` body and the
-enhanced view remain later slices and are deliberately absent here.
+evidence links. Slice 3 adds E4 reference/biosimilar pairs and E6's reuse of C4's
+matching; panel E8, the successful `/data` body and the enhanced view remain
+later slices and are deliberately absent here.
 
 The index is metadata about the assessed INN: it is independent of filters,
 exposure partitions, ADA availability and the success of the therapeutic join.
@@ -16,6 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, cast
 from urllib.parse import quote, urlencode
 
@@ -33,6 +33,12 @@ from ida.data_v2 import (
 #: C's frozen trial-year rule lives in the overview service; E reuses it by
 #: reference so a four-digit year means exactly the same thing on both pages.
 from ida.overview import (
+    _c4 as _overview_c4,
+)
+from ida.overview import (
+    _conflicting_arm_keys,
+    _exact_rate,
+    _fraction_to_decimal,
     _hypersensitivity_state,
     _source,
     trial_year,
@@ -406,9 +412,11 @@ def parse_detail_query(
         invalid.update({"year_from", "year_to"})
 
     comparison = values.get("comparison", "").strip() or DEFAULT_COMPARISON
-    # No E4 eligibility exists in this slice, so only the default presentation
-    # mode is accepted. A nondefault mode is rejected and never exposed.
-    if comparison not in COMPARISON_MODES or comparison != DEFAULT_COMPARISON:
+    if comparison not in COMPARISON_MODES:
+        invalid.add("comparison")
+    elif comparison != DEFAULT_COMPARISON and not _e4_eligible(entry, snapshot):
+        # Without eligible E4 the page shows none and only the default
+        # presentation is accepted; a mode-only change never reaches the page.
         invalid.add("comparison")
 
     if invalid:
@@ -1012,6 +1020,278 @@ def _e5(
     return {"eligible": True, "categories": categories}
 
 
+def _unfiltered_exposed_selected(snapshot: Snapshot, inn: str) -> list[ProjectedRow]:
+    """A's selected exposed rows for one INN, before any E filter is applied."""
+    return [
+        row
+        for row in snapshot.rows
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() == inn
+        and row.derived.get("selected_timepoint")
+        and row.derived.get("exposure") == "exposed"
+        and row.derived.get("cohort_key")
+        and row.derived.get("identity_issue") is None
+    ]
+
+
+def _row_product(row: ProjectedRow) -> str | None:
+    """The trimmed assessed product identifier, or None when it is blank."""
+    return _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))
+
+
+def _product_facts(snapshot: Snapshot, inn: str) -> dict[str, dict[str, str]]:
+    """Biosimilar and progeny facts per product of one INN, ambiguity removed.
+
+    Facts are collected from every source row of the INN. A product with an
+    unjoined row, a join issue or two disagreeing metadata values has no facts,
+    so it never participates in a pair instead of being guessed.
+    """
+    collected: dict[str, set[tuple[str, str]]] = {}
+    ambiguous: set[str] = set()
+    for row in snapshot.rows:
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() != inn:
+            continue
+        product_id = _row_product(row)
+        if product_id is None:
+            continue
+        if row.therapeutic is None or row.derived.get("therapeutic_join_issue") is not None:
+            ambiguous.add(product_id)
+            continue
+        collected.setdefault(product_id, set()).add(
+            (
+                (row.therapeutic.get("Labelled as Biosimilar?") or "").strip().casefold(),
+                (row.therapeutic.get("Progeny of") or "").strip(),
+            )
+        )
+    facts: dict[str, dict[str, str]] = {}
+    for product_id, values in collected.items():
+        if product_id in ambiguous or len(values) != 1:
+            continue
+        biosimilar, progeny = next(iter(values))
+        facts[product_id] = {"biosimilar": biosimilar, "progeny": progeny}
+    return facts
+
+
+def _ambiguous_arm_keys(snapshot: Snapshot) -> set[tuple[str, str, str]]:
+    """Exposed cohort keys carrying more than one product identifier.
+
+    The check runs over every exposed source row of the snapshot, independent of
+    timepoint selection and filters, exactly like C's conflict rule. A blank
+    product identifier is missing, not a second identity.
+    """
+    seen: dict[tuple[str, str, str], set[str]] = {}
+    for row in snapshot.rows:
+        if row.derived.get("exposure") != "exposed":
+            continue
+        cohort_key = row.derived.get("cohort_key")
+        if not isinstance(cohort_key, list):
+            continue
+        product_id = _row_product(row)
+        if product_id is None:
+            continue
+        key = (str(cohort_key[0]), str(cohort_key[1]), str(cohort_key[2]))
+        seen.setdefault(key, set()).add(product_id)
+    return {key for key, products in seen.items() if len(products) > 1}
+
+
+def _rate_or_none(row: ProjectedRow) -> Fraction | None:
+    """The exact count-derived rate C uses, or None when the pair is unusable."""
+    return _exact_rate(row)
+
+
+def _e4_pairs(
+    rows: list[ProjectedRow],
+    facts: dict[str, dict[str, str]],
+    ambiguous_arms: set[tuple[str, str, str]],
+) -> list[tuple[ProjectedRow, ProjectedRow]]:
+    """Every eligible distinct-arm biosimilar/reference pair in the given rows.
+
+    A biosimilar is labelled `Yes` and its joined progeny is a product of the
+    same assessed INN labelled `No`. Both rows must share the trial and the exact
+    ADA target, sit in distinct parsed arms, have no ambiguous arm identity and
+    contribute an exact rate. No cross-trial matching or pooling happens here.
+    """
+    pairs: dict[tuple[str, str, str, str], tuple[ProjectedRow, ProjectedRow]] = {}
+    for biosimilar_row in rows:
+        product_id = _row_product(biosimilar_row)
+        if product_id is None:
+            continue
+        fact = facts.get(product_id)
+        if fact is None or fact["biosimilar"] != "yes" or not fact["progeny"]:
+            continue
+        reference_id = fact["progeny"]
+        reference_fact = facts.get(reference_id)
+        if reference_fact is None or reference_fact["biosimilar"] != "no":
+            continue
+        biosimilar_key = tuple(cast(list[str], biosimilar_row.derived["cohort_key"]))
+        if biosimilar_key in ambiguous_arms:
+            continue
+        for reference_row in rows:
+            if _row_product(reference_row) != reference_id:
+                continue
+            reference_key = tuple(cast(list[str], reference_row.derived["cohort_key"]))
+            if reference_key in ambiguous_arms:
+                continue
+            if reference_key[0] != biosimilar_key[0] or reference_key[2] != biosimilar_key[2]:
+                continue
+            if reference_key[1] == biosimilar_key[1]:
+                continue
+            if _rate_or_none(biosimilar_row) is None or _rate_or_none(reference_row) is None:
+                continue
+            key = (biosimilar_key[0], biosimilar_key[2], biosimilar_key[1], reference_key[1])
+            pairs.setdefault(key, (biosimilar_row, reference_row))
+    return list(pairs.values())
+
+
+def _trial_years(ordered: list[ProjectedRow]) -> dict[str, str]:
+    """Each trial's E2 year from the current filtered view."""
+    grouped: dict[str, list[ProjectedRow]] = {}
+    for row in ordered:
+        grouped.setdefault(str(row.clinical.get("Trial ID", "")), []).append(row)
+    return {trial_id: _trial_year_label(rows) for trial_id, rows in grouped.items()}
+
+
+def _e4(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    ordered: list[ProjectedRow],
+    comparison: str,
+) -> dict[str, Any] | None:
+    """Reference/biosimilar pairs and originator-only context (spec 005 E4)."""
+    facts = _product_facts(snapshot, entry.inn)
+    ambiguous_arms = _ambiguous_arm_keys(snapshot)
+    unfiltered_pairs = _e4_pairs(
+        _unfiltered_exposed_selected(snapshot, entry.inn), facts, ambiguous_arms
+    )
+    if not unfiltered_pairs:
+        return None
+
+    exposed = [row for row in ordered if row.derived.get("exposure") == "exposed"]
+    pairs = _e4_pairs(exposed, facts, ambiguous_arms)
+    years = _trial_years(ordered)
+
+    sortable: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    pair_rows: list[ProjectedRow] = []
+    for biosimilar_row, reference_row in pairs:
+        biosimilar_rate = _rate_or_none(biosimilar_row)
+        reference_rate = _rate_or_none(reference_row)
+        assert biosimilar_rate is not None and reference_rate is not None
+        biosimilar_key = cast(list[str], biosimilar_row.derived["cohort_key"])
+        reference_key = cast(list[str], reference_row.derived["cohort_key"])
+        biosimilar_id = _row_product(biosimilar_row)
+        reference_id = _row_product(reference_row)
+        assert biosimilar_id is not None and reference_id is not None
+        trial_id = str(biosimilar_key[0])
+        year = years.get(trial_id, MISSING)
+        entry_pair = {
+            "trial_id": trial_id,
+            "year": year,
+            "ada_target": str(biosimilar_key[2]),
+            "biosimilar_id": biosimilar_id,
+            "reference_id": reference_id,
+            "biosimilar": biosimilar_row.source_index,
+            "reference": reference_row.source_index,
+            "difference_pp": _fraction_to_decimal(biosimilar_rate - reference_rate),
+        }
+        sortable.append(
+            (
+                (
+                    *((1, "") if year == MISSING else (0, year)),
+                    trial_id,
+                    str(biosimilar_key[2]),
+                    biosimilar_id,
+                    str(biosimilar_key[1]),
+                    str(reference_key[1]),
+                    reference_id,
+                ),
+                entry_pair,
+            )
+        )
+        pair_rows.extend((biosimilar_row, reference_row))
+    sortable.sort(key=lambda item: item[0])
+    head_to_head = [pair for _, pair in sortable]
+
+    qualifying_refs = {
+        facts[cast(str, _row_product(biosimilar_row))]["progeny"]
+        for biosimilar_row, _ in unfiltered_pairs
+    }
+    recorded: set[tuple[str, str]] = set()
+    for row in snapshot.rows:
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() != entry.inn:
+            continue
+        product_id = _row_product(row)
+        if product_id is None:
+            continue
+        fact = facts.get(product_id)
+        if fact is not None and fact["biosimilar"] == "yes" and fact["progeny"]:
+            recorded.add((str(row.clinical.get("Trial ID", "")), fact["progeny"]))
+    originator_rows = [
+        row
+        for row in exposed
+        if (product_id := _row_product(row)) in qualifying_refs
+        and (str(row.clinical.get("Trial ID", "")), product_id) not in recorded
+    ]
+
+    return {
+        "mode": comparison,
+        "head_to_head_tier": _tier(pair_rows),
+        "originator_only_tier": _tier(originator_rows),
+        "head_to_head": head_to_head if comparison != "originator-only" else [],
+        "originator_only": [row.source_index for row in originator_rows]
+        if comparison != "head-to-head"
+        else [],
+    }
+
+
+def _e6(
+    entry: TherapeuticIdentity, snapshot: Snapshot, ordered: list[ProjectedRow]
+) -> dict[str, Any] | None:
+    """E6 reads C4's own matching for one INN; it never forks the rule."""
+    conflicting = _conflicting_arm_keys(snapshot.rows)
+    unfiltered = _overview_c4(_unfiltered_exposed_selected(snapshot, entry.inn), conflicting)
+    if not unfiltered["contrasts"]:
+        return None
+    exposed = [row for row in ordered if row.derived.get("exposure") == "exposed"]
+    result = _overview_c4(exposed, conflicting)
+    by_ref = {row.source_index: row for row in exposed}
+    contributing: list[ProjectedRow] = []
+    contrasts: list[dict[str, Any]] = []
+    for contrast in result["contrasts"]:
+        for ref in [*cast(list[int], contrast["sc"]), *cast(list[int], contrast["iv"])]:
+            row = by_ref.get(ref)
+            if row is not None:
+                contributing.append(row)
+        contrasts.append(
+            {
+                "trial_id": contrast["trial_id"],
+                "inn": contrast["inn"],
+                "ada_target": contrast["ada_target"],
+                "sc": contrast["sc"],
+                "iv": contrast["iv"],
+                "sc_median_pct": contrast["sc_median_pct"],
+                "iv_median_pct": contrast["iv_median_pct"],
+                "difference_pp": contrast["difference_pp"],
+                "all_arms_small": contrast["all_small"],
+            }
+        )
+    return {
+        "tier": _tier(contributing if contributing else exposed),
+        "matched_trials": len({contrast["trial_id"] for contrast in contrasts}),
+        "contrasts": contrasts,
+    }
+
+
+def _e4_eligible(entry: TherapeuticIdentity, snapshot: Snapshot) -> bool:
+    """Whether the INN has at least one eligible unfiltered head-to-head pair."""
+    facts = _product_facts(snapshot, entry.inn)
+    return bool(
+        _e4_pairs(
+            _unfiltered_exposed_selected(snapshot, entry.inn),
+            facts,
+            _ambiguous_arm_keys(snapshot),
+        )
+    )
+
+
 def _e7(ordered: list[ProjectedRow]) -> dict[str, Any]:
     """Selected cohorts in E2 order; expanded views read their timepoints."""
     return {"cohorts": [row.source_index for row in ordered]}
@@ -1142,11 +1422,12 @@ def _tier(rows: list[ProjectedRow]) -> str:
 def build_therapeutic_projection(
     entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
 ) -> dict[str, Any]:
-    """The native E projection for KPI and panels E1, E2, E3, E5 and E7.
+    """The native E projection for KPI and panels E1–E7.
 
-    Panels E4, E6 and E8, and the successful `/data` body, are later slices and
-    are deliberately absent. The observation map covers every original source
-    row for the INN so inline details can show unselected and invalid rows.
+    E4 and E6 reuse C's matching and global conflict rule by reference; the
+    successful `/data` body and panel E8 remain later slices and are deliberately
+    absent. The observation map covers every original source row for the INN so
+    inline details can show unselected and invalid rows.
     """
     index = build_identity_index(snapshot)
     observations = {
@@ -1176,7 +1457,9 @@ def build_therapeutic_projection(
         "e1": _e1(entry, snapshot, index),
         "e2": _e2(ordered, timepoints_by_ref),
         "e3": _e3(ordered, filters.baseline),
+        "e4": _e4(entry, snapshot, ordered, filters.comparison),
         "e5": _e5(entry, snapshot, ordered),
+        "e6": _e6(entry, snapshot, ordered),
         "e7": _e7(ordered),
     }
     return {

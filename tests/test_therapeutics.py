@@ -16,6 +16,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from fastapi.testclient import TestClient
@@ -2580,7 +2582,7 @@ def test_every_why_disclosure_names_its_panel() -> None:
         r'id="why-(e\d)" class="why-view"><summary aria-label="([^"]+)"',
         html,
     )
-    assert [panel for panel, _ in names] == ["e1", "e2", "e3", "e5", "e7"]
+    assert [panel for panel, _ in names] == ["e1", "e2", "e3", "e4", "e5", "e7"]
     labels = [label for _, label in names]
     assert len(set(labels)) == len(labels)
     for panel, label in names:
@@ -3225,3 +3227,664 @@ def test_e3_fig1c_keeps_source_discrepancy_and_clinical_assay_context() -> None:
     )
     assert row is not None
     assert 'href="/therapeutics/brolucizumab?baseline=1"' in row.group(0)
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 3: E4 reference/biosimilars, E6 C4 reuse and Overview links
+# ---------------------------------------------------------------------------
+
+
+def pair_metadata() -> tuple[dict[str, str], dict[str, str]]:
+    """One reference product and one biosimilar that joins it exactly."""
+    reference = therapeutic_metadata("PR_REF", biosimilar="No")
+    biosimilar = therapeutic_metadata("PR_BIO", biosimilar="Yes", progeny="PR_REF")
+    return reference, biosimilar
+
+
+def pair_row(
+    index: int,
+    trial_id: str,
+    arm: str,
+    product_id: str,
+    *,
+    route: str,
+    x: int,
+    n: int,
+    start_date: str,
+    reference: dict[str, str] | None = None,
+    biosimilar: dict[str, str] | None = None,
+) -> ProjectedRow:
+    reference = reference if reference is not None else pair_metadata()[0]
+    biosimilar = biosimilar if biosimilar is not None else pair_metadata()[1]
+    return validated_row(
+        index,
+        "Pairmab",
+        product_id,
+        trial_id=trial_id,
+        arm=arm,
+        target="Anti-Pairmab Antibodies",
+        route=route,
+        start_date=start_date,
+        x=x,
+        n=n,
+        therapeutic=reference if product_id == "PR_REF" else biosimilar,
+    )
+
+
+def pair_rows() -> list[ProjectedRow]:
+    """Four INN trials: mixed sizes, all-small, originator-only and recorded.
+
+    CT0100 has a SC reference and biosimilar plus an IV reference and
+    biosimilar, so both E4 (product pairs) and E6 (route groups) have exact
+    membership. CT0200 makes every contributing arm smaller than ten. CT0300
+    records only a reference, so it is originator-only. CT0400 records a
+    biosimilar, so its reference is never originator-only even when that
+    biosimilar arm is filtered away.
+    """
+    reference, biosimilar = pair_metadata()
+    rows = [
+        pair_row(
+            1,
+            "CT0100",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=2,
+            n=20,
+            start_date="2020-03-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            2,
+            "CT0100",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=3,
+            n=9,
+            start_date="2020-03-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            3,
+            "CT0100",
+            "A3",
+            "PR_REF",
+            route="Intravenous",
+            x=1,
+            n=10,
+            start_date="2020-03-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            4,
+            "CT0100",
+            "A4",
+            "PR_BIO",
+            route="Intravenous",
+            x=2,
+            n=9,
+            start_date="2020-03-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            5,
+            "CT0200",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=9,
+            start_date="2021-02-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            6,
+            "CT0200",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=2,
+            n=8,
+            start_date="2021-02-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            7,
+            "CT0200",
+            "A3",
+            "PR_REF",
+            route="Intravenous",
+            x=1,
+            n=9,
+            start_date="2021-02-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            8,
+            "CT0200",
+            "A4",
+            "PR_BIO",
+            route="Intravenous",
+            x=2,
+            n=8,
+            start_date="2021-02-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            9,
+            "CT0300",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=10,
+            n=100,
+            start_date="2022-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            10,
+            "CT0400",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=5,
+            n=50,
+            start_date="2019-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            11,
+            "CT0400",
+            "A2",
+            "PR_BIO",
+            route="Intravenous",
+            x=5,
+            n=50,
+            start_date="2019-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+    ]
+    return select_timepoints(rows)
+
+
+def pair_snapshot(rows: list[ProjectedRow] | None = None) -> Snapshot:
+    return make_snapshot(rows if rows is not None else pair_rows())
+
+
+def pair_entry(snapshot: Snapshot):
+    entry = build_identity_index(snapshot).entry_for_inn("Pairmab")
+    assert entry is not None
+    return entry
+
+
+def pair_projection(snapshot: Snapshot, pairs: list[tuple[str, str]] | None = None):
+    entry = pair_entry(snapshot)
+    filters = parse_detail_query(pairs or [], entry, snapshot)
+    return entry, filters, build_therapeutic_projection(entry, snapshot, filters)
+
+
+def _median(values: list[Fraction]) -> Fraction:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def independent_route_contrasts(
+    selected: list[ProjectedRow], all_rows: list[ProjectedRow]
+) -> list[dict[str, object]]:
+    """Recount C4's within-trial SC/IV rule from source rows, without C4.
+
+    Conflicts are recomputed from every exposed source row: an arm whose source
+    rows disagree on a nonblank route or assessed INN is excluded. Only exact
+    SC and IV routes are eligible; medians and the difference stay exact
+    fractions until the single render step.
+    """
+    seen: dict[tuple[str, str, str], tuple[set[str], set[str]]] = {}
+    for row in all_rows:
+        if row.derived.get("exposure") != "exposed":
+            continue
+        key = tuple(row.derived["cohort_key"])
+        routes, inns = seen.setdefault(key, (set(), set()))
+        route = row.clinical["Therapeutic Route of Administration"].strip()
+        inn = row.clinical["Molecule Assessed for ADA INN Name"].strip()
+        if route:
+            routes.add(route)
+        if inn:
+            inns.add(inn)
+    conflicts = {key for key, (routes, inns) in seen.items() if len(routes) > 1 or len(inns) > 1}
+
+    buckets: dict[tuple[str, str], list[ProjectedRow]] = {}
+    for row in selected:
+        if row.derived.get("exposure") != "exposed":
+            continue
+        key = tuple(row.derived["cohort_key"])
+        buckets.setdefault((key[0], key[2]), []).append(row)
+
+    contrasts: list[dict[str, object]] = []
+    for trial_target in sorted(buckets):
+        eligible = [
+            row
+            for row in buckets[trial_target]
+            if tuple(row.derived["cohort_key"]) not in conflicts
+            and row.clinical["Therapeutic Route of Administration"].strip()
+            in {"Subcutaneous", "Intravenous"}
+        ]
+        for inn in sorted(
+            {row.clinical["Molecule Assessed for ADA INN Name"].strip() for row in eligible}
+        ):
+            sc = [
+                row
+                for row in eligible
+                if row.clinical["Therapeutic Route of Administration"].strip() == "Subcutaneous"
+                and row.clinical["Molecule Assessed for ADA INN Name"].strip() == inn
+            ]
+            iv = [
+                row
+                for row in eligible
+                if row.clinical["Therapeutic Route of Administration"].strip() == "Intravenous"
+                and row.clinical["Molecule Assessed for ADA INN Name"].strip() == inn
+            ]
+            if not sc or not iv:
+                continue
+            sc.sort(
+                key=lambda row: (
+                    Fraction(100 * row.derived["ada_x"], row.derived["ada_n"]),
+                    row.derived["cohort_key"][1],
+                )
+            )
+            iv.sort(
+                key=lambda row: (
+                    Fraction(100 * row.derived["ada_x"], row.derived["ada_n"]),
+                    row.derived["cohort_key"][1],
+                )
+            )
+            sc_rates = [Fraction(100 * row.derived["ada_x"], row.derived["ada_n"]) for row in sc]
+            iv_rates = [Fraction(100 * row.derived["ada_x"], row.derived["ada_n"]) for row in iv]
+            contrasts.append(
+                {
+                    "trial_id": trial_target[0],
+                    "ada_target": trial_target[1],
+                    "inn": inn,
+                    "sc": [row.source_index for row in sc],
+                    "iv": [row.source_index for row in iv],
+                    "sc_median": _median(sc_rates),
+                    "iv_median": _median(iv_rates),
+                    "difference": _median(sc_rates) - _median(iv_rates),
+                    "all_small": all(row.derived["ada_n"] < 10 for row in [*sc, *iv]),
+                }
+            )
+    contrasts.sort(key=lambda item: (item["trial_id"], item["inn"], item["ada_target"]))
+    return contrasts
+
+
+def test_e4_pairs_exact_keys_order_asymmetric_arms_and_unrounded_difference() -> None:
+    """E4 pairs use exact keys, order and counts; the difference is unrounded."""
+    snapshot = pair_snapshot()
+    _, _, projection = pair_projection(snapshot)
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    assert e4["mode"] == "both"
+    assert e4["head_to_head_tier"] == "descriptive across products"
+
+    pairs = e4["head_to_head"]
+    assert [pair["trial_id"] for pair in pairs] == [
+        "CT0400",
+        "CT0100",
+        "CT0100",
+        "CT0100",
+        "CT0100",
+        "CT0200",
+        "CT0200",
+        "CT0200",
+        "CT0200",
+    ]
+    assert set(pairs[0]) == {
+        "trial_id",
+        "year",
+        "ada_target",
+        "biosimilar_id",
+        "reference_id",
+        "biosimilar",
+        "reference",
+        "difference_pp",
+    }
+    assert pairs[0]["year"] == "2019"
+    assert pairs[0]["biosimilar"] == 11 and pairs[0]["reference"] == 10
+    assert pairs[0]["difference_pp"] == Decimal("0")
+
+    # Asymmetric arm sizes stay exactly the selected rows, not a pooled count.
+    first_ct0100 = pairs[1]
+    assert first_ct0100["biosimilar"] == 2 and first_ct0100["reference"] == 1
+    assert projection["observations"][2]["n"] == 9
+    assert projection["observations"][1]["n"] == 20
+    # 3/9 - 2/20 = 70/3 percentage points, rounded once to twelve places.
+    assert first_ct0100["difference_pp"] == Decimal("23.333333333333")
+    assert pairs[4]["biosimilar"] == 4 and pairs[4]["reference"] == 3
+    assert pairs[4]["difference_pp"] == Decimal("12.222222222222")
+
+
+def test_e4_eligibility_gates_modes_and_filtering_never_reclassifies() -> None:
+    """Eligible E4 accepts modes; filtering away a biosimilar keeps its trial out."""
+    snapshot = pair_snapshot()
+    entry = pair_entry(snapshot)
+
+    for mode in ("head-to-head", "originator-only", "both"):
+        filters = parse_detail_query([("comparison", mode)], entry, snapshot)
+        assert filters.comparison == mode
+
+    _, filters, projection = pair_projection(snapshot, [("comparison", "originator-only")])
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    assert e4["mode"] == "originator-only"
+    assert e4["head_to_head"] == []
+    assert e4["originator_only"] == [9]
+
+    _, _, head_only = pair_projection(snapshot, [("comparison", "head-to-head")])
+    assert head_only["panels"]["e4"]["originator_only"] == []
+    assert len(head_only["panels"]["e4"]["head_to_head"]) == 9
+
+    # The product filter hides every biosimilar row. CT0100 and CT0200 still
+    # record a biosimilar of PR_REF in the unfiltered snapshot, so only CT0300
+    # remains originator-only; filtering never reclassifies their trials.
+    _, _, filtered = pair_projection(snapshot, [("product", "PR_REF")])
+    e4_filtered = filtered["panels"]["e4"]
+    assert e4_filtered is not None
+    assert e4_filtered["head_to_head"] == []
+    assert e4_filtered["originator_only"] == [9]
+
+    # A route filter that removes one side leaves an explicit no-match state,
+    # never a fabricated pair or a changed membership rule.
+    _, _, route_filtered = pair_projection(snapshot, [("route", "Intravenous")])
+    route_e4 = route_filtered["panels"]["e4"]
+    assert route_e4 is not None
+    assert [pair["trial_id"] for pair in route_e4["head_to_head"]] == ["CT0100", "CT0200"]
+
+
+def test_e4_without_an_eligible_unfiltered_pair_is_absent_and_rejects_modes() -> None:
+    """No unfiltered pair means no E4 panel and only the default presentation."""
+    rows = [
+        pair_row(
+            1, "CT0500", "A1", "PR_REF", route="Subcutaneous", x=1, n=20, start_date="2020-01-01"
+        ),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    entry = pair_entry(snapshot)
+    for mode in ("head-to-head", "originator-only"):
+        with pytest.raises(InvalidDetailFilters):
+            parse_detail_query([("comparison", mode)], entry, snapshot)
+    _, _, projection = pair_projection(snapshot)
+    assert projection["panels"]["e4"] is None
+    assert projection["panels"]["e6"] is None
+
+
+def test_e4_ambiguous_arm_product_identity_removes_the_pair() -> None:
+    """Two product IDs in one parsed arm exclude it instead of guessing."""
+    reference, biosimilar = pair_metadata()
+    rows = [
+        pair_row(
+            1,
+            "CT0600",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=20,
+            start_date="2020-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            2,
+            "CT0600",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=2,
+            n=20,
+            start_date="2020-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        # Same exposed arm key, a different product identifier: ambiguous.
+        validated_row(
+            3,
+            " Pairmab ",
+            "PR_OTHER",
+            trial_id="CT0600",
+            arm="A1",
+            target="Anti-Pairmab Antibodies",
+            route="Subcutaneous",
+            start_date="2020-01-01",
+            x=1,
+            n=20,
+            therapeutic=None,
+        ),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    entry = pair_entry(snapshot)
+    with pytest.raises(InvalidDetailFilters):
+        parse_detail_query([("comparison", "head-to-head")], entry, snapshot)
+    assert (
+        build_therapeutic_projection(entry, snapshot, parse_detail_query([], entry, snapshot))[
+            "panels"
+        ]["e4"]
+        is None
+    )
+
+
+def test_e6_reuses_c4_membership_exact_medians_and_difference() -> None:
+    """E6's rows, order and exact difference match an independent recount."""
+    snapshot = pair_snapshot()
+    _, _, projection = pair_projection(snapshot)
+    e6 = projection["panels"]["e6"]
+    assert e6 is not None
+    assert e6["tier"] == "descriptive across products"
+
+    expected = independent_route_contrasts(list(snapshot.rows), list(snapshot.rows))
+    observed = e6["contrasts"]
+    assert [contrast["trial_id"] for contrast in observed] == [
+        "CT0100",
+        "CT0200",
+        "CT0400",
+    ]
+    assert e6["matched_trials"] == 3
+    assert set(observed[0]) == {
+        "trial_id",
+        "inn",
+        "ada_target",
+        "sc",
+        "iv",
+        "sc_median_pct",
+        "iv_median_pct",
+        "difference_pp",
+        "all_arms_small",
+    }
+    for got, want in zip(observed, expected, strict=True):
+        assert got["trial_id"] == want["trial_id"]
+        assert got["inn"] == want["inn"]
+        assert got["ada_target"] == want["ada_target"]
+        assert got["sc"] == want["sc"]
+        assert got["iv"] == want["iv"]
+        want_median = Decimal(want["sc_median"].numerator) / Decimal(want["sc_median"].denominator)
+        assert abs(Decimal(got["sc_median_pct"]) - want_median) < Decimal("1e-11")
+        want_iv = Decimal(want["iv_median"].numerator) / Decimal(want["iv_median"].denominator)
+        assert abs(Decimal(got["iv_median_pct"]) - want_iv) < Decimal("1e-11")
+        assert got["all_arms_small"] == want["all_small"]
+        want_difference = Decimal(want["difference"].numerator) / Decimal(
+            want["difference"].denominator
+        )
+        assert abs(Decimal(got["difference_pp"]) - want_difference) < Decimal("1e-11")
+
+    # The all-small flag is only true when every contributing arm is < 10.
+    assert [contrast["all_arms_small"] for contrast in observed] == [False, True, False]
+    assert observed[0]["sc"] == [1, 2] and observed[0]["iv"] == [3, 4]
+    assert observed[1]["sc"] == [5, 6] and observed[1]["iv"] == [7, 8]
+
+
+def test_e6_mixed_threshold_never_marks_all_arms_small() -> None:
+    """One arm with ten patients keeps the shared label off the group."""
+    reference, biosimilar = pair_metadata()
+    rows = [
+        pair_row(
+            1,
+            "CT0700",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=10,
+            start_date="2020-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            2,
+            "CT0700",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=1,
+            n=9,
+            start_date="2020-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            3,
+            "CT0700",
+            "A3",
+            "PR_REF",
+            route="Intravenous",
+            x=1,
+            n=9,
+            start_date="2020-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    contrast = projection["panels"]["e6"]["contrasts"][0]
+    assert contrast["all_arms_small"] is False
+
+    rows[0] = pair_row(
+        1,
+        "CT0700",
+        "A1",
+        "PR_REF",
+        route="Subcutaneous",
+        x=1,
+        n=9,
+        start_date="2020-01-01",
+        reference=reference,
+        biosimilar=biosimilar,
+    )
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    contrast = projection["panels"]["e6"]["contrasts"][0]
+    assert contrast["all_arms_small"] is True
+
+
+def test_e6_conflicts_come_from_every_source_row_not_only_the_selection() -> None:
+    """A hidden route disagreement excludes its arm from E6's C4 membership."""
+    snapshot = pair_snapshot()
+    rows = list(snapshot.rows)
+    # An unselected source row for CT0100/A3 disagrees on route. It is not a
+    # selected timepoint, yet C4's global pre-filter conflict must exclude A3.
+    conflicting = validated_row(
+        12,
+        "Pairmab",
+        "PR_REF",
+        trial_id="CT0100",
+        arm="A3",
+        target="Anti-Pairmab Antibodies",
+        route="Subcutaneous",
+        start_date="2020-03-01",
+        x=1,
+        n=10,
+        therapeutic=pair_metadata()[0],
+    )
+    rows.append(conflicting)
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    contrasts = projection["panels"]["e6"]["contrasts"]
+    assert [contrast["trial_id"] for contrast in contrasts] == ["CT0100", "CT0200", "CT0400"]
+    # CT0100/A3 is excluded from both sides, so only A4 remains on the IV side.
+    assert contrasts[0]["sc"] == [1, 2] and contrasts[0]["iv"] == [4]
+
+
+def test_e4_e6_template_renders_pairs_labels_and_both_arm_links() -> None:
+    """The native page shows the pair, both arm sizes and the shared small label."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        response = controlled.get("/therapeutics/pairmab")
+    assert response.status_code == 200
+    html = response.text
+
+    assert 'id="panel-e4"' in html and 'id="panel-e6"' in html
+    assert 'id="e4-mode" data-mode="both"' in html
+    assert 'id="filter-comparison"' in html
+    pair = re.search(r'<tr class="e4-pair-row".*?</tr>', html, re.S)
+    assert pair is not None
+    block = pair.group(0)
+    assert 'data-trial-id="CT0400"' in block
+    assert 'data-difference-pp="0"' in block
+    assert "e4-zero" in block and "(zero)" in block
+    assert 'data-biosimilar-id="PR_BIO"' in block and 'data-reference-id="PR_REF"' in block
+    assert "5 / 50" in block and "10.00" in block
+
+    assert 'id="e6-contrasts"' in html
+    assert html.count("Small cohorts (all arms n &lt; 10)") == 1
+    assert 'data-all-arms-small="true"' in html
+    assert 'data-all-arms-small="false"' in html
+    # Both C4 sides expose x / n from the observations, not a pooled count.
+    assert 'data-sc="1,2"' in html and 'data-iv="3,4"' in html
+    assert "2 / 20" in html and "3 / 9" in html and "1 / 10" in html
+    assert "23.33" in html
+
+
+def test_e4_e6_template_no_match_states_and_mode_subsections() -> None:
+    """Filtering produces explicit no-match states instead of empty tables."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        filtered = controlled.get("/therapeutics/pairmab?product=PR_REF")
+        sc_only = controlled.get("/therapeutics/pairmab?route=Subcutaneous")
+        originator = controlled.get("/therapeutics/pairmab?comparison=originator-only")
+    filtered_html = filtered.text
+    assert filtered.status_code == 200
+    assert 'id="e4-head-to-head-empty"' in filtered_html
+    assert 'id="e4-originator-cohorts"' in filtered_html
+    assert 'data-ref="9"' in filtered_html
+    sc_only_html = sc_only.text
+    assert "e6-no-match" in sc_only_html
+    assert 'id="e6-contrasts"' not in sc_only_html
+
+    originator_html = originator.text
+    assert 'id="e4-mode" data-mode="originator-only"' in originator_html
+    assert 'id="e4-pairs"' not in originator_html
+    assert 'id="e4-originator-cohorts"' in originator_html
+    assert 'value="originator-only" selected' in originator_html
+
+
+def test_e4_modes_do_not_enable_a_successful_data_response() -> None:
+    """The deferred data contract stays a typed 503 for an eligible E4 mode."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        response = controlled.get("/therapeutics/pairmab/data?comparison=head-to-head")
+    assert response.status_code == 503
+    assert response.json() == {"error": "therapeutic_evidence_unavailable"}
+    assert not SUCCESS_KEYS.intersection(response.json())

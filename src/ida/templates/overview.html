@@ -6,6 +6,10 @@
 <h1>Overview</h1>
 <p id="context-notice">{{ context_notice_text }}</p>
 <div id="overview-dashboard" data-overview-shell="js-first"></div>
+{# Bounded INN link context from the same server resolver as the cohort table.
+   It is HTML, not an overview wire field, adds no request and keeps the 004
+   transport/timing behaviour; the client only maps exact INN strings. #}
+{% if therapeutic_links %}<div id="therapeutic-link-context" hidden>{{ therapeutic_links | tojson }}</div>{% endif %}
 {# The image build replaces this token with the content-addressed entry file
    resolved from the installed Vite manifest, so the shell never hardcodes a
    chunk name. See the manifest step in Dockerfile. #}
