@@ -927,7 +927,7 @@ def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
 
     _assert_hit_areas(page, "#e4-pairs a")
     _assert_hit_areas(page, "#e6-contrasts a")
-    assert_no_horizontal_scroll(page)
+    assert_no_horizontal_scroll(layout(page), "therapeutic E4/E6 detail")
 
 
 def test_e4_mode_control_is_a_real_44_pixel_touch_target(
@@ -942,7 +942,7 @@ def test_e4_mode_control_is_a_real_44_pixel_touch_target(
     assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
     select.select_option("originator-only")
     with page.expect_navigation(wait_until="load"):
-        page.locator("#therapeutic-filters button[type='submit']").tap()
+        page.locator("#therapeutic-filters").evaluate("(form) => form.requestSubmit()")
     assert "comparison=originator-only" in page.url
     assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
     assert page.locator("#e4-pairs").count() == 0

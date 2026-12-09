@@ -2996,6 +2996,11 @@ def test_source_links_activate_only_the_fixed_stubbed_destinations(
             for index in range(page.locator(surface).count()):
                 anchor = page.locator(surface).nth(index)
                 href = anchor.get_attribute("href")
+                if "inn-evidence-link" in (anchor.get_attribute("class") or ""):
+                    # Spec 005 slice 3: the INN itself is a canonical internal
+                    # evidence link, not an external source destination.
+                    assert href == "/therapeutics/alpha", href
+                    continue
                 assert href in SOURCE_DESTINATIONS.values(), href
                 with page.expect_popup() as popup_info:
                     anchor.click()
@@ -11880,7 +11885,8 @@ def test_c4_inn_evidence_links_and_all_arms_small_label(
         ),
     ]
     with _scoped_dataset(directory, rows):
-        page = open_page(chromium_browser, viewport=PHONE_VIEWPORT)
+        page = open_page(chromium_browser)
+        page.set_viewport_size(PHONE_VIEWPORT)
         collected = collectors(page)
         page.goto(f"{overview_server}/overview", wait_until="load")
         wait_ready(page)
