@@ -34,7 +34,7 @@ from ida.data import (
     load_cohorts,
     paginate,
 )
-from ida.data_v2 import DataSnapshotError, encode_json
+from ida.data_v2 import DataSnapshotError, Snapshot, encode_json
 from ida.models import Cohort
 from ida.overview import InvalidFiltersError as OverviewInvalidFiltersError
 from ida.overview import (
@@ -46,6 +46,16 @@ from ida.overview import (
     parse_observation_query,
     parse_structure,
     resolve_query,
+)
+from ida.therapeutics import (
+    IdentityIndex,
+    InvalidDetailFilters,
+    build_identity_index,
+    detail_controls,
+    detail_payload,
+    detail_state,
+    parse_detail_query,
+    selected_rows,
 )
 
 logger = logging.getLogger(__name__)
@@ -199,6 +209,161 @@ def _navigation_query(filters: dict[str, str], destination: int) -> str:
     return "?" + urlencode(params)
 
 
+def _identity_index_or_none() -> IdentityIndex | None:
+    """Return the shared identity index, or none when the snapshot is unavailable.
+
+    The cohort table keeps its existing destination and query semantics: a
+    missing or failed E snapshot only removes the optional evidence links; it
+    never changes the root status.
+    """
+    try:
+        snapshot = _verified_v2_snapshot()
+    except DataSnapshotError as error:
+        logger.error("Therapeutic identity unavailable: %s", type(error).__name__)
+        return None
+    return build_identity_index(snapshot)
+
+
+def _inn_evidence_links(cohorts: list[Cohort]) -> dict[str, str]:
+    """Map each rendered INN to its canonical evidence URL, when one exists."""
+    index = _identity_index_or_none()
+    if index is None:
+        return {}
+    links: dict[str, str] = {}
+    for cohort in cohorts:
+        href = index.href_for_inn(cohort.inn_name)
+        if href is not None and cohort.inn_name is not None:
+            links[cohort.inn_name] = href
+    return links
+
+
+def _therapeutic_snapshot() -> tuple[Snapshot | None, JSONResponse | None]:
+    """Load the shared verified snapshot; a failure is the route's 503 JSON."""
+    try:
+        return _verified_v2_snapshot(), None
+    except DataSnapshotError as error:
+        logger.error("Therapeutic snapshot unavailable: %s", type(error).__name__)
+        return None, _overview_error(503, "therapeutic_evidence_unavailable")
+
+
+def _therapeutic_recovery(
+    request: Request,
+    message: str,
+    href: str,
+    label: str,
+    status_code: int,
+    recovery_id: str = "recovery-link",
+    invalid_fields: list[str] | None = None,
+) -> Response:
+    """Render one HTML error page with an accessible, named recovery action."""
+    return templates.TemplateResponse(
+        request,
+        "base.html",
+        {
+            "message": message,
+            "recovery_url": href,
+            "recovery_label": label,
+            "recovery_id": recovery_id,
+            "invalid_fields": invalid_fields or [],
+        },
+        status_code=status_code,
+    )
+
+
+@app.get("/therapeutics", response_class=HTMLResponse)
+def therapeutics_directory(request: Request, q: str = "") -> Response:
+    """Render the server-owned directory ordered by exact INN.
+
+    Search is a trimmed case-folded substring over INN and assessed trade
+    names. The excluded diagnostics are independent of the query; excluded
+    INNs are listed as text because they have no unambiguous canonical URL.
+    """
+    snapshot, error = _therapeutic_snapshot()
+    if error is not None or snapshot is None:
+        return _therapeutic_recovery(
+            request,
+            "The therapeutic directory is not available.",
+            "/therapeutics",
+            "Retry",
+            503,
+        )
+    index = build_identity_index(snapshot)
+    return templates.TemplateResponse(
+        request,
+        "therapeutics_index.html",
+        {
+            "q": q.strip(),
+            "results": index.search(q),
+            "diagnostics": index.diagnostics,
+            "excluded": index.excluded,
+        },
+    )
+
+
+@app.get("/therapeutics/{slug}/data")
+def therapeutic_data(request: Request, slug: str) -> Response:
+    """Serve the bounded native state envelope for one canonical slug."""
+    snapshot, error = _therapeutic_snapshot()
+    if error is not None or snapshot is None:
+        return (
+            error if error is not None else _overview_error(503, "therapeutic_evidence_unavailable")
+        )
+    entry = build_identity_index(snapshot).resolve_slug(slug)
+    if entry is None:
+        return _overview_error(404, "unknown_therapeutic")
+    try:
+        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+    except InvalidDetailFilters as invalid:
+        return _overview_error(422, "invalid_filters", fields=invalid.fields)
+    return _overview_body(request, detail_payload(entry, snapshot, filters))
+
+
+@app.get("/therapeutics/{slug}", response_class=HTMLResponse)
+def therapeutic_detail(request: Request, slug: str) -> Response:
+    """Render the identity state of one canonical therapeutic detail page."""
+    snapshot, error = _therapeutic_snapshot()
+    if error is not None or snapshot is None:
+        return _therapeutic_recovery(
+            request,
+            "The therapeutic evidence is not available.",
+            f"/therapeutics/{slug}",
+            "Retry",
+            503,
+        )
+    entry = build_identity_index(snapshot).resolve_slug(slug)
+    if entry is None:
+        return _therapeutic_recovery(
+            request,
+            "Unknown therapeutic.",
+            "/therapeutics",
+            "Back to the therapeutic directory",
+            404,
+        )
+    try:
+        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+    except InvalidDetailFilters as invalid:
+        return _therapeutic_recovery(
+            request,
+            "The filters are not valid.",
+            entry.href,
+            "Reset",
+            422,
+            recovery_id="therapeutic-reset",
+            invalid_fields=invalid.fields,
+        )
+    rows = selected_rows(snapshot, entry, filters)
+    return templates.TemplateResponse(
+        request,
+        "therapeutics_detail.html",
+        {
+            "entry": entry,
+            "filters": filters,
+            "controls": detail_controls(entry, snapshot, filters),
+            "state": detail_state(rows),
+        },
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 def index(
     request: Request,
@@ -226,6 +391,7 @@ def index(
             "next_url": (
                 _navigation_query(filters, page + 1) if page * PAGE_SIZE < result.total else None
             ),
+            "inn_links": _inn_evidence_links(result.items),
         },
     )
 

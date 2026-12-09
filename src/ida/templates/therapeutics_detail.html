@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 id="therapeutic-name">{{ entry.inn }}</h1>
+<p id="context-notice">{{ context_notice_text }}</p>
+<section id="therapeutic-identity" aria-labelledby="identity-heading">
+<h2 id="identity-heading">Assessed identity</h2>
+<p>Assessed INN: <strong>{{ entry.inn }}</strong></p>
+<h3>Source spellings</h3>
+<ul id="identity-labels">
+{% for label in entry.labels %}
+<li>{{ label }}</li>
+{% endfor %}
+</ul>
+<h3>Assessed products</h3>
+{% if entry.products %}
+<ul id="identity-products">
+{% for product in entry.products %}
+<li data-product-id="{{ product.product_id }}"><span class="product-id">{{ product.product_id }}</span>{% if product.trade_names %} <span class="trade-names">{{ product.trade_names | join(", ") }}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p id="identity-no-products">No assessed product identifier is recorded for this active substance.</p>
+{% endif %}
+</section>
+<form id="therapeutic-search" class="filter-form" method="get" action="/therapeutics">
+<div class="filter-field">
+<label for="therapeutic-search-q">Search active substances</label>
+<input type="search" id="therapeutic-search-q" name="q" value="" placeholder="INN or trade name">
+</div>
+<button type="submit">Search</button>
+</form>
+<form id="therapeutic-filters" class="filter-form" method="get" action="{{ controls.action }}">
+<div class="filter-field">
+<label for="filter-product">Product</label>
+<select id="filter-product" name="product">
+<option value="">All products</option>
+{% for option in controls.products %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="filter-indication">Indication category</label>
+<select id="filter-indication" name="indication">
+<option value="">All categories</option>
+{% for option in controls.indications %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="filter-route">Route</label>
+<select id="filter-route" name="route">
+<option value="">All routes</option>
+{% for option in controls.routes %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="filter-field filter-check">
+<input type="checkbox" id="filter-baseline" name="baseline" value="1"{% if filters.baseline %} checked{% endif %}>
+<label for="filter-baseline">Include naive and other partitions</label>
+</div>
+<div class="filter-field filter-check">
+<input type="checkbox" id="filter-hide-small" name="hide_small" value="1"{% if filters.hide_small %} checked{% endif %}>
+<label for="filter-hide-small">Hide small cohorts (fewer than 10 patients analyzed)</label>
+</div>
+<div class="filter-field">
+<label for="filter-year-from">Year from</label>
+<input type="number" id="filter-year-from" name="year_from" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_from or '' }}" placeholder="All years">
+</div>
+<div class="filter-field">
+<label for="filter-year-to">Year to</label>
+<input type="number" id="filter-year-to" name="year_to" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_to or '' }}" placeholder="All years">
+</div>
+<button type="submit">Apply filters</button>
+<a class="reset-link" href="{{ controls.reset_href }}">Reset</a>
+</form>
+{% if controls.chips %}
+<h2 id="active-filters-heading">Active filters</h2>
+<ul id="active-filters">
+{% for chip in controls.chips %}
+<li><a class="filter-chip" data-filter="{{ chip.name }}" href="{{ chip.remove_href }}">{{ chip.label }} (remove)</a></li>
+{% endfor %}
+</ul>
+{% endif %}
+<section id="therapeutic-state" aria-labelledby="state-heading">
+<h2 id="state-heading">Cohort state</h2>
+{% if state == "empty" %}
+<p id="therapeutic-empty">No cohorts match these filters.</p>
+<p><a id="therapeutic-reset" class="reset-link" href="{{ controls.reset_href }}">Reset</a></p>
+{% else %}
+<p id="therapeutic-ready">Matching cohorts are recorded in the selected clinical context.</p>
+{% endif %}
+</section>
+<p id="evidence-pending">Cohort projections and evidence panels are not included in this release.</p>
+{% endblock %}

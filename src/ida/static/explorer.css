@@ -630,3 +630,97 @@ input:focus-visible {
     content: "ADA rate (%)" / "";
   }
 }
+
+/* Spec 005 slice 1: therapeutic directory, identity and native state. */
+
+#primary-navigation {
+  flex-wrap: wrap;
+}
+
+.inn-evidence-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+#directory-search,
+#therapeutic-search,
+#therapeutic-filters {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 20px;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+}
+
+#directory-results,
+#identity-labels,
+#identity-products,
+#active-filters {
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+#directory-results li,
+#identity-labels li,
+#identity-products li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+}
+
+.directory-link,
+.filter-chip {
+  color: var(--accent);
+}
+
+.product-id {
+  font-family: var(--font-figures);
+  font-size: 0.9em;
+  color: var(--text-secondary);
+}
+
+.trade-names {
+  color: var(--text);
+}
+
+#directory-diagnostics,
+#therapeutics-scope,
+#evidence-pending {
+  color: var(--text-secondary);
+}
+
+#identity-products li[data-product-id],
+#active-filters a {
+  overflow-wrap: anywhere;
+}
+
+.filter-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.filter-check label {
+  margin: 0;
+}
+
+#therapeutic-empty {
+  padding: 12px 16px;
+  background: var(--surface-secondary);
+  border-left: 4px solid var(--rate-mark);
+}
+
+@media (min-width: 720px) {
+  #directory-search,
+  #therapeutic-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #directory-search button,
+  #therapeutic-filters button,
+  #therapeutic-filters .reset-link {
+    justify-self: start;
+  }
+}

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Therapeutic directory</h1>
+<p id="context-notice">{{ context_notice_text }}</p>
+<form id="directory-search" class="filter-form" method="get" action="/therapeutics">
+<div class="filter-field">
+<label for="directory-q">Search active substances</label>
+<input type="search" id="directory-q" name="q" value="{{ q }}" placeholder="INN or trade name">
+</div>
+<button type="submit">Search</button>
+<a id="directory-clear" class="reset-link" href="/therapeutics">Clear</a>
+</form>
+<p id="directory-diagnostics" data-empty-slug-count="{{ diagnostics.empty_slug_inns }}" data-colliding-inn-count="{{ diagnostics.colliding_inns }}">{{ diagnostics.empty_slug_inns }} assessed INN{% if diagnostics.empty_slug_inns != 1 %}s{% endif %} without an addressable URL slug; {{ diagnostics.colliding_inns }} assessed INN{% if diagnostics.colliding_inns != 1 %}s{% endif %} sharing a colliding URL slug. These are listed below without a link.</p>
+{% if results %}
+<ul id="directory-results">
+{% for entry in results %}
+<li><a class="directory-link" href="{{ entry.href }}">{{ entry.inn }}</a></li>
+{% endfor %}
+</ul>
+{% else %}
+<p id="directory-empty">No matching active substances</p>
+{% endif %}
+{% if excluded %}
+<section id="directory-excluded" aria-labelledby="directory-excluded-heading">
+<h2 id="directory-excluded-heading">Unlinked assessed substances</h2>
+<ul>
+{% for item in excluded %}
+<li data-excluded-reason="{{ item.reason }}">{{ item.inn }}</li>
+{% endfor %}
+</ul>
+</section>
+{% endif %}
+<p id="therapeutics-scope">The directory is an index of assessed active substances. Cohort and evidence panels are not included in this release.</p>
+{% endblock %}
