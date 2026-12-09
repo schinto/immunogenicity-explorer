@@ -1,16 +1,29 @@
+{%- set context_notice_text = "ADA rates of different therapeutics are not comparable without their clinical context. This page serves research only and makes no medical or regulatory statement." -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Immunogenicity Explorer</title>
+<link rel="stylesheet" href="/assets/explorer.css">
 </head>
 <body>
-<main>
-{% block content %}{% if message is defined %}<p id="unavailable">{{ message }}</p>{% endif %}{% endblock %}
+<a class="skip-link" id="skip-link" href="#main">Skip to main content</a>
+<header id="site-header">
+<div class="shell-inner">
+<p id="site-name">Immunogenicity Explorer</p>
+<nav id="primary-navigation" aria-label="Primary">
+<a href="/"{% if request.url.path == "/" %} aria-current="page"{% endif %}>Cohorts</a>
+<a href="/overview"{% if request.url.path == "/overview" %} aria-current="page"{% endif %}>Overview</a>
+<a href="/about/methods"{% if request.url.path == "/about/methods" %} aria-current="page"{% endif %}>Methods</a>
+</nav>
+</div>
+</header>
+<main id="main">
+{% block content %}{% if message is defined %}<p id="unavailable">{{ message }}</p><p id="context-notice">{{ context_notice_text }}</p>{% endif %}{% endblock %}
 </main>
 <footer id="footer">
-<p>Source: Immunogenicity Database Collaborative. License: CC BY 4.0. DOI: 10.3389/fimmu.2026.1816949</p>
+<p>Source: Immunogenicity Database Collaborative. License: CC BY 4.0. DOI: <a class="doi-link" href="https://doi.org/10.3389/fimmu.2026.1816949" target="_blank" rel="noopener noreferrer">10.3389/fimmu.2026.1816949</a><span class="methods-new-tab"> (opens in a new tab)</span></p>
 </footer>
-<p id="context-notice">ADA rates of different therapeutics are not comparable without their clinical context. This page serves research only and makes no medical or regulatory statement.</p>
 </body>
 </html>

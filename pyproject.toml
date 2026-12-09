@@ -34,3 +34,11 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+# `tests/frontend/` holds the production-image and pinned browser suites. They
+# need a built image or the Playwright runner, so the offline gate must not
+# collect them; both jobs name the directory explicitly (spec 003).
+norecursedirs = ["tests/frontend"]
+markers = [
+    "browser: pinned Playwright scenarios, run inside the browser runner",
+    "image: production-image assertions, run inside the built image",
+]
