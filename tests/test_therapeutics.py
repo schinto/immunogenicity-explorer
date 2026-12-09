@@ -13,6 +13,7 @@ patching the application's snapshot accessor.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -624,6 +625,72 @@ def test_root_stays_available_when_the_snapshot_fails() -> None:
     assert response.status_code == 200
     assert ">Adalimumab<" in response.text
     assert "inn-evidence-link" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Rework regressions (round 3): canonical blank search and contiguous targets
+# ---------------------------------------------------------------------------
+
+
+def test_blank_directory_search_redirects_to_the_bare_directory(
+    catalogue_client: TestClient,
+) -> None:
+    """Blank or whitespace-only `q` lands on `/therapeutics` without a query."""
+    for query in ("?q=", "?q=+", "?q=%20%09"):
+        response = catalogue_client.get("/therapeutics" + query)
+
+        assert [hop.status_code for hop in response.history] == [303], query
+        assert response.history[0].headers["location"] == "/therapeutics", query
+        assert response.status_code == 200, query
+        assert response.url.query == b"", query
+        assert 'name="q" value=""' in response.text, query
+        assert 'class="directory-link" href="/therapeutics/adalimumab"' in response.text
+
+
+def test_nonblank_directory_search_is_preserved_without_a_redirect(
+    catalogue_client: TestClient,
+) -> None:
+    """A real search keeps its raw value, its query and its filtered result."""
+    response = catalogue_client.get("/therapeutics?q= HUMIRA ")
+
+    assert response.history == []
+    assert response.status_code == 200
+    assert dict(response.url.params) == {"q": " HUMIRA "}
+    assert 'name="q" value="HUMIRA"' in response.text
+    assert 'class="directory-link" href="/therapeutics/adalimumab"' in response.text
+    assert 'class="directory-link" href="/therapeutics/beta"' not in response.text
+
+
+def test_detail_search_form_posts_to_the_bare_directory(
+    catalogue_client: TestClient,
+) -> None:
+    """The detail-page search form targets `/therapeutics`; a blank commit is canonical."""
+    html = catalogue_client.get("/therapeutics/adalimumab").text
+    form = re.search(r'<form id="therapeutic-search"[^>]*action="([^"]+)"', html)
+    assert form is not None and form.group(1) == "/therapeutics"
+
+    response = catalogue_client.get("/therapeutics?q=")
+
+    assert [hop.status_code for hop in response.history] == [303]
+    assert response.history[0].headers["location"] == "/therapeutics"
+
+
+def test_checkbox_controls_make_the_label_the_contiguous_hit_area(
+    catalogue_client: TestClient,
+) -> None:
+    """Each checkbox sits inside one label target that toggles it as a whole."""
+    html = catalogue_client.get("/therapeutics/adalimumab").text
+    expectations = (
+        ("filter-baseline", "Include therapeutic-naive baseline"),
+        ("filter-hide-small", "Hide small cohorts (fewer than 10 patients analyzed)"),
+    )
+    for control, text in expectations:
+        pattern = (
+            rf'<label class="filter-field filter-check" for="{control}">\s*'
+            rf'<input[^>]*id="{control}"[^>]*>\s*'
+            rf"<span>{re.escape(text)}</span>\s*</label>"
+        )
+        assert re.search(pattern, html, re.S), control
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ Chromium engine only; the full two-engine matrix stays in the CI browser job.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -15,6 +16,7 @@ from conftest import (
     assert_no_horizontal_scroll,
     focus_by_keyboard,
     focus_outline,
+    is_exact_loopback,
     layout,
     page_for,
     profile_report,
@@ -22,6 +24,7 @@ from conftest import (
 
 import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
+from ida.models import Cohort
 
 pytestmark = pytest.mark.browser
 
@@ -253,7 +256,11 @@ def _boxes(page: Any, selector: str) -> list[dict[str, Any]]:
         """(selector) => [...document.querySelectorAll(selector)].map((el) => {
             const rect = el.getBoundingClientRect();
             return {
-                text: (el.textContent || '').trim().slice(0, 24),
+                text: (el.textContent || '').trim().slice(0, 32),
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
                 width: rect.width,
                 height: rect.height,
             };
@@ -270,6 +277,57 @@ def _assert_hit_areas(page: Any, selector: str) -> None:
             selector,
             box,
         )
+
+
+def _assert_disjoint(page: Any, selector: str) -> None:
+    """No two targets of one class may overlap at 390 px."""
+    boxes = _boxes(page, selector)
+    for index, first in enumerate(boxes):
+        for second in boxes[index + 1 :]:
+            overlap_x = min(first["right"], second["right"]) - max(first["left"], second["left"])
+            overlap_y = min(first["bottom"], second["bottom"]) - max(first["top"], second["top"])
+            assert overlap_x <= 0.5 or overlap_y <= 0.5, (selector, first, second)
+
+
+@pytest.fixture
+def root_cohorts(monkeypatch: pytest.MonkeyPatch, snapshot: Snapshot) -> list[Cohort]:
+    """Serve three cohorts whose INNs resolve in the controlled identity index."""
+    cohorts = [
+        Cohort(
+            row_id="CT0001_A1_001",
+            trial_id="CT0001",
+            inn_name="Adalimumab",
+            indication_category="Inflammation",
+            route="Subcutaneous",
+            n_analyzed=100,
+            n_ada_positive=5,
+            ada_frequency_percent=5.0,
+        ),
+        Cohort(
+            row_id="CT0002_A1_001",
+            trial_id="CT0002",
+            inn_name="Beta",
+            indication_category="Inflammation",
+            route="Subcutaneous",
+            n_analyzed=80,
+            n_ada_positive=4,
+            ada_frequency_percent=5.0,
+        ),
+        Cohort(
+            row_id="CT0003_A1_001",
+            trial_id="CT0003",
+            inn_name="Zeta",
+            indication_category="Inflammation",
+            route="Subcutaneous",
+            n_analyzed=60,
+            n_ada_positive=3,
+            ada_frequency_percent=5.0,
+        ),
+    ]
+    monkeypatch.setitem(
+        app_module.app.dependency_overrides, app_module.get_cohorts, lambda: cohorts
+    )
+    return cohorts
 
 
 def test_every_phone_control_and_link_reaches_a_real_44_pixel_target(
@@ -304,7 +362,7 @@ def test_every_phone_control_and_link_reaches_a_real_44_pixel_target(
         "#therapeutic-filters select",
         "#therapeutic-filters input[type=number]",
         "#therapeutic-filters button",
-        ".filter-check label",
+        ".filter-check",
         "#active-filters .filter-chip",
         "#therapeutic-filters .reset-link",
     ):
@@ -351,8 +409,170 @@ def test_phone_touch_removes_the_year_chip_and_clears_the_banner(
     _assert_hit_areas(page, '#active-filters .filter-chip[data-filter="year"]')
 
     with page.expect_navigation(wait_until="load"):
-        chip.tap()
+        chip.tap(position={"x": 2, "y": 2})
     assert page.url.endswith("/therapeutics/adalimumab")
     assert page.locator("#exploratory-banner").count() == 0
     assert page.locator("#therapeutic-ready").is_visible()
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Round-3 regressions: root evidence links, checkbox targets, blank search
+# ---------------------------------------------------------------------------
+
+
+def test_root_evidence_link_is_a_real_44_pixel_touch_target(
+    browser: Any, open_page: Any, live_server: str, root_cohorts: list[Cohort]
+) -> None:
+    """Each root evidence link is 44 x 44, disjoint, and follows its own INN."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/", wait_until="load")
+    assert response is not None and response.status == 200
+
+    links = page.locator("a.inn-evidence-link")
+    assert links.count() == 3
+    assert [text.strip() for text in links.all_inner_texts()] == [
+        "Adalimumab",
+        "Beta",
+        "Zeta",
+    ]
+    _assert_hit_areas(page, "a.inn-evidence-link")
+    _assert_disjoint(page, "a.inn-evidence-link")
+    rows = sorted(_boxes(page, "a.inn-evidence-link"), key=lambda box: box["top"])
+    for upper, lower in zip(rows, rows[1:], strict=False):
+        assert upper["bottom"] <= lower["top"] + 0.5, (upper, lower)
+
+    first = links.first
+    box = first.bounding_box()
+    assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
+    with page.expect_navigation(wait_until="load"):
+        first.tap(position={"x": 2, "y": 2})
+    assert page.url.endswith("/therapeutics/adalimumab")
+    assert page.locator("#therapeutic-name").inner_text().strip() == "Adalimumab"
+    assert_no_horizontal_scroll(layout(page), "root evidence link")
+    page.close()
+
+
+def test_checkbox_label_is_one_contiguous_44_pixel_toggle_target(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """Each checkbox sits in one 44 x 44 label target that toggles it from any edge."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+
+    labels = page.locator("label.filter-check")
+    assert labels.count() == 2
+    _assert_hit_areas(page, "label.filter-check")
+    _assert_disjoint(page, "label.filter-check")
+
+    for index, control in ((0, "#filter-baseline"), (1, "#filter-hide-small")):
+        label = labels.nth(index)
+        box = label.bounding_box()
+        assert box is not None, control
+        checkbox = page.locator(control)
+        inner = checkbox.bounding_box()
+        assert inner is not None, control
+        # The visible box may be smaller, but it lies inside the single target.
+        assert inner["x"] >= box["x"] - 0.5 and inner["y"] >= box["y"] - 0.5, control
+        assert inner["x"] + inner["width"] <= box["x"] + box["width"] + 0.5, control
+        assert inner["y"] + inner["height"] <= box["y"] + box["height"] + 0.5, control
+
+        # A touch at the checkbox-side edge toggles this control and no other.
+        label.tap(position={"x": 2, "y": 2})
+        assert checkbox.is_checked(), control
+        # A touch at the far text edge toggles it back.
+        label.tap(position={"x": box["width"] - 2, "y": box["height"] / 2})
+        assert not checkbox.is_checked(), control
+        # The visible checkbox itself stays operable.
+        checkbox.tap()
+        assert checkbox.is_checked(), control
+        # And the keyboard toggles the same control.
+        page.focus(control)
+        page.keyboard.press("Space")
+        assert not checkbox.is_checked(), control
+
+    assert page.url.endswith("/therapeutics/adalimumab")
+    page.close()
+
+
+def test_directory_result_and_recovery_links_are_real_touch_targets(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """A directory result and a 404 recovery link follow an edge tap at 390 px."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    _assert_hit_areas(page, "#directory-results a")
+    _assert_disjoint(page, "#directory-results a")
+    first = page.locator("#directory-results a").first
+    box = first.bounding_box()
+    assert box is not None and box["width"] >= MIN_TOUCH and box["height"] >= MIN_TOUCH
+    with page.expect_navigation(wait_until="load"):
+        first.tap(position={"x": box["width"] - 2, "y": box["height"] - 2})
+    assert page.url.endswith("/therapeutics/adalimumab")
+    assert page.locator("#therapeutic-name").inner_text().strip() == "Adalimumab"
+
+    not_found = page.goto(f"{live_server}/therapeutics/unknown-molecule", wait_until="load")
+    assert not_found is not None and not_found.status == 404
+    recovery = page.locator("#recovery-link")
+    _assert_hit_areas(page, "#recovery-link")
+    box = recovery.bounding_box()
+    assert box is not None and box["width"] >= MIN_TOUCH and box["height"] >= MIN_TOUCH
+    with page.expect_navigation(wait_until="load"):
+        recovery.tap(position={"x": 2, "y": 2})
+    assert page.url.endswith("/therapeutics")
+    assert page.locator("#directory-results a").count() == 3
+    page.close()
+
+
+def _allow_same_origin_redirects(page: Any, live_server: str) -> None:
+    """Let the browser follow the same-origin directory canonicalisation redirect.
+
+    The shared loopback guard aborts every redirect so a test can never leave
+    the controlled origin. Form canonicalisation is a real 303 to the same
+    origin, so this page-level handler continues only an exact-loopback
+    `/therapeutics?...` request; every other request still falls back to the
+    guard, and the redirect target is re-checked by that guard.
+    """
+    pattern = re.compile(r".*/therapeutics\?.*")
+
+    def handler(route: Any) -> None:
+        if not is_exact_loopback(route.request.url, live_server):
+            route.abort()
+            return
+        route.continue_()
+
+    page.route(pattern, handler)
+
+
+def test_blank_search_on_both_forms_lands_on_the_bare_directory(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """Blank or whitespace-only searches on both forms land on `/therapeutics`."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    _allow_same_origin_redirects(page, live_server)
+
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    page.fill("#directory-q", "   ")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#directory-search button")
+    assert page.url == f"{live_server}/therapeutics"
+    assert page.evaluate("() => window.location.search") == ""
+    assert page.locator("#directory-results a").count() == 3
+
+    page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    page.fill("#therapeutic-search-q", "  ")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#therapeutic-search button")
+    assert page.url == f"{live_server}/therapeutics"
+    assert page.evaluate("() => window.location.search") == ""
+
+    # A nonblank search is preserved, not canonicalised away.
+    page.fill("#directory-q", " HUMIRA ")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#directory-search button")
+    assert page.evaluate(
+        "() => Object.fromEntries(new URLSearchParams(window.location.search))"
+    ) == {"q": " HUMIRA "}
+    assert page.locator("#directory-results a").all_inner_texts() == ["Adalimumab"]
     page.close()

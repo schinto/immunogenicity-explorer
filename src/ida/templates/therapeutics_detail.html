@@ -58,14 +58,14 @@
 {% endfor %}
 </select>
 </div>
-<div class="filter-field filter-check">
+<label class="filter-field filter-check" for="filter-baseline">
 <input type="checkbox" id="filter-baseline" name="baseline" value="1"{% if filters.baseline %} checked{% endif %}>
-<label for="filter-baseline">Include therapeutic-naive baseline</label>
-</div>
-<div class="filter-field filter-check">
+<span>Include therapeutic-naive baseline</span>
+</label>
+<label class="filter-field filter-check" for="filter-hide-small">
 <input type="checkbox" id="filter-hide-small" name="hide_small" value="1"{% if filters.hide_small %} checked{% endif %}>
-<label for="filter-hide-small">Hide small cohorts (fewer than 10 patients analyzed)</label>
-</div>
+<span>Hide small cohorts (fewer than 10 patients analyzed)</span>
+</label>
 <div class="filter-field">
 <label for="filter-year-from">Year from</label>
 <input type="number" id="filter-year-from" name="year_from" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_from or '' }}" placeholder="All years">

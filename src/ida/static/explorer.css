@@ -710,11 +710,14 @@ input:focus-visible {
 
 .filter-check {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
 }
 
-.filter-check label {
+.filter-check span {
   margin: 0;
 }
 
@@ -738,7 +741,7 @@ input:focus-visible {
 
 #directory-search input,
 #therapeutic-search input,
-#therapeutic-filters input,
+#therapeutic-filters input[type="number"],
 #therapeutic-filters select {
   min-height: 44px;
   padding: 8px 10px;
@@ -749,6 +752,7 @@ input:focus-visible {
   font: inherit;
 }
 
+.inn-evidence-link,
 .directory-link,
 .filter-chip,
 .reset-link,
@@ -758,16 +762,6 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   min-width: 44px;
-  min-height: 44px;
-}
-
-.filter-check {
-  align-items: flex-start;
-}
-
-.filter-check label {
-  display: inline-flex;
-  align-items: center;
   min-height: 44px;
 }
 

@@ -288,6 +288,12 @@ def therapeutics_directory(request: Request, q: str = "") -> Response:
     names. The excluded diagnostics are independent of the query; excluded
     INNs are listed as text because they have no unambiguous canonical URL.
     """
+    # A native search form submits its field even when it is blank. Canonicalise
+    # a blank or whitespace-only `q` away so the address bar and shared links
+    # describe only a real search, and the bare directory stays bookmarkable.
+    raw_values = request.query_params.getlist("q")
+    if raw_values and all(value.strip() == "" for value in raw_values):
+        return RedirectResponse("/therapeutics", status_code=303)
     snapshot, error = _therapeutic_snapshot()
     if error is not None or snapshot is None:
         return _therapeutic_recovery(
