@@ -10551,3 +10551,129 @@ def test_passive_navigation_after_reload_keeps_scroll_not_action_focus(
     assert len(_summary_requests(requests)) == before_release
     page.unroute("**/overview/data*")
     page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 004 revision 5 acceptance: C7 active-filters group and C3 FDA caveat
+# ---------------------------------------------------------------------------
+
+
+def _assert_active_filters_group(page: Any) -> Any:
+    """Resolve the browser-computed group by name and return its locator."""
+    group = page.get_by_role("group", name="Active filters", exact=True)
+    assert group.count() == 1, "exactly one visible group must carry the name"
+    assert group.get_attribute("id") == "overview-active-filters"
+    assert group.get_attribute("aria-labelledby") == "active-filters-label"
+    label = page.locator("#active-filters-label")
+    assert label.inner_text().strip() == "Active filters"
+    assert group.is_visible()
+    assert not page.locator("#overview-active-filters[aria-label]").count(), (
+        "the name must come from the labelling relationship"
+    )
+    return group
+
+
+def test_active_filters_is_a_named_group_in_empty_committed_and_phone_views(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    overview_server: str,
+    loopback_guard: Any,
+) -> None:
+    """AC27: the active-filters container is a labeled group with exact name."""
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    _assert_active_filters_group(page)
+    assert page.locator("#no-active-filters").is_visible()
+
+    # Applying a filter keeps the same named group and the existing focus and
+    # destination behaviour.
+    page.select_option("#filter-route", "Subcutaneous")
+    page.click("#apply-overview-filters")
+    page.wait_for_function("() => location.search === '?route=Subcutaneous'")
+    page.wait_for_function("() => document.activeElement?.id === 'overview-active-filters'")
+    assert page.evaluate("() => location.hash") == "#overview-active-filters"
+    _assert_active_filters_group(page)
+    assert page.locator("#filter-chips li").count() == 1
+    assert loopback_guard.blocked == []
+    page.context.close()
+
+    # At 390 CSS px the group stays visible outside the closed filter disclosure.
+    phone = phone_page(playwright_instance, chromium_browser, "chromium")
+    loopback_guard.install(phone.context)
+    phone.goto(f"{overview_server}/overview?route=Subcutaneous", wait_until="load")
+    wait_ready(phone)
+    assert phone.viewport_size == PHONE_VIEWPORT, phone.viewport_size
+    assert phone.locator("#phone-filters").get_attribute("open") is None
+    assert phone.evaluate(
+        "() => !document.querySelector('#phone-filters').contains("
+        "document.querySelector('#overview-active-filters'))"
+    )
+    group = _assert_active_filters_group(phone)
+    assert phone.locator("#filter-chips li").count() == 1
+    assert phone.locator("#filter-chips").is_visible()
+    box = group.bounding_box()
+    assert box is not None
+    assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE_VIEWPORT["width"] + 0.5
+    phone.context.close()
+
+
+def _assert_c3_comparison_caveat(page: Any) -> None:
+    """Assert the C3 cross-product caveat carries its own FDA attribution."""
+    c3 = page.locator("#panel-c3")
+    assert c3.count() == 1
+    # The tier is visually uppercased by CSS; the accessible text is the label.
+    tier = c3.locator(".tier")
+    assert tier.count() == 1
+    assert tier.inner_text().strip().lower() == "descriptive across products"
+    assert tier.is_visible(), "the C3 comparison tier must be visibly rendered"
+    caveat = c3.locator(".caveat")
+    assert caveat.count() == 1
+    assert caveat.is_visible(), "the C3 comparison warning must be visibly rendered"
+    text = " ".join(caveat.inner_text().split())
+    assert "Differences in assay methods preclude meaningful comparisons across products." in text
+    assert "FDA draft labeling guidance" in text
+    # The attribution is tied to the warning: exactly one link, inside the C3
+    # caveat, pointing at the exact Methods reference fragment.
+    links = c3.locator("a[href='/about/methods#ref-5']")
+    assert links.count() == 1
+    link = caveat.locator("a[href='/about/methods#ref-5']")
+    assert link.count() == 1
+    assert link.is_visible(), "the C3 FDA citation link must be visibly rendered"
+    assert link.inner_text().strip() == "[5]"
+    href = link.get_attribute("href")
+    assert href is not None
+    parsed = urlsplit(href)
+    assert parsed.path == "/about/methods"
+    assert parsed.fragment == "ref-5"
+    # A citation elsewhere (C4, or the Methods document itself) is not C3 evidence.
+    assert page.locator("#panel-c4 .caveat a[href='/about/methods#ref-5']").count() == 0
+
+
+def test_c3_comparison_caveat_attributes_the_fda_guidance_when_viewed_filtered(
+    chromium_browser: Any, overview_server: str, loopback_guard: Any
+) -> None:
+    """R10: the C3 warning is visibly attributed to the FDA guidance in both views."""
+    page = open_page(chromium_browser)
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    wait_ready(page)
+    _assert_c3_comparison_caveat(page)
+
+    # The filtered view must carry exactly the accepted filter, not merely a
+    # filtered-looking URL, before the same scoped warning is asserted.
+    page.goto(f"{overview_server}/overview?modality=Protein", wait_until="load")
+    wait_ready(page)
+    chip_label = _summary_payload(overview_server, "?modality=Protein")["panels"]["c7"]["chips"][0][
+        "label"
+    ]
+    chips = page.locator("#filter-chips li")
+    assert chips.count() == 1
+    assert chips.first.is_visible()
+    chip_text = page.locator("#filter-chips li span")
+    assert chip_text.count() == 1
+    assert chip_text.inner_text().strip() == chip_label
+    _assert_c3_comparison_caveat(page)
+    assert loopback_guard.blocked == []
+    page.context.close()
