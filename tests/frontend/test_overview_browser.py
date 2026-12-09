@@ -493,10 +493,24 @@ def layout_offenders(page: Any) -> dict[str, Any]:
                 if (element.classList.contains('visually-hidden')) continue;
                 // The stacked observations table keeps its real column headers
                 // for assistive technology and visually clips them, exactly
-                // like the cohort table head below the phone breakpoint.
+                // like the cohort table head below the phone breakpoint. Only
+                // the actually clipped header is exempt: if the phone CSS (or
+                // any later change) exposes the head, its cells are checked
+                // like every other element so visible overflow is still caught.
                 const observationHead = document.querySelector('#observations-table thead');
-                if (observationHead && (element === observationHead
-                    || observationHead.contains(element))) continue;
+                let observationHeadClipped = false;
+                if (observationHead) {
+                    const headStyle = getComputedStyle(observationHead);
+                    const headRect = observationHead.getBoundingClientRect();
+                    observationHeadClipped = headStyle.position === 'absolute'
+                        && headStyle.overflow !== 'visible'
+                        && headStyle.clip !== 'auto'
+                        && headRect.width <= 1.5
+                        && headRect.height <= 1.5;
+                }
+                if (observationHead && observationHeadClipped
+                    && (element === observationHead
+                        || observationHead.contains(element))) continue;
                 // The phone section row is the one permitted local horizontal
                 // scroller: its own rect stays in the viewport, its offscreen
                 // links live inside the row's scrollport. The nav container
@@ -10716,6 +10730,38 @@ def _svg_text_report(page: Any, selector: str) -> dict[str, Any]:
     return report
 
 
+def _assert_c4_side_caveats(page: Any, context: Any) -> None:
+    """R10/A1: each C4 side owns the FDA-attributed assay-method caveat.
+
+    The assertion is scoped to each visible side so a citation attached to the
+    other side (or to a different claim) cannot satisfy it, and the within side
+    must additionally keep its dose/schedule limitation.
+    """
+    sides = page.locator("#panel-c4 .c4-side[data-c4-side]")
+    assert sides.count() == 2, context
+    for side in sides.all():
+        assert side.locator(".tier").is_visible(), context
+        caveats = side.locator(".caveat")
+        assert caveats.count() == 1, context
+        caveat = caveats.first
+        assert caveat.is_visible(), context
+        text = " ".join(caveat.inner_text().split())
+        assert (
+            "Differences in assay methods preclude meaningful comparisons across products." in text
+        ), (context, text)
+        assert "FDA draft labeling guidance" in text, (context, text)
+        link = caveat.locator("a[href='/about/methods#ref-5']")
+        assert link.count() == 1 and link.is_visible(), context
+        assert link.inner_text().strip() == "[5]", context
+    within_text = " ".join(
+        page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']")
+        .locator(".caveat")
+        .inner_text()
+        .split()
+    )
+    assert "dose and schedule" in within_text.lower(), (context, within_text)
+
+
 def test_c4_each_side_attributes_the_fda_guidance(
     chromium_browser: Any, overview_server: str, loopback_guard: Any
 ) -> None:
@@ -10743,6 +10789,7 @@ def test_c4_each_side_attributes_the_fda_guidance(
     within = page.locator("#panel-c4 .c4-side[data-c4-side='within-trial']")
     assert "dose and schedule" in " ".join(within.inner_text().lower().split())
     assert "matching trials" in page.locator("#c4-totals").inner_text()
+    _assert_c4_side_caveats(page, "populated")
 
     # The single-route view keeps the across-studies side and its citation even
     # though no within-trial contrast remains; the within-trial side must keep
@@ -10760,6 +10807,7 @@ def test_c4_each_side_attributes_the_fda_guidance(
     assert page.locator("#c4-contrast-empty").is_visible()
     assert page.locator("#c4-no-contrasts").is_visible()
     assert "matching trials" in page.locator("#c4-totals").inner_text()
+    _assert_c4_side_caveats(page, "single-route")
 
     # The exposed-empty view keeps the reasons, counts and both attributed
     # sides; a bare caveat without the local FDA citation is a regression.
@@ -10780,6 +10828,7 @@ def test_c4_each_side_attributes_the_fda_guidance(
     assert page.locator("#c4-contrast-empty").is_visible()
     assert page.locator("#c4-no-contrasts").is_visible()
     assert "matching trials" in page.locator("#c4-totals").inner_text()
+    _assert_c4_side_caveats(page, "exposed-empty")
     assert loopback_guard.blocked == []
     page.context.close()
 
@@ -11504,6 +11553,103 @@ def test_phone_observations_stack_with_readable_markers(
                 && document.documentElement.scrollWidth <= window.innerWidth + 1;
         }"""
     )
+    page.context.close()
+
+
+def test_observation_header_exemption_covers_only_the_clipped_phone_head(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    overview_server: str,
+    loopback_guard: Any,
+) -> None:
+    """AC14/A2: only the genuinely clipped stacked head escapes the overflow gate.
+
+    The inherited layout probe used to exempt every descendant of the
+    observation header unconditionally. The exemption is now conditional on
+    the head actually being visually clipped, so the same overflowing node is
+    ignored while the phone head is hidden and flagged as soon as the head is
+    exposed; desktop headers are never exempt.
+    """
+    probe_js = """() => {
+        const cell = document.querySelector('#observations-table thead th:last-child');
+        const probe = document.createElement('div');
+        probe.id = 'overflow-probe';
+        probe.style.width = '2000px';
+        probe.style.height = '12px';
+        cell.appendChild(probe);
+    }"""
+
+    desktop = open_page(chromium_browser)
+    loopback_guard.install(desktop.context)
+    desktop.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_ready(desktop)
+    wait_details(desktop)
+    desktop.evaluate(probe_js)
+    report = layout_offenders(desktop)
+    assert any("overflow-probe" in name for name in report["offenders"]), report
+    desktop.context.close()
+
+    page = phone_page(playwright_instance, chromium_browser, "chromium")
+    loopback_guard.install(page.context)
+    page.goto(f"{overview_server}/overview?baseline=1", wait_until="load")
+    wait_ready(page)
+    wait_details(page)
+    head = page.evaluate(
+        """() => {
+            const node = document.querySelector('#observations-table thead');
+            const style = getComputedStyle(node);
+            const box = node.getBoundingClientRect();
+            return {
+                position: style.position,
+                clip: style.clip,
+                overflow: style.overflow,
+                width: box.width,
+                height: box.height,
+            };
+        }"""
+    )
+    assert head["position"] == "absolute", head
+    assert head["clip"] != "auto", head
+    assert head["width"] <= 1.5 and head["height"] <= 1.5, head
+    page.evaluate(probe_js)
+    report = layout_offenders(page)
+    assert not any("overflow-probe" in name for name in report["offenders"]), report
+
+    # A later style change that exposes the phone head must put its subtree
+    # back under the inherited geometry check.
+    page.add_style_tag(
+        content="""
+        #observations-table thead {
+            position: static !important;
+            width: auto !important;
+            height: auto !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: visible !important;
+            clip: auto !important;
+            white-space: normal !important;
+        }
+        """
+    )
+    exposed = page.evaluate(
+        """() => {
+            const node = document.querySelector('#observations-table thead');
+            const style = getComputedStyle(node);
+            const box = node.getBoundingClientRect();
+            return {
+                position: style.position,
+                clip: style.clip,
+                overflow: style.overflow,
+                width: box.width,
+                height: box.height,
+            };
+        }"""
+    )
+    assert exposed["position"] == "static", exposed
+    assert exposed["clip"] == "auto", exposed
+    report = layout_offenders(page)
+    assert any("overflow-probe" in name for name in report["offenders"]), report
+    assert loopback_guard.blocked == []
     page.context.close()
 
 

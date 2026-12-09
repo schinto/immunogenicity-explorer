@@ -2895,7 +2895,7 @@
           </div>
           <div class="c4-side" data-c4-side="within-trial">
             <p class="tier">within-trial contrast</p>
-            <p class="caveat">Arms can differ in dose and schedule; the comparison does not imply causation. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>. Arms can differ in dose and schedule; the comparison does not imply causation.</p>
           </div>
           {#if acrossStudies().length}
             <div class="chart" id="c4-chart" use:chartHost role="img" aria-label={c4ChartAriaLabel()}></div>
@@ -3212,7 +3212,7 @@
           </div>
           <div class="c4-side" data-c4-side="within-trial">
             <p class="tier">within-trial contrast</p>
-            <p class="caveat">Arms can differ in dose and schedule; the comparison does not imply causation. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>.</p>
+            <p class="caveat">Differences in assay methods preclude meaningful comparisons across products. Attributed to FDA draft labeling guidance <a href="/about/methods#ref-5">[5]</a>. Arms can differ in dose and schedule; the comparison does not imply causation.</p>
           </div>
           <p id="c4-totals">{summary.panels.c4.matched_trials} matching trials, {summary.panels.c4.matched_inns} matching INNs, {summary.panels.c4.excluded_conflicting_arms} excluded conflicting arms.</p>
           <p id="c4-across-empty">No eligible Subcutaneous or Intravenous cohorts match the current filters.</p>
