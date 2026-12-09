@@ -49,6 +49,7 @@ def make_row(
     start_date: str = "2020-01-01",
     x: int = 5,
     n: int = 100,
+    therapeutic: dict[str, str] | None = None,
 ) -> ProjectedRow:
     """One projected source row with only the fields the E pages read."""
     clinical = dict.fromkeys(CLINICAL_FIELDS, "")
@@ -66,6 +67,8 @@ def make_row(
             "Trial Start Date": start_date,
             "Number of Patients analyzed for ADA": str(n),
             "Number of ADA+ patients": str(x),
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{index:08d}",
         }
     )
     derived: dict[str, object] = {
@@ -77,19 +80,40 @@ def make_row(
         "count_issue": None,
         "identity_issue": None,
     }
-    return ProjectedRow(source_index=index, clinical=clinical, therapeutic=None, derived=derived)
+    return ProjectedRow(
+        source_index=index, clinical=clinical, therapeutic=therapeutic, derived=derived
+    )
 
 
 def controlled_snapshot() -> Snapshot:
     """A three-INN snapshot in code-point order with two Adalimumab products."""
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
     return Snapshot(
         dataset_version="1.0.0",
         source_commit=PINNED_COMMIT,
         rows=(
             make_row(1, "Zeta", "PR_Z", "Zeta brand"),
             make_row(2, "Beta", "PR_B", "Beta brand"),
-            make_row(3, "Adalimumab", "PR_0003", "HUMIRA"),
-            make_row(4, "Adalimumab", "PR_0004", "humira", route="Intravenous"),
+            make_row(3, "Adalimumab", "PR_0003", "HUMIRA", therapeutic=originator),
+            make_row(
+                4,
+                "Adalimumab",
+                "PR_0004",
+                "humira",
+                route="Intravenous",
+                therapeutic=biosimilar,
+            ),
         ),
         controlled_values={},
         column_definitions={},
@@ -582,4 +606,62 @@ def test_blank_search_on_both_forms_lands_on_the_bare_directory(
         "() => Object.fromEntries(new URLSearchParams(window.location.search))"
     ) == {"q": " HUMIRA "}
     assert page.locator("#directory-results a").all_inner_texts() == ["Adalimumab"]
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: labelled stacked cells, 44 px targets and no nested overflow
+# ---------------------------------------------------------------------------
+
+
+def test_phone_evidence_panels_label_each_stacked_cell_and_keep_44px_targets(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """Every stacked value keeps a visible label, controls keep 44 px, no nested overflow."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+    assert response is not None and response.status == 200
+
+    probe = page.evaluate(
+        """() => {
+            const rate = document.querySelector(
+                '.e2-cohorts .cohort-row td[data-label="ADA rate"]');
+            const category = document.querySelector('#panel-e1 tbody th[data-label="Product"]');
+            const rateLabel = getComputedStyle(rate, '::before');
+            return {
+                rateLabel: rateLabel.content,
+                rateDisplay: rateLabel.display,
+                categoryLabel: getComputedStyle(category, '::before').content,
+                headerDisplay: getComputedStyle(
+                    document.querySelector('.e2-cohorts thead')).display,
+            };
+        }"""
+    )
+    assert "ADA rate" in probe["rateLabel"]
+    assert probe["rateDisplay"] != "none"
+    assert "Category" in probe["categoryLabel"] or "Product" in probe["categoryLabel"]
+    assert probe["headerDisplay"] == "none"
+
+    for selector in (
+        ".timepoints > summary",
+        ".e7-source > summary",
+        ".why-view > summary",
+        "a.e1-relation-link",
+        "a.cohort-source-link",
+    ):
+        _assert_hit_areas(page, selector)
+
+    def nested_overflow() -> list[Any]:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('.evidence-table, .timepoint-table')]
+                .filter((el) => el.scrollWidth > el.clientWidth + 1)
+                .map((el) => [el.id || el.className, el.scrollWidth, el.clientWidth])"""
+        )
+
+    assert nested_overflow() == []
+    assert_no_horizontal_scroll(layout(page), "detail evidence panels")
+    page.locator(".timepoints > summary").first.click()
+    page.locator(".e7-source > summary").first.click()
+    assert nested_overflow() == []
+    assert_no_horizontal_scroll(layout(page), "detail expanded evidence")
     page.close()

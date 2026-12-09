@@ -22,7 +22,14 @@ from fastapi.testclient import TestClient
 
 import ida.app as app_module
 from ida.app import DataUnavailableError, app, get_cohorts
-from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
+from ida.data_v2 import (
+    CLINICAL_FIELDS,
+    DataSnapshotError,
+    ProjectedRow,
+    Snapshot,
+    _routed_derived,
+    _select_timepoints,
+)
 from ida.models import Cohort
 from ida.therapeutics import (
     IdentityIndex,
@@ -141,6 +148,64 @@ def make_snapshot(rows: list[ProjectedRow]) -> Snapshot:
         controlled_values={},
         column_definitions={},
     )
+
+
+def validated_row(
+    index: int,
+    inn: str,
+    product_id: str,
+    trade_name: str = "",
+    *,
+    n: int | None = 100,
+    x: int | None = 5,
+    trial_id: str = "CT0001",
+    arm: str = "A1",
+    target: str = "Anti-Testmab Antibodies",
+    indication: str = "Cancer and neoplasms",
+    route: str = "Intravenous",
+    start_date: str = "2020-01-01",
+    exposure: str = "Therapeutic Exposed",
+    therapeutic: dict[str, str] | None = None,
+    clinical_extra: dict[str, str] | None = None,
+) -> ProjectedRow:
+    """One source row derived and selected by A's own rules, not test copies.
+
+    Counts are parsed, rates and Wilson bounds are computed and the selected
+    timepoint is chosen by `_routed_derived` and `_select_timepoints` from 002.
+    """
+    clinical = dict.fromkeys(CLINICAL_FIELDS, "")
+    clinical.update(
+        {
+            "Trial ID": trial_id,
+            "Molecule Assessed for ADA INN Name": inn,
+            "Therapeutic Assessed for ADA Trade name": trade_name,
+            "Therapeutic Assessed for ADA ID": product_id,
+            "IDC Row identifier": f"{trial_id}_{arm}_{index:03d}",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
+            "Disease Indication Category": indication,
+            "Therapeutic Route of Administration": route,
+            "Trial Start Date": start_date,
+            "Number of Patients analyzed for ADA": "" if n is None else str(n),
+            "Number of ADA+ patients": "" if x is None else str(x),
+        }
+    )
+    if clinical_extra:
+        clinical.update(clinical_extra)
+    join_issue = None if therapeutic is not None else "unmatched"
+    derived = _routed_derived(clinical, join_issue)
+    return ProjectedRow(
+        source_index=index,
+        clinical=clinical,
+        therapeutic=therapeutic,
+        derived=derived,
+    )
+
+
+def select_timepoints(rows: list[ProjectedRow]) -> list[ProjectedRow]:
+    """Run A's own selection over freshly derived rows and return them."""
+    _select_timepoints([row.derived for row in rows])
+    return rows
 
 
 def identity(snapshot: Snapshot) -> IdentityIndex:
@@ -1133,7 +1198,13 @@ def therapeutic_metadata(
 
 
 def evidence_rows() -> list[ProjectedRow]:
-    """Controlled cohorts that distinguish selection, partitions, counts and sources."""
+    """Controlled cohorts that distinguish selection, partitions, counts and sources.
+
+    Every row is derived and selected by A's own `_routed_derived` and
+    `_select_timepoints`, so the fixture cannot claim a selection A would not
+    make. Ref 2 (80/100) is the real IDC maximum for CT0002/A1; ref 1 (20/100)
+    is an original row that stays listed.
+    """
     reference = therapeutic_metadata("PR_REF", biosimilar="No")
     biosimilar = therapeutic_metadata(
         "PR_BIO", modality="protein", biosimilar="Yes", progeny="PR_REF"
@@ -1148,198 +1219,201 @@ def evidence_rows() -> list[ProjectedRow]:
         "Trial Arm Timepoint Description": "Week 24",
         "Immunogenicity Assessment Reported Up To (Days)": "168",
     }
-    return [
-        # CT0002: selected representative is the low-rate week 24 row; a higher
-        # rate week 12 row, a duplicate row and a missing-count row all remain.
-        make_row(
-            1,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A1",
-            x=20,
-            therapeutic=reference,
-            clinical_extra={**base, "Trial Arm Description": "Weekly arm"},
-        ),
-        make_row(
-            2,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A1",
-            selected=False,
-            x=80,
-            therapeutic=reference,
-            clinical_extra={
-                **base,
-                "Trial Arm Timepoint Description": "Week 12",
-                "Trial External Source": "EU Clinical Trials Register",
-                "External Source Identifier": "2004-001236-23",
-            },
-        ),
-        make_row(
-            3,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A1",
-            selected=False,
-            x=20,
-            therapeutic=reference,
-            clinical_extra={
-                **base,
-                "Trial External Source": "Journal Article",
-                "External Source Identifier": "10.1002/example(A)+B",
-            },
-        ),
-        make_row(
-            4,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A1",
-            selected=False,
-            n=None,
-            x=None,
-            therapeutic=reference,
-            clinical_extra={
-                **base,
-                "Trial Arm Timepoint Description": "Week 48",
-                "Trial External Source": "FDA Label",
-                "External Source Identifier": "Label text, not a URL",
-            },
-        ),
-        # CT0001: n=10 is not small; n=9 is small; the blank indication stays missing.
-        make_row(
-            5,
-            "Adalimumab",
-            "PR_BIO",
-            "humira",
-            trial_id="CT0001",
-            arm="A1",
-            x=0,
-            n=10,
-            start_date="2019-01-01",
-            indication="Inflammation",
-            therapeutic=biosimilar,
-            clinical_extra={**base, "External Source Identifier": "NCT00000002"},
-        ),
-        make_row(
-            6,
-            "Adalimumab",
-            "PR_BIO",
-            "humira",
-            trial_id="CT0001",
-            arm="A2",
-            x=1,
-            n=9,
-            start_date="2019-01-01",
-            indication="",
-            therapeutic=biosimilar,
-            clinical_extra={**base, "External Source Identifier": "NCT00000003"},
-        ),
-        # Two naive spellings and an unrelated exposure partition.
-        make_row(
-            7,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A8",
-            exposure="naive",
-            x=2,
-            n=50,
-            therapeutic=reference,
-            clinical_extra={
-                **base,
-                "Therapeutic Exposure Status": "Therapeutic Naive",
-                "External Source Identifier": "NCT00000004",
-            },
-        ),
-        make_row(
-            8,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0001",
-            arm="A3",
-            exposure="naive",
-            x=0,
-            n=40,
-            start_date="2019-01-01",
-            therapeutic=reference,
-            clinical_extra={
-                **base,
-                "Therapeutic Exposure Status": "Therapeutic Naïve",
-                "External Source Identifier": "NCT00000005",
-            },
-        ),
-        make_row(
-            9,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0002",
-            arm="A9",
-            exposure="other",
-            x=3,
-            n=30,
-            therapeutic=reference,
-            clinical_extra={**base, "Therapeutic Exposure Status": "Unknown"},
-        ),
-        # Unknown trial year sorts last; unsupported source stays literal text.
-        make_row(
-            10,
-            "Adalimumab",
-            "PR_REF",
-            "HUMIRA",
-            trial_id="CT0003",
-            arm="A1",
-            x=0,
-            n=5,
-            start_date="",
-            indication="Cancer and neoplasms",
-            therapeutic=reference,
-            clinical_extra={**base, "External Source Identifier": "NCT00000006"},
-        ),
-        make_row(
-            11,
-            "Adalimumab",
-            "PR_ORPHAN",
-            "Humira biosimilar",
-            trial_id="CT0002",
-            arm="A4",
-            x=1,
-            n=20,
-            therapeutic=orphan,
-            clinical_extra={**base, "External Source Identifier": "NCT00000007"},
-        ),
-        make_row(
-            12,
-            "Adalimumab",
-            "PR_DUP",
-            "Duplicate brand",
-            trial_id="CT0002",
-            arm="A5",
-            x=1,
-            n=20,
-            therapeutic=duplicate,
-            clinical_extra={**base, "External Source Identifier": "NCT00000008"},
-        ),
-        # Same product ID under another INN makes the relation target ambiguous.
-        make_row(
-            13,
-            "Beta",
-            "PR_DUP",
-            "Beta duplicate",
-            trial_id="CT0900",
-            therapeutic=duplicate,
-        ),
-    ]
+    return select_timepoints(
+        [
+            # CT0002: the real selected representative is the high-rate week 12
+            # row; the week 24 row, a duplicate row and a missing-count row stay.
+            validated_row(
+                1,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                x=20,
+                therapeutic=reference,
+                clinical_extra={
+                    **base,
+                    "Trial Arm Description": "Weekly arm",
+                    "Disease Indication Description": "Rheumatoid arthritis",
+                    "Patient Population": "Adults with active disease",
+                    "Dosing Description": "40 mg every other week",
+                    "ADA detection assay used": "ELISA, validated",
+                },
+            ),
+            validated_row(
+                2,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                x=80,
+                therapeutic=reference,
+                clinical_extra={
+                    **base,
+                    "Trial Arm Timepoint Description": "Week 12",
+                    "Immunogenicity Assessment Reported Up To (Days)": "84",
+                    "Trial Arm Description": "Weekly arm",
+                    "Trial External Source": "EU Clinical Trials Register",
+                    "External Source Identifier": "2004-001236-23",
+                },
+            ),
+            # Same IDC row identifier as ref 1: duplicate source rows stay listed.
+            validated_row(
+                3,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                x=20,
+                therapeutic=reference,
+                clinical_extra={
+                    **base,
+                    "IDC Row identifier": "CT0002_A1_001",
+                    "Trial External Source": "Journal Article",
+                    "External Source Identifier": "10.1002/example(A)+B",
+                },
+            ),
+            validated_row(
+                4,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A1",
+                n=None,
+                x=None,
+                therapeutic=reference,
+                clinical_extra={
+                    **base,
+                    "Trial Arm Timepoint Description": "Week 48",
+                    "Trial External Source": "FDA Label",
+                    "External Source Identifier": "Label text, not a URL",
+                },
+            ),
+            # CT0001: n=10 is not small; n=9 is small; the blank indication stays missing.
+            validated_row(
+                5,
+                "Adalimumab",
+                "PR_BIO",
+                "humira",
+                trial_id="CT0001",
+                arm="A1",
+                x=0,
+                n=10,
+                start_date="2019-01-01",
+                indication="Inflammation",
+                therapeutic=biosimilar,
+                clinical_extra={**base, "External Source Identifier": "NCT00000002"},
+            ),
+            validated_row(
+                6,
+                "Adalimumab",
+                "PR_BIO",
+                "humira",
+                trial_id="CT0001",
+                arm="A2",
+                x=1,
+                n=9,
+                start_date="2019-01-01",
+                indication="",
+                therapeutic=biosimilar,
+                clinical_extra={**base, "External Source Identifier": "NCT00000003"},
+            ),
+            # Two naive spellings and an unrelated exposure partition.
+            validated_row(
+                7,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A8",
+                x=2,
+                n=50,
+                exposure="Therapeutic Naive",
+                therapeutic=reference,
+                clinical_extra={**base, "External Source Identifier": "NCT00000004"},
+            ),
+            validated_row(
+                8,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0001",
+                arm="A3",
+                x=0,
+                n=40,
+                start_date="2019-01-01",
+                exposure="Therapeutic Naïve",
+                therapeutic=reference,
+                clinical_extra={**base, "External Source Identifier": "NCT00000005"},
+            ),
+            validated_row(
+                9,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0002",
+                arm="A9",
+                x=3,
+                n=30,
+                exposure="Unknown",
+                therapeutic=reference,
+                clinical_extra=base,
+            ),
+            # Unknown trial year sorts last; unsupported source stays literal text.
+            validated_row(
+                10,
+                "Adalimumab",
+                "PR_REF",
+                "HUMIRA",
+                trial_id="CT0003",
+                arm="A1",
+                x=0,
+                n=5,
+                start_date="",
+                indication="Cancer and neoplasms",
+                therapeutic=reference,
+                clinical_extra={**base, "External Source Identifier": "NCT00000006"},
+            ),
+            validated_row(
+                11,
+                "Adalimumab",
+                "PR_ORPHAN",
+                "Humira biosimilar",
+                trial_id="CT0002",
+                arm="A4",
+                x=1,
+                n=20,
+                therapeutic=orphan,
+                clinical_extra={**base, "External Source Identifier": "NCT00000007"},
+            ),
+            validated_row(
+                12,
+                "Adalimumab",
+                "PR_DUP",
+                "Duplicate brand",
+                trial_id="CT0002",
+                arm="A5",
+                x=1,
+                n=20,
+                therapeutic=duplicate,
+                clinical_extra={**base, "External Source Identifier": "NCT00000008"},
+            ),
+            # Same product ID under another INN makes the relation target ambiguous.
+            validated_row(
+                13,
+                "Beta",
+                "PR_DUP",
+                "Beta duplicate",
+                trial_id="CT0900",
+                arm="A1",
+                therapeutic=duplicate,
+            ),
+        ]
+    )
 
 
 def evidence_entry(snapshot: Snapshot):
@@ -1454,7 +1528,7 @@ def test_e2_keeps_the_selected_representative_and_every_original_timepoint() -> 
     assert [trial["year"] for trial in trials] == ["2019", "2020", "~missing"]
     cohorts = [(c["selected"], c["timepoints"]) for trial in trials for c in trial["cohorts"]]
     assert cohorts[0] == (5, [5])
-    assert (1, [1, 2, 3, 4]) in cohorts
+    assert (2, [1, 2, 3, 4]) in cohorts
     assert cohorts[-1] == (10, [10])
 
     observations = projection["observations"]
@@ -1474,7 +1548,7 @@ def test_e3_separates_both_naive_spellings_and_never_counts_other_exposure() -> 
     assert default["panels"]["e3"]["naive"] == {"cohorts": 0, "observations": []}
     assert default["panels"]["kpi"]["naive_cohorts"] is None
     exposed_refs = default["panels"]["e3"]["exposed"]["observations"]
-    assert exposed_refs == [5, 6, 1, 11, 12, 10]
+    assert exposed_refs == [5, 6, 2, 11, 12, 10]
     assert 9 not in exposed_refs
 
     _, _, baseline = evidence_projection(snapshot, [("baseline", "1")])
@@ -1699,9 +1773,9 @@ def test_native_panels_render_selection_timepoints_horizon_sources_and_kpi() -> 
     assert 'id="panel-e5"' in html and 'id="panel-e7"' in html
     assert 'data-tier="descriptive across products"' in html
 
-    selected = re.search(r'<tr class="cohort-row" data-ref="1"[^>]*>', html)
+    selected = re.search(r'<tr class="cohort-row" data-ref="2"[^>]*>', html)
     assert selected is not None
-    assert 'data-x="20"' in selected.group(0)
+    assert 'data-x="80"' in selected.group(0)
     assert 'data-n="100"' in selected.group(0)
     assert 'data-small="false"' in selected.group(0)
     assert 'data-indication="Cancer and neoplasms"' in selected.group(0)
@@ -1712,7 +1786,7 @@ def test_native_panels_render_selection_timepoints_horizon_sources_and_kpi() -> 
     assert 'data-small="true"' in small.group(0)
     assert "Small cohort (n &lt; 10)" in html
 
-    details = re.search(r'id="e2-timepoints-1".*?</details>', html, re.S)
+    details = re.search(r'id="e2-timepoints-2".*?</details>', html, re.S)
     assert details is not None
     block = details.group(0)
     assert [int(ref) for ref in re.findall(r'class="timepoint-row" data-ref="(\d+)"', block)] == [
@@ -1722,8 +1796,8 @@ def test_native_panels_render_selection_timepoints_horizon_sources_and_kpi() -> 
         4,
     ]
     assert [selected for selected in re.findall(r'data-selected="(true|false)"', block)] == [
-        "true",
         "false",
+        "true",
         "false",
         "false",
     ]
@@ -1804,3 +1878,332 @@ def test_e1_product_metadata_is_null_when_any_row_has_no_unambiguous_join() -> N
     assert products["PR_REF"]["modality"] == "Protein"
     assert products["PR_BIO"]["modality"] is None
     assert products["PR_BIO"]["related"] == []
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: tiers, R2/R4 content, context, NAb, relations, case variants
+# ---------------------------------------------------------------------------
+
+
+def test_tier_counts_only_distinct_visible_products() -> None:
+    """One visible product is within-product even without a product filter."""
+    snapshot = make_snapshot(evidence_rows())
+    _, _, both = evidence_projection(snapshot)
+    assert both["tier"] == "descriptive across products"
+    assert both["descriptive_caveat"] is True
+
+    _, _, filtered = evidence_projection(snapshot, [("product", "PR_BIO")])
+    assert filtered["tier"] == "within-product"
+    assert filtered["descriptive_caveat"] is False
+
+    single = make_snapshot(
+        [
+            validated_row(1, "Mono", "PR_1", "Brand", trial_id="CT0001", arm="A1"),
+            validated_row(2, "Mono", "PR_1", "Brand", trial_id="CT0001", arm="A2", x=1),
+        ]
+    )
+    entry = build_identity_index(single).resolve_slug("mono")
+    assert entry is not None
+    filters = parse_detail_query([], entry, single)
+    projection = build_therapeutic_projection(entry, single, filters)
+    assert projection["tier"] == "within-product"
+    assert projection["descriptive_caveat"] is False
+
+
+def test_native_kpi_and_panels_carry_scope_tier_product_and_fda_caveats() -> None:
+    """R10-R12 scope, the not-unique-patients caveat and product labels render."""
+    snapshot = make_snapshot(evidence_rows())
+    with served(snapshot) as controlled:
+        multi = controlled.get("/therapeutics/adalimumab").text
+    assert 'id="kpi-patients-caveat"' in multi
+    assert "not a count of unique patients" in multi
+    assert 'id="kpi-scope"' in multi
+    assert "never contributes to these figures" in multi
+    assert multi.lower().count("differences in assay methods preclude meaningful comparisons") >= 3
+    assert "FDA draft labeling guidance" in multi
+    assert 'id="e2-caveat"' in multi and 'id="e3-caveat"' in multi and 'id="e5-caveat"' in multi
+    e2 = re.search(r'id="panel-e2".*?</section>\s*<section id="panel-e3"', multi, re.S)
+    assert e2 is not None
+    assert '<span class="product-id">PR_REF</span>' in e2.group(0)
+    assert '<span class="product-id">PR_BIO</span>' in e2.group(0)
+    e3 = re.search(r'id="e3-exposed-marks".*?</table>', multi, re.S)
+    assert e3 is not None
+    assert '<span class="product-id">PR_REF</span>' in e3.group(0)
+    assert '<span class="product-id">PR_BIO</span>' in e3.group(0)
+    e5 = re.search(r'id="e5-categories".*?</table>', multi, re.S)
+    assert e5 is not None
+    assert '<span class="product-id">PR_REF</span>' in e5.group(0)
+    assert '<span class="product-id">PR_BIO</span>' in e5.group(0)
+
+    with served(snapshot) as controlled:
+        single = controlled.get(
+            "/therapeutics/adalimumab?product=PR_BIO", follow_redirects=True
+        ).text
+    assert 'id="e2-tier" data-tier="within-product"' in single
+    assert "differences in assay methods preclude meaningful comparisons" not in single.lower()
+    assert "not a count of unique patients" in single
+
+
+def test_e2_shows_the_real_selected_timepoint_horizon_and_original_context() -> None:
+    """The representative shows its own R2 timepoint and the horizon stays distinct."""
+    snapshot = make_snapshot(evidence_rows())
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab").text
+    selected = re.search(r'<tr class="cohort-row" data-ref="2"[^>]*>.*?</tr>', html, re.S)
+    assert selected is not None
+    row = selected.group(0)
+    assert 'class="selection-rule">IDC maximum' in row
+    assert "Week 12" in row
+    assert "(reported up to 84 days)" in row
+    assert "PR_REF" in row and "HUMIRA" in row
+
+    block = re.search(r'id="e2-timepoints-2".*?</details>', html, re.S)
+    assert block is not None
+    text = block.group(0)
+    assert "Week 24" in text and "Week 12" in text and "Week 48" in text
+    assert "Weekly arm" in text
+    assert "Rheumatoid arthritis" in text
+    assert "Adults with active disease" in text
+    assert "40 mg every other week" in text
+    assert "ELISA, validated" in text
+    assert 'data-horizon-days="168"' in text
+    assert 'data-horizon-days="84"' in text
+    assert "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23" in text
+
+
+def test_e3_exposes_two_decimal_distributions_context_and_sources_per_partition() -> None:
+    """E3 members are full cohort marks, not row indices, and never pooled."""
+    snapshot = make_snapshot(evidence_rows())
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab?baseline=1", follow_redirects=True).text
+    exposed = re.search(r'id="e3-exposed-marks".*?</table>', html, re.S)
+    naive = re.search(r'id="e3-naive-marks".*?</table>', html, re.S)
+    assert exposed is not None and naive is not None
+    exposed_text = exposed.group(0)
+    assert [int(ref) for ref in re.findall(r'class="e3-row" data-ref="(\d+)"', exposed_text)] == [
+        5,
+        6,
+        2,
+        11,
+        12,
+        10,
+    ]
+    assert "11.11%" in exposed_text
+    assert re.search(r"\d+\.\d{2}%&#8211;\d+\.\d{2}%", exposed_text)
+    assert "Intravenous" in exposed_text
+    assert "Cancer and neoplasms" in exposed_text
+    assert (
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
+        in exposed_text
+    )
+    assert "CT0001/A3" not in exposed_text
+
+    naive_text = naive.group(0)
+    assert [int(ref) for ref in re.findall(r'class="e3-row" data-ref="(\d+)"', naive_text)] == [
+        8,
+        7,
+    ]
+    assert "0.00%" in naive_text
+    assert "4.00%" in naive_text
+    assert "Therapeutic Naive" not in naive_text
+
+
+def test_e5_renders_individual_cohort_marks_instead_of_source_indexes() -> None:
+    """Each E5 member is an interpretable cohort with rate, interval, context and source."""
+    snapshot = make_snapshot(evidence_rows())
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab").text
+    block = re.search(r'id="e5-categories".*?</table>', html, re.S)
+    assert block is not None
+    text = block.group(0)
+    assert "observation-ref" not in text
+    assert text.count('class="e5-row"') == 6
+    cancer = re.search(r'data-category-key="Cancer and neoplasms".*?</tbody>', text, re.S)
+    assert cancer is not None
+    assert [int(ref) for ref in re.findall(r'data-ref="(\d+)"', cancer.group(0))] == [2, 11, 12, 10]
+    assert "80.00%" in cancer.group(0)
+    assert re.search(r"\d+\.\d{2}%&#8211;\d+\.\d{2}%", cancer.group(0))
+    assert "CT0002" in cancer.group(0)
+    assert (
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23"
+        in cancer.group(0)
+    )
+    assert "PR_REF" in cancer.group(0)
+
+
+def test_observation_parses_nab_counts_independently_of_every_other_denominator() -> None:
+    """NAb n and x are their own ASCII fields; missing stays null and zero stays zero."""
+
+    def nab(nab_n: str, nab_x: str, state: str = "reported"):
+        row = make_row(
+            1,
+            "Adalimumab",
+            "PR_REF",
+            "HUMIRA",
+            n=100,
+            x=5,
+            clinical_extra={
+                "Number of patients analyzed for nADA": nab_n,
+                "Number of patients with nADAs": nab_x,
+                "Number of patients analyzed for ADA titers": "40",
+            },
+            derived_extra={"nab_reporting": state},
+        )
+        return observation_panel(row)["nab"]
+
+    missing_denominator = nab("", "3")
+    assert missing_denominator["n"] is None and missing_denominator["x"] == 3
+    zero = nab("0", "0", "zero_positive")
+    assert zero["n"] == 0 and zero["x"] == 0
+    mismatched = nab("2", "3")
+    assert mismatched["n"] == 2 and mismatched["x"] == 3
+    assert mismatched["n"] != 100 and mismatched["n"] != 40
+    non_ascii = nab("５０", "3")
+    assert non_ascii["n"] is None and non_ascii["x"] == 3
+    missing_x = nab("50", "")
+    assert missing_x["n"] == 50 and missing_x["x"] is None
+
+
+def test_e7_source_detail_discloses_values_references_and_original_context() -> None:
+    """E7 source-row grain carries counts, wording, source reference and context."""
+    row = make_row(
+        1,
+        "Adalimumab",
+        "PR_REF",
+        "HUMIRA",
+        trial_id="CT0002",
+        arm="A1",
+        therapeutic=therapeutic_metadata("PR_REF", biosimilar="No"),
+        clinical_extra={
+            "Trial Arm Timepoint Description": "Week 24",
+            "Immunogenicity Assessment Reported Up To (Days)": "168",
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": "NCT00611208",
+            "Number of patients analyzed for nADA": "50",
+            "Number of patients with nADAs": "1",
+            "Frequency nADA+ patients reported": "2.0",
+            "nADAs detected": "Trough levels were lower",
+            "Number of patients analyzed for ADA titers": "30",
+            "Average ADA titers": "1:40",
+            "Frequency of patients with hypersensitivity or injection site reactions": "4.5",
+            "ADA interpreted to impact PK": "Yes",
+            "ADA interpreted to impact Efficacy": "No",
+            "Trial Arm Description": "Weekly arm",
+            "Patient Population": "Adults with moderate disease",
+            "Dosing Description": "80 mg every week",
+            "ADA detection assay used": "Assay X",
+        },
+        derived_extra={
+            "nab_reporting": "reported",
+            "pk_impact": "documented",
+            "efficacy_impact": "investigated_without_effect",
+        },
+    )
+    snapshot = make_snapshot([row])
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab").text
+    assert "Trough levels were lower" in html
+    assert "source 2.00%" in html
+    assert "n=30" in html
+    assert "1:40" in html
+    assert "4.50%" in html
+    assert "Adults with moderate disease" in html
+    assert "80 mg every week" in html
+    assert "Assay X" in html
+    assert "https://clinicaltrials.gov/study/NCT00611208" in html
+    detail = re.search(r'id="e7-source-1".*?</details>', html, re.S)
+    assert detail is not None
+    assert "reported up to 168 days" in detail.group(0)
+    assert "Trough levels were lower" in detail.group(0)
+
+
+def test_e1_relates_parent_siblings_and_children_across_inns() -> None:
+    """Cross-INN originator/sibling/child IDs survive with exact product links."""
+    parent = therapeutic_metadata("PR_P", biosimilar="No")
+    child = therapeutic_metadata("PR_C", biosimilar="Yes", progeny="PR_P")
+    sibling = therapeutic_metadata("PR_S", biosimilar="Yes", progeny="PR_P")
+    snapshot = make_snapshot(
+        [
+            validated_row(1, "Alpha", "PR_P", "Parent brand", therapeutic=parent),
+            validated_row(2, "Beta", "PR_C", "Child brand", therapeutic=child),
+            validated_row(3, "Gamma", "PR_S", "Sibling brand", therapeutic=sibling),
+        ]
+    )
+    index = build_identity_index(snapshot)
+    alpha = index.resolve_slug("alpha")
+    beta = index.resolve_slug("beta")
+    assert alpha is not None and beta is not None
+
+    alpha_projection = build_therapeutic_projection(
+        alpha, snapshot, parse_detail_query([], alpha, snapshot)
+    )
+    products = {item["product_id"]: item for item in alpha_projection["panels"]["e1"]["products"]}
+    assert products["PR_P"]["related"] == [
+        {"product_id": "PR_C", "role": "biosimilar", "href": "/therapeutics/beta?product=PR_C"},
+        {"product_id": "PR_S", "role": "biosimilar", "href": "/therapeutics/gamma?product=PR_S"},
+    ]
+
+    beta_projection = build_therapeutic_projection(
+        beta, snapshot, parse_detail_query([], beta, snapshot)
+    )
+    beta_products = {
+        item["product_id"]: item for item in beta_projection["panels"]["e1"]["products"]
+    }
+    assert beta_products["PR_C"]["related"] == [
+        {"product_id": "PR_P", "role": "originator", "href": "/therapeutics/alpha?product=PR_P"},
+        {"product_id": "PR_S", "role": "biosimilar", "href": "/therapeutics/gamma?product=PR_S"},
+    ]
+
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/alpha").text
+    assert 'href="/therapeutics/beta?product=PR_C"' in html
+
+
+def test_case_variants_keep_unrelated_case_families_in_separate_groups() -> None:
+    """Two different trade names, each in two cases, stay two variant groups."""
+    snapshot = make_snapshot(
+        [
+            validated_row(1, "Mono", "PR_1", "HUMIRA"),
+            validated_row(2, "Mono", "PR_2", "humira"),
+            validated_row(3, "Mono", "PR_3", "Hyrimoz"),
+            validated_row(4, "Mono", "PR_4", "hyrimoz"),
+        ]
+    )
+    entry = build_identity_index(snapshot).resolve_slug("mono")
+    assert entry is not None
+    projection = build_therapeutic_projection(
+        entry, snapshot, parse_detail_query([], entry, snapshot)
+    )
+    variants = projection["panels"]["e1"]["case_variants"]
+    assert variants == [
+        {"field": "trade_names", "values": ["HUMIRA", "humira"]},
+        {"field": "trade_names", "values": ["Hyrimoz", "hyrimoz"]},
+    ]
+    with served(snapshot) as controlled:
+        html = controlled.get("/therapeutics/mono").text
+    assert "HUMIRA / humira" in html
+    assert "Hyrimoz / hyrimoz" in html
+
+
+def test_evidence_fixture_uses_a_real_selection_and_keeps_duplicate_rows() -> None:
+    """The controlled fixture is selected by 002 and preserves duplicate source rows."""
+    rows = evidence_rows()
+    selected = [row.source_index for row in rows if row.derived["selected_timepoint"]]
+    assert selected == [2, 5, 6, 7, 8, 10, 11, 12, 13]
+    assert 9 not in selected
+    group = [
+        row
+        for row in rows
+        if row.clinical["Trial ID"] == "CT0002"
+        and row.clinical["IDC Row identifier"].startswith("CT0002_A1")
+    ]
+    assert [row.source_index for row in group] == [1, 2, 3, 4]
+    assert group[0].clinical["IDC Row identifier"] == group[2].clinical["IDC Row identifier"]
+    winner = next(row for row in group if row.derived["selected_timepoint"])
+    assert winner.source_index == 2
+    assert str(winner.derived["ada_rate_percent"]) == "80"
+    assert str(group[0].derived["ada_rate_percent"]) == "20"
+    projection = evidence_projection(make_snapshot(rows))[2]
+    cohort = projection["panels"]["e2"]["trials"][1]["cohorts"][0]
+    assert cohort["selected"] == 2
+    assert cohort["timepoints"] == [1, 2, 3, 4]

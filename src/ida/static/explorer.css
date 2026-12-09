@@ -927,15 +927,38 @@ input:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.e1-relations,
-.cohort-marks {
+.e1-relations {
   margin: 0;
   padding-left: 20px;
 }
 
 .cohort-marks {
+  margin: 0;
+}
+
+.selection-rule {
+  font-weight: 600;
+}
+
+.selected-horizon,
+.evidence-context dt {
+  color: var(--text-secondary);
+}
+
+.evidence-context {
   display: grid;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+}
+
+.evidence-context dt {
+  font-size: 13px;
+}
+
+.evidence-context dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .relation-role {
@@ -968,7 +991,8 @@ input:focus-visible {
 @media (max-width: 720px) {
   /* Reflow the evidence tables into stacked blocks so no nested region can
    * acquire an intrinsic horizontal overflow at the phone width. The table
-   * semantics stay in the DOM; only their display box changes. */
+   * semantics stay in the DOM; only their display box changes. Each stacked
+   * cell carries its own visible label, so no value loses its column name. */
   .evidence-table,
   .timepoint-table,
   .evidence-table thead,
@@ -986,9 +1010,42 @@ input:focus-visible {
     max-width: 100%;
   }
 
+  .evidence-table thead,
+  .timepoint-table thead {
+    display: none;
+  }
+
+  .evidence-table td::before,
+  .evidence-table tbody th::before,
+  .timepoint-table td::before,
+  .timepoint-table tbody th::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
   .evidence-table,
   .timepoint-table {
     font-size: 14px;
+  }
+
+  /* Disclosure summaries and inline evidence links need a 44 by 44 CSS px
+   * touch target at the phone width. */
+  .timepoints > summary,
+  .e7-source > summary,
+  .why-view > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+
+  .e1-relation-link,
+  .cohort-source-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 
   .evidence-table thead,

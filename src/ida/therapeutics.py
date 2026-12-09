@@ -26,7 +26,6 @@ from ida.data_v2 import (
     _TITER_RESULT,
     ProjectedRow,
     Snapshot,
-    _ada_counts,
     _parse_ascii_count,
     _parse_source_percent,
 )
@@ -599,10 +598,11 @@ def observation_panel(row: ProjectedRow) -> dict[str, Any]:
     clinical = row.clinical
     derived = row.derived
     flagged = derived.get("ada_discrepancy_flag") is True
-    nab_n = _ada_counts(
-        clinical.get("Number of patients analyzed for nADA", ""),
-        clinical.get("Number of patients with nADAs", ""),
-    )[1:3]
+    # NAb counts are their own source fields. Parse each independently with A's
+    # ASCII integer rule; a missing or invalid denominator never borrows the ADA
+    # or titer denominator, and an absent value is null, never zero.
+    nab_n = _parse_ascii_count(clinical.get("Number of patients analyzed for nADA", ""))
+    nab_x = _parse_ascii_count(clinical.get("Number of patients with nADAs", ""))
     bounds = derived.get("wilson95")
     wilson = bounds if isinstance(bounds, list) else [None, None]
     ada_n = derived.get("ada_n")
@@ -641,8 +641,8 @@ def observation_panel(row: ProjectedRow) -> dict[str, Any]:
         "assay_state": str(derived.get("assay_reporting") or "not_reported"),
         "nab": {
             "state": str(derived.get("nab_reporting") or "not_reported"),
-            "x": nab_n[1],
-            "n": nab_n[0],
+            "x": nab_x,
+            "n": nab_n,
             "source_pct": _number(
                 _parse_source_percent(clinical.get("Frequency nADA+ patients reported", ""))
             ),
@@ -712,17 +712,20 @@ def _attribute(metadata: dict[str, str] | None, field: str) -> str | None:
 
 
 def _case_variants(groups: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
-    """Case-only spelling variants per displayed field, exact ascending order."""
+    """Case-only spelling variants per displayed field, exact ascending order.
+
+    Each case-insensitive bucket is its own group. A field can therefore carry
+    two unrelated variant families (for example two different trade names, each
+    spelled in two cases) and they are never merged into one list.
+    """
     variants: list[dict[str, Any]] = []
     for field_name, values in groups:
         buckets: dict[str, set[str]] = {}
         for value in values:
             buckets.setdefault(value.casefold(), set()).add(value)
-        chosen = sorted(
-            {value for bucket in buckets.values() if len(bucket) > 1 for value in bucket}
-        )
-        if chosen:
-            variants.append({"field": field_name, "values": chosen})
+        chosen = [sorted(bucket) for bucket in buckets.values() if len(bucket) > 1]
+        for values_in_bucket in sorted(chosen):
+            variants.append({"field": field_name, "values": values_in_bucket})
     return variants
 
 
@@ -733,17 +736,31 @@ def _relation_href(
     if len(inns) != 1:
         return None
     target_inn = next(iter(inns))
-    if target_inn == entry.inn:
-        return f"{entry.href}?product={quote(product_id, safe='')}"
     related = index.entry_for_inn(target_inn)
-    return related.href if related is not None else None
+    if related is None:
+        return None
+    return f"{related.href}?product={quote(product_id, safe='')}"
 
 
-def _relation_entries(rows: list[ProjectedRow]) -> dict[str, list[dict[str, Any]]]:
-    """Parent/sibling/child relations keyed by product, only when unambiguous."""
+def _relation_entries(
+    rows: list[ProjectedRow], snapshot: Snapshot
+) -> dict[str, list[dict[str, Any]]]:
+    """Parent/sibling/child relations keyed by product, only when unambiguous.
+
+    Facts are gathered from every source row of the snapshot, so a product's
+    parent, sibling and child keep their exact IDs when they belong to another
+    assessed INN. Only products assessed under the current identity receive a
+    relation list. One conflicting metadata value or an unjoined source row makes
+    the product's facts unavailable instead of guessing.
+    """
+    assessed_products = {
+        product_id
+        for row in rows
+        if (product_id := _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))) is not None
+    }
     facts: dict[str, dict[str, set[str]]] = {}
     ambiguous_products: set[str] = set()
-    for row in rows:
+    for row in snapshot.rows:
         metadata = row.therapeutic
         product_id = _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))
         if product_id is None:
@@ -771,8 +788,9 @@ def _relation_entries(rows: list[ProjectedRow]) -> dict[str, list[dict[str, Any]
             children.setdefault(progeny, []).append(product_id)
 
     relations: dict[str, list[dict[str, Any]]] = {}
-    for product_id, item in facts.items():
-        if product_id in ambiguous:
+    for product_id in assessed_products:
+        item = facts.get(product_id)
+        if item is None or product_id in ambiguous:
             continue
         entries: list[tuple[str, str]] = []
         biosimilar = next(iter(item["biosimilar"]))
@@ -812,7 +830,7 @@ def _e1(entry: TherapeuticIdentity, snapshot: Snapshot, index: IdentityIndex) ->
             continue
         rows_by_product.setdefault(product_id, []).append(row)
 
-    relations = _relation_entries(rows)
+    relations = _relation_entries(rows, snapshot)
     products: list[dict[str, Any]] = []
     attribute_values: dict[str, list[str]] = {field_name: [] for field_name, _ in E1_ATTRIBUTES}
     trade_names: list[str] = []
@@ -1020,8 +1038,12 @@ def _kpi(ordered: list[ProjectedRow], baseline: bool) -> dict[str, Any]:
 
 def _tier(rows: list[ProjectedRow]) -> str:
     """Within-product when at most one product is visible, else descriptive."""
-    products = {_trimmed(row.clinical.get("Therapeutic Assessed for ADA ID")) for row in rows}
-    return "within-product" if products <= {None} else "descriptive across products"
+    products = {
+        product_id
+        for row in rows
+        if (product_id := _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))) is not None
+    }
+    return "within-product" if len(products) <= 1 else "descriptive across products"
 
 
 def build_therapeutic_projection(
