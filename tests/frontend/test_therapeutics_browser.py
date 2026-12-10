@@ -1156,7 +1156,14 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
     }
 
     def row(
-        index: int, trial: str, arm: str, product: str, route: str, x: int, n: int
+        index: int,
+        trial: str,
+        arm: str,
+        product: str,
+        route: str,
+        x: int,
+        n: int,
+        indication: str = "Cancer and neoplasms",
     ) -> ProjectedRow:
         return make_row(
             index,
@@ -1168,6 +1175,7 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
             route=route,
             x=x,
             n=n,
+            indication=indication,
             therapeutic=originator if product == "PR_0003" else biosimilar,
         )
 
@@ -1179,8 +1187,8 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
             row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 5, 50),
             row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
             row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
-            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10),
-            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10, "Healthy volunteers"),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10, "Healthy volunteers"),
             # CT0400 gives E6's own exact-zero route contrast: 10% and 20% on
             # each route place both medians at exactly 15.00%, so the SC minus
             # IV difference is exactly zero without any rounding involved.
@@ -1313,7 +1321,7 @@ def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
     equal_rate_snapshot: Snapshot,
     e8_pair_published: PublishedAggregates,
 ) -> None:
-    """Opening E8 changes no rendered E1–E7 panel or KPI on a page with E6."""
+    """Opening E8 changes no rendered E1–E7 panel or KPI on a page with E5 and E6."""
     page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
     response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
     assert response is not None and response.status == 200
@@ -1327,6 +1335,20 @@ def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
     assert e6.locator('#e6-contrasts tr[data-trial-id="CT0400"]').count() == 1
     assert e6.locator('#e6-contrasts tr[data-trial-id="CT0100"]').count() == 1
 
+    # The fixture genuinely renders the eligible E5 indication panel too, so the
+    # equality below protects a real indication distribution, not an absent one.
+    e5 = page.locator("#panel-e5")
+    assert e5.count() == 1
+    assert e5.is_visible()
+    assert e5.locator("#e5-categories").count() == 1
+    assert e5.locator("tbody.e5-group").count() == 2
+    healthy = e5.locator('tbody.e5-group[data-category-label="Healthy volunteers"]')
+    assert healthy.count() == 1
+    assert healthy.get_attribute("data-cohorts") == "2"
+    assert healthy.locator("tr.e5-row").count() == 2
+    assert healthy.locator('tr.e5-row[data-ref="5"]').count() == 1
+    assert e5.locator("tr.e5-row").count() == 10
+
     panel = page.locator("#panel-e8")
     assert panel.evaluate("element => element.open") is False
     assert page.locator("#e8-groups").is_visible() is False
@@ -1337,14 +1359,15 @@ def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
     assert summary_box["width"] >= 44 and summary_box["height"] >= 44, summary_box
 
     before = _rendered_baseline(page)
-    # The canonical fixture renders every panel except the conditional E5, and
-    # E6 is among the rendered set the equality below must protect.
+    # The fixture renders every panel including the eligible E5 and E6; the
+    # equality below must protect both of them.
     assert set(before) == {
         "therapeutic-kpi",
         "panel-e1",
         "panel-e2",
         "panel-e3",
         "panel-e4",
+        "panel-e5",
         "panel-e6",
         "panel-e7",
     }

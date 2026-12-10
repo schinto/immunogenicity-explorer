@@ -4871,20 +4871,35 @@ def test_e8_route_digest_verified_success_shows_published_values(tmp_path, monke
     assert "GC_SUCCESS" in segment
 
 
+def e5_e6_snapshot() -> Snapshot:
+    """The Pairmab fixture with two indication categories for an eligible E5.
+
+    `pair_rows` keeps one exact indication category, so E5 stays conditional and
+    absent. This dedicated variant moves CT0200's four exposed cohorts to a
+    second category without changing any derived field, so E5 renders alongside
+    the existing E4/E6 comparisons.
+    """
+    rows = pair_rows()
+    for row in rows:
+        if row.source_index in {5, 6, 7, 8}:
+            row.clinical["Disease Indication Category"] = "Healthy volunteers"
+    return make_snapshot(rows)
+
+
 def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monkeypatch) -> None:
     """Digest-mismatched and absent E8 bytes show the E8 gap only, HTTP 200.
 
-    The snapshot has an eligible E6 comparison, so the rendered equality covers
-    every E1–E7 panel rather than an empty conditional one.
+    The snapshot has an eligible E5 indication panel and an eligible E6
+    comparison, so the rendered equality covers every E1–E7 panel rather than
+    an empty conditional one.
     """
-    snapshot = pair_snapshot()
+    snapshot = e5_e6_snapshot()
     entry = pair_entry(snapshot)
-    assert (
-        build_therapeutic_projection(entry, snapshot, parse_detail_query([], entry, snapshot))[
-            "panels"
-        ]["e6"]
-        is not None
-    )
+    unfiltered = build_therapeutic_projection(
+        entry, snapshot, parse_detail_query([], entry, snapshot)
+    )["panels"]
+    assert unfiltered["e5"] is not None
+    assert unfiltered["e6"] is not None
     payload = published_bytes(
         [e8_row("GC_SUCCESS", product_id="PR_REF", inn="Pairmab", percent="41.75", count="321")]
     )
@@ -4924,9 +4939,27 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
     assert "41.75%" not in success_baseline
     assert "GC_SUCCESS" not in success_baseline
 
-    # Every rendered E1–E7 panel, including the eligible E6 comparison, is
-    # present with its expected comparison content in all three paths.
+    # Every rendered E1–E7 panel, including the eligible E5 indication panel and
+    # the eligible E6 comparison, is present with its expected content in all
+    # three paths.
+    e5_segments: dict[str, str] = {}
     for name, html in responses.items():
+        assert 'id="therapeutic-kpi"' in html, name
+        for panel_id in ("panel-e1", "panel-e2", "panel-e3", "panel-e4"):
+            assert f'id="{panel_id}"' in html, name
+        assert 'id="panel-e5"' in html, name
+        e5_segment = html[html.index('id="panel-e5"') : html.index('id="panel-e6"')]
+        e5_segments[name] = e5_segment
+        assert 'id="e5-categories"' in e5_segment, name
+        assert 'data-category-label="Healthy volunteers"' in e5_segment, name
+        assert 'data-category-label="Cancer and neoplasms"' in e5_segment, name
+        assert e5_segment.count('class="e5-group"') == 2, name
+        assert e5_segment.count('class="e5-row"') == 11, name
+        assert 'data-category-key="Healthy volunteers"' in e5_segment, name
+        assert 'data-cohorts="4"' in e5_segment, name
+        assert 'data-category-key="Cancer and neoplasms"' in e5_segment, name
+        assert 'data-cohorts="7"' in e5_segment, name
+
         assert 'id="panel-e6"' in html, name
         assert 'id="e7-cohorts"' in html, name
         e6_segment = html[html.index('id="panel-e6"') : html.index('id="panel-e7"')]
@@ -4938,6 +4971,9 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
         assert "3 / 9" in e6_segment, name
         assert 'data-label="SC median (%)"' in e6_segment, name
         assert 'class="e6-difference"' in e6_segment, name
+
+    # The rendered E5 indication panel is identical in success and both failures.
+    assert e5_segments["success"] == e5_segments["corrupt"] == e5_segments["missing"]
 
     for failure in ("corrupt", "missing"):
         html = responses[failure]
