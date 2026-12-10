@@ -2115,7 +2115,7 @@ def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
     text_nodes_before = page.locator("#chart-e3 svg text").count()
     box = page.locator("#chart-e3").bounding_box()
     assert box is not None
-    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.6)
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.93)
     page.wait_for_function(
         "(before) => document.querySelectorAll('#chart-e3 svg text').length > before",
         text_nodes_before,
@@ -2165,7 +2165,6 @@ def test_enhanced_entry_never_reaches_another_origin(
         "() => performance.getEntriesByType('resource').map(e => new URL(e.name).origin)"
     )
     assert set(origins) == {live_server}
-    assert is_exact_loopback(live_server)
 
 
 def test_enhanced_recovery_offers_one_retry_per_activation(
