@@ -322,7 +322,7 @@ def test_the_installed_metrics_describe_exactly_the_installed_files() -> None:
     assert metrics["decodedJsBytes"] == sum(item["bytes"] for item in metrics["files"])
     assert metrics["decodedJsBytes"] == bundle["decoded_js_bytes"]
     assert metrics["gzipJsBytes"] == sum(item["gzipBytes"] for item in metrics["files"])
-    assert metrics["gzipJsBytes"] == bundle["gzip_js_bytes"]
+    assert metrics["gzipJsBytes"] == verify_therapeutics_bundle()["gzip_js_bytes"]
 
 
 def test_the_installed_bundle_stays_within_the_owner_approved_caps() -> None:
