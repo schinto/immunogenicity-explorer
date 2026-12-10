@@ -2232,16 +2232,20 @@ def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
     assert page.locator("#chart-e3 b, #chart-e3 script, #chart-e5 b").count() == 0
 
     # The rich-text tooltip is SVG text too, never a parsed HTML tooltip.
-    text_nodes_before = page.locator("#chart-e3 svg text").count()
-    box = page.locator("#chart-e3").bounding_box()
-    assert box is not None
-    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.93)
-    page.wait_for_function(
-        "(before) => document.querySelectorAll('#chart-e3 svg text').length > before",
-        text_nodes_before,
+    page.evaluate(
+        """() => {
+            const bar = [...document.querySelectorAll('#chart-e3 svg path')].find((el) => {
+                const box = el.getBoundingClientRect();
+                return box.width > 1 && box.height > 5;
+            });
+            bar.setAttribute('data-probe', 'bar');
+        }"""
     )
-    assert "HUMIRA" in page.locator("#chart-e3").text_content()
-    assert "<b>" in page.locator("#chart-e3").text_content()
+    page.locator('#chart-e3 [data-probe="bar"]').hover()
+    page.wait_for_function(
+        "() => document.querySelector('#chart-e3').textContent.includes('HUMIRA')"
+    )
+    assert "<b>HUMIRA</b> & cohort" in page.locator("#chart-e3").text_content()
     assert page.locator("#chart-e3 .echarts-tooltip b").count() == 0
     assert page.evaluate("() => document.querySelectorAll('#chart-e3 script').length") == 0
 
