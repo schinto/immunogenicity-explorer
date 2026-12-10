@@ -1409,6 +1409,18 @@ def test_e4_mode_control_operates_and_submits_by_keyboard(
         assert page.evaluate("() => document.activeElement && document.activeElement.id") == (
             "e4-mode-submit"
         )
+        if mode == "both":
+            # Owner sequencing: the unchanged default Apply adds no history entry.
+            history_before = page.evaluate("() => history.length")
+            before_url = page.url
+            page.keyboard.press("Enter")
+            page.wait_for_function(
+                "() => document.getElementById('charts-status')"
+                "?.textContent.includes('No filter change')"
+            )
+            assert page.url == before_url
+            assert page.evaluate("() => history.length") == history_before
+            continue
         _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
         _assert_e4_mode_content(page, mode)
 
@@ -1440,6 +1452,17 @@ def test_e4_mode_control_operates_and_submits_by_touch(
         submit = page.locator("#e4-mode-submit")
         submit_box = submit.bounding_box()
         assert submit_box is not None and submit_box["height"] >= MIN_TOUCH
+        if mode == "both":
+            history_before = page.evaluate("() => history.length")
+            before_url = page.url
+            submit.tap()
+            page.wait_for_function(
+                "() => document.getElementById('charts-status')"
+                "?.textContent.includes('No filter change')"
+            )
+            assert page.url == before_url
+            assert page.evaluate("() => history.length") == history_before
+            continue
         _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
         _assert_e4_mode_content(page, mode)
 

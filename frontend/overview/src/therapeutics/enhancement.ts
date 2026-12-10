@@ -242,9 +242,13 @@ function renderCharts(data: TherapeuticData): void {
         formatter: (params: unknown) =>
           literalObservation(rows[(params as { dataIndex: number }).dataIndex]),
       },
-      grid: { left: 8, right: 8, top: 12, bottom: 24, containLabel: true },
-      xAxis: { type: "category", data: rows.map((_, index) => `#${index + 1}`) },
-      yAxis: { type: "value", name: "ADA rate (%)", max: 100 },
+      grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
+      xAxis: {
+        type: "category",
+        data: rows.map((_, index) => `#${index + 1}`),
+        axisLabel: { show: false },
+      },
+      yAxis: { type: "value", max: 100, axisLabel: { show: false } },
       series: [
         {
           type: "bar",
@@ -270,9 +274,9 @@ function renderCharts(data: TherapeuticData): void {
       animation: false,
       tooltip: { renderMode: "richText", confine: true, trigger: "item" },
       legend: { show: false },
-      grid: { left: 8, right: 8, top: 8, bottom: 24, containLabel: true },
-      xAxis: { type: "value", name: "Patients analyzed" },
-      yAxis: { type: "value", name: "ADA rate (%)", max: 100 },
+      grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
+      xAxis: { type: "value", axisLabel: { show: false } },
+      yAxis: { type: "value", max: 100, axisLabel: { show: false } },
       series: categories.map((category) => ({
         type: "scatter",
         name: category.label,
