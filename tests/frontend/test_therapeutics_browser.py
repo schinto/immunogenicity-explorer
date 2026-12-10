@@ -1180,6 +1180,13 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
             row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
             row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10),
             row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10),
+            # CT0400 gives E6's own exact-zero route contrast: 10% and 20% on
+            # each route place both medians at exactly 15.00%, so the SC minus
+            # IV difference is exactly zero without any rounding involved.
+            row(7, "CT0400", "A1", "PR_0003", "Subcutaneous", 1, 10),
+            row(8, "CT0400", "A2", "PR_0003", "Subcutaneous", 2, 10),
+            row(9, "CT0400", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(10, "CT0400", "A4", "PR_0003", "Intravenous", 2, 10),
         ),
         controlled_values={},
         column_definitions={},
@@ -1217,3 +1224,22 @@ def test_e4_e6_zero_reference_line_is_painted_and_contrasts(
     assert zero_row.locator(".zero-reference-text").inner_text().strip() == "0 pp"
     assert zero_row.locator(".e4-difference").inner_text().strip() == "0.00 pp (zero)"
     assert "Wilson" not in zero_row.locator(".e4-difference").inner_text()
+
+    # E6's own exact-zero route contrast is independent of E4's pair: on
+    # CT0400 both route medians are 15.00% (10% and 20% per route), so the
+    # difference is exactly 0.00 pp before any display rounding. Select that
+    # specific row and verify the painted line on the actual table surface,
+    # the accessible zero text, and the difference without an interval.
+    e6_zero = page.locator('#e6-contrasts tr[data-trial-id="CT0400"]')
+    assert e6_zero.count() == 1
+    assert e6_zero.get_attribute("data-difference-pp") == "0"
+    assert e6_zero.locator('td[data-label="SC median (%)"]').inner_text().strip() == "15.00"
+    assert e6_zero.locator('td[data-label="IV median (%)"]').inner_text().strip() == "15.00"
+    e6_line = e6_zero.locator(".zero-line")
+    assert e6_line.is_visible()
+    line_box = e6_line.bounding_box()
+    assert line_box is not None and line_box["width"] >= 20 and line_box["height"] >= 2
+    assert _painted_contrast(e6_line) + 0.01 >= 3.0
+    assert e6_zero.locator(".zero-reference-text").inner_text().strip() == "0 pp"
+    assert e6_zero.locator(".e6-difference").inner_text().strip() == "0.00 pp (zero)"
+    assert "Wilson" not in e6_zero.locator(".e6-difference").inner_text()
