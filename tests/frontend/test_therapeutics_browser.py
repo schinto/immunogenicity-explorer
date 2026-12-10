@@ -1156,14 +1156,7 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
     }
 
     def row(
-        index: int,
-        trial: str,
-        arm: str,
-        product: str,
-        route: str,
-        x: int,
-        n: int,
-        indication: str = "Cancer and neoplasms",
+        index: int, trial: str, arm: str, product: str, route: str, x: int, n: int
     ) -> ProjectedRow:
         return make_row(
             index,
@@ -1175,7 +1168,6 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
             route=route,
             x=x,
             n=n,
-            indication=indication,
             therapeutic=originator if product == "PR_0003" else biosimilar,
         )
 
@@ -1187,8 +1179,8 @@ def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
             row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 5, 50),
             row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
             row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
-            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10, "Healthy volunteers"),
-            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10, "Healthy volunteers"),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10),
             # CT0400 gives E6's own exact-zero route contrast: 10% and 20% on
             # each route place both medians at exactly 15.00%, so the SC minus
             # IV difference is exactly zero without any rounding involved.
@@ -1255,6 +1247,76 @@ def test_e4_e6_zero_reference_line_is_painted_and_contrasts(
 
 
 @pytest.fixture
+def e8_pair_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Dedicated E8 browser fixture: an E5- and E6-eligible Pairmab page.
+
+    A test-local variant of the shared equal-rate snapshot with a second
+    indication category, so the E8 disclosure equality covers a real rendered
+    E5 indication distribution as well as the eligible E6 route contrast.
+    """
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
+
+    def row(
+        index: int,
+        trial: str,
+        arm: str,
+        product: str,
+        route: str,
+        x: int,
+        n: int,
+        indication: str = "Cancer and neoplasms",
+    ) -> ProjectedRow:
+        return make_row(
+            index,
+            "Pairmab",
+            product,
+            "Pair brand",
+            trial_id=trial,
+            arm=arm,
+            route=route,
+            x=x,
+            n=n,
+            indication=indication,
+            therapeutic=originator if product == "PR_0003" else biosimilar,
+        )
+
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            row(1, "CT0100", "A1", "PR_0003", "Subcutaneous", 5, 50),
+            row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 5, 50),
+            row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10, "Healthy volunteers"),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10, "Healthy volunteers"),
+            # CT0400 gives E6's own exact-zero route contrast: 10% and 20% on
+            # each route place both medians at exactly 15.00%, so the SC minus
+            # IV difference is exactly zero without any rounding involved.
+            row(7, "CT0400", "A1", "PR_0003", "Subcutaneous", 1, 10),
+            row(8, "CT0400", "A2", "PR_0003", "Subcutaneous", 2, 10),
+            row(9, "CT0400", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(10, "CT0400", "A4", "PR_0003", "Intravenous", 2, 10),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.fixture
 def e8_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
     """Serve deduplicated published aggregates for the controlled Adalimumab page."""
     value = PublishedAggregates(
@@ -1318,7 +1380,7 @@ def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
     browser: Any,
     open_page: Any,
     live_server: str,
-    equal_rate_snapshot: Snapshot,
+    e8_pair_snapshot: Snapshot,
     e8_pair_published: PublishedAggregates,
 ) -> None:
     """Opening E8 changes no rendered E1–E7 panel or KPI on a page with E5 and E6."""
