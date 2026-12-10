@@ -7,7 +7,9 @@ Chromium engine only; the full two-engine matrix stays in the CI browser job.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -31,6 +33,7 @@ import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
 from ida.therapeutics import (
+    THERAPEUTICS_REQUIRED_REGISTRATIONS,
     PublishedAggregates,
     PublishedGroup,
     therapeutics_bundle,
@@ -331,6 +334,148 @@ def test_enhanced_entry_loads_only_for_rendered_detail_states(
             page.evaluate("() => 'therapeuticsEnhanced' in document.documentElement.dataset")
             is False
         ), path
+    page.close()
+
+
+REGISTRATION_FIXTURES = (
+    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "therapeutics-registration"
+)
+
+#: One fixture per required installer, in the frozen AC9 order.
+REGISTRATION_CONTROLS = {
+    "bar": "BarChart",
+    "scatter": "ScatterChart",
+    "grid": "GridComponent",
+    "tooltip": "TooltipComponent",
+    "svg": "SVGRenderer",
+}
+
+#: Reads the record of install calls the real emitted entry already made.
+#: `import(entry_url)` resolves to the module instance the page loaded, so this
+#: is the ordinary page's registration state, not a fresh or test-only entry.
+REGISTRATION_EVIDENCE_SCRIPT = """
+async (url) => {
+  const entry = await import(url);
+  if (typeof entry.echartsRegistrationEvidence !== "function") {
+    return { missingExport: true };
+  }
+  return entry.echartsRegistrationEvidence();
+}
+"""
+
+
+def registration_evidence(page: Any) -> dict[str, Any]:
+    """The ordinary page's live registration record from the served entry."""
+    return page.evaluate(REGISTRATION_EVIDENCE_SCRIPT, therapeutics_entry_url())
+
+
+def assert_registration_evidence(
+    evidence: dict[str, Any], *, expected_missing: frozenset[str] = frozenset()
+) -> None:
+    """The one registration assertion shared by the positive and negative cases.
+
+    Every required installer is reported individually. A missing registration
+    is rejected for that particular module; the other four must still be
+    recorded active, so no generic startup or build failure can pass. When no
+    registration is missing the ECharts registry/model must also corroborate
+    every entry, including the SVG painter and the Cartesian grid.
+    """
+    assert not evidence.get("missingExport"), "the served entry exposes no registration record"
+    installers = evidence["installers"]
+    assert set(installers) == set(THERAPEUTICS_REQUIRED_REGISTRATIONS)
+    missing = {name for name in THERAPEUTICS_REQUIRED_REGISTRATIONS if not installers[name]}
+    assert missing == set(expected_missing), (missing, expected_missing)
+    if not expected_missing:
+        assert "bar" in evidence["series"], evidence
+        assert "scatter" in evidence["series"], evidence
+        assert evidence["grid"] is True, evidence
+        assert evidence["tooltip"] is True, evidence
+        assert evidence["painter"] == "svg", evidence
+
+
+def test_the_served_entry_registers_all_five_modules_on_the_ordinary_page(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """AC9: the actual manifest entry registers all five on the detail page.
+
+    The page runs the entry from the committed checkout build, the same bytes
+    the image suite compares with the rebuilt installed image. The evidence is
+    read from that already-evaluated module, so a conditional `use()` the
+    ordinary page skips cannot claim a registration.
+    """
+    bundle = therapeutics_bundle()
+    entry_url = therapeutics_entry_url()
+    assert entry_url == bundle["entry_url"]
+    page = page_for(browser, open_page, "light", viewport={"width": 1440, "height": 900})
+    response = page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert response is not None and response.status == 200
+    page.wait_for_function("() => document.documentElement.dataset.therapeuticsEnhanced === 'true'")
+    assert entry_url in page.content()
+
+    evidence = registration_evidence(page)
+    assert_registration_evidence(evidence)
+    assert evidence["installers"] == {name: True for name in THERAPEUTICS_REQUIRED_REGISTRATIONS}
+    page.close()
+
+
+@pytest.mark.parametrize("control", sorted(REGISTRATION_CONTROLS))
+def test_conditional_registration_production_control_is_rejected(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot, control: str
+) -> None:
+    """Each pinned production control is rejected for its own missing installer.
+
+    The control keeps the installer in the emitted inventory but registers it
+    only when `typeof document === "undefined"` or an unset dataset flag is
+    true, so it is inactive on the ordinary page while the Node build stage (no
+    document) still sees it. The ordinary detail page is served unchanged; only
+    the entry response is the production variant. No generic failure counts:
+    the page must load, execute the entry, and report the other four modules
+    active.
+    """
+    target = REGISTRATION_CONTROLS[control]
+    directory = REGISTRATION_FIXTURES / control
+    metadata = json.loads((directory / "control.json").read_text())
+    assert metadata["registration"] == target
+    assert metadata["condition"] == "document-undefined"
+    assert metadata["nodeFalsePass"] is True
+
+    # The installer stays in the emitted inventory; presence is not evidence.
+    inventory = json.loads((directory / "modules.json").read_text())
+    for installer in inventory["requiredModules"]:
+        assert installer in inventory["modules"], (control, installer)
+
+    body = gzip.decompress((directory / "entry.js.gz").read_bytes())
+    assert len(body) == metadata["entryBytes"]
+    assert hashlib.sha256(body).hexdigest() == metadata["entrySha256"]
+
+    page = page_for(browser, open_page, "light", viewport={"width": 1440, "height": 900})
+    page_errors: list[str] = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    page.route(
+        f"**{therapeutics_entry_url()}",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="text/javascript; charset=utf-8",
+            body=body,
+        ),
+    )
+
+    response = page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert response is not None and response.status == 200
+    # The negative reaches the same ordinary detail page and executes its
+    # progressive enhancement; only the one registration is inactive.
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#panel-e2").is_visible()
+    page.wait_for_function("() => document.documentElement.dataset.therapeuticsEnhanced === 'true'")
+    assert page_errors == []
+
+    evidence = registration_evidence(page)
+    assert_registration_evidence(evidence, expected_missing=frozenset({target}))
+    if target == "GridComponent":
+        # ScatterChart still installs the transitive simple grid, so working
+        # axes exist: the explicit GridComponent evidence must reject anyway.
+        assert evidence["grid"] is True
+        assert {"bar", "scatter"} <= set(evidence["series"])
     page.close()
 
 

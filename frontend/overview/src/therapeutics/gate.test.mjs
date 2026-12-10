@@ -27,6 +27,10 @@ import { gzipSync } from "node:zlib";
 import { CAPS, ENTRY_KEY, MODULES_FILE, measureBundle } from "./build-metrics.mjs";
 import { probeEmittedEntry } from "./entry-probe.mjs";
 import {
+  MISSING_REGISTRATION_CONTROLS as BUILD_REGISTRATION_CONTROLS,
+  buildMissingRegistrationControl,
+} from "./registration-controls.mjs";
+import {
   APPROVED_COMPONENT_INSTALLERS,
   REQUIRED_INSTALLERS,
   REQUIRED_REGISTRATIONS,
@@ -315,43 +319,13 @@ test("the emitted entry registers all five modules on the ordinary page path", a
   assert.deepEqual([...entry.ECHARTS_REGISTRATIONS], REQUIRED_REGISTRATIONS);
 });
 
-// Build one scratch entry per required installer: every installer is imported
-// (so it is "present" exactly as the module gate would see it) but one is left
-// out of `use()`, mirroring a conditional registration the ordinary page never
-// executes. The probe must reject each variant.
-const MISSING_REGISTRATION_CONTROLS = [
-  {
-    name: "BarChart",
-    registered: ["ScatterChart", "GridComponent", "TooltipComponent", "SVGRenderer"],
-    expected: "BarChart is not active",
-  },
-  {
-    name: "ScatterChart",
-    registered: ["BarChart", "GridComponent", "TooltipComponent", "SVGRenderer"],
-    expected: "ScatterChart is not active",
-  },
-  {
-    // ScatterChart transitively registers the simple grid, so the grid control
-    // also leaves scatter unregistered; the Cartesian axes then disappear.
-    name: "GridComponent",
-    registered: ["BarChart", "TooltipComponent", "SVGRenderer"],
-    expected: "GridComponent is not active",
-  },
-  {
-    name: "TooltipComponent",
-    registered: ["BarChart", "ScatterChart", "GridComponent", "SVGRenderer"],
-    expected: "TooltipComponent is not active",
-  },
-  {
-    name: "SVGRenderer",
-    registered: ["BarChart", "ScatterChart", "GridComponent", "TooltipComponent"],
-    expected: "SVGRenderer is not active",
-  },
-];
-
-test("the runtime probe rejects an installer that is present but not registered", () => {
-  // The fixtures import `echarts/*` by bare specifier, so they live inside the
-  // package tree; the child process isolates one ECharts registry per variant.
+// Build one real production entry per required installer: every installer is
+// imported (so it is "present" exactly as the module gate sees it) but one is
+// registered only behind a condition the ordinary page never satisfies. The
+// probe must reject each variant for that particular registration.
+test("the runtime probe rejects each production build with an installer present but inactive", async () => {
+  // Each variant is its own pinned Vite production build, so the child process
+  // isolates one ECharts registry per bundle.
   const directory = mkdtempSync(join(ROOT, ".gate-behavior-"));
   temporaryDirectories.push(directory);
   const runner = join(directory, "probe-runner.mjs");
@@ -362,40 +336,40 @@ test("the runtime probe rejects an installer that is present but not registered"
       `import { registrationProblems } from ${JSON.stringify(
         pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "entry-probe.mjs")).href,
       )};`,
-      "const { init } = await import(pathToFileURL(process.argv[2]).href);",
-      "const problems = registrationProblems({ init });",
-      "if (problems.length === 0) {",
-      '  console.error("the runtime probe accepted an unregistered installer");',
-      "  process.exit(3);",
-      "}",
+      "const entry = await import(pathToFileURL(process.argv[2]).href);",
+      "const problems = registrationProblems(entry);",
       "process.stdout.write(JSON.stringify(problems));",
       "",
     ].join("\n"),
   );
 
-  for (const control of MISSING_REGISTRATION_CONTROLS) {
-    const fixture = join(directory, `missing-${control.name}.mjs`);
-    writeFileSync(
-      fixture,
-      [
-        'import { init, use } from "echarts/core";',
-        'import { BarChart, ScatterChart } from "echarts/charts";',
-        'import { GridComponent, TooltipComponent } from "echarts/components";',
-        'import { SVGRenderer } from "echarts/renderers";',
-        // Every installer is imported; only some are registered.
-        `use([${control.registered.join(", ")}]);`,
-        "export { init };",
-        "",
-      ].join("\n"),
-    );
+  for (const control of BUILD_REGISTRATION_CONTROLS) {
+    const workDir = join(directory, `control-${control.name}`);
+    const dist = await buildMissingRegistrationControl({
+      workDir,
+      sourceDir: join(ROOT, "src", "therapeutics"),
+      registration: control.registration,
+      condition: "document-present",
+    });
 
-    const output = execFileSync(process.execPath, [runner, fixture], {
+    // The installer stays in the emitted inventory: presence alone is never
+    // accepted as registration.
+    const emitted = JSON.parse(readFileSync(join(dist, MODULES_FILE), "utf8"));
+    for (const installer of REQUIRED_INSTALLERS) {
+      assert.ok(
+        emitted.modules.includes(installer),
+        `${control.name}: production build dropped ${installer}`,
+      );
+    }
+
+    const output = execFileSync(process.execPath, [runner, join(dist, "entry.js")], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
     const problems = JSON.parse(output);
-    assert.ok(
-      problems.some((problem) => problem.startsWith(control.expected)),
+    assert.deepEqual(
+      problems.map((problem) => problem.split(" is not active")[0]),
+      [control.registration],
       `${control.name}: probe reported ${problems.join("; ")}`,
     );
   }

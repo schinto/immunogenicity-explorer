@@ -8,11 +8,13 @@
 // the emitted bundle and the build-output gate can verify them. The
 // server-rendered page and its native forms remain the complete fallback.
 //
-// The emitted entry is an ES module: the packaging checks import it and
-// exercise the same `echarts` instance to prove the five registrations are
-// active on the ordinary page path, not merely present in the bundle.
+// The emitted entry is an ES module. It records which of the five installers
+// ECharts' own `use()` actually ran and exports that record together with the
+// resulting registry/model state, so the pinned browser evidence can read it
+// from the ordinary detail page instead of inferring registration from an
+// import list or a rendered path.
 
-import { ECHARTS_REGISTRATIONS, init } from "./charts";
+import { ECHARTS_REGISTRATIONS, echartsRegistrationEvidence, init } from "./charts";
 import { markEnhanced } from "./enhancement";
 
 // Guarded so the emitted module can also be imported by the packaging checks
@@ -20,6 +22,7 @@ import { markEnhanced } from "./enhancement";
 if (typeof document !== "undefined") markEnhanced(document.documentElement);
 
 // Exposed for the packaging checks and Slice 6: the constant pins the
-// registration list the build-output gate verifies, and `init` is the exact
+// registration list the build-output gate verifies, `echartsRegistrationEvidence`
+// reports which installers actually ran on this page, and `init` is the exact
 // ECharts instance the emitted entry registered its modules on.
-export { ECHARTS_REGISTRATIONS, init };
+export { ECHARTS_REGISTRATIONS, echartsRegistrationEvidence, init };

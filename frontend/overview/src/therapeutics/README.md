@@ -22,6 +22,18 @@ installer is tree-shaken away, and fails on an unapproved chart, component or
 renderer installer. `therapeutics-modules.json` records the emitted inventory
 and the required registrations next to the manifest.
 
+Registration is proven from the emitted entry itself, not from its import
+list. Each installer reaches ECharts' own `use()` through a watcher that only
+records it after the install function ran, and the entry exports
+`echartsRegistrationEvidence()` with that record plus the registry/model state.
+The pinned Chromium suite reads it from the ordinary detail page and the Node
+build probe reads it from `dist-therapeutics/entry.js`. Five public production
+controls under `tests/fixtures/therapeutics-registration/` keep one installer
+in the emitted inventory but register it only when `typeof document` is
+undefined (the review's exact false pass), so the browser evidence rejects each
+variant for that particular registration while the Node probe alone cannot.
+`build-registration-controls.mjs` regenerates them with the pinned toolchain.
+
 Measured with the pinned Vite 8.3.8 / ECharts 6.1.0 toolchain (production
 build, one entry, no sourcemap), registered modules and installed decoded bytes:
 

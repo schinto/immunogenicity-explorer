@@ -399,6 +399,10 @@ def test_the_module_inventory_registers_the_five_required_echarts_modules() -> N
     assert exports is not None, "the installed entry is not an ES module with exports"
     clause = exports.group(1)
     assert "ECHARTS_REGISTRATIONS" in clause
+    # The browser registration evidence reads this export from the installed
+    # entry, so the installed bytes expose the same record the page evidence
+    # relies on.
+    assert "echartsRegistrationEvidence" in clause
     assert re.search(r"\bas\s+init\b", clause), clause
 
 
