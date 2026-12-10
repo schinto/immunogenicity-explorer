@@ -15,6 +15,7 @@ from urllib.parse import urljoin
 import pytest
 from conftest import (
     assert_no_horizontal_scroll,
+    contrast_ratio,
     focus_by_keyboard,
     focus_outline,
     is_exact_loopback,
@@ -940,7 +941,8 @@ def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
 def _assert_e4_mode_content(page: Any, mode: str) -> None:
     """The canonical URL and the visible E4 subsections agree with the mode."""
     assert page.locator("#e4-mode").get_attribute("data-mode") == mode
-    assert page.locator("#filter-comparison").input_value() == mode
+    assert page.locator(f"#filter-comparison-{mode}").is_checked()
+    assert page.locator('input[name="comparison"]:checked').count() == 1
     if mode == "originator-only":
         assert page.locator("#e4-head-to-head").count() == 0
         assert page.locator("#e4-originator").is_visible()
@@ -998,20 +1000,19 @@ def test_e4_mode_control_operates_and_submits_by_keyboard(
     live_server: str,
     paired_snapshot: Snapshot,
 ) -> None:
-    """All three E4 modes are selected and submitted through real keys."""
+    """All three E4 modes are chosen and submitted through real keys."""
     page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
     for mode, index in (("both", 0), ("head-to-head", 1), ("originator-only", 2)):
         page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
-        select = page.locator("#filter-comparison")
-        box = select.bounding_box()
-        assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
-        select.focus()
-        page.keyboard.press("Home")
+        page.locator("#filter-comparison-both").focus()
         for _ in range(index):
-            page.keyboard.press("ArrowDown")
-        assert select.input_value() == mode
-        submit = page.locator("#e4-mode-submit")
-        submit.focus()
+            page.keyboard.press("ArrowRight")
+        assert page.locator(f"#filter-comparison-{mode}").is_checked()
+        # Tab moves from the checked radio of the group to the submit button.
+        page.keyboard.press("Tab")
+        assert page.evaluate("() => document.activeElement && document.activeElement.id") == (
+            "e4-mode-submit"
+        )
         _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
         _assert_e4_mode_content(page, mode)
 
@@ -1029,17 +1030,190 @@ def test_e4_mode_control_operates_and_submits_by_touch(
     live_server: str,
     paired_snapshot: Snapshot,
 ) -> None:
-    """All three E4 modes are submitted through the native touch control."""
+    """All three E4 modes are chosen by touch and submitted by touch."""
     page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
     for mode in ("both", "head-to-head", "originator-only"):
         page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
-        select = page.locator("#filter-comparison")
-        # Operate the real select element, then activate the real submit button
-        # with a touch tap, not a direct navigation.
-        select.select_option(mode)
-        assert select.input_value() == mode
-        submit = page.locator("#e4-mode-submit")
-        box = submit.bounding_box()
+        label = page.locator(f'label[for="filter-comparison-{mode}"]')
+        box = label.bounding_box()
         assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
+        # A real touch on the mode label selects that radio, not a scripted
+        # select_option() call.
+        label.tap()
+        assert page.locator(f"#filter-comparison-{mode}").is_checked()
+        submit = page.locator("#e4-mode-submit")
+        submit_box = submit.bounding_box()
+        assert submit_box is not None and submit_box["height"] >= MIN_TOUCH
         _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
         _assert_e4_mode_content(page, mode)
+
+
+def test_e4_mode_history_restores_url_mode_subsections_and_control(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """Back, Forward and reload keep URL, mode, subsections and control in step."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _assert_e4_mode_content(page, "both")
+
+    def submit(mode: str) -> None:
+        page.locator(f'label[for="filter-comparison-{mode}"]').tap()
+        assert page.locator(f"#filter-comparison-{mode}").is_checked()
+        submit_button = page.locator("#e4-mode-submit")
+        _submit_and_land_mode(page, live_server, mode, lambda: submit_button.tap())
+
+    submit("head-to-head")
+    submit("originator-only")
+
+    page.reload(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
+    _assert_e4_mode_content(page, "originator-only")
+
+    page.go_back(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=head-to-head")
+    _assert_e4_mode_content(page, "head-to-head")
+
+    page.go_back(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab")
+    _assert_e4_mode_content(page, "both")
+
+    page.go_forward(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=head-to-head")
+    _assert_e4_mode_content(page, "head-to-head")
+
+    page.go_forward(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
+    _assert_e4_mode_content(page, "originator-only")
+
+    page.go_back(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=head-to-head")
+    page.reload(wait_until="load")
+    _assert_e4_mode_content(page, "head-to-head")
+
+
+def _parse_rgb(value: str) -> dict[str, float]:
+    """Parse a computed rgb()/rgba() colour into channels plus alpha."""
+    numbers = value[value.index("(") + 1 : value.index(")")].replace("/", ",").split(",")
+    return {
+        "r": float(numbers[0]),
+        "g": float(numbers[1]),
+        "b": float(numbers[2]),
+        "a": float(numbers[3]) if len(numbers) > 3 and numbers[3].strip() else 1.0,
+    }
+
+
+def _painted_contrast(line: Any) -> float:
+    """Contrast of the zero line over the nearest painted ancestor surface."""
+    sample = line.evaluate(
+        """(el) => {
+            const line = getComputedStyle(el).backgroundColor;
+            let node = el.parentElement;
+            let background = null;
+            while (node) {
+                const candidate = getComputedStyle(node).backgroundColor;
+                if (candidate && candidate !== 'rgba(0, 0, 0, 0)' &&
+                    candidate !== 'transparent') {
+                    background = candidate;
+                    break;
+                }
+                node = node.parentElement;
+            }
+            return {line, background};
+        }"""
+    )
+    assert sample["background"] is not None, "no painted surface under the zero line"
+    foreground = _parse_rgb(sample["line"])
+    background = _parse_rgb(sample["background"])
+    if foreground["a"] < 1.0:
+        alpha = foreground["a"]
+        foreground = {
+            "r": foreground["r"] * alpha + background["r"] * (1 - alpha),
+            "g": foreground["g"] * alpha + background["g"] * (1 - alpha),
+            "b": foreground["b"] * alpha + background["b"] * (1 - alpha),
+            "a": 1.0,
+        }
+    return contrast_ratio(foreground, background)
+
+
+@pytest.fixture
+def equal_rate_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """A pair with an exact zero difference plus a nonzero C4 contrast."""
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
+
+    def row(
+        index: int, trial: str, arm: str, product: str, route: str, x: int, n: int
+    ) -> ProjectedRow:
+        return make_row(
+            index,
+            "Pairmab",
+            product,
+            "Pair brand",
+            trial_id=trial,
+            arm=arm,
+            route=route,
+            x=x,
+            n=n,
+            therapeutic=originator if product == "PR_0003" else biosimilar,
+        )
+
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            row(1, "CT0100", "A1", "PR_0003", "Subcutaneous", 5, 50),
+            row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 5, 50),
+            row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_e4_e6_zero_reference_line_is_painted_and_contrasts(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    equal_rate_snapshot: Snapshot,
+    scheme: str,
+) -> None:
+    """Every signed difference carries a visible, contrasting zero line."""
+    page = page_for(browser, open_page, scheme, viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+
+    for selector in ("#e4-pairs .zero-line", "#e6-contrasts .zero-line"):
+        lines = page.locator(selector)
+        assert lines.count() >= 1, selector
+        first = lines.first
+        box = first.bounding_box()
+        assert box is not None and box["width"] >= 20 and box["height"] >= 2
+        assert first.is_visible()
+        assert _painted_contrast(first) + 0.01 >= 3.0, selector
+
+    # The equal-rate CT0100 pair still carries the visible zero reference and
+    # accessible zero text; the difference itself has no interval.
+    zero_row = page.locator('#e4-pairs tr[data-trial-id="CT0100"][data-difference-pp="0"]').first
+    assert page.locator('#e4-pairs tr[data-trial-id="CT0100"][data-difference-pp="0"]').count() >= 1
+    assert zero_row.locator(".zero-line").is_visible()
+    assert zero_row.locator(".zero-reference-text").inner_text().strip() == "0 pp"
+    assert zero_row.locator(".e4-difference").inner_text().strip() == "0.00 pp (zero)"
+    assert "Wilson" not in zero_row.locator(".e4-difference").inner_text()

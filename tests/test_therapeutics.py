@@ -3850,7 +3850,7 @@ def test_e4_e6_template_renders_pairs_labels_and_both_arm_links() -> None:
 
     assert 'id="panel-e4"' in html and 'id="panel-e6"' in html
     assert 'id="e4-mode" data-mode="both"' in html
-    assert 'id="filter-comparison"' in html
+    assert 'id="filter-comparison-both"' in html
     pair = re.search(r'<tr class="e4-pair-row".*?</tr>', html, re.S)
     assert pair is not None
     block = pair.group(0)
@@ -3923,7 +3923,7 @@ def test_e4_e6_template_no_match_states_and_mode_subsections() -> None:
     assert 'id="e4-pairs"' not in originator_html
     assert 'id="e4-head-to-head"' not in originator_html
     assert 'id="e4-originator-cohorts"' in originator_html
-    assert 'value="originator-only" selected' in originator_html
+    assert 'value="originator-only" checked' in originator_html
     # Originator context alone is not a cross-product comparison.
     originator_caveat = re.search(r'<p id="e4-caveat".*?</p>', originator_html, re.S)
     assert originator_caveat is not None
@@ -4081,6 +4081,8 @@ def test_e4_multiple_references_targets_zero_and_ambiguous_arms_exact_pairs() ->
         row(6, "CT0800", "A2", "PR_BIO1", "Anti-Beta Antibodies", 2, 8, bio1),
         row(7, "CT0900", "A1", "PR_REF1", "Anti-Gamma Antibodies", 1, 10, ref1),
         row(8, "CT0900", "A2", "PR_BIO1", "Anti-Gamma Antibodies", 2, 10, bio1),
+        row(10, "CT1000", "A1", "PR_REF1", "Anti-Alpha Antibodies", 3, 4, ref1),
+        row(11, "CT1000", "A2", "PR_BIO1", "Anti-Alpha Antibodies", 1, 4, bio1),
         row(
             9,
             "CT0900",
@@ -4102,6 +4104,7 @@ def test_e4_multiple_references_targets_zero_and_ambiguous_arms_exact_pairs() ->
         ("CT0700", "Anti-Alpha Antibodies", "A2", "A1", Decimal("33.333333333333")),
         ("CT0700", "Anti-Alpha Antibodies", "A4", "A3", Decimal("0")),
         ("CT0800", "Anti-Beta Antibodies", "A2", "A1", Decimal("12.5")),
+        ("CT1000", "Anti-Alpha Antibodies", "A2", "A1", Decimal("-50")),
     ]
     observed = [
         (
@@ -4120,6 +4123,192 @@ def test_e4_multiple_references_targets_zero_and_ambiguous_arms_exact_pairs() ->
         "Anti-Beta Antibodies",
     }
     assert all(pair["reference_id"] in {"PR_REF1", "PR_REF2"} for pair in e4["head_to_head"])
+
+
+def test_e4_signed_differences_negative_zero_positive_and_exact_pairs() -> None:
+    """Signed differences keep their sign; an absolute-value regression fails."""
+    reference, biosimilar = pair_metadata()
+    rows = [
+        pair_row(
+            1,
+            "CT1100",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=8,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            2,
+            "CT1100",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=2,
+            n=8,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            3,
+            "CT1200",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=2,
+            n=4,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            4,
+            "CT1200",
+            "A3",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=2,
+            n=4,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            5,
+            "CT1300",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=3,
+            n=4,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            6,
+            "CT1300",
+            "A2",
+            "PR_BIO",
+            route="Subcutaneous",
+            x=1,
+            n=4,
+            start_date="2024-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    expected = [
+        ("CT1100", "A2", "A1", Decimal("12.5")),
+        ("CT1200", "A3", "A1", Decimal("0")),
+        ("CT1300", "A2", "A1", Decimal("-50")),
+    ]
+    observed = [
+        (
+            pair["trial_id"],
+            pair["biosimilar_arm"],
+            pair["reference_arm"],
+            pair["difference_pp"],
+        )
+        for pair in e4["head_to_head"]
+    ]
+    assert observed == expected
+    # The sign is carried by the exact difference: 2/4-2/4 is zero, and the
+    # negative and positive pairs are not conflated by an absolute value.
+    assert [pair["difference_pp"] for pair in e4["head_to_head"]] == [
+        Decimal("12.5"),
+        Decimal("0"),
+        Decimal("-50"),
+    ]
+
+
+def test_e4_cross_product_caveat_covers_every_visible_comparison() -> None:
+    """The FDA caveat covers multi-reference originator context in every mode."""
+    ref1 = therapeutic_metadata("PR_REF1", biosimilar="No")
+    bio1 = therapeutic_metadata("PR_BIO1", biosimilar="Yes", progeny="PR_REF1")
+    ref2 = therapeutic_metadata("PR_REF2", biosimilar="No")
+    bio2 = therapeutic_metadata("PR_BIO2", biosimilar="Yes", progeny="PR_REF2")
+
+    def row(
+        index: int,
+        trial: str,
+        arm: str,
+        product: str,
+        metadata: dict[str, str],
+        start_date: str,
+    ) -> ProjectedRow:
+        return validated_row(
+            index,
+            "Pairmab",
+            product,
+            trial_id=trial,
+            arm=arm,
+            target="Anti-Pairmab Antibodies",
+            route="Subcutaneous",
+            start_date=start_date,
+            x=1,
+            n=20,
+            therapeutic=metadata,
+            clinical_extra={
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": f"NCT{int(trial[2:]):08d}",
+            },
+        )
+
+    rows = [
+        row(1, "CT0700", "A1", "PR_REF1", ref1, "2024-01-01"),
+        row(2, "CT0700", "A2", "PR_BIO1", bio1, "2024-01-01"),
+        row(3, "CT0700", "A3", "PR_REF2", ref2, "2024-01-01"),
+        row(4, "CT0700", "A4", "PR_BIO2", bio2, "2024-01-01"),
+        row(5, "CT0800", "A1", "PR_REF1", ref1, "2025-05-01"),
+        row(6, "CT0900", "A1", "PR_REF2", ref2, "2025-06-01"),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    assert e4["originator_only_tier"] == "descriptive across products"
+    assert e4["head_to_head"] and len(e4["head_to_head"]) == 2
+
+    caveat = "Differences in assay methods preclude meaningful comparisons."
+    with served(snapshot) as controlled:
+        originator = controlled.get("/therapeutics/pairmab?comparison=originator-only")
+        filtered_both = controlled.get("/therapeutics/pairmab?comparison=both&year_from=2025")
+    assert originator.status_code == 200
+    assert filtered_both.status_code == 200
+
+    originator_html = originator.text
+    assert 'id="e4-mode" data-mode="originator-only"' in originator_html
+    assert 'id="e4-originator-cohorts"' in originator_html
+    assert 'data-product="PR_REF1"' in originator_html
+    assert 'data-product="PR_REF2"' in originator_html
+    originator_caveat = re.search(r'<p id="e4-caveat".*?</p>', originator_html, re.S)
+    assert originator_caveat is not None and caveat in originator_caveat.group(0)
+
+    filtered_html = filtered_both.text
+    # The year filter empties head-to-head but keeps both originator rows.
+    assert 'id="e4-head-to-head-empty"' in filtered_html
+    assert 'id="e4-pairs"' not in filtered_html
+    assert 'id="e4-originator-cohorts"' in filtered_html
+    filtered_caveat = re.search(r'<p id="e4-caveat".*?</p>', filtered_html, re.S)
+    assert filtered_caveat is not None and caveat in filtered_caveat.group(0)
+
+    # Single-product control: one reference in originator context only.
+    with served(pair_snapshot()) as controlled:
+        control = controlled.get("/therapeutics/pairmab?comparison=originator-only")
+    single_caveat = re.search(r'<p id="e4-caveat".*?</p>', control.text, re.S)
+    assert single_caveat is not None
+    single_projection = pair_projection(pair_snapshot(), [("comparison", "originator-only")])[2]
+    assert single_projection["panels"]["e4"]["originator_only_tier"] == "within-product"
+    assert caveat not in single_caveat.group(0)
 
 
 def test_e4_modes_do_not_enable_a_successful_data_response() -> None:

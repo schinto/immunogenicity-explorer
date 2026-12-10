@@ -158,18 +158,16 @@
 <a class="reset-link" href="{{ controls.reset_href }}">Reset</a>
 </form>
 {% if p.panels.e4 %}
-<form id="e4-mode-form" class="filter-form mode-form" method="get" action="{{ controls.action }}">
+<form id="e4-mode-form" class="filter-form mode-form" method="get" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() if key != "comparison" %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">
 {% endfor %}
-<div class="filter-field">
-<label for="filter-comparison">E4 presentation</label>
-<select id="filter-comparison" name="comparison">
-<option value="both"{% if filters.comparison == "both" %} selected{% endif %}>Both</option>
-<option value="head-to-head"{% if filters.comparison == "head-to-head" %} selected{% endif %}>Head-to-head only</option>
-<option value="originator-only"{% if filters.comparison == "originator-only" %} selected{% endif %}>Originator only</option>
-</select>
-</div>
+<fieldset class="mode-field">
+<legend>E4 presentation</legend>
+<label class="mode-option" for="filter-comparison-both"><input type="radio" id="filter-comparison-both" name="comparison" value="both"{% if filters.comparison == "both" %} checked{% endif %}> <span>Both</span></label>
+<label class="mode-option" for="filter-comparison-head-to-head"><input type="radio" id="filter-comparison-head-to-head" name="comparison" value="head-to-head"{% if filters.comparison == "head-to-head" %} checked{% endif %}> <span>Head-to-head only</span></label>
+<label class="mode-option" for="filter-comparison-originator-only"><input type="radio" id="filter-comparison-originator-only" name="comparison" value="originator-only"{% if filters.comparison == "originator-only" %} checked{% endif %}> <span>Originator only</span></label>
+</fieldset>
 <button type="submit" id="e4-mode-submit">Apply presentation</button>
 </form>
 {% endif %}
@@ -407,7 +405,9 @@
 <section id="panel-e4" aria-labelledby="e4-heading">
 <h2 id="e4-heading">E4 Reference and biosimilars</h2>
 <p id="e4-mode" data-mode="{{ p.panels.e4.mode }}">Presentation: {{ p.panels.e4.mode }}.</p>
-<p id="e4-caveat" class="design-caveat">These are within-trial observations, not a prediction of immunogenicity and not an equivalence or biosimilarity conclusion. Assay design, antigen source, dose, schedule and population differ between arms and trials; early trials sit in a different era. {% if p.panels.e4.mode != "originator-only" and p.panels.e4.head_to_head %}Differences in assay methods preclude meaningful comparisons. {% endif %}<a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+{% set e4_pairs_cross_product = p.panels.e4.mode != "originator-only" and p.panels.e4.head_to_head %}
+{% set e4_originator_cross_product = p.panels.e4.mode != "head-to-head" and p.panels.e4.originator_only_tier == "descriptive across products" %}
+<p id="e4-caveat" class="design-caveat">These are within-trial observations, not a prediction of immunogenicity and not an equivalence or biosimilarity conclusion. Assay design, antigen source, dose, schedule and population differ between arms and trials; early trials sit in a different era. {% if e4_pairs_cross_product or e4_originator_cross_product %}Differences in assay methods preclude meaningful comparisons. {% endif %}<a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
 {% if p.panels.e4.mode != "originator-only" %}
 <section id="e4-head-to-head" aria-labelledby="e4-head-to-head-heading">
 <h3 id="e4-head-to-head-heading">Biosimilar versus its reference product</h3>
