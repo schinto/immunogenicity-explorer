@@ -16,8 +16,11 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlencode
+
+from ida import idc_manifest
 
 #: The 002 projection helpers are private to the data layer by convention but
 #: are the single frozen rule set; E reuses them instead of growing a second
@@ -28,6 +31,8 @@ from ida.data_v2 import (
     Snapshot,
     _parse_ascii_count,
     _parse_source_percent,
+    _parse_strict_csv,
+    read_verified_bytes,
 )
 
 #: C's frozen trial-year rule lives in the overview service; E reuses it by
@@ -1304,6 +1309,284 @@ def _e7(ordered: list[ProjectedRow]) -> dict[str, Any]:
     return {"cohorts": [row.source_index for row in ordered]}
 
 
+# ---------------------------------------------------------------------------
+# E8: published IDC aggregates (separate, read-only pinned input)
+# ---------------------------------------------------------------------------
+
+#: The separately declared, read-only E8 input and the exact columns it needs.
+PUBLISHED_FILE = "aggregated_ada_values.csv"
+PUBLISHED_FIELDS: tuple[str, ...] = (
+    "Therapeutic Assessed for ADA INN Name",
+    "Therapeutic Assessed for ADA ID",
+    "Therapeutic Exposure Status",
+    "cohort_group_id",
+    "cohort_ADA",
+    "N_at_max_ADA",
+    "trial_group_id",
+    "trial_ADA",
+    "N_of_trial_ADA",
+    "PR_group_id",
+    "PRID_ADA",
+    "N_of_PRID_ADA",
+    "INN_group_id",
+    "INN_ADA",
+    "N_of_INN_ADA",
+)
+
+#: Level name, group-ID column, percentage column and denominator column, in
+#: the frozen `PublishedGroup` order.
+PUBLISHED_LEVELS: tuple[tuple[str, str, str, str], ...] = (
+    ("cohort", "cohort_group_id", "cohort_ADA", "N_at_max_ADA"),
+    ("trial", "trial_group_id", "trial_ADA", "N_of_trial_ADA"),
+    ("product", "PR_group_id", "PRID_ADA", "N_of_PRID_ADA"),
+    ("inn", "INN_group_id", "INN_ADA", "N_of_INN_ADA"),
+)
+
+_PUBLISHED_EXPOSED = "Therapeutic Exposed"
+_PUBLISHED_NAIVE = frozenset({"Therapeutic Naive", "Therapeutic Naïve"})
+
+
+class PublishedAggregatesError(Exception):
+    """The E8 input is absent, unverified, structurally invalid or versioned wrong."""
+
+
+@dataclass(frozen=True)
+class PublishedGroup:
+    """One deduplicated published aggregate, labeled as published source."""
+
+    level: str
+    group_id: str
+    exposure: str
+    percent: float | None
+    n: int | None
+
+
+@dataclass(frozen=True)
+class PublishedAggregates:
+    """Snapshot-wide E8 diagnostics plus per-assessed-INN published groups."""
+
+    diagnostics: dict[str, int]
+    groups: dict[str, tuple[PublishedGroup, ...]]
+
+
+#: Successful verifications only, keyed by input identity. A failed or missing
+#: input is never cached, so a later request retries the complete verification.
+_PUBLISHED_CACHE: dict[tuple[object, ...], PublishedAggregates] = {}
+
+
+def _published_exposure(raw: str) -> str | None:
+    """Map the source exposure status to `exposed`, `naive` or nothing."""
+    status = raw.strip()
+    if status == _PUBLISHED_EXPOSED:
+        return "exposed"
+    if status in _PUBLISHED_NAIVE:
+        return "naive"
+    return None
+
+
+def _product_inn_index(snapshot: Snapshot) -> dict[str, set[str]]:
+    """Exact-case product ID -> set of assessed INNs from the full A snapshot.
+
+    Independent of filters, eligibility and join success; only boundary
+    whitespace is trimmed and case is preserved.
+    """
+    index: dict[str, set[str]] = {}
+    for row in snapshot.rows:
+        product_id = _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))
+        inn = _trimmed(row.clinical.get("Molecule Assessed for ADA INN Name"))
+        if product_id is None or inn is None:
+            continue
+        index.setdefault(product_id, set()).add(inn)
+    return index
+
+
+def _published_pair(raw_percent: str, raw_count: str) -> tuple[float | None, int | None]:
+    """Parse one published percentage/denominator pair; missing is never zero."""
+    percent = _parse_source_percent(raw_percent)
+    count = _parse_ascii_count(raw_count)
+    if percent is None:
+        return None, None
+    return float(percent), count
+
+
+def _dedupe_groups(
+    members: list[tuple[float | None, int | None]],
+) -> tuple[float | None, int | None]:
+    """Return the one published value per group, or unavailable on disagreement.
+
+    A blank or invalid percentage makes the whole group unavailable rather than
+    zero. Distinct values within one level/group/exposure are inconsistent and
+    therefore also unavailable.
+    """
+    if not members or any(percent is None for percent, _ in members):
+        return None, None
+    first = members[0]
+    if any(member != first for member in members[1:]):
+        return None, None
+    return first
+
+
+def project_published_aggregates(snapshot: Snapshot, payload: bytes) -> PublishedAggregates:
+    """Assign, diagnose, deduplicate and project the verified E8 rows.
+
+    Assignment is product-first and exact-case: a row is usable only when its
+    trimmed product ID has candidate assessed INNs and its trimmed published INN
+    names exactly one of them. Every rejected row is counted once in the
+    snapshot-wide diagnostic by the frozen precedence. A rejected row that names
+    the same level/group/exposure as a displayable group poisons that group.
+    """
+    records = _parse_strict_csv(payload, file_name=PUBLISHED_FILE, required_fields=PUBLISHED_FIELDS)
+    header, body = records[0], records[1:]
+    column = {name: index for index, name in enumerate(header)}
+    products = _product_inn_index(snapshot)
+
+    diagnostics = {
+        "missing_product_id": 0,
+        "unknown_product_id": 0,
+        "missing_or_mismatched_inn": 0,
+    }
+    poisoned: set[tuple[str, str, str]] = set()
+    collected: dict[str, dict[tuple[str, str, str], list[tuple[float | None, int | None]]]] = {}
+
+    for record in body:
+        published_id = _trimmed(record[column["Therapeutic Assessed for ADA ID"]])
+        published_inn = _trimmed(record[column["Therapeutic Assessed for ADA INN Name"]])
+        exposure = _published_exposure(record[column["Therapeutic Exposure Status"]])
+
+        unavailable = False
+        assigned: str | None = None
+        if published_id is None:
+            diagnostics["missing_product_id"] += 1
+            unavailable = True
+        elif published_id not in products:
+            diagnostics["unknown_product_id"] += 1
+            unavailable = True
+        elif published_inn is None or published_inn not in products[published_id]:
+            diagnostics["missing_or_mismatched_inn"] += 1
+            unavailable = True
+        else:
+            assigned = published_inn
+
+        if unavailable:
+            if exposure is not None:
+                for level, group_column, _, _ in PUBLISHED_LEVELS:
+                    group_id = _trimmed(record[column[group_column]])
+                    if group_id is not None:
+                        poisoned.add((level, group_id, exposure))
+            continue
+
+        assert assigned is not None
+        inn_groups = collected.setdefault(assigned, {})
+        for level, group_column, percent_column, count_column in PUBLISHED_LEVELS:
+            group_id = _trimmed(record[column[group_column]])
+            if group_id is None or exposure is None:
+                continue
+            pair = _published_pair(record[column[percent_column]], record[column[count_column]])
+            inn_groups.setdefault((level, group_id, exposure), []).append(pair)
+
+    level_order = {level: position for position, (level, _, _, _) in enumerate(PUBLISHED_LEVELS)}
+    groups: dict[str, tuple[PublishedGroup, ...]] = {}
+    for inn, inn_groups in collected.items():
+        projected: list[PublishedGroup] = []
+        for (level, group_id, exposure), members in inn_groups.items():
+            if (level, group_id, exposure) in poisoned:
+                percent, count = None, None
+            else:
+                percent, count = _dedupe_groups(members)
+            projected.append(
+                PublishedGroup(
+                    level=level,
+                    group_id=group_id,
+                    exposure=exposure,
+                    percent=percent,
+                    n=count,
+                )
+            )
+        projected.sort(
+            key=lambda group: (
+                level_order[group.level],
+                0 if group.exposure == "exposed" else 1,
+                group.group_id,
+            )
+        )
+        groups[inn] = tuple(projected)
+
+    return PublishedAggregates(diagnostics=diagnostics, groups=groups)
+
+
+def load_published_aggregates(
+    snapshot: Snapshot,
+    data_dir: str | Path,
+    *,
+    expected_digests: dict[str, str] | None = None,
+) -> PublishedAggregates:
+    """Read, verify and project E8's own read-only input.
+
+    The trusted digest pins the exact source commit; the dataset version is
+    checked against the shared snapshot. Only successful verification is
+    memoized for the installed immutable snapshot.
+    """
+    if (
+        snapshot.source_commit != idc_manifest.PINNED_REF
+        or snapshot.dataset_version != idc_manifest.DATASET_VERSION
+    ):
+        raise PublishedAggregatesError("source version does not match the pinned dataset")
+
+    digests = expected_digests or idc_manifest.FILES
+    digest = digests.get(PUBLISHED_FILE)
+    if digest is None:
+        raise PublishedAggregatesError("no trusted digest for the E8 input")
+
+    products = _product_inn_index(snapshot)
+    cache_key = (
+        tuple(sorted((product_id, tuple(sorted(inns))) for product_id, inns in products.items())),
+        str(Path(data_dir)),
+        digest,
+    )
+    cached = _PUBLISHED_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        payload = read_verified_bytes(
+            Path(data_dir) / PUBLISHED_FILE, digest, file_name=PUBLISHED_FILE
+        )
+        result = project_published_aggregates(snapshot, payload)
+    except Exception as error:  # noqa: BLE001 - all failures are E8-local
+        if isinstance(error, PublishedAggregatesError):
+            raise
+        raise PublishedAggregatesError(type(error).__name__) from error
+
+    _PUBLISHED_CACHE[cache_key] = result
+    return result
+
+
+def _e8(published: PublishedAggregates | None, inn: str, baseline_enabled: bool) -> dict[str, Any]:
+    """The E8 panel: unavailable, or deduplicated published groups for this INN.
+
+    Published scopes are independent of the active E filters. Naive groups are
+    exposed only when baseline is enabled, always labeled as published naive.
+    """
+    if published is None:
+        return {"state": "unavailable", "diagnostics": None, "groups": []}
+    groups = [
+        {
+            "level": group.level,
+            "group_id": group.group_id,
+            "exposure": group.exposure,
+            "percent": group.percent,
+            "n": group.n,
+        }
+        for group in published.groups.get(inn, ())
+        if baseline_enabled or group.exposure == "exposed"
+    ]
+    return {
+        "state": "ready",
+        "diagnostics": dict(published.diagnostics),
+        "groups": groups,
+    }
+
+
 #: The four molecules named as examples in the IDC paper's Figure 1C. Each
 #: alias is the exact assessed INN the reference names; values are recomputed
 #: from the snapshot instead of quoting the published figures.
@@ -1427,14 +1710,19 @@ def _tier(rows: list[ProjectedRow]) -> str:
 
 
 def build_therapeutic_projection(
-    entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+    published: PublishedAggregates | None = None,
 ) -> dict[str, Any]:
-    """The native E projection for KPI and panels E1–E7.
+    """The native E projection for KPI and panels E1–E8.
 
-    E4 and E6 reuse C's matching and global conflict rule by reference; the
-    successful `/data` body and panel E8 remain later slices and are deliberately
-    absent. The observation map covers every original source row for the INN so
-    inline details can show unselected and invalid rows.
+    E4 and E6 reuse C's matching and global conflict rule by reference. E8 is a
+    separate published-source disclosure: its input is loaded and verified by
+    the caller and its values never feed KPI or E1–E7. The successful `/data`
+    body remains a later slice. The observation map covers every original
+    source row for the INN so inline details can show unselected and invalid
+    rows.
     """
     index = build_identity_index(snapshot)
     observations = {
@@ -1468,6 +1756,7 @@ def build_therapeutic_projection(
         "e5": _e5(entry, snapshot, ordered),
         "e6": _e6(entry, snapshot, ordered),
         "e7": _e7(ordered),
+        "e8": _e8(published, entry.inn, filters.baseline),
     }
     return {
         "panels": panels,
@@ -1480,7 +1769,10 @@ def build_therapeutic_projection(
 
 
 def detail_controls(
-    entry: TherapeuticIdentity, snapshot: Snapshot, filters: DetailFilters
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+    published: PublishedAggregates | None = None,
 ) -> dict[str, Any]:
     """Template-ready form vocabulary, chip actions and native evidence projection."""
     indications = facet_values(snapshot, entry.inn, "Disease Indication Category")
@@ -1514,5 +1806,5 @@ def detail_controls(
         "chips": filter_chips(entry, filters),
         "reset_href": entry.href,
         "action": entry.href,
-        "projection": build_therapeutic_projection(entry, snapshot, filters),
+        "projection": build_therapeutic_projection(entry, snapshot, filters, published),
     }

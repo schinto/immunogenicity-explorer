@@ -27,6 +27,7 @@ from conftest import (
 import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
+from ida.therapeutics import PublishedAggregates, PublishedGroup
 
 pytestmark = pytest.mark.browser
 
@@ -1243,3 +1244,73 @@ def test_e4_e6_zero_reference_line_is_painted_and_contrasts(
     assert e6_zero.locator(".zero-reference-text").inner_text().strip() == "0 pp"
     assert e6_zero.locator(".e6-difference").inner_text().strip() == "0.00 pp (zero)"
     assert "Wilson" not in e6_zero.locator(".e6-difference").inner_text()
+
+
+@pytest.fixture
+def e8_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
+    """Serve deduplicated published aggregates for the controlled Adalimumab page."""
+    value = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Adalimumab": (
+                PublishedGroup("cohort", "GC1", "exposed", 12.5, 100),
+                PublishedGroup("trial", "GT1", "exposed", 12.5, 100),
+                PublishedGroup("product", "GP1", "exposed", 12.5, 100),
+                PublishedGroup("inn", "GI1", "exposed", 12.5, 100),
+                PublishedGroup("cohort", "GN1", "naive", 3.0, 40),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: value)
+    return value
+
+
+def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    snapshot: Snapshot,
+    e8_published: PublishedAggregates,
+) -> None:
+    """E8 is a closed disclosure, warns before values and gates naive by baseline."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert response is not None and response.status == 200
+
+    panel = page.locator("#panel-e8")
+    assert panel.evaluate("element => element.open") is False
+    assert page.locator("#e8-groups").is_visible() is False
+
+    page.locator("#panel-e8 > summary").focus()
+    page.keyboard.press("Enter")
+    assert panel.evaluate("element => element.open") is True
+    assert page.locator("#e8-groups").is_visible()
+    assert page.locator("#e8-groups tbody tr").count() == 4
+    assert (
+        "Single aggregate values should not be used in isolation"
+        in page.locator("#e8-warning").inner_text()
+    )
+    warning_precedes_values = page.evaluate(
+        """() => {
+            const warning = document.querySelector('#e8-warning');
+            const table = document.querySelector('#e8-groups');
+            return Boolean(
+                warning && table
+                && (warning.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+        }"""
+    )
+    assert warning_precedes_values is True
+    assert "Therapeutic-naive baseline (published)" not in page.locator("#e8-groups").inner_text()
+
+    page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+    page.locator("#panel-e8 > summary").tap()
+    assert page.locator("#e8-groups").is_visible()
+    baseline_text = page.locator("#e8-groups").inner_text()
+    assert "Therapeutic-naive baseline (published)" in baseline_text
+    assert "3.00%" in baseline_text
+    assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")
