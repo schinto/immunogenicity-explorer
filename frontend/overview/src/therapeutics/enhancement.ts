@@ -235,9 +235,15 @@ function renderCharts(data: TherapeuticData): void {
     const chart = init(e3, null, { renderer: "svg" }) as ECharts;
     chart.setOption({
       animation: false,
-      tooltip: { renderMode: "richText", confine: true, trigger: "item" },
-      grid: { left: 8, right: 8, top: 12, bottom: 32, containLabel: true },
-      xAxis: { type: "category", data: rows.map(literalObservation) },
+      tooltip: {
+        renderMode: "richText",
+        confine: true,
+        trigger: "item",
+        formatter: (params: unknown) =>
+          literalObservation(rows[(params as { dataIndex: number }).dataIndex]),
+      },
+      grid: { left: 8, right: 8, top: 12, bottom: 24, containLabel: true },
+      xAxis: { type: "category", data: rows.map((_, index) => `#${index + 1}`) },
       yAxis: { type: "value", name: "ADA rate (%)", max: 100 },
       series: [
         {
@@ -263,8 +269,8 @@ function renderCharts(data: TherapeuticData): void {
     chart.setOption({
       animation: false,
       tooltip: { renderMode: "richText", confine: true, trigger: "item" },
-      legend: { type: "scroll", top: 0 },
-      grid: { left: 8, right: 8, top: 32, bottom: 32, containLabel: true },
+      legend: { show: false },
+      grid: { left: 8, right: 8, top: 8, bottom: 24, containLabel: true },
       xAxis: { type: "value", name: "Patients analyzed" },
       yAxis: { type: "value", name: "ADA rate (%)", max: 100 },
       series: categories.map((category) => ({

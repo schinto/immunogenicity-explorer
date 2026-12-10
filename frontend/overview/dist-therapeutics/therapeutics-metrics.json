@@ -11,14 +11,14 @@
       "file": "entry.js",
       "url": "/assets/therapeutics/entry.js",
       "lazy": false,
-      "bytes": 516456,
-      "sha256": "63efda186407b5ea8e68239f891e803a1da204f37c0c335dbf1d909f2bf155ae",
-      "gzipBytes": 174093
+      "bytes": 516489,
+      "sha256": "e7f290675e1e70b712c8233500aeda858c3e0bb970fbc13b7dc81c316927e9bd",
+      "gzipBytes": 174112
     }
   ],
   "css": [],
-  "decodedJsBytes": 516456,
-  "gzipJsBytes": 174093,
+  "decodedJsBytes": 516489,
+  "gzipJsBytes": 174112,
   "decodedCssBytes": 0,
   "caps": {
     "decodedJsBytes": 655360,
@@ -26,8 +26,8 @@
     "decodedCssBytes": 49152
   },
   "headroom": {
-    "decodedJsBytes": 138904,
-    "gzipJsBytes": 55283,
+    "decodedJsBytes": 138871,
+    "gzipJsBytes": 55264,
     "decodedCssBytes": 49152
   },
   "modules": [

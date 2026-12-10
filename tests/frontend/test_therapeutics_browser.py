@@ -2083,10 +2083,9 @@ def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
     assert page.locator("#chart-e3 svg").is_visible()
     assert page.locator("#chart-e5 svg").is_visible()
 
-    # The native disclosure and the chart text keep the literal source string.
+    # The native disclosure keeps the literal source string.
     assert MARKUP_TRADE_NAME in page.locator("#e1-products").inner_text()
     assert page.locator("#e1-products b").count() == 0
-    page.wait_for_function("() => document.getElementById('chart-e3').textContent.includes('<b>')")
     assert page.locator("#chart-e3 b, #chart-e3 script, #chart-e5 b").count() == 0
 
     # The rich-text tooltip is SVG text too, never a parsed HTML tooltip.
@@ -2099,6 +2098,7 @@ def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
         text_nodes_before,
     )
     assert "HUMIRA" in page.locator("#chart-e3").text_content()
+    assert "<b>" in page.locator("#chart-e3").text_content()
     assert page.locator("#chart-e3 .echarts-tooltip b").count() == 0
     assert page.evaluate("() => document.querySelectorAll('#chart-e3 script').length") == 0
 
