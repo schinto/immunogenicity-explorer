@@ -354,10 +354,11 @@ REGISTRATION_CONTROLS = {
 #: missing. These readings come from the control's own ECharts state on the
 #: ordinary page, so the untouched registrations stay corroborated instead of
 #: being covered by an accepted-missing branch. BarChart and SVGRenderer are the
-#: two whose missing model aborts the evidence chart itself, so their readings
-#: record the unusable series/painter while the other four installers still ran.
+#: two whose missing model aborts the combined evidence chart itself, so their
+#: readings are only the abort and the painter state: the combined chart's
+#: default-false series/grid/tooltip readings are not evidence of those models.
 CONTROL_REGISTRY = {
-    "bar": {"series": [], "grid": False, "tooltip": False, "painter": "svg", "error": True},
+    "bar": {"painter": "svg", "error": True},
     "scatter": {"series": ["bar"], "grid": True, "tooltip": True, "painter": "svg", "error": False},
     "grid": {
         "series": ["bar", "scatter"],
@@ -373,7 +374,7 @@ CONTROL_REGISTRY = {
         "painter": "svg",
         "error": False,
     },
-    "svg": {"series": [], "grid": False, "tooltip": False, "painter": None, "error": True},
+    "svg": {"painter": None, "error": True},
 }
 
 #: Reads the record of install calls the real emitted entry already made.
@@ -393,6 +394,54 @@ async (url) => {
 def registration_evidence(page: Any) -> dict[str, Any]:
     """The ordinary page's live registration record from the served entry."""
     return page.evaluate(REGISTRATION_EVIDENCE_SCRIPT, therapeutics_entry_url())
+
+
+#: A separate scatter-only chart on the same ordinary page, built with the
+#: emitted module's own `init`. It activates no bar series, so it observes the
+#: scatter model, the simple grid the ScatterChart installer supplies, the
+#: tooltip model and the SVG painter independently of the combined evidence
+#: chart in `echartsRegistrationEvidence`, which aborts before reporting them
+#: when a required chart family or the renderer is missing.
+SCATTER_MODEL_PROBE_SCRIPT = """
+async (url) => {
+  const entry = await import(url);
+  const probe = {
+    initError: null,
+    painter: null,
+    series: null,
+    grid: null,
+    tooltip: null,
+  };
+  let chart;
+  try {
+    chart = entry.init(null, null, { renderer: "svg", ssr: true, width: 1, height: 1 });
+  } catch (raised) {
+    probe.initError = raised instanceof Error ? raised.message : String(raised);
+    return probe;
+  }
+  try {
+    probe.painter = chart.getZr().painter ? chart.getZr().painter.type : null;
+    chart.setOption({
+      xAxis: { type: "category", data: ["alpha", "beta"] },
+      yAxis: { type: "value" },
+      tooltip: { show: true },
+      series: [{ type: "scatter", data: [[0, 1], [1, 2]] }],
+    });
+    const model = chart.getModel();
+    probe.series = model.getSeries().map((item) => item.subType).sort();
+    probe.grid = Boolean(model.getComponent("grid"));
+    probe.tooltip = Boolean(model.getComponent("tooltip"));
+  } finally {
+    chart.dispose();
+  }
+  return probe;
+}
+"""
+
+
+def scatter_model_probe(page: Any) -> dict[str, Any]:
+    """Live scatter/grid/tooltip/painter models from the emitted entry's `init`."""
+    return page.evaluate(SCATTER_MODEL_PROBE_SCRIPT, therapeutics_entry_url())
 
 
 def assert_registration_evidence(evidence: dict[str, Any]) -> None:
@@ -460,7 +509,12 @@ def test_conditional_registration_production_control_is_rejected(
     expected-missing override, and it must reject for exactly that one
     registration. The other four installers and the observable registry/model
     corroboration are asserted independently, so a generic navigation, startup
-    or build failure cannot pass.
+    or build failure cannot pass. For BarChart the combined chart aborts before
+    reporting unaffected models, so a separate scatter-only chart built with the
+    emitted entry's own `init` verifies the live scatter, simple-grid, tooltip
+    and painter models instead of its default-false readings. For SVGRenderer no
+    chart instance can exist without a renderer, so that limitation is recorded
+    and the four executed-installer records plus the targeted rejection stand.
     """
     target = REGISTRATION_CONTROLS[control]
     directory = REGISTRATION_FIXTURES / control
@@ -515,15 +569,46 @@ def test_conditional_registration_production_control_is_rejected(
         name: name != target for name in THERAPEUTICS_REQUIRED_REGISTRATIONS
     }
     # Independent registry/model corroboration of the untouched registrations.
-    # Bar and SVG are the two controls whose missing model makes ECharts abort
-    # the evidence chart, so what remains observable there is that the chart
-    # family/painter is unusable while the renderer/other four still work.
     registry = CONTROL_REGISTRY[control]
-    assert evidence["series"] == registry["series"], evidence
-    assert evidence["grid"] is registry["grid"], evidence
-    assert evidence["tooltip"] is registry["tooltip"], evidence
-    assert evidence["painter"] == registry["painter"], evidence
-    assert (evidence.get("error") is not None) is registry["error"], evidence
+    if control == "bar":
+        # Missing BarChart aborts the combined evidence chart before it reports
+        # the other models; its default-false readings are not evidence. What
+        # is observable there is the abort and the still-registered painter.
+        assert evidence.get("error") is not None, evidence
+        assert evidence["painter"] == registry["painter"], evidence
+        # A separate scatter-only chart on this same ordinary page, built with
+        # the emitted module's own `init`, activates no bar series and still
+        # resolves live scatter, simple-grid, tooltip and SVG painter models.
+        probe = scatter_model_probe(page)
+        assert probe["initError"] is None, probe
+        assert probe["painter"] == "svg", probe
+        assert probe["series"] == ["scatter"], probe
+        assert probe["grid"] is True, probe
+        assert probe["tooltip"] is True, probe
+    elif control == "svg":
+        # Missing SVGRenderer aborts the combined evidence chart before it
+        # reports any model, and no painter can exist; the painter's absence
+        # is required, its default-false series/grid/tooltip are not evidence.
+        assert evidence.get("error") is not None, evidence
+        assert evidence["painter"] is registry["painter"], evidence
+        # Observed limitation: without the SVG renderer no chart instance can
+        # be created on this page (the production build fails while
+        # constructing the renderer), so independent live-model inspection is
+        # unavailable here without activating another renderer. The four
+        # executed-installer records and the targeted rejection below are the
+        # corroboration AC9 permits for this control.
+        probe = scatter_model_probe(page)
+        assert probe["initError"] is not None, probe
+        assert probe["painter"] is None, probe
+        assert probe["series"] is None, probe
+        assert probe["grid"] is None, probe
+        assert probe["tooltip"] is None, probe
+    else:
+        assert evidence["series"] == registry["series"], evidence
+        assert evidence["grid"] is registry["grid"], evidence
+        assert evidence["tooltip"] is registry["tooltip"], evidence
+        assert evidence["painter"] == registry["painter"], evidence
+        assert (evidence.get("error") is not None) is registry["error"], evidence
 
     # The unchanged positive assertion rejects this fixture for exactly the
     # targeted registration; absence is never a passing result.
