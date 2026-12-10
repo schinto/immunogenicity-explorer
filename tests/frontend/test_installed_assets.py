@@ -141,7 +141,7 @@ def test_the_image_serves_no_script_and_no_mockup_diagnostic() -> None:
     subdirectories = sorted(path.name for path in entries if path.is_dir())
 
     assert delivered == sorted([*MANIFEST, *NOTICES])
-    assert subdirectories == ["overview"]
+    assert subdirectories == ["overview", "therapeutics"]
     assert not any(name.endswith((".js", ".mjs")) for name in delivered)
 
 
