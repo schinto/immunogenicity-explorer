@@ -2069,6 +2069,126 @@ def test_enhanced_focus_highlights_membership_without_navigation(
     assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
 
 
+def test_focus_marks_partial_membership_and_dims_nonmatches(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """AC7: mixed rows read as partial, nonmatches are dimmed, totals unchanged.
+
+    Every E4 pair has one arm per product, so a product focus must mark the
+    matching arm as a match, the other arm as a nonmatch, and the pair row as a
+    partial membership. The E2 rows, the KPI line and the ordered cohort keys
+    stay untouched, and Clear removes every transient mark.
+    """
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+
+    mixed_rows = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs tbody tr')]
+            .filter((row) => {
+                const ids = [...row.querySelectorAll('[data-product-id]')]
+                    .map((span) => span.getAttribute('data-product-id'));
+                return ids.includes('PR_0003') && ids.some((id) => id !== 'PR_0003');
+            }).length"""
+    )
+    assert mixed_rows > 0
+    kpi_text = page.locator("#therapeutic-kpi").inner_text()
+    cohort_keys = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+            .map((row) => row.getAttribute('data-cohort-key'))"""
+    )
+    assert cohort_keys
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+
+    # Matching arms are marked; the other arm of the same pair is a nonmatch.
+    matched_arms = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs .e4-product[data-product-id]')]
+            .filter((span) => span.getAttribute('data-therapeutics-focus-match') === 'true')
+            .filter((span) => span.getAttribute('data-product-id') === 'PR_0003').length"""
+    )
+    assert matched_arms == page.locator('#e4-pairs .e4-product[data-product-id="PR_0003"]').count()
+    dimmed_arms = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs .e4-product[data-product-id]')]
+            .filter((span) => span.getAttribute('data-therapeutics-focus-match') === 'none')
+            .filter((span) => span.getAttribute('data-product-id') !== 'PR_0003').length"""
+    )
+    assert (
+        dimmed_arms
+        == page.locator(
+            '#e4-pairs .e4-product[data-product-id]:not([data-product-id="PR_0003"])'
+        ).count()
+    )
+
+    # A pair that holds both a match and a nonmatch is signalled as partial.
+    partial_rows = page.locator('#e4-pairs tbody tr[data-therapeutics-focus-match="partial"]')
+    assert partial_rows.count() == mixed_rows
+
+    # Nonmatching cohort rows are dimmed and still readable.
+    dimmed = page.locator('#panel-e2 .cohort-row[data-therapeutics-focus-match="none"]')
+    assert dimmed.count() > 0
+    opacity = float(dimmed.first.evaluate("(el) => getComputedStyle(el).opacity"))
+    assert 0.4 <= opacity < 1
+    assert dimmed.first.inner_text().strip()
+
+    # The KPI line reports the same partial selection without changing a total.
+    kpi_state = page.locator("#therapeutic-kpi").get_attribute("data-therapeutics-focus-match")
+    assert kpi_state == "partial"
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+    # No row, key or total moved.
+    assert (
+        page.evaluate(
+            """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+                .map((row) => row.getAttribute('data-cohort-key'))"""
+        )
+        == cohort_keys
+    )
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator('[data-therapeutics-focus-match="none"]').count() == 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+    # A year focus highlights exactly the served year membership, including the
+    # range form, and still leaves every total alone.
+    page.select_option("#focus-value-year", "2020..2020")
+    page.click("#focus-apply-year")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind=year&focus_value=2020..2020"
+    ).json()
+    expected_refs: set[int] = set()
+    for entry in payload["focus"]["entries"]:
+        if entry["kind"] != "year" or not 2020 <= int(entry["value"]) <= 2020:
+            continue
+        expected_refs.update(entry["observations"])
+    marked_refs = set(
+        page.evaluate(
+            """() => [...document.querySelectorAll(
+                    '[data-ref][data-therapeutics-focus-match="true"]')]
+                .map((el) => Number(el.getAttribute('data-ref')))"""
+        )
+    )
+    present_refs = set(
+        page.evaluate(
+            """() => [...document.querySelectorAll('[data-ref]')]
+                .map((el) => Number(el.getAttribute('data-ref')))"""
+        )
+    )
+    assert marked_refs
+    assert marked_refs == expected_refs & present_refs
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+
 def test_unchanged_apply_adds_no_history_and_a_change_adds_exactly_one(
     browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
 ) -> None:

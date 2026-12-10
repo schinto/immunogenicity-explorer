@@ -109,6 +109,8 @@ function focusRefs(kind: string, value: string): number[] {
   return [...refs].sort((left, right) => left - right);
 }
 
+const KEYED_SELECTOR = "[data-ref], [data-product-id], [data-trial-id]";
+
 function clearFocusMarks(): void {
   for (const marked of document.querySelectorAll(`[${FOCUS_MATCH_ATTRIBUTE}]`)) {
     marked.removeAttribute(FOCUS_MATCH_ATTRIBUTE);
@@ -118,25 +120,62 @@ function clearFocusMarks(): void {
   }
 }
 
+// A keyed element can represent the focused dimension (true), contradict it
+// (false), or be unrelated to it (null, left unmarked).
+function keyMatches(
+  leaf: Element,
+  kind: string,
+  value: string,
+  refs: Set<number>,
+): boolean | null {
+  if (leaf.hasAttribute("data-ref")) {
+    return refs.has(Number(leaf.getAttribute("data-ref")));
+  }
+  if (kind === "product" && leaf.hasAttribute("data-product-id")) {
+    return leaf.getAttribute("data-product-id") === value;
+  }
+  if (kind === "trial" && leaf.hasAttribute("data-trial-id")) {
+    return leaf.getAttribute("data-trial-id") === value;
+  }
+  return null;
+}
+
+function markState(target: Element, matched: number, total: number): void {
+  if (!total) return;
+  const state = matched === total ? "true" : matched === 0 ? "none" : "partial";
+  target.setAttribute(FOCUS_MATCH_ATTRIBUTE, state);
+}
+
 export function applyFocus(kind: string, value: string): void {
   clearFocusMarks();
   selectedFocus = { kind, value };
-  const refs = focusRefs(kind, value);
-  for (const ref of refs) {
-    for (const target of document.querySelectorAll(`[data-ref="${ref}"]`)) {
-      target.setAttribute(FOCUS_MATCH_ATTRIBUTE, "true");
-    }
+  const refs = new Set(focusRefs(kind, value));
+
+  // Mark every relevant keyed leaf: matches stay highlighted, nonmatches are
+  // dimmed but remain readable.
+  const marked = new Map<Element, boolean>();
+  for (const leaf of document.querySelectorAll(KEYED_SELECTOR)) {
+    if (leaf.querySelector(KEYED_SELECTOR)) continue;
+    const match = keyMatches(leaf, kind, value, refs);
+    if (match === null) continue;
+    leaf.setAttribute(FOCUS_MATCH_ATTRIBUTE, match ? "true" : "none");
+    marked.set(leaf, match);
   }
-  for (const keyed of document.querySelectorAll("[data-product-id]")) {
-    if (kind === "product" && keyed.getAttribute("data-product-id") === value) {
-      keyed.setAttribute(FOCUS_MATCH_ATTRIBUTE, "true");
-    }
+
+  // A row holding both a match and a nonmatch signals a partial membership.
+  for (const row of document.querySelectorAll("tr, li")) {
+    const inner = [...row.querySelectorAll(KEYED_SELECTOR)].filter((leaf) => marked.has(leaf));
+    if (inner.length < 2) continue;
+    markState(row, inner.filter((leaf) => marked.get(leaf)).length, inner.length);
   }
-  for (const keyed of document.querySelectorAll("[data-trial-id]")) {
-    if (kind === "trial" && keyed.getAttribute("data-trial-id") === value) {
-      keyed.setAttribute(FOCUS_MATCH_ATTRIBUTE, "true");
-    }
+
+  // The KPI line reflects the same selection state without changing a total.
+  const kpi = element("therapeutic-kpi");
+  if (kpi) {
+    const rows = [...document.querySelectorAll("#panel-e2 .cohort-row[data-ref]")];
+    markState(kpi, rows.filter((row) => marked.get(row)).length, rows.length);
   }
+
   for (const selector of document.querySelectorAll<HTMLElement>("[data-focus-selector]")) {
     const matches =
       selector.dataset.focusKind === kind && selector.dataset.focusValue === value;
@@ -144,11 +183,11 @@ export function applyFocus(kind: string, value: string): void {
   }
   const status = element("linked-focus-status");
   if (status) {
-    status.textContent = `Focus: ${kind} = ${value} (${refs.length} selected ${
-      refs.length === 1 ? "row" : "rows"
+    status.textContent = `Focus: ${kind} = ${value} (${refs.size} selected ${
+      refs.size === 1 ? "row" : "rows"
     }).`;
   }
-  announce(`Focus: ${kind} = ${value}. ${refs.length} selected rows are highlighted.`);
+  announce(`Focus: ${kind} = ${value}. ${refs.size} selected rows are highlighted.`);
 }
 
 function clearFocus(): void {
