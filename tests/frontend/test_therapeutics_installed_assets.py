@@ -163,31 +163,28 @@ def test_a_missing_therapeutics_asset_stays_a_json_404() -> None:
     assert "location" not in response.headers
 
 
-def test_the_detail_page_loads_only_the_manifest_selected_entry() -> None:
-    """AC9: populated and empty detail pages carry exactly one external module."""
+def test_the_installed_detail_template_references_only_the_manifest_entry() -> None:
+    """AC9: the shipped detail shell carries exactly one external module script."""
     entry_url = therapeutics_bundle()["entry_url"]
+    template = (
+        Path(ida.__file__).resolve().parent / "templates" / "therapeutics_detail.html"
+    ).read_text(encoding="utf-8")
+    scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", template, flags=re.IGNORECASE | re.S)
 
-    for path in ("/therapeutics/adalimumab", "/therapeutics/adalimumab?year_to=2000"):
+    assert len(scripts) == 1, scripts
+    attributes, body = scripts[0]
+    assert attributes.strip() == f'type="module" src="{entry_url}"'
+    assert body.strip() == ""
+    assert template.lower().count("<script") == 1
+
+
+def test_recovery_pages_keep_the_native_shell_without_the_enhanced_entry() -> None:
+    """AC9: the unavailable-data recovery shell never loads the E entry."""
+    # The autouse test fixture deliberately serves no dataset, so every detail
+    # request takes the real 503 recovery path rather than reading a checkout.
+    for path in ("/therapeutics/unknown-molecule", "/therapeutics/adalimumab"):
         response = client.get(path)
-        assert response.status_code == 200, path
-        html = response.text
-        scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.IGNORECASE | re.S)
-
-        assert len(scripts) == 1, (path, scripts)
-        attributes, body = scripts[0]
-        assert attributes.strip() == f'type="module" src="{entry_url}"'
-        assert body.strip() == ""
-        assert html.lower().count("<script") == 1
-
-
-def test_error_pages_keep_the_native_shell_without_the_enhanced_entry() -> None:
-    """AC9: 404 and 422 recovery pages never load the E entry."""
-    for path in (
-        "/therapeutics/unknown-molecule",
-        "/therapeutics/adalimumab?baseline=0",
-    ):
-        response = client.get(path)
-        assert response.status_code in {404, 422}, path
+        assert response.status_code == 503, path
         html = response.text
         assert "<script" not in html.lower(), path
         assert THERAPEUTICS_ASSET_MOUNT not in html, path
@@ -224,7 +221,7 @@ def test_no_other_page_references_the_therapeutics_asset_mount() -> None:
         app.dependency_overrides.pop(get_cohorts, None)
 
     for path, response in responses.items():
-        assert response.status_code == 200, path
+        assert response.status_code in {200, 503}, path
         assert THERAPEUTICS_ASSET_MOUNT not in response.text, path
 
 

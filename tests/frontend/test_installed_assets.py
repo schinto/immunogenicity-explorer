@@ -131,17 +131,18 @@ def test_both_notices_ship_inside_the_installed_package() -> None:
 def test_the_image_serves_no_script_and_no_mockup_diagnostic() -> None:
     """AC7: the B mount holds the manifest and notices only, plus the C subdir.
 
-    Spec 004 installs its built dashboard under `static/overview/`. B's own
-    files stay exactly the four manifest entries and two notices at the top
-    level, with no B script; the overview subdirectory is owned by the spec 004
-    installed-asset suite.
+    Spec 004 installs its built dashboard under `static/overview/` and spec 005
+    installs the E enhancement under `static/therapeutics/`. B's own files stay
+    exactly the four manifest entries and two notices at the top level, with no
+    B script; those built subdirectories are owned by their installed-asset
+    suites.
     """
     entries = sorted(installed_static_dir().iterdir())
     delivered = sorted(path.name for path in entries if not path.is_dir())
     subdirectories = sorted(path.name for path in entries if path.is_dir())
 
     assert delivered == sorted([*MANIFEST, *NOTICES])
-    assert subdirectories == ["overview"]
+    assert subdirectories == ["overview", "therapeutics"]
     assert not any(name.endswith((".js", ".mjs")) for name in delivered)
 
 
