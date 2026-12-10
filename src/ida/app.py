@@ -443,6 +443,20 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
         target = entry.href + ("?" + query if query else "")
         return RedirectResponse(target, status_code=303)
     rows = selected_rows(snapshot, entry, filters)
+    focus_view = detail_focus(entry, snapshot, filters, focus)
+    focus_refs: set[int] = set()
+    if focus_view["selected"] is not None:
+        kind = focus_view["selected"]["kind"]
+        value = focus_view["selected"]["value"]
+        for item in focus_view["entries"]:
+            if item["kind"] != kind:
+                continue
+            if kind == "year":
+                low, high = (int(part) for part in value.split(".."))
+                if low <= int(item["value"]) <= high:
+                    focus_refs.update(item["observations"])
+            elif item["value"] == value:
+                focus_refs.update(item["observations"])
     return templates.TemplateResponse(
         request,
         "therapeutics_detail.html",
@@ -452,7 +466,8 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "controls": detail_controls(entry, snapshot, filters, _published_aggregates(snapshot)),
             "state": detail_state(rows),
             "exploratory": filters.has_active_filters,
-            "focus": detail_focus(entry, snapshot, filters, focus),
+            "focus": focus_view,
+            "focus_refs": focus_refs,
         },
     )
 

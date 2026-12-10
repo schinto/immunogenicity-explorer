@@ -1,4 +1,7 @@
 {% extends "base.html" %}
+{% macro focus_attr(refs) -%}
+ data-focus-refs="{{ refs|join(',') }}"{% if focus.selected %} data-therapeutics-focus-match="{% set ns = namespace(hits=0) %}{% for r in refs %}{% if r in focus_refs %}{% set ns.hits = ns.hits + 1 %}{% endif %}{% endfor %}{% if ns.hits == refs|length %}true{% elif ns.hits == 0 %}none{% else %}partial{% endif %}"{% endif %}
+{%- endmacro %}
 {% macro reporting_label(value) -%}
 {%- if value == "reported" -%}Reported
 {%- elif value == "zero_positive" -%}Reported (zero positives)
@@ -195,6 +198,12 @@
 {% for entry in kind_entries %}
 <option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value.startswith(entry.value) %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
 {% endfor %}
+{% if kind == 'year' %}
+{% set year_values = kind_entries | map(attribute='value') | list %}
+{% for start in year_values %}{% for end in year_values if end > start %}
+<option value="{{ start }}..{{ end }}"{% if focus.selected and focus.selected.kind == 'year' and focus.selected.value == start ~ '..' ~ end %} selected{% endif %}>{{ start }}–{{ end }}</option>
+{% endfor %}{% endfor %}
+{% endif %}
 </select>
 <button type="submit" id="focus-apply-{{ kind }}">Focus</button>
 </form>
@@ -211,7 +220,7 @@
 <p id="therapeutic-ready">Matching cohorts are recorded in the selected clinical context.</p>
 {% endif %}
 </section>
-<section id="therapeutic-kpi" aria-labelledby="kpi-heading">
+<section id="therapeutic-kpi" aria-labelledby="kpi-heading"{{ focus_attr(p.panels.kpi.exposed) }}>
 <h2 id="kpi-heading">Key figures</h2>
 <p id="kpi-scope" class="design-caveat">Scope: selected exposed cohorts of {{ entry.inn }} after the active filters. A therapeutic-naive baseline is a separate partition and never contributes to these figures.</p>
 <ul class="kpi-list">
@@ -297,7 +306,7 @@
 <tbody>
 {% for cohort in trial.cohorts %}
 {% set o = p.observations[cohort.selected] %}
-<tr class="cohort-row" data-ref="{{ cohort.selected }}" data-cohort-key="{{ o.cohort_key | join(' / ') }}" data-exposure="{{ o.exposure }}" data-selection-rule="IDC maximum" data-product="{{ o.product_id or '' }}" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}" data-rate-pct="{{ o.rate_pct if o.rate_pct is not none else '' }}" data-wilson-lo-pct="{{ o.wilson_lo_pct if o.wilson_lo_pct is not none else '' }}" data-wilson-hi-pct="{{ o.wilson_hi_pct if o.wilson_hi_pct is not none else '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}" data-indication="{{ o.indication }}" data-route="{{ o.route }}">
+<tr class="cohort-row" data-ref="{{ cohort.selected }}"{{ focus_attr([cohort.selected]) }} data-cohort-key="{{ o.cohort_key | join(' / ') }}" data-exposure="{{ o.exposure }}" data-selection-rule="IDC maximum" data-product="{{ o.product_id or '' }}" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}" data-rate-pct="{{ o.rate_pct if o.rate_pct is not none else '' }}" data-wilson-lo-pct="{{ o.wilson_lo_pct if o.wilson_lo_pct is not none else '' }}" data-wilson-hi-pct="{{ o.wilson_hi_pct if o.wilson_hi_pct is not none else '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}" data-indication="{{ o.indication }}" data-route="{{ o.route }}">
 <td data-label="Cohort"><span class="cohort-arm">{{ o.cohort_key[1] if o.cohort_key else "" }}</span> <span class="cohort-target">{{ o.cohort_key[2] if o.cohort_key else "" }}</span></td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="Partition">{{ "Exposed" if o.exposure == "exposed" else "Therapeutic-naive baseline" }}</td>
@@ -318,7 +327,7 @@
 <tbody>
 {% for ref in cohort.timepoints %}
 {% set t = p.observations[ref] %}
-<tr class="timepoint-row" data-ref="{{ ref }}" data-selected="{{ 'true' if ref == cohort.selected else 'false' }}" data-x="{{ t.x if t.x is not none else '' }}" data-n="{{ t.n if t.n is not none else '' }}" data-rate-pct="{{ t.rate_pct if t.rate_pct is not none else '' }}" data-horizon-days="{{ t.horizon_days if t.horizon_days is not none else '' }}">
+<tr class="timepoint-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-selected="{{ 'true' if ref == cohort.selected else 'false' }}" data-x="{{ t.x if t.x is not none else '' }}" data-n="{{ t.n if t.n is not none else '' }}" data-rate-pct="{{ t.rate_pct if t.rate_pct is not none else '' }}" data-horizon-days="{{ t.horizon_days if t.horizon_days is not none else '' }}">
 <td data-label="Source row">{{ ref }}</td>
 <td data-label="Timepoint">{{ t.timepoint_text or "Not reported" }}</td>
 <td data-label="Reporting horizon (days)">{% if t.horizon_days is not none %}{{ t.horizon_days }}{% else %}<span class="missing-value">Not reported</span>{% endif %}</td>
@@ -352,7 +361,7 @@
 <thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
 <tbody>
 {% for ref in p.panels.e3.exposed.observations %}{% set o = p.observations[ref] %}
-<tr class="e3-row" data-ref="{{ ref }}" data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<tr class="e3-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
 <td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
@@ -374,7 +383,7 @@
 <thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
 <tbody>
 {% for ref in p.panels.e3.naive.observations %}{% set o = p.observations[ref] %}
-<tr class="e3-row" data-ref="{{ ref }}" data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<tr class="e3-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
 <td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
@@ -399,7 +408,7 @@
 {% for example in p.fig1c %}
 {% if example.naive %}
 {% for o in example.naive %}
-<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn }}" data-ref="{{ o.source_index }}" data-own="true" data-measured="true" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}">
+<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn }}" data-ref="{{ o.source_index }}"{{ focus_attr([o.source_index]) }} data-own="true" data-measured="true" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}">
 <td data-label="Molecule and cohort">{{ example.inn }} {{ o.trial_id }} {{ o.cohort_key | join(' / ') }}{{ small_flag(o) }}</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="ADA x / n">{{ ratio(o.x, o.n) }}</td>
@@ -441,7 +450,7 @@
 <thead><tr><th scope="col">Trial and year</th><th scope="col">ADA target</th><th scope="col">Biosimilar arm</th><th scope="col">Reference arm</th><th scope="col">Difference (pp)</th></tr></thead>
 <tbody>
 {% for pair in p.panels.e4.head_to_head %}{% set bio = p.observations[pair.biosimilar] %}{% set ref = p.observations[pair.reference] %}
-<tr class="e4-pair-row" data-trial-id="{{ pair.trial_id }}" data-year="{{ pair.year }}" data-ada-target="{{ pair.ada_target }}" data-biosimilar-id="{{ pair.biosimilar_id }}" data-reference-id="{{ pair.reference_id }}" data-biosimilar-arm="{{ pair.biosimilar_arm }}" data-reference-arm="{{ pair.reference_arm }}" data-biosimilar="{{ pair.biosimilar }}" data-reference="{{ pair.reference }}" data-difference-pp="{{ pair.difference_pp }}">
+<tr class="e4-pair-row"{{ focus_attr([pair.biosimilar, pair.reference]) }} data-trial-id="{{ pair.trial_id }}" data-year="{{ pair.year }}" data-ada-target="{{ pair.ada_target }}" data-biosimilar-id="{{ pair.biosimilar_id }}" data-reference-id="{{ pair.reference_id }}" data-biosimilar-arm="{{ pair.biosimilar_arm }}" data-reference-arm="{{ pair.reference_arm }}" data-biosimilar="{{ pair.biosimilar }}" data-reference="{{ pair.reference }}" data-difference-pp="{{ pair.difference_pp }}">
 <th scope="row" data-label="Trial and year">{{ pair.trial_id }}{% if pair.year != "~missing" %} ({{ pair.year }}){% endif %}</th>
 <td data-label="ADA target">{{ pair.ada_target }}</td>
 <td data-label="Biosimilar arm"><span class="e4-arm-id" data-arm-id="{{ pair.biosimilar_arm }}">Arm {{ pair.biosimilar_arm }}</span> <span class="e4-product" data-product-id="{{ pair.biosimilar_id }}">{{ pair.biosimilar_id }}</span> {{ ratio(bio.x, bio.n) }}{{ small_flag(bio) }}; {{ pct(bio.rate_pct) }}; Wilson {{ interval(bio.wilson_lo_pct, bio.wilson_hi_pct) }}; {{ source_cell(bio.source) }}</td>
@@ -467,7 +476,7 @@
 <thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source</th></tr></thead>
 <tbody>
 {% for ref in p.panels.e4.originator_only %}{% set o = p.observations[ref] %}
-<tr class="e4-originator-row" data-ref="{{ ref }}" data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<tr class="e4-originator-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
 <td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
@@ -499,7 +508,7 @@
 {% for category in p.panels.e5.categories %}
 <tbody class="e5-group" data-category-key="{{ category.key }}" data-category-label="{{ category.label }}" data-cohorts="{{ category.cohorts }}">
 {% for ref in category.observations %}{% set o = p.observations[ref] %}
-<tr class="e5-row" data-ref="{{ ref }}" data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<tr class="e5-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
 <th scope="row" data-label="Category">{{ category.label }}</th>
 <td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
@@ -555,7 +564,7 @@
 <tbody>
 {% for ref in p.panels.e7.cohorts %}
 {% set o = p.observations[ref] %}
-<tr class="e7-cohort-row" data-ref="{{ ref }}" data-nab-state="{{ o.nab.state }}" data-hypersensitivity-state="{{ o.hypersensitivity.state }}" data-pk-impact="{{ o.pk_impact.state }}" data-efficacy-impact="{{ o.efficacy_impact.state }}">
+<tr class="e7-cohort-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-nab-state="{{ o.nab.state }}" data-hypersensitivity-state="{{ o.hypersensitivity.state }}" data-pk-impact="{{ o.pk_impact.state }}" data-efficacy-impact="{{ o.efficacy_impact.state }}">
 <td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }} ({{ "Exposed" if o.exposure == "exposed" else "Therapeutic-naive baseline" }})</td>
 <td data-label="Product">{{ product_cell(o) }}</td>
 <td data-label="NAb" data-nab-x="{{ o.nab.x if o.nab.x is not none else '' }}" data-nab-n="{{ o.nab.n if o.nab.n is not none else '' }}">{{ nab_evidence(o.nab) }}</td>

@@ -67,7 +67,10 @@ interface TherapeuticData {
 let current: TherapeuticData | null = null;
 let charts: ECharts[] = [];
 let selectedFocus: { kind: string; value: string } | null = null;
+let focusSelection = new Set<number>();
 let retried = false;
+type ChartSeries = { values: (number | number[] | null)[]; refs: number[] };
+const chartSources = new WeakMap<ECharts, ChartSeries[]>();
 
 function element<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
@@ -109,7 +112,7 @@ function focusRefs(kind: string, value: string): number[] {
   return [...refs].sort((left, right) => left - right);
 }
 
-const KEYED_SELECTOR = "[data-ref], [data-product-id], [data-trial-id]";
+const FOCUS_MARK_SELECTOR = "[data-focus-refs]";
 
 function clearFocusMarks(): void {
   for (const marked of document.querySelectorAll(`[${FOCUS_MATCH_ATTRIBUTE}]`)) {
@@ -118,63 +121,36 @@ function clearFocusMarks(): void {
   for (const pressed of document.querySelectorAll("[data-focus-selector][aria-pressed='true']")) {
     pressed.setAttribute("aria-pressed", "false");
   }
+  focusCharts(null);
 }
 
-// A keyed element can represent the focused dimension (true), contradict it
-// (false), or be unrelated to it (null, left unmarked).
-function keyMatches(
-  leaf: Element,
-  kind: string,
-  value: string,
-  refs: Set<number>,
-): boolean | null {
-  if (leaf.hasAttribute("data-ref")) {
-    return refs.has(Number(leaf.getAttribute("data-ref")));
-  }
-  if (kind === "product" && leaf.hasAttribute("data-product-id")) {
-    return leaf.getAttribute("data-product-id") === value;
-  }
-  if (kind === "trial" && leaf.hasAttribute("data-trial-id")) {
-    return leaf.getAttribute("data-trial-id") === value;
-  }
-  return null;
-}
-
-function markState(target: Element, matched: number, total: number): void {
-  if (!total) return;
-  const state = matched === total ? "true" : matched === 0 ? "none" : "partial";
+function markRefs(target: Element, refs: number[]): void {
+  const hits = refs.filter((ref) => focusSelection.has(ref)).length;
+  const state = hits === refs.length ? "true" : hits === 0 ? "none" : "partial";
   target.setAttribute(FOCUS_MATCH_ATTRIBUTE, state);
 }
 
 export function applyFocus(kind: string, value: string): void {
+  // Reactivating the active token clears it.
+  if (selectedFocus?.kind === kind && selectedFocus.value === value) {
+    clearFocus();
+    return;
+  }
   clearFocusMarks();
   selectedFocus = { kind, value };
-  const refs = new Set(focusRefs(kind, value));
+  const refs = focusRefs(kind, value);
+  focusSelection = new Set(refs);
 
-  // Mark every relevant keyed leaf: matches stay highlighted, nonmatches are
-  // dimmed but remain readable.
-  const marked = new Map<Element, boolean>();
-  for (const leaf of document.querySelectorAll(KEYED_SELECTOR)) {
-    if (leaf.querySelector(KEYED_SELECTOR)) continue;
-    const match = keyMatches(leaf, kind, value, refs);
-    if (match === null) continue;
-    leaf.setAttribute(FOCUS_MATCH_ATTRIBUTE, match ? "true" : "none");
-    marked.set(leaf, match);
+  // Every mark is judged by its own constituent references: a row that holds
+  // several cohorts can be full, partial or none.
+  for (const mark of document.querySelectorAll(FOCUS_MARK_SELECTOR)) {
+    const constituent = (mark.getAttribute("data-focus-refs") ?? "")
+      .split(",")
+      .filter((part) => part !== "")
+      .map(Number);
+    if (constituent.length) markRefs(mark, constituent);
   }
-
-  // A row holding both a match and a nonmatch signals a partial membership.
-  for (const row of document.querySelectorAll("tr, li")) {
-    const inner = [...row.querySelectorAll(KEYED_SELECTOR)].filter((leaf) => marked.has(leaf));
-    if (inner.length < 2) continue;
-    markState(row, inner.filter((leaf) => marked.get(leaf)).length, inner.length);
-  }
-
-  // The KPI line reflects the same selection state without changing a total.
-  const kpi = element("therapeutic-kpi");
-  if (kpi) {
-    const rows = [...document.querySelectorAll("#panel-e2 .cohort-row[data-ref]")];
-    markState(kpi, rows.filter((row) => marked.get(row)).length, rows.length);
-  }
+  focusCharts(focusSelection);
 
   for (const selector of document.querySelectorAll<HTMLElement>("[data-focus-selector]")) {
     const matches =
@@ -183,11 +159,11 @@ export function applyFocus(kind: string, value: string): void {
   }
   const status = element("linked-focus-status");
   if (status) {
-    status.textContent = `Focus: ${kind} = ${value} (${refs.size} selected ${
-      refs.size === 1 ? "row" : "rows"
+    status.textContent = `Focus: ${kind} = ${value} (${refs.length} selected ${
+      refs.length === 1 ? "row" : "rows"
     }).`;
   }
-  announce(`Focus: ${kind} = ${value}. ${refs.size} selected rows are highlighted.`);
+  announce(`Focus: ${kind} = ${value}. ${refs.length} selected rows are highlighted.`);
 }
 
 function clearFocus(): void {
@@ -265,6 +241,23 @@ function observationByRef(data: TherapeuticData): Map<number, Observation> {
   return new Map(data.observations.map((observation) => [observation.source_index, observation]));
 }
 
+function focusCharts(selection: Set<number> | null): void {
+  for (const chart of charts) {
+    const sources = chartSources.get(chart);
+    if (!sources) continue;
+    chart.setOption({
+      series: sources.map((source) => ({
+        data: source.values.map((value, index) => ({
+          value,
+          itemStyle: {
+            opacity: selection && !selection.has(source.refs[index]) ? 0.25 : 1,
+          },
+        })),
+      })),
+    });
+  }
+}
+
 function renderCharts(data: TherapeuticData): void {
   const byRef = observationByRef(data);
   const e3 = element("chart-e3");
@@ -295,6 +288,9 @@ function renderCharts(data: TherapeuticData): void {
         },
       ],
     });
+    chartSources.set(chart, [
+      { values: rows.map((row) => row.rate_pct), refs: rows.map((row) => row.source_index) },
+    ]);
     chart.on("click", (params: { dataIndex: number }) => {
       const observation = rows[params.dataIndex];
       const entry = data.focus.entries.find(
@@ -309,6 +305,12 @@ function renderCharts(data: TherapeuticData): void {
   if (e5 && data.panels.e5) {
     const categories = data.panels.e5.categories;
     const chart = init(e5, null, { renderer: "svg" }) as ECharts;
+    const seriesData = categories.map((category) => {
+      const observed = category.observations
+        .map((ref) => byRef.get(ref))
+        .filter((item): item is Observation => !!item && item.n !== null);
+      return { category, observed };
+    });
     chart.setOption({
       animation: false,
       tooltip: { renderMode: "richText", confine: true, trigger: "item" },
@@ -316,15 +318,19 @@ function renderCharts(data: TherapeuticData): void {
       grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
       xAxis: { type: "value", axisLabel: { show: false } },
       yAxis: { type: "value", max: 100, axisLabel: { show: false } },
-      series: categories.map((category) => ({
+      series: seriesData.map(({ category, observed }) => ({
         type: "scatter",
         name: category.label,
-        data: category.observations
-          .map((ref) => byRef.get(ref))
-          .filter((item): item is Observation => !!item && item.n !== null)
-          .map((observation) => [observation.n, observation.rate_pct]),
+        data: observed.map((observation) => [observation.n, observation.rate_pct]),
       })),
     });
+    chartSources.set(
+      chart,
+      seriesData.map(({ observed }) => ({
+        values: observed.map((observation) => [observation.n ?? 0, observation.rate_pct ?? 0]),
+        refs: observed.map((observation) => observation.source_index),
+      })),
+    );
     chart.on("click", (params: { seriesName?: string }) => {
       const category = categories.find((item) => item.label === params.seriesName);
       if (category) applyFocus("indication", category.key);
@@ -405,11 +411,16 @@ async function load(): Promise<void> {
         ? "Enhanced charts are ready. This view selects no cohort."
         : `Enhanced charts are ready. ${data.observations.length} referenced source rows are documented.`,
     );
-    retried = false;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     showRecovery(`The enhanced view could not load its data (${message}).`);
     announce("The enhanced charts are unavailable; the native page above is complete.");
+  } finally {
+    // One retry per activation, and the recovery control stays usable after a
+    // failed retry.
+    retried = false;
+    const retry = element("therapeutic-retry");
+    if (retry) retry.removeAttribute("aria-disabled");
   }
 }
 

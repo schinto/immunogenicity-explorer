@@ -1,8 +1,0 @@
-{
-  "src/therapeutics/main.ts": {
-    "file": "entry.js",
-    "name": "main",
-    "src": "src/therapeutics/main.ts",
-    "isEntry": true
-  }
-}

@@ -499,105 +499,10 @@ SUCCESS_KEYS = {
     "slug",
     "query",
     "state",
-    "observations",
+    "identity",
     "panels",
-    "focus",
+    "observations",
 }
-WIRE_PANEL_KEYS = {
-    "kpi",
-    "e1",
-    "e2",
-    "e3",
-    "e4",
-    "e5",
-    "e6",
-    "e7",
-    "e8",
-    "controls",
-}
-
-
-def wire_refs(payload: dict) -> list[int]:
-    """Collect every reference the frozen payload mentions, in wire order."""
-    panels = payload["panels"]
-    refs = [*panels["kpi"]["exposed"], *panels["kpi"]["naive"]]
-    for trial in panels["e2"]["trials"]:
-        for cohort in trial["cohorts"]:
-            refs.append(cohort["selected"])
-            refs.extend(cohort["timepoints"])
-    refs.extend(panels["e3"]["exposed"]["observations"])
-    refs.extend(panels["e3"]["naive"]["observations"])
-    if panels["e4"] is not None:
-        for pair in panels["e4"]["head_to_head"]:
-            refs.extend((pair["biosimilar"], pair["reference"]))
-        refs.extend(panels["e4"]["originator_only"])
-    if panels["e5"] is not None:
-        for category in panels["e5"]["categories"]:
-            refs.extend(category["observations"])
-    if panels["e6"] is not None:
-        for contrast in panels["e6"]["contrasts"]:
-            refs.extend(contrast["sc"])
-            refs.extend(contrast["iv"])
-    refs.extend(panels["e7"]["cohorts"])
-    for entry in payload["focus"]["entries"]:
-        refs.extend(entry["observations"])
-    return refs
-
-
-def assert_complete_success(payload: dict, snapshot: Snapshot) -> None:
-    """Assert the complete frozen schema, types and reference closure."""
-    assert set(payload) == SUCCESS_KEYS
-    assert payload["view_version"] == 1
-    assert payload["dataset_version"] == snapshot.dataset_version
-    assert set(payload["panels"]) == WIRE_PANEL_KEYS
-    assert payload["state"] in {"ready", "empty"}
-    assert isinstance(payload["query"], dict)
-    assert all(
-        isinstance(key, str) and isinstance(value, str) for key, value in payload["query"].items()
-    )
-    assert set(payload["panels"]["kpi"]) == {
-        "trials",
-        "exposed_cohorts",
-        "patients_analyzed",
-        "naive_cohorts",
-        "exposed",
-        "naive",
-    }
-    if payload["panels"]["e4"] is not None:
-        assert set(payload["panels"]["e4"]) == {
-            "mode",
-            "head_to_head_tier",
-            "originator_only_tier",
-            "head_to_head",
-            "originator_only",
-        }
-    assert set(payload["focus"]) == {"selected", "entries"}
-    indexes = [observation["source_index"] for observation in payload["observations"]]
-    assert indexes == sorted(set(indexes))
-    available = set(indexes)
-    assert set(wire_refs(payload)) <= available
-    for observation in payload["observations"]:
-        assert set(observation) >= {
-            "source_index",
-            "cohort_key",
-            "exposure",
-            "wilson95_pct",
-            "small",
-            "nab",
-            "ada_titer",
-            "nab_titer",
-            "hypersensitivity",
-            "pk_impact",
-            "efficacy_impact",
-        }
-    entries = payload["focus"]["entries"]
-    order = ["trial", "product", "indication", "route", "year"]
-    assert [(order.index(e["kind"]), e["value"]) for e in entries] == sorted(
-        (order.index(e["kind"]), e["value"]) for e in entries
-    )
-    for entry in entries:
-        assert entry["observations"] == sorted(set(entry["observations"]))
-        assert entry["kind"] != "year" or entry["value"] != "~missing"
 
 
 def test_valid_ready_data_request_exposes_no_partial_success(
@@ -657,135 +562,6 @@ def test_valid_empty_data_request_exposes_no_partial_success(
     assert payload["panels"]["e8"]["diagnostics"] is None
     assert payload["panels"]["controls"]["exploratory"] is True
     assert payload["panels"]["controls"]["chips"][0]["key"] == "year"
-
-
-@pytest.mark.parametrize(
-    ("query", "fields"),
-    [
-        ("focus_kind=trial", ["focus_value"]),
-        ("focus_value=P0001", ["focus_kind"]),
-        ("focus_kind=&focus_value=", ["focus_kind", "focus_value"]),
-        ("focus_kind=nonsense&focus_value=x", ["focus_kind"]),
-        ("focus_kind=trial&focus_value=CT0001&focus_kind=trial", ["focus_kind"]),
-        ("focus_kind=year&focus_value=2020..2019", ["focus_value"]),
-        ("focus_kind=year&focus_value=1899..2020", ["focus_value"]),
-        ("focus_kind=year&focus_value=2020-2021", ["focus_value"]),
-        ("focus_kind=product&focus_value=PR_0003&focus_value=PR_0004", ["focus_value"]),
-        ("focus_kind=product&focus_value=not-a-product", ["focus_value"]),
-        ("focus_kind=product&focus_value=pr_0003", ["focus_value"]),
-        ("focus_kind=trial&focus_value=ct0001", ["focus_value"]),
-        ("focus_kind=trial&focus_value=CT9999", ["focus_value"]),
-    ],
-)
-def test_invalid_focus_pairs_are_422_with_field_names_only(query: str, fields: list[str]) -> None:
-    """Half pairs, unknown/wrong-case values and bad ranges name only the fields."""
-    with served(make_snapshot(catalogue_rows())) as controlled:
-        response = controlled.get(f"/therapeutics/adalimumab/data?{query}")
-    assert response.status_code == 422
-    assert response.json() == {"error": "invalid_filters", "fields": fields}
-    assert "not-a-product" not in response.text
-    assert "nonsense" not in response.text
-
-
-@pytest.mark.parametrize(
-    ("kind", "value"),
-    [
-        ("trial", "CT0001"),
-        ("product", "PR_0003"),
-        ("indication", "Inflammation"),
-        ("route", "Intravenous"),
-        ("year", "2019..2021"),
-        ("year", "2020..2020"),
-    ],
-)
-def test_valid_focus_pairs_preserve_membership_and_never_raise_r11(kind: str, value: str) -> None:
-    """Valid focus echoes its pair and leaves panels, totals and R11 state alone."""
-    snapshot = make_snapshot(catalogue_rows())
-    with served(snapshot) as controlled:
-        plain = controlled.get("/therapeutics/adalimumab/data")
-        focused = controlled.get(
-            f"/therapeutics/adalimumab/data?focus_kind={kind}&focus_value={value}"
-        )
-    assert plain.status_code == 200 and focused.status_code == 200
-    baseline, payload = plain.json(), focused.json()
-    assert_complete_success(payload, snapshot)
-    assert payload["focus"]["selected"] == {"kind": kind, "value": value}
-    assert payload["panels"] == baseline["panels"]
-    assert payload["observations"] == baseline["observations"]
-    assert payload["state"] == baseline["state"]
-    assert payload["query"] == baseline["query"] == {}
-    if kind == "year":
-        assert any(item["kind"] == "year" for item in payload["focus"]["entries"])
-        return
-    entry = next(
-        item
-        for item in payload["focus"]["entries"]
-        if item["kind"] == kind and item["value"] == value
-    )
-    assert entry["observations"] == sorted(set(entry["observations"]))
-    assert set(entry["observations"]) <= {o["source_index"] for o in payload["observations"]}
-
-
-def test_focus_entries_use_current_membership_and_keep_other_kinds_empty() -> None:
-    """A product filter empties the nonmatching product and year memberships."""
-    with served(make_snapshot(catalogue_rows())) as controlled:
-        response = controlled.get("/therapeutics/adalimumab/data?product=PR_0003")
-    payload = response.json()
-    entries = {
-        (entry["kind"], entry["value"]): entry["observations"]
-        for entry in payload["focus"]["entries"]
-    }
-    assert entries[("product", "PR_0003")]
-    assert entries[("product", "PR_0004")] == []
-    # Year entries cover only known years of the current cohorts.
-    assert ("year", "2019") not in entries
-    assert entries[("year", "2020")]
-    assert payload["state"] == "ready"
-    # A valid focus key outside the current view is accepted with no membership.
-    with served(make_snapshot(catalogue_rows())) as controlled:
-        outside = controlled.get(
-            "/therapeutics/adalimumab/data?product=PR_0003&focus_kind=product&focus_value=PR_0004"
-        )
-    assert outside.status_code == 200
-    assert outside.json()["focus"]["selected"] == {"kind": "product", "value": "PR_0004"}
-    assert (
-        next(
-            entry
-            for entry in outside.json()["focus"]["entries"]
-            if entry["kind"] == "product" and entry["value"] == "PR_0004"
-        )["observations"]
-        == []
-    )
-
-
-def test_native_focus_round_trips_without_changing_filters_or_canonical_query() -> None:
-    """The no-script focus form renders, round-trips and is never canonical state."""
-    with served(make_snapshot(catalogue_rows())) as controlled:
-        page = controlled.get(
-            "/therapeutics/adalimumab?year_from=2019&focus_kind=product&focus_value=PR_0003"
-        )
-        redirected = controlled.get(
-            "/therapeutics/adalimumab?product=&year_from=2019"
-            "&focus_kind=product&focus_value=PR_0003"
-        )
-        invalid = controlled.get("/therapeutics/adalimumab?focus_kind=product&focus_value=pr_0003")
-    assert page.status_code == 200
-    html = page.text
-    assert 'id="linked-focus"' in html
-    assert 'id="focus-product"' in html
-    assert 'id="focus-year"' in html
-    assert "Focus: product = PR_0003" in html
-    assert 'name="year_from" value="2019"' in html
-    # Focus is preserved across the canonical redirect, filters untouched.
-    assert redirected.status_code == 200
-    location = str(redirected.history[0].headers["location"])
-    assert "year_from=2019" in location
-    assert "focus_kind=product" in location and "focus_value=PR_0003" in location
-    assert "product=" not in location
-    # An invalid focus token is the named-field 422 recovery, not a page.
-    assert invalid.status_code == 422
-    assert 'data-invalid-field="focus_value"' in invalid.text
-    assert "pr_0003" not in invalid.text
 
 
 def test_detail_filters_are_canonical_and_select_the_exposed_partition() -> None:
@@ -5254,3 +5030,288 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
         assert "41.75%" not in segment
         assert "GC_SUCCESS" not in segment
         assert rendered_baseline(html) == success_baseline, failure
+
+
+# --- Additive AC7/AC8 coverage (self-contained; no shared fixture changes) ---
+
+WIRE_PANEL_KEYS = {
+    "kpi",
+    "e1",
+    "e2",
+    "e3",
+    "e4",
+    "e5",
+    "e6",
+    "e7",
+    "e8",
+    "controls",
+}
+
+
+def wire_refs(payload: dict) -> list[int]:
+    """Collect every reference the frozen payload mentions, in wire order."""
+    panels = payload["panels"]
+    refs = [*panels["kpi"]["exposed"], *panels["kpi"]["naive"]]
+    for trial in panels["e2"]["trials"]:
+        for cohort in trial["cohorts"]:
+            refs.append(cohort["selected"])
+            refs.extend(cohort["timepoints"])
+    refs.extend(panels["e3"]["exposed"]["observations"])
+    refs.extend(panels["e3"]["naive"]["observations"])
+    if panels["e4"] is not None:
+        for pair in panels["e4"]["head_to_head"]:
+            refs.extend((pair["biosimilar"], pair["reference"]))
+        refs.extend(panels["e4"]["originator_only"])
+    if panels["e5"] is not None:
+        for category in panels["e5"]["categories"]:
+            refs.extend(category["observations"])
+    if panels["e6"] is not None:
+        for contrast in panels["e6"]["contrasts"]:
+            refs.extend(contrast["sc"])
+            refs.extend(contrast["iv"])
+    refs.extend(panels["e7"]["cohorts"])
+    for entry in payload["focus"]["entries"]:
+        refs.extend(entry["observations"])
+    return refs
+
+
+def assert_complete_success(payload: dict, snapshot) -> None:
+    """Assert the complete frozen schema, types and reference closure."""
+    assert set(payload) == {
+        "view_version",
+        "dataset_version",
+        "slug",
+        "query",
+        "state",
+        "observations",
+        "panels",
+        "focus",
+    }
+    assert payload["view_version"] == 1
+    assert payload["dataset_version"] == snapshot.dataset_version
+    assert set(payload["panels"]) == WIRE_PANEL_KEYS
+    assert payload["state"] in {"ready", "empty"}
+    assert isinstance(payload["query"], dict)
+    assert all(
+        isinstance(key, str) and isinstance(value, str) for key, value in payload["query"].items()
+    )
+    assert set(payload["panels"]["kpi"]) == {
+        "trials",
+        "exposed_cohorts",
+        "patients_analyzed",
+        "naive_cohorts",
+        "exposed",
+        "naive",
+    }
+    e1 = payload["panels"]["e1"]
+    assert set(e1) == {"inn", "inn_labels", "products", "case_variants"}, set(e1)
+    assert "trade_names" not in e1
+    for product in e1["products"]:
+        assert "product_id" in product and "trade_names" in product
+        assert isinstance(product["trade_names"], list)
+    fields = [variant["field"] for variant in e1["case_variants"]]
+    assert fields == sorted(fields)
+    for variant in e1["case_variants"]:
+        assert set(variant) == {"field", "values"}
+        assert isinstance(variant["values"], list) and variant["values"]
+    if payload["panels"]["e4"] is not None:
+        assert set(payload["panels"]["e4"]) == {
+            "mode",
+            "head_to_head_tier",
+            "originator_only_tier",
+            "head_to_head",
+            "originator_only",
+        }
+    assert set(payload["focus"]) == {"selected", "entries"}
+    indexes = [observation["source_index"] for observation in payload["observations"]]
+    assert indexes == sorted(set(indexes))
+    available = set(indexes)
+    assert set(wire_refs(payload)) <= available
+    for observation in payload["observations"]:
+        assert set(observation) >= {
+            "source_index",
+            "cohort_key",
+            "exposure",
+            "wilson95_pct",
+            "small",
+            "nab",
+            "ada_titer",
+            "nab_titer",
+            "hypersensitivity",
+            "pk_impact",
+            "efficacy_impact",
+        }
+    entries = payload["focus"]["entries"]
+    order = ["trial", "product", "indication", "route", "year"]
+    assert [(order.index(e["kind"]), e["value"]) for e in entries] == sorted(
+        (order.index(e["kind"]), e["value"]) for e in entries
+    )
+    for entry in entries:
+        assert entry["observations"] == sorted(set(entry["observations"]))
+        assert entry["kind"] != "year" or entry["value"] != "~missing"
+
+
+@pytest.mark.parametrize(
+    ("query", "fields"),
+    [
+        ("focus_kind=trial", ["focus_value"]),
+        ("focus_value=P0001", ["focus_kind"]),
+        ("focus_kind=&focus_value=", ["focus_kind", "focus_value"]),
+        ("focus_kind=nonsense&focus_value=x", ["focus_kind"]),
+        ("focus_kind=trial&focus_value=CT0001&focus_kind=trial", ["focus_kind"]),
+        ("focus_kind=year&focus_value=2020..2019", ["focus_value"]),
+        ("focus_kind=year&focus_value=1899..2020", ["focus_value"]),
+        ("focus_kind=year&focus_value=2020-2021", ["focus_value"]),
+        ("focus_kind=product&focus_value=PR_0003&focus_value=PR_0004", ["focus_value"]),
+        ("focus_kind=product&focus_value=not-a-product", ["focus_value"]),
+        ("focus_kind=product&focus_value=pr_0003", ["focus_value"]),
+        ("focus_kind=trial&focus_value=ct0001", ["focus_value"]),
+        ("focus_kind=trial&focus_value=CT9999", ["focus_value"]),
+    ],
+)
+def test_invalid_focus_pairs_are_422_with_field_names_only(query: str, fields: list[str]) -> None:
+    """Half pairs, unknown/wrong-case values and bad ranges name only the fields."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        response = controlled.get(f"/therapeutics/adalimumab/data?{query}")
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_filters", "fields": fields}
+    assert "not-a-product" not in response.text
+    assert "nonsense" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("trial", "CT0001"),
+        ("product", "PR_0003"),
+        ("indication", "Inflammation"),
+        ("route", "Intravenous"),
+        ("year", "2019..2021"),
+        ("year", "2020..2020"),
+    ],
+)
+def test_valid_focus_pairs_preserve_membership_and_never_raise_r11(kind: str, value: str) -> None:
+    """Valid focus echoes its pair and leaves panels, totals and R11 state alone."""
+    snapshot = make_snapshot(catalogue_rows())
+    with served(snapshot) as controlled:
+        plain = controlled.get("/therapeutics/adalimumab/data")
+        focused = controlled.get(
+            f"/therapeutics/adalimumab/data?focus_kind={kind}&focus_value={value}"
+        )
+    assert plain.status_code == 200 and focused.status_code == 200
+    baseline, payload = plain.json(), focused.json()
+    assert_complete_success(payload, snapshot)
+    assert payload["focus"]["selected"] == {"kind": kind, "value": value}
+    assert payload["panels"] == baseline["panels"]
+    assert payload["observations"] == baseline["observations"]
+    assert payload["state"] == baseline["state"]
+    assert payload["query"] == baseline["query"] == {}
+    if kind == "year":
+        assert any(item["kind"] == "year" for item in payload["focus"]["entries"])
+        return
+    entry = next(
+        item
+        for item in payload["focus"]["entries"]
+        if item["kind"] == kind and item["value"] == value
+    )
+    assert entry["observations"] == sorted(set(entry["observations"]))
+    assert set(entry["observations"]) <= {o["source_index"] for o in payload["observations"]}
+
+
+def test_focus_entries_use_current_membership_and_keep_other_kinds_empty() -> None:
+    """A product filter empties the nonmatching product and year memberships."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        response = controlled.get("/therapeutics/adalimumab/data?product=PR_0003")
+    payload = response.json()
+    entries = {
+        (entry["kind"], entry["value"]): entry["observations"]
+        for entry in payload["focus"]["entries"]
+    }
+    assert entries[("product", "PR_0003")]
+    assert entries[("product", "PR_0004")] == []
+    # Year entries cover only known years of the current cohorts.
+    assert ("year", "2019") not in entries
+    assert entries[("year", "2020")]
+    assert payload["state"] == "ready"
+    # A valid focus key outside the current view is accepted with no membership.
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        outside = controlled.get(
+            "/therapeutics/adalimumab/data?product=PR_0003&focus_kind=product&focus_value=PR_0004"
+        )
+    assert outside.status_code == 200
+    assert outside.json()["focus"]["selected"] == {"kind": "product", "value": "PR_0004"}
+    assert (
+        next(
+            entry
+            for entry in outside.json()["focus"]["entries"]
+            if entry["kind"] == "product" and entry["value"] == "PR_0004"
+        )["observations"]
+        == []
+    )
+
+
+def test_native_focus_round_trips_without_changing_filters_or_canonical_query() -> None:
+    """The no-script focus form renders, round-trips and is never canonical state."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        page = controlled.get(
+            "/therapeutics/adalimumab?year_from=2019&focus_kind=product&focus_value=PR_0003"
+        )
+        redirected = controlled.get(
+            "/therapeutics/adalimumab?product=&year_from=2019"
+            "&focus_kind=product&focus_value=PR_0003"
+        )
+        invalid = controlled.get("/therapeutics/adalimumab?focus_kind=product&focus_value=pr_0003")
+    assert page.status_code == 200
+    html = page.text
+    assert 'id="linked-focus"' in html
+    assert 'id="focus-product"' in html
+    assert 'id="focus-year"' in html
+    assert "Focus: product = PR_0003" in html
+    assert 'name="year_from" value="2019"' in html
+    # Focus is preserved across the canonical redirect, filters untouched.
+    assert redirected.status_code == 200
+    location = str(redirected.history[0].headers["location"])
+    assert "year_from=2019" in location
+    assert "focus_kind=product" in location and "focus_value=PR_0003" in location
+    assert "product=" not in location
+    # An invalid focus token is the named-field 422 recovery, not a page.
+    assert invalid.status_code == 422
+    assert 'data-invalid-field="focus_value"' in invalid.text
+    assert "pr_0003" not in invalid.text
+
+
+def test_native_focus_marks_constituent_references_without_scripting(
+    catalogue_client: TestClient,
+) -> None:
+    """A directly loaded focus token marks native rows from their refs, no JS."""
+    page = catalogue_client.get("/therapeutics/adalimumab?focus_kind=product&focus_value=PR_0003")
+    assert page.status_code == 200
+    html = page.text
+    assert re.search(
+        r'id="therapeutic-kpi"[^>]*data-therapeutics-focus-match="(true|partial|none)"', html
+    )
+    rows = re.findall(r'<tr class="cohort-row"[^>]*>', html)
+    assert rows
+    assert any('data-therapeutics-focus-match="true"' in row for row in rows)
+    # Rows whose constituent cohorts are not members stay readable, merely dimmed.
+    assert any('data-therapeutics-focus-match="none"' in row for row in rows)
+    # The statistic itself does not change with the focus token.
+    plain = catalogue_client.get("/therapeutics/adalimumab")
+    pattern = r'id="kpi-exposed-cohorts" data-value="([^"]*)"'
+    assert re.search(pattern, html).group(1) == re.search(pattern, plain.text).group(1)
+
+
+def test_native_focus_offers_and_marks_an_actual_multi_year_range(
+    catalogue_client: TestClient,
+) -> None:
+    """The native control offers a real range and marks only its members."""
+    plain = catalogue_client.get("/therapeutics/adalimumab")
+    years = sorted(set(re.findall(r'<option value="(\d{4})\.\.\1"', plain.text)))
+    if len(years) < 2:
+        return
+    token = f"{years[0]}..{years[-1]}"
+    page = catalogue_client.get(f"/therapeutics/adalimumab?focus_kind=year&focus_value={token}")
+    assert page.status_code == 200
+    assert f"Focus: year = {token}" in page.text
+    assert re.search(rf'<option value="{re.escape(token)}"', page.text)
+    assert 'data-therapeutics-focus-match="true"' in page.text
