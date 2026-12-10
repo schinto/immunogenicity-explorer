@@ -4481,6 +4481,80 @@ def test_e8_assignment_is_product_first_with_shared_ids_and_exact_diagnostics() 
     )
 
 
+def test_e8_overlapping_faults_count_once_by_product_first_precedence() -> None:
+    """A row with several faults counts once, under the first applicable rule."""
+    snapshot = make_snapshot(
+        [
+            make_row(1, "Adalimumab", "PR_A"),
+            make_row(2, "Beta", "PR_SHARED"),
+            make_row(3, "Adalimumab", "PR_SHARED"),
+        ]
+    )
+    rows = [
+        # A missing product ID outranks an invalid INN on the same row.
+        e8_row("R1", product_id="", inn=""),
+        e8_row("R2", product_id="", inn="Unknown"),
+        # An unknown product ID outranks an invalid INN on the same row.
+        e8_row("R3", product_id="PR_ZZZ", inn=""),
+        e8_row("R4", product_id="PR_ZZZ", inn="Unknown"),
+        # A known product ID leaves only the missing/mismatched INN rule.
+        e8_row("R5", product_id="PR_A", inn=""),
+        e8_row("R6", product_id="PR_A", inn="Beta"),
+        # Boundary whitespace trims to missing before anything else applies.
+        e8_row("R7", product_id="   ", inn="   "),
+        # One valid control row proves product-first assignment still happens.
+        e8_row("R8", product_id="PR_A", inn="Adalimumab"),
+    ]
+    published = published_for(snapshot, rows)
+
+    assert published.diagnostics == {
+        "missing_product_id": 3,
+        "unknown_product_id": 2,
+        "missing_or_mismatched_inn": 2,
+    }
+    assert [
+        (group.level, group.group_id, group.percent, group.n)
+        for group in published.groups["Adalimumab"]
+    ] == [
+        ("cohort", "R8", 10.0, 100),
+        ("trial", "R8", 10.0, 100),
+        ("product", "R8", 10.0, 100),
+        ("inn", "R8", 10.0, 100),
+    ]
+    assert set(published.groups) == {"Adalimumab"}
+
+
+def test_e8_each_level_reads_its_own_source_columns() -> None:
+    """Distinct IDs, percentages and denominators prove no level column swap."""
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    row = e8_row(
+        "G_DEFAULT_IGNORED",
+        cohort_group_id="GC",
+        cohort_ADA="11.5",
+        N_at_max_ADA="101",
+        trial_group_id="GT",
+        trial_ADA="22.5",
+        N_of_trial_ADA="202",
+        PR_group_id="GP",
+        PRID_ADA="33.5",
+        N_of_PRID_ADA="303",
+        INN_group_id="GI",
+        INN_ADA="44.5",
+        N_of_INN_ADA="404",
+    )
+    published = published_for(snapshot, [row])
+
+    assert [
+        (group.level, group.group_id, group.percent, group.n)
+        for group in published.groups["Adalimumab"]
+    ] == [
+        ("cohort", "GC", 11.5, 101),
+        ("trial", "GT", 22.5, 202),
+        ("product", "GP", 33.5, 303),
+        ("inn", "GI", 44.5, 404),
+    ]
+
+
 def test_e8_dedupes_levels_separates_exposures_and_gates_naive() -> None:
     """Repeated level rows collapse; naive groups appear only with baseline."""
     snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
@@ -4798,9 +4872,22 @@ def test_e8_route_digest_verified_success_shows_published_values(tmp_path, monke
 
 
 def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monkeypatch) -> None:
-    """Digest-mismatched and absent E8 bytes show the E8 gap only, HTTP 200."""
-    snapshot = make_snapshot(evidence_rows())
-    payload = published_bytes([e8_row("GC_SUCCESS", percent="12.5", count="100")])
+    """Digest-mismatched and absent E8 bytes show the E8 gap only, HTTP 200.
+
+    The snapshot has an eligible E6 comparison, so the rendered equality covers
+    every E1–E7 panel rather than an empty conditional one.
+    """
+    snapshot = pair_snapshot()
+    entry = pair_entry(snapshot)
+    assert (
+        build_therapeutic_projection(entry, snapshot, parse_detail_query([], entry, snapshot))[
+            "panels"
+        ]["e6"]
+        is not None
+    )
+    payload = published_bytes(
+        [e8_row("GC_SUCCESS", product_id="PR_REF", inn="Pairmab", percent="41.75", count="321")]
+    )
 
     success_dir = tmp_path / "e8-success"
     success_dir.mkdir()
@@ -4823,7 +4910,7 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
     ):
         monkeypatch.setenv("IDA_DATA_DIR", str(directory))
         with served_e8_route(snapshot) as controlled:
-            response = controlled.get("/therapeutics/adalimumab")
+            response = controlled.get("/therapeutics/pairmab")
         assert response.status_code == 200
         responses[name] = response.text
 
@@ -4832,10 +4919,25 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
         responses["success"].index('id="panel-e8"') : responses["success"].index('id="why-e8"')
     ]
     assert 'id="e8-groups"' in success_segment
-    assert "12.50%" in success_segment
+    assert "41.75%" in success_segment
     assert "GC_SUCCESS" in success_segment
-    assert "12.50%" not in success_baseline
+    assert "41.75%" not in success_baseline
     assert "GC_SUCCESS" not in success_baseline
+
+    # Every rendered E1–E7 panel, including the eligible E6 comparison, is
+    # present with its expected comparison content in all three paths.
+    for name, html in responses.items():
+        assert 'id="panel-e6"' in html, name
+        assert 'id="e7-cohorts"' in html, name
+        e6_segment = html[html.index('id="panel-e6"') : html.index('id="panel-e7"')]
+        assert 'id="e6-contrasts"' in e6_segment, name
+        assert 'data-trial-id="CT0100"' in e6_segment, name
+        assert 'data-sc="1,2"' in e6_segment, name
+        assert 'data-iv="3,4"' in e6_segment, name
+        assert "2 / 20" in e6_segment, name
+        assert "3 / 9" in e6_segment, name
+        assert 'data-label="SC median (%)"' in e6_segment, name
+        assert 'class="e6-difference"' in e6_segment, name
 
     for failure in ("corrupt", "missing"):
         html = responses[failure]
@@ -4843,6 +4945,6 @@ def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monk
         segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
         assert "Published IDC aggregates unavailable" in segment
         assert 'id="e8-groups"' not in segment
-        assert "12.50%" not in segment
+        assert "41.75%" not in segment
         assert "GC_SUCCESS" not in segment
         assert rendered_baseline(html) == success_baseline, failure

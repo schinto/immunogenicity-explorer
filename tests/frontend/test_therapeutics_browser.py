@@ -1269,6 +1269,121 @@ def e8_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
     return value
 
 
+@pytest.fixture
+def e8_pair_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
+    """Serve published aggregates for the E6-eligible Pairmab page."""
+    value = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Pairmab": (
+                PublishedGroup("cohort", "GC_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("trial", "GT_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("product", "GP_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("inn", "GI_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("cohort", "GN_PAIR", "naive", 2.0, 30),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: value)
+    return value
+
+
+def _rendered_baseline(page: Any) -> dict[str, str]:
+    """Actual outerHTML of the KPI block and every rendered E1–E7 panel."""
+    return page.evaluate(
+        """() => {
+            const ids = ['therapeutic-kpi', 'panel-e1', 'panel-e2', 'panel-e3',
+                         'panel-e4', 'panel-e5', 'panel-e6', 'panel-e7'];
+            return Object.fromEntries(ids.flatMap((id) => {
+                const node = document.getElementById(id);
+                return node ? [[id, node.outerHTML]] : [];
+            }));
+        }"""
+    )
+
+
+def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    equal_rate_snapshot: Snapshot,
+    e8_pair_published: PublishedAggregates,
+) -> None:
+    """Opening E8 changes no rendered E1–E7 panel or KPI on a page with E6."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert response is not None and response.status == 200
+
+    # The fixture genuinely renders the eligible E6 comparison the equality
+    # must cover, including its CT0400 exact-zero route contrast.
+    e6 = page.locator("#panel-e6")
+    assert e6.count() == 1
+    assert e6.is_visible()
+    assert e6.locator("#e6-contrasts").count() == 1
+    assert e6.locator('#e6-contrasts tr[data-trial-id="CT0400"]').count() == 1
+    assert e6.locator('#e6-contrasts tr[data-trial-id="CT0100"]').count() == 1
+
+    panel = page.locator("#panel-e8")
+    assert panel.evaluate("element => element.open") is False
+    assert page.locator("#e8-groups").is_visible() is False
+
+    # The disclosure summary is a real 44 x 44 CSS px touch target at 390 px.
+    summary_box = page.locator("#panel-e8 > summary").bounding_box()
+    assert summary_box is not None
+    assert summary_box["width"] >= 44 and summary_box["height"] >= 44, summary_box
+
+    before = _rendered_baseline(page)
+    # The canonical fixture renders every panel except the conditional E5, and
+    # E6 is among the rendered set the equality below must protect.
+    assert set(before) == {
+        "therapeutic-kpi",
+        "panel-e1",
+        "panel-e2",
+        "panel-e3",
+        "panel-e4",
+        "panel-e6",
+        "panel-e7",
+    }
+
+    page.locator("#panel-e8 > summary").focus()
+    page.keyboard.press("Enter")
+    assert panel.evaluate("element => element.open") is True
+    assert page.locator("#e8-groups").is_visible()
+    assert page.locator("#e8-groups tbody tr").count() == 4
+    assert "5.00%" in page.locator("#e8-groups").inner_text()
+    assert (
+        "Single aggregate values should not be used in isolation"
+        in page.locator("#e8-warning").inner_text()
+    )
+    warning_precedes_values = page.evaluate(
+        """() => {
+            const warning = document.querySelector('#e8-warning');
+            const table = document.querySelector('#e8-groups');
+            return Boolean(
+                warning && table
+                && (warning.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+        }"""
+    )
+    assert warning_precedes_values is True
+
+    after = _rendered_baseline(page)
+    assert after == before
+
+    # Touch opens the disclosure too, and baseline is the only added naive group.
+    page.goto(f"{live_server}/therapeutics/pairmab?baseline=1", wait_until="load")
+    page.locator("#panel-e8 > summary").tap()
+    assert page.locator("#e8-groups").is_visible()
+    baseline_text = page.locator("#e8-groups").inner_text()
+    assert "Therapeutic-naive baseline (published)" in baseline_text
+    assert "2.00%" in baseline_text
+    assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")
+
+
 def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
     browser: Any,
     open_page: Any,
