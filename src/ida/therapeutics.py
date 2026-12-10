@@ -2163,6 +2163,21 @@ def _json_value(value: Any) -> Any:
     return value
 
 
+def detail_focus(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+    selection: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Focus entries for the native page's current view, in cohort order."""
+    visible = [
+        row
+        for row in selected_rows(snapshot, entry, filters)
+        if row.derived.get("cohort_key") and row.derived.get("identity_issue") is None
+    ]
+    return focus_projection(entry, snapshot, _cohort_order(visible), selection)
+
+
 def build_therapeutic_data(
     entry: TherapeuticIdentity,
     snapshot: Snapshot,

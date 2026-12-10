@@ -758,6 +758,36 @@ def test_focus_entries_use_current_membership_and_keep_other_kinds_empty() -> No
     )
 
 
+def test_native_focus_round_trips_without_changing_filters_or_canonical_query() -> None:
+    """The no-script focus form renders, round-trips and is never canonical state."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        page = controlled.get(
+            "/therapeutics/adalimumab?year_from=2019&focus_kind=product&focus_value=PR_0003"
+        )
+        redirected = controlled.get(
+            "/therapeutics/adalimumab?product=&year_from=2019"
+            "&focus_kind=product&focus_value=PR_0003"
+        )
+        invalid = controlled.get("/therapeutics/adalimumab?focus_kind=product&focus_value=pr_0003")
+    assert page.status_code == 200
+    html = page.text
+    assert 'id="linked-focus"' in html
+    assert 'id="focus-product"' in html
+    assert 'id="focus-year"' in html
+    assert "Focus: product = PR_0003" in html
+    assert 'name="year_from" value="2019"' in html
+    # Focus is preserved across the canonical redirect, filters untouched.
+    assert redirected.status_code == 200
+    location = str(redirected.history[0].headers["location"])
+    assert "year_from=2019" in location
+    assert "focus_kind=product" in location and "focus_value=PR_0003" in location
+    assert "product=" not in location
+    # An invalid focus token is the named-field 422 recovery, not a page.
+    assert invalid.status_code == 422
+    assert 'data-invalid-field="focus_value"' in invalid.text
+    assert "pr_0003" not in invalid.text
+
+
 def test_detail_filters_are_canonical_and_select_the_exposed_partition() -> None:
     """Active scientific filters survive in canonical order with defaults omitted."""
     snapshot = make_snapshot(catalogue_rows())

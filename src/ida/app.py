@@ -48,6 +48,7 @@ from ida.overview import (
     resolve_query,
 )
 from ida.therapeutics import (
+    FOCUS_PARAMS,
     IdentityIndex,
     InvalidDetailFilters,
     PublishedAggregates,
@@ -55,6 +56,7 @@ from ida.therapeutics import (
     build_identity_index,
     build_therapeutic_data,
     detail_controls,
+    detail_focus,
     detail_state,
     load_published_aggregates,
     parse_detail_query,
@@ -405,6 +407,7 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
         )
     try:
         filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        focus = parse_focus(request.query_params.multi_items(), entry, snapshot)
     except InvalidDetailFilters as invalid:
         return _therapeutic_recovery(
             request,
@@ -417,11 +420,14 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
         )
     # A native GET form submits every field, including blank defaults. Send the
     # request to the canonical omitted-default URL so the address bar and any
-    # shared link describe only permitted active state.
+    # shared link describe only permitted active state. The transient focus
+    # pair is preserved on that redirect but never enters the canonical query.
     canonical = filters.as_query()
     incoming: dict[str, str] = {}
     needs_redirect = False
     for key, value in request.query_params.multi_items():
+        if key in FOCUS_PARAMS:
+            continue
         if value == "":
             needs_redirect = True
         else:
@@ -429,7 +435,11 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
     if incoming != canonical:
         needs_redirect = True
     if needs_redirect:
-        query = urlencode(canonical)
+        redirect_state = dict(canonical)
+        if focus is not None:
+            redirect_state["focus_kind"] = focus["kind"]
+            redirect_state["focus_value"] = focus["value"]
+        query = urlencode(redirect_state)
         target = entry.href + ("?" + query if query else "")
         return RedirectResponse(target, status_code=303)
     rows = selected_rows(snapshot, entry, filters)
@@ -442,6 +452,7 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "controls": detail_controls(entry, snapshot, filters, _published_aggregates(snapshot)),
             "state": detail_state(rows),
             "exploratory": filters.has_active_filters,
+            "focus": detail_focus(entry, snapshot, filters, focus),
         },
     )
 
