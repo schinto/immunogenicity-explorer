@@ -1,0 +1,1 @@
+function e(e){e.setAttribute(`data-therapeutics-enhanced`,`true`)}e(document.documentElement);

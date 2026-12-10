@@ -1,0 +1,34 @@
+{
+  "gate": "spec 005 AC9 early installed bundle budget",
+  "node": "v26.12.1",
+  "zlib": "1.3.2.1-motley-456ae73",
+  "entry": "src/therapeutics/main.ts",
+  "entry_file": "entry.js",
+  "entry_url": "/assets/therapeutics/entry.js",
+  "files": [
+    {
+      "key": "src/therapeutics/main.ts",
+      "file": "entry.js",
+      "url": "/assets/therapeutics/entry.js",
+      "lazy": false,
+      "bytes": 94,
+      "sha256": "acb60d1421a8736d03d65d549f0733c2f776d7ca8c29f10da431d5fc5e4c077a",
+      "gzipBytes": 99
+    }
+  ],
+  "css": [],
+  "decodedJsBytes": 94,
+  "decodedCssBytes": 0,
+  "caps": {
+    "decodedJsBytes": 358400,
+    "decodedCssBytes": 49152
+  },
+  "modules": [
+    "src/therapeutics/enhancement.ts",
+    "src/therapeutics/main.ts"
+  ],
+  "requiredModules": [
+    "src/therapeutics/main.ts",
+    "src/therapeutics/enhancement.ts"
+  ]
+}

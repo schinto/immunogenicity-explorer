@@ -27,7 +27,7 @@ from conftest import (
 import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
-from ida.therapeutics import PublishedAggregates, PublishedGroup
+from ida.therapeutics import PublishedAggregates, PublishedGroup, therapeutics_entry_url
 
 pytestmark = pytest.mark.browser
 
@@ -202,6 +202,9 @@ def test_directory_search_follows_to_the_canonical_detail(
     """Search is a real GET form; the canonical detail keeps its identity."""
     page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
     page.goto(f"{live_server}/therapeutics", wait_until="load")
+    directory_html = page.content()
+    assert "<script" not in directory_html.lower()
+    assert "/assets/therapeutics/" not in directory_html
     page.fill("#directory-q", " HUMIRA ")
     with page.expect_navigation(wait_until="load"):
         page.click("#directory-search button")
@@ -226,8 +229,54 @@ def test_directory_search_follows_to_the_canonical_detail(
     assert page.locator("#panel-e2 .cohort-row").first.get_attribute("data-small") == "false"
     assert page.locator("#panel-e3").is_visible()
     assert page.locator("#e3-baseline-hint").is_visible()
-    assert "<script" not in page.content().lower()
+    # Owner-approved Slice 5 exception: the populated detail page now carries
+    # exactly one same-origin external module script, the manifest-selected E
+    # entry. No inline and no additional scripts are allowed.
+    detail_html = page.content()
+    entry_url = therapeutics_entry_url()
+    scripts = re.findall(
+        r"<script\b([^>]*)>(.*?)</script>", detail_html, flags=re.IGNORECASE | re.S
+    )
+    assert len(scripts) == 1, scripts
+    attributes, body = scripts[0]
+    assert attributes.strip() == f'type="module" src="{entry_url}"'
+    assert body.strip() == ""
+    assert entry_url.startswith("/assets/therapeutics/")
+    assert detail_html.lower().count("<script") == 1
+    assert detail_html.count(f'src="{entry_url}"') == 1
     assert_no_horizontal_scroll(layout(page), "therapeutic detail")
+    page.close()
+
+
+def test_enhanced_entry_loads_only_for_rendered_detail_states(
+    browser: Any, open_page: Any, live_server: str, snapshot: Snapshot
+) -> None:
+    """The distinct E entry is served, executes, and never leaks to other pages."""
+    entry_url = therapeutics_entry_url()
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+
+    for path in ("/therapeutics/adalimumab", "/therapeutics/adalimumab?year_to=2000"):
+        response = page.goto(f"{live_server}{path}", wait_until="load")
+        assert response is not None and response.status == 200
+        page.wait_for_function(
+            "() => document.documentElement.dataset.therapeuticsEnhanced === 'true'"
+        )
+        html = page.content()
+        scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.IGNORECASE | re.S)
+        assert len(scripts) == 1, (path, scripts)
+        attributes, body = scripts[0]
+        assert attributes.strip() == f'type="module" src="{entry_url}"'
+        assert body.strip() == ""
+
+    for path in ("/therapeutics", "/therapeutics/unknown-molecule", "/", "/about/methods"):
+        page.goto(f"{live_server}{path}", wait_until="load")
+        html = page.content()
+        assert "/assets/therapeutics/" not in html, path
+        assert "<script" not in html.lower(), path
+        assert (
+            page.evaluate("() => 'therapeuticsEnhanced' in document.documentElement.dataset")
+            is False
+        ), path
     page.close()
 
 

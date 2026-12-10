@@ -201,9 +201,10 @@ def test_assets_deliver_no_script_and_no_mockup_diagnostic() -> None:
     directories = sorted(path.name for path in STATIC_DIR.iterdir() if path.is_dir())
 
     assert delivered == sorted([*MANIFEST, *NOTICES])
-    # Spec 004 revision 4 adds exactly the built dashboard bundle directory; no
-    # other top-level entry is allowed.
-    assert directories == ["overview"]
+    # Spec 004 revision 4 adds exactly the built dashboard bundle directory and
+    # spec 005 AC9 adds the distinct server-rendered E enhancement directory; no
+    # other top-level entry and no top-level script is allowed.
+    assert directories == ["overview", "therapeutics"]
     assert not any(name.endswith((".js", ".mjs", ".ts")) for name in delivered)
 
     css = fetch("/assets/explorer.css").text

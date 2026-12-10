@@ -602,4 +602,8 @@
 {% endif %}
 </details>
 <details id="why-e8" class="why-view"><summary aria-label="Why this view? Panel E8 published IDC aggregates">Why this view?</summary><p>These are published source aggregates for the whole INN or a named source group, independent of the active E filters and linked selection. They are shown exactly as published at their own level, without a recalculated x, denominator or Wilson interval, and they never feed E1–E7 or the KPI line. A single aggregate obscures heterogeneity from trial design and cohort context, so this view cannot establish an incidence, a pooled rate, an ordering or a clinical recommendation. Traceable to the IDC Discussion and supplement; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a> and <a href="/about/methods#ref-1">IDC reference [1]</a>.</p></details>
+{# Spec 005 Workstream E: the distinct enhanced entry resolved from
+   static/therapeutics/manifest.json. It is the page's only script; the native
+   server-rendered panels and forms remain the complete fallback. #}
+<script type="module" src="/assets/therapeutics/entry.js"></script>
 {% endblock %}

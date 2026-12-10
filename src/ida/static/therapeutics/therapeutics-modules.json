@@ -1,0 +1,14 @@
+{
+  "requiredModules": [
+    "src/therapeutics/main.ts",
+    "src/therapeutics/enhancement.ts"
+  ],
+  "forbiddenPrefixes": [
+    "echarts/",
+    "zrender/"
+  ],
+  "modules": [
+    "src/therapeutics/enhancement.ts",
+    "src/therapeutics/main.ts"
+  ]
+}

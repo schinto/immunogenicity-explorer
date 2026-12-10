@@ -12,6 +12,7 @@ exposure partitions, ADA availability and the success of the therapeutic join.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -1826,3 +1827,199 @@ def detail_controls(
         "action": entry.href,
         "projection": build_therapeutic_projection(entry, snapshot, filters, published),
     }
+
+
+# --- Enhanced entry packaging (spec 005, AC9) -------------------------------
+#
+# The E detail page stays server-rendered. A distinct Vite build emits the
+# progressive-enhancement entry into `static/therapeutics/`; the image build
+# regenerates it, while the browser suite serves the committed checkout copy.
+# These helpers are the single Python reader of that build output: the detail
+# shell, the installed-image tests and the Docker gate all resolve the entry
+# from the manifest instead of guessing a chunk name.
+
+THERAPEUTICS_ASSET_MOUNT = "/assets/therapeutics"
+THERAPEUTICS_ENTRY_KEY = "src/therapeutics/main.ts"
+THERAPEUTICS_MANIFEST_FILE = "manifest.json"
+THERAPEUTICS_METRICS_FILE = "therapeutics-metrics.json"
+THERAPEUTICS_MODULES_FILE = "therapeutics-modules.json"
+#: Owner-approved budgets (spec 005, Frontend permission and budgets).
+THERAPEUTICS_JS_CAP_BYTES = 350 * 1024
+THERAPEUTICS_CSS_CAP_BYTES = 48 * 1024
+
+
+class TherapeuticsBundleError(RuntimeError):
+    """The emitted E bundle cannot be resolved or disagrees with its metrics."""
+
+
+def therapeutics_static_directory() -> Path:
+    """Return the installed (or checkout) E asset directory."""
+    return Path(__file__).resolve().parent / "static" / "therapeutics"
+
+
+def _read_bundle_json(directory: Path, name: str) -> dict[str, Any]:
+    path = directory / name
+    try:
+        return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError as missing:
+        raise TherapeuticsBundleError(f"missing therapeutics build file: {name}") from missing
+    except json.JSONDecodeError as invalid:
+        raise TherapeuticsBundleError(f"invalid therapeutics build file: {name}") from invalid
+
+
+def _bundle_kind(file: str) -> str:
+    if file.endswith((".js", ".mjs")):
+        return "js"
+    if file.endswith(".css"):
+        return "css"
+    return "other"
+
+
+def _bundle_closure(manifest: dict[str, Any], edges: Any) -> set[str]:
+    seen: set[str] = set()
+    stack = [THERAPEUTICS_ENTRY_KEY]
+    while stack:
+        key = stack.pop()
+        if key in seen:
+            continue
+        record = manifest.get(key)
+        if record is None:
+            raise TherapeuticsBundleError(f"dangling manifest reference: {key}")
+        seen.add(key)
+        stack.extend(edges(record))
+    return seen
+
+
+def therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
+    """Resolve every distinct JS/CSS file reachable from the E entry."""
+    root = directory or therapeutics_static_directory()
+    manifest = _read_bundle_json(root, THERAPEUTICS_MANIFEST_FILE)
+    entry = manifest.get(THERAPEUTICS_ENTRY_KEY)
+    if entry is None:
+        raise TherapeuticsBundleError(f"missing entry {THERAPEUTICS_ENTRY_KEY} in the manifest")
+    eager = _bundle_closure(manifest, lambda record: record.get("imports", []))
+    reachable = _bundle_closure(
+        manifest,
+        lambda record: [*record.get("imports", []), *record.get("dynamicImports", [])],
+    )
+    files: dict[str, dict[str, Any]] = {}
+    for key in sorted(reachable):
+        record = manifest[key]
+        lazy = key not in eager
+        for file in [record.get("file"), *record.get("css", [])]:
+            if not file:
+                continue
+            if file in files:
+                if not lazy:
+                    files[file]["lazy"] = False
+                continue
+            path = root / file
+            if not path.is_file():
+                raise TherapeuticsBundleError(f"manifest references missing file: {file}")
+            files[file] = {
+                "key": key,
+                "file": file,
+                "url": f"{THERAPEUTICS_ASSET_MOUNT}/{file}",
+                "kind": _bundle_kind(file),
+                "bytes": path.stat().st_size,
+                "lazy": lazy,
+            }
+    items = [files[name] for name in sorted(files)]
+    js = [item for item in items if item["kind"] == "js"]
+    css = [item for item in items if item["kind"] == "css"]
+    return {
+        "entry": THERAPEUTICS_ENTRY_KEY,
+        "entry_file": entry["file"],
+        "entry_url": f"{THERAPEUTICS_ASSET_MOUNT}/{entry['file']}",
+        "js": js,
+        "css": css,
+        "decoded_js_bytes": sum(item["bytes"] for item in js),
+        "decoded_css_bytes": sum(item["bytes"] for item in css),
+    }
+
+
+def therapeutics_metrics(directory: Path | None = None) -> dict[str, Any]:
+    return _read_bundle_json(
+        directory or therapeutics_static_directory(), THERAPEUTICS_METRICS_FILE
+    )
+
+
+def therapeutics_modules(directory: Path | None = None) -> dict[str, Any]:
+    return _read_bundle_json(
+        directory or therapeutics_static_directory(), THERAPEUTICS_MODULES_FILE
+    )
+
+
+def therapeutics_entry_url(directory: Path | None = None) -> str:
+    return cast(str, therapeutics_bundle(directory)["entry_url"])
+
+
+def verify_therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
+    """Raise unless the manifest, metrics, module inventory and caps agree.
+
+    Returns the resolved bundle for convenience. The numbers here are the ones
+    the installed image proves; nothing is recomputed from a second source.
+    """
+    root = directory or therapeutics_static_directory()
+    bundle = therapeutics_bundle(root)
+    metrics = therapeutics_metrics(root)
+    modules = therapeutics_modules(root)
+
+    problems: list[str] = []
+    if metrics.get("entry_url") != bundle["entry_url"]:
+        problems.append(
+            f"metrics entry {metrics.get('entry_url')!r} != manifest {bundle['entry_url']!r}"
+        )
+    if metrics.get("entry_file") != bundle["entry_file"]:
+        problems.append("metrics entry file disagrees with the manifest")
+    if metrics.get("decodedJsBytes") != bundle["decoded_js_bytes"]:
+        problems.append("metrics decoded JavaScript bytes disagree with the emitted files")
+    if metrics.get("decodedCssBytes") != bundle["decoded_css_bytes"]:
+        problems.append("metrics decoded CSS bytes disagree with the emitted files")
+    if metrics.get("caps") != {
+        "decodedJsBytes": THERAPEUTICS_JS_CAP_BYTES,
+        "decodedCssBytes": THERAPEUTICS_CSS_CAP_BYTES,
+    }:
+        problems.append("metrics caps do not match the owner-approved budgets")
+    if bundle["decoded_js_bytes"] > THERAPEUTICS_JS_CAP_BYTES:
+        problems.append(
+            f"decoded JavaScript {bundle['decoded_js_bytes']} exceeds {THERAPEUTICS_JS_CAP_BYTES}"
+        )
+    if bundle["decoded_css_bytes"] > THERAPEUTICS_CSS_CAP_BYTES:
+        problems.append(
+            f"decoded CSS {bundle['decoded_css_bytes']} exceeds {THERAPEUTICS_CSS_CAP_BYTES}"
+        )
+
+    measured = {item["url"]: item for item in metrics.get("files", [])}
+
+    def check(item: dict[str, Any], collection: dict[str, Any]) -> None:
+        record = collection.get(item["url"])
+        if record is None:
+            problems.append(f"metrics omit reachable asset: {item['url']}")
+            return
+        if record.get("bytes") != item["bytes"]:
+            problems.append(f"metrics bytes disagree for {item['url']}")
+
+    for item in bundle["js"]:
+        check(item, measured)
+    css_measured = {item["url"]: item for item in metrics.get("css", [])}
+    for item in bundle["css"]:
+        check(item, css_measured)
+    for url in measured:
+        if url not in {item["url"] for item in bundle["js"]}:
+            problems.append(f"metrics declare an unreachable JavaScript asset: {url}")
+    for url in css_measured:
+        if url not in {item["url"] for item in bundle["css"]}:
+            problems.append(f"metrics declare an unreachable CSS asset: {url}")
+
+    module_ids = [str(value) for value in modules.get("modules", [])]
+    for required in modules.get("requiredModules", []):
+        if not any(item == required or item.endswith(f"/{required}") for item in module_ids):
+            problems.append(f"required module missing from the build output: {required}")
+    for prefix in modules.get("forbiddenPrefixes", []):
+        if any(item.startswith(prefix) for item in module_ids):
+            problems.append(f"forbidden module present in the build output: {prefix}")
+
+    if problems:
+        raise TherapeuticsBundleError("; ".join(problems))
+    return bundle
