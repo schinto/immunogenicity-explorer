@@ -53,10 +53,12 @@ from ida.therapeutics import (
     PublishedAggregates,
     PublishedAggregatesError,
     build_identity_index,
+    build_therapeutic_data,
     detail_controls,
     detail_state,
     load_published_aggregates,
     parse_detail_query,
+    parse_focus,
     selected_rows,
 )
 
@@ -350,14 +352,12 @@ def therapeutics_directory(request: Request, q: str = "") -> Response:
 
 @app.get("/therapeutics/{slug}/data")
 def therapeutic_data(request: Request, slug: str) -> Response:
-    """Serve the frozen JSON error contract without any success projection.
+    """Serve the complete frozen `view_version: 1` data-only contract.
 
-    Slice 1 deliberately exposes no success body: the full frozen
-    `view_version: 1` payload and E4 eligibility arrive in separately authorized
-    slices. The error cases (503 dataset, 404 slug, 422 filters) are real, and a
-    valid ready or empty request is answered with the same
-    `therapeutic_evidence_unavailable` 503 rather than a partial or placeholder
-    `200`, so a client can never mistake an incomplete projection for evidence.
+    A valid ready or empty request is answered with the full aggregation the
+    native page renders; filters are validated and canonical, focus is a
+    transient selection, and a snapshot failure, unknown slug or invalid filter
+    keeps its exact typed body. No partial success body exists.
     """
     snapshot, error = _therapeutic_snapshot()
     if error is not None or snapshot is None:
@@ -368,10 +368,18 @@ def therapeutic_data(request: Request, slug: str) -> Response:
     if entry is None:
         return _overview_error(404, "unknown_therapeutic")
     try:
-        parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        focus = parse_focus(request.query_params.multi_items(), entry, snapshot)
     except InvalidDetailFilters as invalid:
         return _overview_error(422, "invalid_filters", fields=invalid.fields)
-    return _overview_error(503, "therapeutic_evidence_unavailable")
+    payload = build_therapeutic_data(
+        entry,
+        snapshot,
+        filters,
+        focus,
+        _published_aggregates(snapshot),
+    )
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/therapeutics/{slug}", response_class=HTMLResponse)
