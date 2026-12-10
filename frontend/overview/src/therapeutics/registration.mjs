@@ -34,8 +34,14 @@ export const REQUIRED_APP_MODULES = [
   "src/therapeutics/enhancement.ts",
 ];
 
-/** Chart directories whose installer modules may appear in the output. */
-export const APPROVED_CHART_DIRECTORIES = ["bar", "scatter"];
+// The exact chart installer paths the approved build may contain. Matching a
+// chart directory instead would let a second installer of the same family
+// (ECharts' `installPictorialBar.js` under `chart/bar`, for example) through
+// without an approved registration change.
+export const APPROVED_CHART_INSTALLERS = [
+  "echarts/lib/chart/bar/install.js",
+  "echarts/lib/chart/scatter/install.js",
+];
 
 /** Renderer installer file names that may appear in the output. */
 export const APPROVED_RENDERERS = ["installSVGRenderer.js"];
@@ -86,8 +92,8 @@ export function moduleProblems(ids) {
     }
   }
   for (const id of ids) {
-    const chart = id.match(/^echarts\/lib\/chart\/([^/]+)\/install[^/]*\.js$/);
-    if (chart && !APPROVED_CHART_DIRECTORIES.includes(chart[1])) {
+    const chart = id.match(/^echarts\/lib\/chart\/[^/]+\/install[^/]*\.js$/);
+    if (chart && !APPROVED_CHART_INSTALLERS.includes(id)) {
       problems.push(`unapproved chart installer in the build output: ${id}`);
     }
     const renderer = id.match(/^echarts\/lib\/renderer\/(install[^/]*\.js)$/);

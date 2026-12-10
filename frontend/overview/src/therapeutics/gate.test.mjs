@@ -7,21 +7,25 @@
 // level-6 gzip lengths, both byte caps and the required-module/registration
 // checks, each failing independently. The registration tests call the same
 // `moduleProblems()` the Vite plugin uses against the inventory the pinned
-// production build actually emitted.
+// production build actually emitted, and `entry-probe.mjs` imports the real
+// emitted entry to prove the five required registrations are active, with a
+// negative control for each installer that is present but never registered.
 //
 // Run with: node --test src/therapeutics/*.test.mjs (inside the pinned Node
 // build stage, after `vite build --config vite.therapeutics.config.ts`).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 
 import { CAPS, ENTRY_KEY, MODULES_FILE, measureBundle } from "./build-metrics.mjs";
+import { probeEmittedEntry } from "./entry-probe.mjs";
 import {
   APPROVED_COMPONENT_INSTALLERS,
   REQUIRED_INSTALLERS,
@@ -277,4 +281,122 @@ test("fails when a required registration is missing", () => {
     problems.includes("required registration is missing from the build output: SVGRenderer"),
     problems.join("\n"),
   );
+});
+
+test("rejects a same-directory unapproved bar installer", () => {
+  // ECharts' PictorialBarChart installer lives beside the approved bar
+  // installer; matching the chart directory instead of the exact installer
+  // path let it through.
+  const installer = "echarts/lib/chart/bar/installPictorialBar.js";
+  assert.ok(
+    existsSync(join(ROOT, "node_modules", "echarts", "lib", "chart", "bar", "installPictorialBar.js")),
+    "the pinned ECharts release no longer ships the installer this control exercises",
+  );
+  const modules = [...builtModules(), installer];
+
+  const problems = moduleProblems(modules);
+
+  assert.ok(
+    problems.includes(`unapproved chart installer in the build output: ${installer}`),
+    problems.join("\n"),
+  );
+});
+
+test("the emitted entry registers all five modules on the ordinary page path", async () => {
+  const entryPath = join(ROOT, "dist-therapeutics", "entry.js");
+  assert.ok(existsSync(entryPath), `missing ${entryPath}; build the entry first`);
+
+  const problems = await probeEmittedEntry(pathToFileURL(entryPath).href);
+  assert.deepEqual(problems, []);
+
+  // The probe above exercises the emitted bundle; this pins the exported
+  // registration constant to the frozen AC9 list without substituting for it.
+  const entry = await import(pathToFileURL(entryPath).href);
+  assert.deepEqual([...entry.ECHARTS_REGISTRATIONS], REQUIRED_REGISTRATIONS);
+});
+
+// Build one scratch entry per required installer: every installer is imported
+// (so it is "present" exactly as the module gate would see it) but one is left
+// out of `use()`, mirroring a conditional registration the ordinary page never
+// executes. The probe must reject each variant.
+const MISSING_REGISTRATION_CONTROLS = [
+  {
+    name: "BarChart",
+    registered: ["ScatterChart", "GridComponent", "TooltipComponent", "SVGRenderer"],
+    expected: "BarChart is not active",
+  },
+  {
+    name: "ScatterChart",
+    registered: ["BarChart", "GridComponent", "TooltipComponent", "SVGRenderer"],
+    expected: "ScatterChart is not active",
+  },
+  {
+    // ScatterChart transitively registers the simple grid, so the grid control
+    // also leaves scatter unregistered; the Cartesian axes then disappear.
+    name: "GridComponent",
+    registered: ["BarChart", "TooltipComponent", "SVGRenderer"],
+    expected: "GridComponent is not active",
+  },
+  {
+    name: "TooltipComponent",
+    registered: ["BarChart", "ScatterChart", "GridComponent", "SVGRenderer"],
+    expected: "TooltipComponent is not active",
+  },
+  {
+    name: "SVGRenderer",
+    registered: ["BarChart", "ScatterChart", "GridComponent", "TooltipComponent"],
+    expected: "SVGRenderer is not active",
+  },
+];
+
+test("the runtime probe rejects an installer that is present but not registered", () => {
+  // The fixtures import `echarts/*` by bare specifier, so they live inside the
+  // package tree; the child process isolates one ECharts registry per variant.
+  const directory = mkdtempSync(join(ROOT, ".gate-behavior-"));
+  temporaryDirectories.push(directory);
+  const runner = join(directory, "probe-runner.mjs");
+  writeFileSync(
+    runner,
+    [
+      'import { pathToFileURL } from "node:url";',
+      `import { registrationProblems } from ${JSON.stringify(
+        pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "entry-probe.mjs")).href,
+      )};`,
+      "const { init } = await import(pathToFileURL(process.argv[2]).href);",
+      "const problems = registrationProblems({ init });",
+      "if (problems.length === 0) {",
+      '  console.error("the runtime probe accepted an unregistered installer");',
+      "  process.exit(3);",
+      "}",
+      "process.stdout.write(JSON.stringify(problems));",
+      "",
+    ].join("\n"),
+  );
+
+  for (const control of MISSING_REGISTRATION_CONTROLS) {
+    const fixture = join(directory, `missing-${control.name}.mjs`);
+    writeFileSync(
+      fixture,
+      [
+        'import { init, use } from "echarts/core";',
+        'import { BarChart, ScatterChart } from "echarts/charts";',
+        'import { GridComponent, TooltipComponent } from "echarts/components";',
+        'import { SVGRenderer } from "echarts/renderers";',
+        // Every installer is imported; only some are registered.
+        `use([${control.registered.join(", ")}]);`,
+        "export { init };",
+        "",
+      ].join("\n"),
+    );
+
+    const output = execFileSync(process.execPath, [runner, fixture], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const problems = JSON.parse(output);
+    assert.ok(
+      problems.some((problem) => problem.startsWith(control.expected)),
+      `${control.name}: probe reported ${problems.join("; ")}`,
+    );
+  }
 });

@@ -1859,9 +1859,13 @@ THERAPEUTICS_REQUIRED_REGISTRATIONS = (
 )
 
 #: ECharts installer module ids the approved build may contain (mirrors
-#: `registration.mjs`). Any other chart, component or renderer installer is an
-#: unapproved registration change and must fail the gate.
-THERAPEUTICS_APPROVED_CHART_DIRECTORIES = ("bar", "scatter")
+#: `registration.mjs`). Exact paths, not chart directories: ECharts keeps
+#: `installPictorialBar.js` beside the approved bar installer, and a directory
+#: match would accept that unapproved registration change.
+THERAPEUTICS_APPROVED_CHART_INSTALLERS = (
+    "echarts/lib/chart/bar/install.js",
+    "echarts/lib/chart/scatter/install.js",
+)
 THERAPEUTICS_APPROVED_RENDERERS = ("installSVGRenderer.js",)
 THERAPEUTICS_APPROVED_COMPONENT_INSTALLERS = (
     "echarts/lib/component/axisPointer/install.js",
@@ -2071,8 +2075,8 @@ def verify_therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
         if not any(item == required or item.endswith(f"/{required}") for item in module_ids):
             problems.append(f"required module missing from the build output: {required}")
     for value in module_ids:
-        chart = re.match(r"echarts/lib/chart/([^/]+)/install[^/]*\.js$", value)
-        if chart and chart.group(1) not in THERAPEUTICS_APPROVED_CHART_DIRECTORIES:
+        chart = re.match(r"echarts/lib/chart/[^/]+/install[^/]*\.js$", value)
+        if chart and value not in THERAPEUTICS_APPROVED_CHART_INSTALLERS:
             problems.append(f"unapproved chart installer present in the build output: {value}")
         renderer = re.match(r"echarts/lib/renderer/(install[^/]*\.js)$", value)
         if renderer and renderer.group(1) not in THERAPEUTICS_APPROVED_RENDERERS:

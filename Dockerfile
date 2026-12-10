@@ -31,8 +31,10 @@ RUN ./node_modules/.bin/vite build --config vite.therapeutics.config.ts \
     && node src/therapeutics/build-metrics.mjs dist-therapeutics
 
 # Behavioral regression suite for the E build-output gate: required and
-# unapproved ECharts installers, distinct-URL inventory, exact per-file level-6
-# gzip lengths, and each byte cap failing independently.
+# unapproved ECharts installers (including a same-directory variant), the
+# runtime probe that proves all five registrations are active on the real
+# emitted entry, missing registration controls, distinct-URL inventory, exact
+# per-file level-6 gzip lengths, and each byte cap failing independently.
 RUN node --test src/therapeutics/gate.test.mjs
 
 # Behavioral regression suite for the production gates: the real Node

@@ -11,18 +11,32 @@ import { therapeuticsRegistrationGate } from "./src/therapeutics/registration.mj
 // the shared Jinja shell references the manifest-selected entry directly and
 // both the checkout (browser CI) and the installed image (image CI) must serve
 // the same URL. `therapeutics-metrics.json` records the exact installed bytes.
+//
+// The library-style ES output keeps the entry's exports: the packaging checks
+// import the emitted entry and exercise its exported `init` to prove the
+// required registrations are active, not merely present in the bundle.
 export default defineConfig({
   base: "/assets/therapeutics/",
   plugins: [therapeuticsRegistrationGate()],
+  // The library-style ES output does not get Vite's application defaults for
+  // `process.env.NODE_ENV`; without this define the emitted module throws
+  // "process is not defined" in the browser.
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
   build: {
     manifest: "manifest.json",
     outDir: "dist-therapeutics",
     emptyOutDir: true,
     sourcemap: false,
-    rollupOptions: {
-      input: "src/therapeutics/main.ts",
+    lib: {
+      entry: "src/therapeutics/main.ts",
+      formats: ["es"],
+      fileName: () => "entry.js",
+    },
+    rolldownOptions: {
       output: {
-        entryFileNames: "entry.js",
+        // Full pinned minification: the library output defaults to a weaker
+        // setting that no longer fits the frozen AC9 decoded-byte budget.
+        minify: true,
         chunkFileNames: "chunks/[name].js",
         assetFileNames: "assets/[name][extname]",
       },

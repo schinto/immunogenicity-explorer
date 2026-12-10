@@ -388,6 +388,19 @@ def test_the_module_inventory_registers_the_five_required_echarts_modules() -> N
     # so no forbidden-prefix list remains.
     assert "forbiddenPrefixes" not in modules
 
+    # The installed entry is an ES module that exports the exact ECharts
+    # instance the five registrations ran on; the pinned build's runtime
+    # registration probe imports these exports and renders each requirement.
+    bundle = therapeutics_bundle()
+    entry_text = (therapeutics_static_directory() / bundle["entry_file"]).read_text(
+        encoding="utf-8"
+    )
+    exports = re.search(r"export\s*\{([^}]*)\}", entry_text)
+    assert exports is not None, "the installed entry is not an ES module with exports"
+    clause = exports.group(1)
+    assert "ECHARTS_REGISTRATIONS" in clause
+    assert re.search(r"\bas\s+init\b", clause), clause
+
 
 def _write_fixture_bundle(
     root: Path,
@@ -620,6 +633,9 @@ def test_verification_rejects_an_unapproved_installer(tmp_path: Path) -> None:
     payload = b"entry"
     for extra, label in (
         ("echarts/lib/chart/line/install.js", "unapproved chart installer"),
+        # Same-directory variant: ECharts ships this installer beside the
+        # approved bar installer, so a directory match would accept it.
+        ("echarts/lib/chart/bar/installPictorialBar.js", "unapproved chart installer"),
         ("echarts/lib/component/dataset/install.js", "unapproved component installer"),
         ("echarts/lib/renderer/installCanvasRenderer.js", "unapproved renderer installer"),
     ):
