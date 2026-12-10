@@ -726,7 +726,8 @@ input:focus-visible {
  * links, active-filter chips and recovery actions. */
 #directory-search button,
 #therapeutic-search button,
-#therapeutic-filters button {
+#therapeutic-filters button,
+#e4-mode-form button {
   min-height: 44px;
   min-width: 44px;
   padding: 0 16px;
@@ -742,7 +743,8 @@ input:focus-visible {
 #directory-search input,
 #therapeutic-search input,
 #therapeutic-filters input[type="number"],
-#therapeutic-filters select {
+#therapeutic-filters select,
+#e4-mode-form select {
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--outline);
@@ -789,6 +791,7 @@ input:focus-visible {
 
   #directory-search button,
   #therapeutic-filters button,
+  #e4-mode-form button,
   #therapeutic-filters .reset-link {
     justify-self: start;
   }
@@ -897,7 +900,7 @@ input:focus-visible {
   font-size: 13px;
 }
 
-/* Spec 005 slice 3: shared "all arms small" presentation and E4 zero mark. */
+/* Spec 005 slice 3: shared "all arms small" presentation and E4/E6 zero line. */
 .small-group-label {
   display: block;
   color: var(--text-secondary);
@@ -911,7 +914,8 @@ input:focus-visible {
 }
 
 .e4-zero,
-.e4-difference {
+.e4-difference,
+.e6-difference {
   font-variant-numeric: tabular-nums;
 }
 
@@ -919,12 +923,38 @@ input:focus-visible {
   font-weight: 600;
 }
 
-.e4-product {
+.zero-reference {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.zero-line {
+  display: inline-block;
+  width: 24px;
+  height: 2px;
+  background: var(--divider);
+}
+
+.zero-reference-text {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-product,
+.e6-arm-id {
   font-variant-numeric: tabular-nums;
 }
 
 .e6-arm {
   display: inline;
+}
+
+.e4-arm-id {
+  font-weight: 600;
 }
 
 .source-type {

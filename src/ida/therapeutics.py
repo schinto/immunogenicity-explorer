@@ -1072,16 +1072,17 @@ def _product_facts(snapshot: Snapshot, inn: str) -> dict[str, dict[str, str]]:
 
 
 def _ambiguous_arm_keys(snapshot: Snapshot) -> set[tuple[str, str, str]]:
-    """Exposed cohort keys carrying more than one product identifier.
+    """Parsed arm keys carrying more than one product identifier in the snapshot.
 
-    The check runs over every exposed source row of the snapshot, independent of
-    timepoint selection and filters, exactly like C's conflict rule. A blank
-    product identifier is missing, not a second identity.
+    The check runs over every source row of the snapshot with a parseable
+    `(trial, parsed arm ID, exact ADA target)` key: exposed rows, the
+    therapeutic-naive partition, rows timepoint selection did not pick and rows
+    whose rate is invalid or missing. A blank product identifier is missing, not
+    a second identity. Only selected, filtered exposed observations can later
+    contribute a pair; this rule decides identity only.
     """
     seen: dict[tuple[str, str, str], set[str]] = {}
     for row in snapshot.rows:
-        if row.derived.get("exposure") != "exposed":
-            continue
         cohort_key = row.derived.get("cohort_key")
         if not isinstance(cohort_key, list):
             continue
@@ -1170,7 +1171,6 @@ def _e4(
     years = _trial_years(ordered)
 
     sortable: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    pair_rows: list[ProjectedRow] = []
     for biosimilar_row, reference_row in pairs:
         biosimilar_rate = _rate_or_none(biosimilar_row)
         reference_rate = _rate_or_none(reference_row)
@@ -1188,6 +1188,8 @@ def _e4(
             "ada_target": str(biosimilar_key[2]),
             "biosimilar_id": biosimilar_id,
             "reference_id": reference_id,
+            "biosimilar_arm": str(biosimilar_key[1]),
+            "reference_arm": str(reference_key[1]),
             "biosimilar": biosimilar_row.source_index,
             "reference": reference_row.source_index,
             "difference_pp": _fraction_to_decimal(biosimilar_rate - reference_rate),
@@ -1206,7 +1208,6 @@ def _e4(
                 entry_pair,
             )
         )
-        pair_rows.extend((biosimilar_row, reference_row))
     sortable.sort(key=lambda item: item[0])
     head_to_head = [pair for _, pair in sortable]
 
@@ -1233,7 +1234,7 @@ def _e4(
 
     return {
         "mode": comparison,
-        "head_to_head_tier": _tier(pair_rows),
+        "head_to_head_tier": "within-trial contrast",
         "originator_only_tier": _tier(originator_rows),
         "head_to_head": head_to_head if comparison != "originator-only" else [],
         "originator_only": [row.source_index for row in originator_rows]
@@ -1273,8 +1274,14 @@ def _e6(
                 "all_arms_small": contrast["all_small"],
             }
         )
+    contributing_products = {
+        product_id
+        for row in contributing
+        if (product_id := _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID"))) is not None
+    }
     return {
-        "tier": _tier(contributing if contributing else exposed),
+        "tier": "within-trial contrast",
+        "cross_product": len(contributing_products) > 1,
         "matched_trials": len({contrast["trial_id"] for contrast in contrasts}),
         "contrasts": contrasts,
     }

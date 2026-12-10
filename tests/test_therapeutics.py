@@ -3253,9 +3253,16 @@ def pair_row(
     start_date: str,
     reference: dict[str, str] | None = None,
     biosimilar: dict[str, str] | None = None,
+    source_percent: str | None = None,
 ) -> ProjectedRow:
     reference = reference if reference is not None else pair_metadata()[0]
     biosimilar = biosimilar if biosimilar is not None else pair_metadata()[1]
+    clinical_extra = {
+        "Trial External Source": "Clinicaltrials.gov",
+        "External Source Identifier": f"NCT{int(trial_id[2:]):08d}",
+    }
+    if source_percent is not None:
+        clinical_extra["Frequency of ADA+ patients"] = source_percent
     return validated_row(
         index,
         "Pairmab",
@@ -3268,6 +3275,7 @@ def pair_row(
         x=x,
         n=n,
         therapeutic=reference if product_id == "PR_REF" else biosimilar,
+        clinical_extra=clinical_extra,
     )
 
 
@@ -3294,6 +3302,7 @@ def pair_rows() -> list[ProjectedRow]:
             start_date="2020-03-01",
             reference=reference,
             biosimilar=biosimilar,
+            source_percent="12.5",
         ),
         pair_row(
             2,
@@ -3538,7 +3547,7 @@ def test_e4_pairs_exact_keys_order_asymmetric_arms_and_unrounded_difference() ->
     e4 = projection["panels"]["e4"]
     assert e4 is not None
     assert e4["mode"] == "both"
-    assert e4["head_to_head_tier"] == "descriptive across products"
+    assert e4["head_to_head_tier"] == "within-trial contrast"
 
     pairs = e4["head_to_head"]
     assert [pair["trial_id"] for pair in pairs] == [
@@ -3558,10 +3567,13 @@ def test_e4_pairs_exact_keys_order_asymmetric_arms_and_unrounded_difference() ->
         "ada_target",
         "biosimilar_id",
         "reference_id",
+        "biosimilar_arm",
+        "reference_arm",
         "biosimilar",
         "reference",
         "difference_pp",
     }
+    assert pairs[0]["biosimilar_arm"] == "A2" and pairs[0]["reference_arm"] == "A1"
     assert pairs[0]["year"] == "2019"
     assert pairs[0]["biosimilar"] == 11 and pairs[0]["reference"] == 10
     assert pairs[0]["difference_pp"] == Decimal("0")
@@ -3692,7 +3704,8 @@ def test_e6_reuses_c4_membership_exact_medians_and_difference() -> None:
     _, _, projection = pair_projection(snapshot)
     e6 = projection["panels"]["e6"]
     assert e6 is not None
-    assert e6["tier"] == "descriptive across products"
+    assert e6["tier"] == "within-trial contrast"
+    assert e6["cross_product"] is True
 
     expected = independent_route_contrasts(list(snapshot.rows), list(snapshot.rows))
     observed = e6["contrasts"]
@@ -3845,39 +3858,268 @@ def test_e4_e6_template_renders_pairs_labels_and_both_arm_links() -> None:
     assert 'data-difference-pp="0"' in block
     assert "e4-zero" in block and "(zero)" in block
     assert 'data-biosimilar-id="PR_BIO"' in block and 'data-reference-id="PR_REF"' in block
+    assert 'data-biosimilar-arm="A2"' in block and 'data-reference-arm="A1"' in block
+    assert 'class="zero-reference" data-zero-reference="0"' in block
     assert "5 / 50" in block and "10.00" in block
 
     assert 'id="e6-contrasts"' in html
     assert html.count("Small cohorts (all arms n &lt; 10)") == 1
     assert 'data-all-arms-small="true"' in html
     assert 'data-all-arms-small="false"' in html
+    assert 'id="e6-tier" data-tier="within-trial contrast"' in html
+    assert "Differences in assay methods preclude meaningful comparisons." in html
     # Both C4 sides expose x / n from the observations, not a pooled count.
     assert 'data-sc="1,2"' in html and 'data-iv="3,4"' in html
     assert "2 / 20" in html and "3 / 9" in html and "1 / 10" in html
     assert "23.33" in html
+    # Each contributor keeps its parsed arm ID, its own validated source link and
+    # the inherited C4 per-arm rate, Wilson interval and source comparison.
+    assert 'data-arm-id="A1"' in html and 'data-arm-id="A2"' in html
+    assert 'data-arm-id="A3"' in html and 'data-arm-id="A4"' in html
+    assert 'class="cohort-source-link"' in html
+    assert "33.33%" in html and "5.00%" in html
+    assert re.search(r"Wilson \d+\.\d{2}%&#8211;\d+\.\d{2}%", html)
+    # C4's applicable source discrepancy reaches E6 unchanged for the arm whose
+    # source percentage disagrees with its count-derived rate.
+    assert 'class="source-discrepancy"' in html
+    assert "Source 12.50%; difference 2.50 pp" in html
+    assert 'class="e6-difference"' in html
+    assert 'class="zero-reference" data-zero-reference="0"' in html
 
 
 def test_e4_e6_template_no_match_states_and_mode_subsections() -> None:
-    """Filtering produces explicit no-match states instead of empty tables."""
+    """Only the selected E4 subsection(s) render; empty states stay scoped."""
     snapshot = pair_snapshot()
     with served(snapshot) as controlled:
-        filtered = controlled.get("/therapeutics/pairmab?product=PR_REF")
-        sc_only = controlled.get("/therapeutics/pairmab?route=Subcutaneous")
+        both = controlled.get("/therapeutics/pairmab?comparison=both")
+        head_only = controlled.get("/therapeutics/pairmab?comparison=head-to-head")
         originator = controlled.get("/therapeutics/pairmab?comparison=originator-only")
-    filtered_html = filtered.text
-    assert filtered.status_code == 200
-    assert 'id="e4-head-to-head-empty"' in filtered_html
-    assert 'id="e4-originator-cohorts"' in filtered_html
-    assert 'data-ref="9"' in filtered_html
+        head_empty = controlled.get("/therapeutics/pairmab?product=PR_REF&comparison=head-to-head")
+        originator_empty = controlled.get(
+            "/therapeutics/pairmab?product=PR_BIO&comparison=originator-only"
+        )
+        sc_only = controlled.get("/therapeutics/pairmab?route=Subcutaneous")
+
+    both_html = both.text
+    assert both.status_code == 200
+    assert 'id="e4-pairs"' in both_html
+    assert 'id="e4-originator-cohorts"' in both_html
+    assert 'id="e4-head-to-head-empty"' not in both_html
+    assert 'id="e4-originator-empty"' not in both_html
+
+    head_html = head_only.text
+    assert head_only.status_code == 200
+    assert 'id="e4-pairs"' in head_html
+    assert 'id="e4-originator"' not in head_html
+    assert 'id="e4-originator-empty"' not in head_html
+    assert 'id="e4-head-to-head-empty"' not in head_html
+    head_caveat = re.search(r'<p id="e4-caveat".*?</p>', head_html, re.S)
+    assert head_caveat is not None
+    assert "Differences in assay methods preclude meaningful comparisons." in head_caveat.group(0)
+
+    originator_html = originator.text
+    assert originator.status_code == 200
+    assert 'id="e4-mode" data-mode="originator-only"' in originator_html
+    assert 'id="e4-pairs"' not in originator_html
+    assert 'id="e4-head-to-head"' not in originator_html
+    assert 'id="e4-originator-cohorts"' in originator_html
+    assert 'value="originator-only" selected' in originator_html
+    # Originator context alone is not a cross-product comparison.
+    originator_caveat = re.search(r'<p id="e4-caveat".*?</p>', originator_html, re.S)
+    assert originator_caveat is not None
+    assert (
+        "Differences in assay methods preclude meaningful comparisons."
+        not in originator_caveat.group(0)
+    )
+
+    head_empty_html = head_empty.text
+    assert head_empty.status_code == 200
+    assert 'id="e4-head-to-head-empty"' in head_empty_html
+    assert 'id="e4-pairs"' not in head_empty_html
+    assert 'id="e4-originator"' not in head_empty_html
+
+    originator_empty_html = originator_empty.text
+    assert originator_empty.status_code == 200
+    assert 'id="e4-originator-empty"' in originator_empty_html
+    assert 'id="e4-head-to-head"' not in originator_empty_html
+
     sc_only_html = sc_only.text
     assert "e6-no-match" in sc_only_html
     assert 'id="e6-contrasts"' not in sc_only_html
 
-    originator_html = originator.text
-    assert 'id="e4-mode" data-mode="originator-only"' in originator_html
-    assert 'id="e4-pairs"' not in originator_html
-    assert 'id="e4-originator-cohorts"' in originator_html
-    assert 'value="originator-only" selected' in originator_html
+
+def test_e4_ambiguity_scans_every_snapshot_row_not_only_exposed_selection() -> None:
+    """A second product ID in any parseable arm key removes that arm's pairs."""
+    reference, biosimilar = pair_metadata()
+    rows = [
+        pair_row(
+            1,
+            "CT0600",
+            "A1",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=10,
+            start_date="2023-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            2,
+            "CT0600",
+            "A2",
+            "PR_BIO",
+            route="Intravenous",
+            x=2,
+            n=10,
+            start_date="2023-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            3,
+            "CT0600",
+            "A3",
+            "PR_REF",
+            route="Subcutaneous",
+            x=1,
+            n=10,
+            start_date="2023-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+        pair_row(
+            4,
+            "CT0600",
+            "A4",
+            "PR_BIO",
+            route="Intravenous",
+            x=1,
+            n=20,
+            start_date="2023-01-01",
+            reference=reference,
+            biosimilar=biosimilar,
+        ),
+    ]
+    # A therapeutic-naive row for the same trial/target/A1 with another product
+    # ID is part of the unfiltered snapshot even though it can never contribute.
+    naive_conflict = validated_row(
+        5,
+        "Pairmab",
+        "PR_OTHER",
+        trial_id="CT0600",
+        arm="A1",
+        target="Anti-Pairmab Antibodies",
+        route="Subcutaneous",
+        start_date="2023-01-01",
+        x=3,
+        n=10,
+        exposure="Therapeutic Naive",
+        therapeutic=therapeutic_metadata("PR_OTHER"),
+    )
+    # A nonselected exposed row with an invalid rate still has a parseable key.
+    invalid_conflict = validated_row(
+        6,
+        "Pairmab",
+        "PR_OTHER_2",
+        trial_id="CT0600",
+        arm="A2",
+        target="Anti-Pairmab Antibodies",
+        route="Intravenous",
+        start_date="2023-01-01",
+        x=None,
+        n=None,
+        therapeutic=therapeutic_metadata("PR_OTHER_2"),
+    )
+    snapshot = pair_snapshot(select_timepoints([*rows, naive_conflict, invalid_conflict]))
+    _, _, projection = pair_projection(snapshot)
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    assert [
+        (pair["biosimilar_arm"], pair["reference_arm"], pair["biosimilar"], pair["reference"])
+        for pair in e4["head_to_head"]
+    ] == [("A4", "A3", 4, 3)]
+    assert e4["originator_only"] == []
+    # The unaffected A3-A4 pair is the only one left once A1 and A2 are
+    # ambiguous; an independent recount of the exact keys says so.
+    assert [row.derived["cohort_key"] for row in snapshot.rows if row.source_index in {3, 4}] == [
+        ["CT0600", "A3", "Anti-Pairmab Antibodies"],
+        ["CT0600", "A4", "Anti-Pairmab Antibodies"],
+    ]
+
+
+def test_e4_multiple_references_targets_zero_and_ambiguous_arms_exact_pairs() -> None:
+    """Two references and exact targets pair independently; zero keeps its sign."""
+    ref1 = therapeutic_metadata("PR_REF1", biosimilar="No")
+    bio1 = therapeutic_metadata("PR_BIO1", biosimilar="Yes", progeny="PR_REF1")
+    ref2 = therapeutic_metadata("PR_REF2", biosimilar="No")
+    bio2 = therapeutic_metadata("PR_BIO2", biosimilar="Yes", progeny="PR_REF2")
+    other = therapeutic_metadata("PR_OTHER", biosimilar="No")
+
+    def row(index, trial, arm, product, target, x, n, metadata, exposure="Therapeutic Exposed"):
+        return validated_row(
+            index,
+            "Pairmab",
+            product,
+            trial_id=trial,
+            arm=arm,
+            target=target,
+            route="Subcutaneous",
+            start_date="2024-01-01",
+            x=x,
+            n=n,
+            exposure=exposure,
+            therapeutic=metadata,
+        )
+
+    rows = [
+        row(1, "CT0700", "A1", "PR_REF1", "Anti-Alpha Antibodies", 1, 3, ref1),
+        row(2, "CT0700", "A2", "PR_BIO1", "Anti-Alpha Antibodies", 2, 3, bio1),
+        row(3, "CT0700", "A3", "PR_REF2", "Anti-Alpha Antibodies", 3, 10, ref2),
+        row(4, "CT0700", "A4", "PR_BIO2", "Anti-Alpha Antibodies", 3, 10, bio2),
+        row(5, "CT0800", "A1", "PR_REF1", "Anti-Beta Antibodies", 1, 8, ref1),
+        row(6, "CT0800", "A2", "PR_BIO1", "Anti-Beta Antibodies", 2, 8, bio1),
+        row(7, "CT0900", "A1", "PR_REF1", "Anti-Gamma Antibodies", 1, 10, ref1),
+        row(8, "CT0900", "A2", "PR_BIO1", "Anti-Gamma Antibodies", 2, 10, bio1),
+        row(
+            9,
+            "CT0900",
+            "A1",
+            "PR_OTHER",
+            "Anti-Gamma Antibodies",
+            5,
+            10,
+            other,
+            exposure="Therapeutic Naive",
+        ),
+    ]
+    snapshot = pair_snapshot(select_timepoints(rows))
+    _, _, projection = pair_projection(snapshot)
+    e4 = projection["panels"]["e4"]
+    assert e4 is not None
+    assert e4["head_to_head_tier"] == "within-trial contrast"
+    expected = [
+        ("CT0700", "Anti-Alpha Antibodies", "A2", "A1", Decimal("33.333333333333")),
+        ("CT0700", "Anti-Alpha Antibodies", "A4", "A3", Decimal("0")),
+        ("CT0800", "Anti-Beta Antibodies", "A2", "A1", Decimal("12.5")),
+    ]
+    observed = [
+        (
+            pair["trial_id"],
+            pair["ada_target"],
+            pair["biosimilar_arm"],
+            pair["reference_arm"],
+            pair["difference_pp"],
+        )
+        for pair in e4["head_to_head"]
+    ]
+    assert observed == expected
+    # pair is lost or re-paired across references or targets.
+    assert {pair["ada_target"] for pair in e4["head_to_head"]} == {
+        "Anti-Alpha Antibodies",
+        "Anti-Beta Antibodies",
+    }
+    assert all(pair["reference_id"] in {"PR_REF1", "PR_REF2"} for pair in e4["head_to_head"])
 
 
 def test_e4_modes_do_not_enable_a_successful_data_response() -> None:

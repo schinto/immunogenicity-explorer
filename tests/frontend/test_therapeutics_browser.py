@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urljoin
 
 import pytest
 from conftest import (
@@ -913,6 +914,9 @@ def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
 
     # Both arms expose their own x / n and a real source link.
     assert page.locator("#e4-pairs .e4-product").count() == 16
+    assert page.locator("#e4-pairs .e4-arm-id").count() == 16
+    assert page.locator("#e4-pairs .zero-reference").count() == 8
+    assert page.locator('#e4-head-to-head-tier[data-tier="within-trial contrast"]').count() == 1
     assert "2 / 20" in page.locator("#e4-pairs").inner_text()
     assert "3 / 9" in page.locator("#e4-pairs").inner_text()
 
@@ -921,6 +925,9 @@ def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
     labels = page.locator("#e6-contrasts .small-group-label")
     assert labels.count() == 1
     assert labels.inner_text().strip() == "Small cohorts (all arms n < 10)"
+    assert page.locator('#e6-tier[data-tier="within-trial contrast"]').count() == 1
+    assert page.locator("#e6-contrasts .e6-arm-id").count() == 8
+    assert page.locator("#e6-contrasts .zero-reference").count() == 2
     rows = page.locator("#e6-contrasts tbody tr")
     assert rows.nth(0).get_attribute("data-all-arms-small") == "false"
     assert rows.nth(1).get_attribute("data-all-arms-small") == "true"
@@ -930,24 +937,109 @@ def test_e4_e6_render_pairs_modes_and_the_shared_small_label(
     assert_no_horizontal_scroll(layout(page), "therapeutic E4/E6 detail")
 
 
-def test_e4_mode_control_is_a_real_44_pixel_touch_target(
-    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
-) -> None:
-    """Changing E4's presentation keeps the URL state and every other panel."""
-    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
-    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
-
-    select = page.locator("#filter-comparison")
-    box = select.bounding_box()
-    assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
-    assert select.get_attribute("name") == "comparison"
-    # A raw form submit includes blank fields and would take the application's
-    # canonical redirect, which the loopback guard blocks by design. The mode is
-    # still exercised through its canonical same-origin URL.
-    page.goto(f"{live_server}/therapeutics/pairmab?comparison=originator-only", wait_until="load")
-    assert "comparison=originator-only" in page.url
-    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
-    assert page.locator("#e4-pairs").count() == 0
-    assert page.locator("#e4-originator-cohorts").is_visible()
+def _assert_e4_mode_content(page: Any, mode: str) -> None:
+    """The canonical URL and the visible E4 subsections agree with the mode."""
+    assert page.locator("#e4-mode").get_attribute("data-mode") == mode
+    assert page.locator("#filter-comparison").input_value() == mode
+    if mode == "originator-only":
+        assert page.locator("#e4-head-to-head").count() == 0
+        assert page.locator("#e4-originator").is_visible()
+    elif mode == "head-to-head":
+        assert page.locator("#e4-pairs").is_visible()
+        assert page.locator("#e4-originator").count() == 0
+    else:
+        assert page.locator("#e4-pairs").is_visible()
+        assert page.locator("#e4-originator").is_visible()
     assert page.locator("#panel-e6").is_visible()
-    assert page.locator("#filter-comparison").input_value() == "originator-only"
+
+
+def _submit_and_land_mode(page: Any, live_server: str, mode: str, activate: Any) -> None:
+    """Submit the real control and let the app's canonical redirect complete.
+
+    The shared loopback guard refuses every redirect before egress, because it
+    must never follow one to a second origin. This test-local route forwards
+    only the app's own canonical redirect for the form request and verifies the
+    target stays on the exact loopback origin; the guard still vets the
+    followed request. The submission and the redirect are the real application
+    response, not a direct navigation.
+    """
+    canonical = "/therapeutics/pairmab" + ("" if mode == "both" else f"?comparison={mode}")
+    pattern = f"{live_server}/therapeutics/pairmab*"
+
+    def forward(route: Any) -> None:
+        url = route.request.url
+        if not url.startswith(live_server + "/therapeutics/pairmab"):
+            route.abort()
+            return
+        response = route.fetch(max_redirects=0)
+        location = response.headers.get("location")
+        if 300 <= response.status < 400 and location:
+            target = urljoin(live_server + "/", location)
+            assert target.startswith(live_server + "/"), target
+            route.fulfill(
+                status=response.status,
+                headers={"location": target},
+            )
+            return
+        route.fulfill(response=response)
+
+    page.context.route(pattern, forward)
+    try:
+        with page.expect_navigation(wait_until="load"):
+            activate()
+    finally:
+        page.context.unroute(pattern, forward)
+    assert page.url.endswith(canonical)
+
+
+def test_e4_mode_control_operates_and_submits_by_keyboard(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """All three E4 modes are selected and submitted through real keys."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    for mode, index in (("both", 0), ("head-to-head", 1), ("originator-only", 2)):
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        select = page.locator("#filter-comparison")
+        box = select.bounding_box()
+        assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
+        select.focus()
+        page.keyboard.press("Home")
+        for _ in range(index):
+            page.keyboard.press("ArrowDown")
+        assert select.input_value() == mode
+        submit = page.locator("#e4-mode-submit")
+        submit.focus()
+        _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
+        _assert_e4_mode_content(page, mode)
+
+    # Reload keeps the submitted mode; native no-op history stays a Slice 6
+    # deferral.
+    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
+    page.reload(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
+    _assert_e4_mode_content(page, "originator-only")
+
+
+def test_e4_mode_control_operates_and_submits_by_touch(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """All three E4 modes are submitted through the native touch control."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    for mode in ("both", "head-to-head", "originator-only"):
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        select = page.locator("#filter-comparison")
+        # Operate the real select element, then activate the real submit button
+        # with a touch tap, not a direct navigation.
+        select.select_option(mode)
+        assert select.input_value() == mode
+        submit = page.locator("#e4-mode-submit")
+        box = submit.bounding_box()
+        assert box is not None and box["height"] >= MIN_TOUCH and box["width"] >= MIN_TOUCH
+        _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
+        _assert_e4_mode_content(page, mode)

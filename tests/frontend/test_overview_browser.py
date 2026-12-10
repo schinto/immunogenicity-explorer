@@ -2998,8 +2998,11 @@ def test_source_links_activate_only_the_fixed_stubbed_destinations(
                 href = anchor.get_attribute("href")
                 if "inn-evidence-link" in (anchor.get_attribute("class") or ""):
                     # Spec 005 slice 3: the INN itself is a canonical internal
-                    # evidence link, not an external source destination.
+                    # evidence link, not an external source destination. It must
+                    # not present as a new-tab/external anchor.
                     assert href == "/therapeutics/alpha", href
+                    assert anchor.get_attribute("target") in (None, ""), href
+                    assert anchor.get_attribute("rel") in (None, ""), href
                     continue
                 assert href in SOURCE_DESTINATIONS.values(), href
                 with page.expect_popup() as popup_info:
