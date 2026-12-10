@@ -1285,6 +1285,11 @@ def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
     assert panel.evaluate("element => element.open") is False
     assert page.locator("#e8-groups").is_visible() is False
 
+    # The disclosure summary is a real 44 x 44 CSS px touch target at 390 px.
+    summary_box = page.locator("#panel-e8 > summary").bounding_box()
+    assert summary_box is not None
+    assert summary_box["width"] >= 44 and summary_box["height"] >= 44, summary_box
+
     page.locator("#panel-e8 > summary").focus()
     page.keyboard.press("Enter")
     assert panel.evaluate("element => element.open") is True

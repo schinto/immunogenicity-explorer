@@ -1401,29 +1401,47 @@ def _product_inn_index(snapshot: Snapshot) -> dict[str, set[str]]:
 
 
 def _published_pair(raw_percent: str, raw_count: str) -> tuple[float | None, int | None]:
-    """Parse one published percentage/denominator pair; missing is never zero."""
+    """Parse one published percentage and denominator cell independently.
+
+    A blank or invalid cell becomes unavailable for that cell only, so a valid
+    denominator survives an unparseable percentage and vice versa. An explicit
+    zero is preserved; missing is never zero.
+    """
     percent = _parse_source_percent(raw_percent)
     count = _parse_ascii_count(raw_count)
-    if percent is None:
-        return None, None
-    return float(percent), count
+    return (float(percent) if percent is not None else None, count)
+
+
+def _dedupe_cell(values: list[float | int | None]) -> float | int | None:
+    """Collapse one cell across group members, unavailable on blank or disagreement.
+
+    A blank/invalid cell or distinct values within one level/group/exposure make
+    that cell unavailable; the other cell is resolved independently.
+    """
+    if not values or any(value is None for value in values):
+        return None
+    first = values[0]
+    if any(value != first for value in values[1:]):
+        return None
+    return first
 
 
 def _dedupe_groups(
     members: list[tuple[float | None, int | None]],
 ) -> tuple[float | None, int | None]:
-    """Return the one published value per group, or unavailable on disagreement.
+    """Resolve the published percentage and denominator of a group independently.
 
-    A blank or invalid percentage makes the whole group unavailable rather than
-    zero. Distinct values within one level/group/exposure are inconsistent and
-    therefore also unavailable.
+    A blank, invalid or conflicting cell makes only that cell unavailable, so a
+    differing denominator never erases an identical valid percentage and a
+    differing percentage never erases an identical valid denominator. Missing
+    is never zero.
     """
-    if not members or any(percent is None for percent, _ in members):
-        return None, None
-    first = members[0]
-    if any(member != first for member in members[1:]):
-        return None, None
-    return first
+    percent = _dedupe_cell([member[0] for member in members])
+    count = _dedupe_cell([member[1] for member in members])
+    return (
+        float(percent) if percent is not None else None,
+        int(count) if count is not None else None,
+    )
 
 
 def project_published_aggregates(snapshot: Snapshot, payload: bytes) -> PublishedAggregates:

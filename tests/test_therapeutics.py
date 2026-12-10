@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import ida.app as app_module
+from ida import idc_manifest
 from ida.app import DataUnavailableError, app, get_cohorts
 from ida.data_v2 import (
     CLINICAL_FIELDS,
@@ -252,18 +253,9 @@ def catalogue_rows() -> list[ProjectedRow]:
 
 
 @contextmanager
-def served(
-    snapshot: Snapshot | None,
-    cohorts: list[Cohort] | None = None,
-    published: PublishedAggregates | None = None,
-) -> Iterator[TestClient]:
-    """Serve one controlled snapshot and optional v1 cohorts for one request block.
-
-    The E8 input is injected too: by default no published aggregates are served,
-    so every test is hermetic and sees the documented E8-unavailable state.
-    """
+def served(snapshot: Snapshot | None, cohorts: list[Cohort] | None = None) -> Iterator[TestClient]:
+    """Serve one controlled snapshot and optional v1 cohorts for one request block."""
     original = app_module._verified_v2_snapshot
-    original_published = app_module._published_aggregates
 
     def snapshot_accessor() -> Snapshot:
         if snapshot is None:
@@ -271,14 +263,12 @@ def served(
         return snapshot
 
     app_module._verified_v2_snapshot = snapshot_accessor
-    app_module._published_aggregates = lambda _snapshot: published
     if cohorts is not None:
         app.dependency_overrides[get_cohorts] = lambda: cohorts
     try:
         yield client
     finally:
         app_module._verified_v2_snapshot = original
-        app_module._published_aggregates = original_published
         if cohorts is not None:
             app.dependency_overrides.pop(get_cohorts, None)
 
@@ -4532,7 +4522,7 @@ def test_e8_dedupes_levels_separates_exposures_and_gates_naive() -> None:
 
 
 def test_e8_zero_blank_invalid_and_conflicting_cells_are_never_zero() -> None:
-    """A zero stays zero; blank, invalid or inconsistent cells become unavailable."""
+    """A zero stays zero; each blank, invalid or conflicting cell is independent."""
     snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
     rows = [
         e8_row("GC_ZERO", percent="0", count="40"),
@@ -4541,6 +4531,13 @@ def test_e8_zero_blank_invalid_and_conflicting_cells_are_never_zero() -> None:
         e8_row("GC_CONFLICT", percent="10", count="100"),
         e8_row("GC_CONFLICT", percent="20", count="100"),
         e8_row("GC_NBLANK", percent="22", count=""),
+        e8_row("GC_NINVALID", percent="22", count="n/a"),
+        e8_row("GC_NCONFLICT", percent="7.5", count="50"),
+        e8_row("GC_NCONFLICT", percent="7.5", count="60"),
+        e8_row("GC_PCONFLICT_KEEP_N", percent="10", count="100"),
+        e8_row("GC_PCONFLICT_KEEP_N", percent="20", count="100"),
+        e8_row("GC_PKEEP_NCONFLICT", percent="8", count="100"),
+        e8_row("GC_PKEEP_NCONFLICT", percent="8", count="200"),
     ]
     published = published_for(snapshot, rows)
     entry = identity(snapshot).resolve_slug("adalimumab")
@@ -4551,10 +4548,61 @@ def test_e8_zero_blank_invalid_and_conflicting_cells_are_never_zero() -> None:
     cohorts = e8_cohort_map(projection)
 
     assert cohorts["GC_ZERO"] == (0.0, 40)
-    assert cohorts["GC_BLANK"] == (None, None)
-    assert cohorts["GC_INVALID"] == (None, None)
-    assert cohorts["GC_CONFLICT"] == (None, None)
+    # A blank or invalid percentage never erases a valid denominator.
+    assert cohorts["GC_BLANK"] == (None, 100)
+    assert cohorts["GC_INVALID"] == (None, 100)
+    # A conflicting percentage never erases an identical valid denominator.
+    assert cohorts["GC_CONFLICT"] == (None, 100)
+    assert cohorts["GC_PCONFLICT_KEEP_N"] == (None, 100)
+    # A blank, invalid or conflicting denominator never erases a valid percentage.
     assert cohorts["GC_NBLANK"] == (22.0, None)
+    assert cohorts["GC_NINVALID"] == (22.0, None)
+    assert cohorts["GC_NCONFLICT"] == (7.5, None)
+    assert cohorts["GC_PKEEP_NCONFLICT"] == (8.0, None)
+
+
+def test_e8_pinned_benralizumab_blank_percent_keeps_source_denominators() -> None:
+    """The pinned naive cohorts keep 559/561/557 denominators with no percentage."""
+    snapshot = make_snapshot([make_row(1, "Benralizumab", "PR_BEN")])
+    rows = [
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A1",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="559",
+        ),
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A2",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="561",
+        ),
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A3",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="557",
+        ),
+    ]
+    published = published_for(snapshot, rows)
+    entry = identity(snapshot).resolve_slug("benralizumab")
+    assert entry is not None
+    projection = build_therapeutic_projection(
+        entry,
+        snapshot,
+        parse_detail_query([("baseline", "1")], entry, snapshot),
+        published,
+    )
+    cohorts = e8_cohort_map(projection)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A1"] == (None, 559)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A2"] == (None, 561)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A3"] == (None, 557)
 
 
 def test_e8_excluded_row_poisons_only_the_matching_level_group() -> None:
@@ -4658,18 +4706,52 @@ def test_e8_failure_is_isolated_and_never_recomputes_e1_to_e7_or_kpi(tmp_path) -
     assert filtered["panels"]["e8"] == with_e8["panels"]["e8"]
 
 
-def test_e8_route_is_closed_warning_first_and_shows_published_values() -> None:
+@contextmanager
+def served_e8_route(snapshot: Snapshot) -> Iterator[TestClient]:
+    """Serve a controlled snapshot for a test that exercises the real E8 loader.
+
+    Unlike `served`, this leaves `app._published_aggregates` in place so the
+    production loader reads, digest-verifies and projects `IDA_DATA_DIR`'s E8
+    input. No projection is injected and no loader is stubbed.
+    """
+    original = app_module._verified_v2_snapshot
+
+    def snapshot_accessor() -> Snapshot:
+        return snapshot
+
+    app_module._verified_v2_snapshot = snapshot_accessor
+    try:
+        yield client
+    finally:
+        app_module._verified_v2_snapshot = original
+
+
+def rendered_baseline(html: str) -> str:
+    """Extract the KPI line and every rendered E1–E7 panel from a detail page.
+
+    The slice ends exactly where the E8 disclosure begins, so conditional
+    panels (for example a valid but absent E6) are compared as rendered.
+    """
+    return html[html.index('id="therapeutic-kpi"') : html.index('id="panel-e8"')]
+
+
+def test_e8_route_is_closed_warning_first_and_shows_published_values(tmp_path, monkeypatch) -> None:
     """The native E8 details stay closed, warn before values and label naive."""
     snapshot = make_snapshot(evidence_rows())
-    published = published_for(
-        snapshot,
+    payload = published_bytes(
         [
             e8_row("GC_ROUTE", percent="12.5", count="100"),
             e8_row("GC_HEADLINE", percent="87.65", count="123"),
             e8_row("GN_ROUTE", exposure="Therapeutic Naive", percent="3", count="40"),
-        ],
+        ]
     )
-    with served(snapshot, published=published) as controlled:
+    data_dir = tmp_path / "e8-route"
+    data_dir.mkdir()
+    (data_dir / PUBLISHED_FILE).write_bytes(payload)
+    monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    with served_e8_route(snapshot) as controlled:
         html = controlled.get("/therapeutics/adalimumab").text
         with_baseline = controlled.get("/therapeutics/adalimumab?baseline=1").text
 
@@ -4684,6 +4766,7 @@ def test_e8_route_is_closed_warning_first_and_shows_published_values() -> None:
     assert "Wilson" not in segment
     assert "Therapeutic-naive baseline (published)" not in segment
     assert "Published percent" in segment and "Source denominator" in segment
+    assert 'id="e8-groups"' in segment
     assert 'id="panel-e7"' in html
     # A published aggregate never reaches the headline or any earlier panel.
     assert "87.65" not in html[: html.index('id="panel-e8"')]
@@ -4692,18 +4775,74 @@ def test_e8_route_is_closed_warning_first_and_shows_published_values() -> None:
     assert "3.00%" in with_baseline
 
 
-def test_e8_unavailable_route_keeps_the_page_and_discloses_the_gap() -> None:
-    """A missing or invalid E8 input affects E8 alone on the rendered page."""
+def test_e8_route_digest_verified_success_shows_published_values(tmp_path, monkeypatch) -> None:
+    """The production loader serves verified published values on the real route."""
     snapshot = make_snapshot(evidence_rows())
-    with served(snapshot, published=None) as controlled:
+    payload = published_bytes([e8_row("GC_SUCCESS", percent="12.5", count="100")])
+    data_dir = tmp_path / "e8-success"
+    data_dir.mkdir()
+    (data_dir / PUBLISHED_FILE).write_bytes(payload)
+    monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    with served_e8_route(snapshot) as controlled:
         response = controlled.get("/therapeutics/adalimumab")
 
     assert response.status_code == 200
     html = response.text
-    assert "Published IDC aggregates unavailable" in html
-    assert 'id="panel-e7"' in html
-    assert 'id="panel-e1"' in html
-    assert 'id="why-e8"' in html
     segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
-    assert "12.50%" not in segment
-    assert "Wilson" not in segment
+    assert "Published IDC aggregates unavailable" not in segment
+    assert 'id="e8-groups"' in segment
+    assert "12.50%" in segment
+    assert "GC_SUCCESS" in segment
+
+
+def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monkeypatch) -> None:
+    """Digest-mismatched and absent E8 bytes show the E8 gap only, HTTP 200."""
+    snapshot = make_snapshot(evidence_rows())
+    payload = published_bytes([e8_row("GC_SUCCESS", percent="12.5", count="100")])
+
+    success_dir = tmp_path / "e8-success"
+    success_dir.mkdir()
+    (success_dir / PUBLISHED_FILE).write_bytes(payload)
+
+    corrupt_dir = tmp_path / "e8-corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / PUBLISHED_FILE).write_bytes(payload[:-8] + b"tampered")
+
+    missing_dir = tmp_path / "e8-missing"
+    missing_dir.mkdir()
+
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    responses: dict[str, str] = {}
+    for name, directory in (
+        ("success", success_dir),
+        ("corrupt", corrupt_dir),
+        ("missing", missing_dir),
+    ):
+        monkeypatch.setenv("IDA_DATA_DIR", str(directory))
+        with served_e8_route(snapshot) as controlled:
+            response = controlled.get("/therapeutics/adalimumab")
+        assert response.status_code == 200
+        responses[name] = response.text
+
+    success_baseline = rendered_baseline(responses["success"])
+    success_segment = responses["success"][
+        responses["success"].index('id="panel-e8"') : responses["success"].index('id="why-e8"')
+    ]
+    assert 'id="e8-groups"' in success_segment
+    assert "12.50%" in success_segment
+    assert "GC_SUCCESS" in success_segment
+    assert "12.50%" not in success_baseline
+    assert "GC_SUCCESS" not in success_baseline
+
+    for failure in ("corrupt", "missing"):
+        html = responses[failure]
+        # Only the E8 gap is shown; the page and every other panel stay intact.
+        segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
+        assert "Published IDC aggregates unavailable" in segment
+        assert 'id="e8-groups"' not in segment
+        assert "12.50%" not in segment
+        assert "GC_SUCCESS" not in segment
+        assert rendered_baseline(html) == success_baseline, failure
