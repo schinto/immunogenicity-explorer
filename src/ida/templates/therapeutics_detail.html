@@ -183,6 +183,8 @@
 <h2 id="linked-focus-heading">Linked focus</h2>
 <p id="linked-focus-status" role="status">{% if focus.selected %}Focus: {{ focus.selected.kind }} = {{ focus.selected.value }}{% else %}No focus selected.{% endif %}</p>
 {% for kind in ("trial", "product", "indication", "route", "year") %}
+{% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
+{% if kind_entries %}
 <form class="focus-form" id="focus-{{ kind }}" method="get" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">
@@ -190,12 +192,13 @@
 <input type="hidden" name="focus_kind" value="{{ kind }}">
 <label for="focus-value-{{ kind }}">{{ kind | capitalize }}</label>
 <select id="focus-value-{{ kind }}" name="focus_value">
-{% for entry in focus.entries if entry.kind == kind %}
+{% for entry in kind_entries %}
 <option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value.startswith(entry.value) %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
 {% endfor %}
 </select>
 <button type="submit" id="focus-apply-{{ kind }}">Focus</button>
 </form>
+{% endif %}
 {% endfor %}
 <p><a id="linked-focus-clear" href="{{ controls.action }}{% if filters.as_query() %}?{{ filters.as_query() | urlencode }}{% endif %}">Clear focus</a></p>
 </section>
@@ -622,6 +625,21 @@
 {% endif %}
 </details>
 <details id="why-e8" class="why-view"><summary aria-label="Why this view? Panel E8 published IDC aggregates">Why this view?</summary><p>These are published source aggregates for the whole INN or a named source group, independent of the active E filters and linked selection. They are shown exactly as published at their own level, without a recalculated x, denominator or Wilson interval, and they never feed E1–E7 or the KPI line. A single aggregate obscures heterogeneity from trial design and cohort context, so this view cannot establish an incidence, a pooled rate, an ordering or a clinical recommendation. Traceable to the IDC Discussion and supplement; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a> and <a href="/about/methods#ref-1">IDC reference [1]</a>.</p></details>
+{# Enhanced-only chart region: the server renders the empty containers and the
+   entry fills them after a successful same-origin data request. Without
+   scripting the region stays hidden and the native panels above are complete. #}
+<section id="therapeutic-charts" hidden aria-labelledby="charts-heading">
+<h2 id="charts-heading">Charts</h2>
+<p id="charts-status" role="status"></p>
+<div id="chart-e3" class="therapeutic-chart" role="img" aria-label="ADA rate per selected exposed cohort"></div>
+<div id="chart-e5" class="therapeutic-chart" role="img" aria-label="ADA rate by indication category"></div>
+<h3 id="chart-selectors-heading">Focus from a chart</h3>
+<ul id="chart-selectors" aria-labelledby="chart-selectors-heading"></ul>
+<div id="therapeutic-recovery" hidden>
+<p id="therapeutic-recovery-message" role="alert"></p>
+<button type="button" id="therapeutic-retry" aria-label="Reload the enhanced view data">Reload charts</button>
+</div>
+</section>
 {# Spec 005 Workstream E: the distinct enhanced entry resolved from
    static/therapeutics/manifest.json. It is the page's only script; the native
    server-rendered panels and forms remain the complete fallback. #}

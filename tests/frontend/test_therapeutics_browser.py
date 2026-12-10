@@ -26,6 +26,7 @@ from conftest import (
     is_exact_loopback,
     layout,
     page_for,
+    phone_page_for,
     profile_report,
 )
 
@@ -1913,3 +1914,261 @@ def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
     assert "Therapeutic-naive baseline (published)" in baseline_text
     assert "3.00%" in baseline_text
     assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")
+
+
+# ---------------------------------------------------------------------------
+# Linked focus, enhanced parity and recovery (spec 005 AC7–AC9, slice 6)
+# ---------------------------------------------------------------------------
+
+#: Controlled source strings that look like markup but must stay literal text.
+MARKUP_TRADE_NAME = "<b>HUMIRA</b> & cohort"
+MARKUP_IDENTIFIER = "NCT<script>alert(1)</script>"
+
+
+def rate_row(
+    index: int,
+    inn: str,
+    product_id: str,
+    trade_name: str,
+    *,
+    trial_id: str,
+    indication: str,
+    x: int,
+    n: int,
+    route: str = "Subcutaneous",
+) -> ProjectedRow:
+    """One selected exposed row carrying the exact derived rate ECharts plots."""
+    row = make_row(
+        index,
+        inn,
+        product_id,
+        trade_name,
+        trial_id=trial_id,
+        indication=indication,
+        route=route,
+        x=x,
+        n=n,
+    )
+    row.derived.update(
+        {
+            "ada_rate_percent": round(100 * x / n, 2),
+            "wilson95": [0.0, 100.0],
+            "ada_discrepancy_flag": False,
+            "assay_reporting": "reported",
+            "nab_reporting": "not_reported",
+            "pk_impact": "not_reported",
+            "efficacy_impact": "not_reported",
+            "hypersensitivity": "not_reported",
+        }
+    )
+    return row
+
+
+def source_text_snapshot() -> Snapshot:
+    """Two indication categories whose exact source strings contain markup."""
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            rate_row(
+                1,
+                "Markupmab",
+                "PR_M1",
+                MARKUP_TRADE_NAME,
+                trial_id="CT9001",
+                indication="<i>Cancer</i>",
+                x=9,
+                n=90,
+            ),
+            rate_row(
+                2,
+                "Markupmab",
+                "PR_M2",
+                MARKUP_TRADE_NAME,
+                trial_id="CT9002",
+                indication="Inflammation & immunity",
+                x=3,
+                n=40,
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def markup_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    value = source_text_snapshot()
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+def _wait_enhanced(page: Any) -> None:
+    page.wait_for_function("() => document.documentElement.dataset.therapeuticsEnhanced === 'true'")
+    page.wait_for_function("() => document.getElementById('therapeutic-charts')?.hidden === false")
+
+
+@pytest.mark.parametrize(
+    ("engine_name", "scheme"),
+    [("chromium", "light"), ("chromium", "dark"), ("webkit", "light"), ("webkit", "dark")],
+)
+def test_enhanced_focus_highlights_membership_without_navigation(
+    playwright_session: Any,
+    browser: Any,
+    webkit_browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """Focus highlights matching keys at both pinned 390 px profiles, no URL edit."""
+    engine = browser if engine_name == "chromium" else webkit_browser
+    page = phone_page_for(engine, playwright_session, open_page, engine_name, scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    before_url = page.url
+    before_totals = page.locator("#therapeutic-kpi").inner_text()
+
+    page.select_option("#focus-value-trial", "CT0100")
+    page.click("#focus-apply-trial")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.url == before_url
+    assert "trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("#therapeutic-kpi").inner_text() == before_totals
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length === 0"
+    )
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+
+
+def test_unchanged_apply_adds_no_history_and_a_change_adds_exactly_one(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Native filter no-op leaves history alone; a committed mode change adds one."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    history_before = page.evaluate("() => history.length")
+    url_before = page.url
+
+    # Apply the unchanged default presentation: no navigation, no history entry.
+    page.click("#e4-mode-submit")
+    assert page.url == url_before
+    assert page.evaluate("() => history.length") == history_before
+
+    # A committed change navigates once and preserves canonical state.
+    page.check("#filter-comparison-originator-only")
+    page.click("#e4-mode-submit")
+    page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+    assert page.evaluate("() => history.length") == history_before + 1
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+    page.go_back()
+    page.wait_for_url(url_before)
+    assert page.locator("#filter-comparison-both").is_checked()
+
+
+def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
+    browser: Any, open_page: Any, live_server: str, markup_snapshot: Snapshot
+) -> None:
+    """Controlled markup-like source strings render as text, never as markup."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/markupmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#chart-e3 svg").is_visible()
+    assert page.locator("#chart-e5 svg").is_visible()
+
+    # The native disclosure and the chart text keep the literal source string.
+    assert MARKUP_TRADE_NAME in page.locator("#e1-products").inner_text()
+    assert page.locator("#e1-products b").count() == 0
+    page.wait_for_function("() => document.getElementById('chart-e3').textContent.includes('<b>')")
+    assert page.locator("#chart-e3 b, #chart-e3 script, #chart-e5 b").count() == 0
+
+    # The rich-text tooltip is SVG text too, never a parsed HTML tooltip.
+    text_nodes_before = page.locator("#chart-e3 svg text").count()
+    box = page.locator("#chart-e3").bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.6)
+    page.wait_for_function(
+        "(before) => document.querySelectorAll('#chart-e3 svg text').length > before",
+        text_nodes_before,
+    )
+    assert "HUMIRA" in page.locator("#chart-e3").text_content()
+    assert page.locator("#chart-e3 .echarts-tooltip b").count() == 0
+    assert page.evaluate("() => document.querySelectorAll('#chart-e3 script').length") == 0
+
+    # A named selector beside the chart applies the same transient focus token.
+    selectors = page.locator("#chart-selectors button")
+    assert selectors.count() >= 1
+    selectors.first.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert selectors.first.get_attribute("aria-pressed") == "true"
+
+
+def test_no_script_parity_keeps_native_focus_and_hides_charts(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Without scripting the native page keeps focus controls and all panels."""
+    page = page_for(
+        browser, open_page, "light", viewport=PHONE, has_touch=True, java_script_enabled=False
+    )
+    response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert response is not None and response.status == 200
+    assert page.locator("#linked-focus").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#panel-e4").is_visible()
+    assert (
+        page.evaluate("() => 'therapeuticsEnhanced' in document.documentElement.dataset") is False
+    )
+
+
+def test_enhanced_entry_never_reaches_another_origin(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Every resource the enhanced page loads stays on the exact loopback origin."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    origins = page.evaluate(
+        "() => performance.getEntriesByType('resource').map(e => new URL(e.name).origin)"
+    )
+    assert set(origins) == {live_server}
+    assert is_exact_loopback(live_server)
+
+
+def test_enhanced_recovery_offers_one_retry_per_activation(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed data load shows a named recovery and retries only on request."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.abort(),
+    )
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert page.locator("#therapeutic-retry").is_visible()
+    assert page.locator("#panel-e1").is_visible()
+    attempts = []
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.on(
+        "request",
+        lambda request: (
+            attempts.append(request.url) if "/therapeutics/pairmab/data" in request.url else None
+        ),
+    )
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert len([url for url in attempts if "/data" in url]) == 1
+    assert page.locator("#therapeutic-recovery").is_hidden()

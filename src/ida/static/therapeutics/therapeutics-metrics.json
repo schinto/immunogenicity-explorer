@@ -1,7 +1,7 @@
 {
   "gate": "spec 005 revision 2 early installed bundle budget",
-  "node": "v24.22.3",
-  "zlib": "1.3.2.1-motley-285e94b",
+  "node": "v26.12.1",
+  "zlib": "1.3.2.1-motley-456ae73",
   "entry": "src/therapeutics/main.ts",
   "entry_file": "entry.js",
   "entry_url": "/assets/therapeutics/entry.js",
@@ -11,14 +11,14 @@
       "file": "entry.js",
       "url": "/assets/therapeutics/entry.js",
       "lazy": false,
-      "bytes": 510139,
-      "sha256": "e16daddaee77db7d78a3ce58ce659917cc176bf2dc357e3e7bb6e98955f585b0",
-      "gzipBytes": 171907
+      "bytes": 516456,
+      "sha256": "63efda186407b5ea8e68239f891e803a1da204f37c0c335dbf1d909f2bf155ae",
+      "gzipBytes": 174093
     }
   ],
   "css": [],
-  "decodedJsBytes": 510139,
-  "gzipJsBytes": 171907,
+  "decodedJsBytes": 516456,
+  "gzipJsBytes": 174093,
   "decodedCssBytes": 0,
   "caps": {
     "decodedJsBytes": 655360,
@@ -26,8 +26,8 @@
     "decodedCssBytes": 49152
   },
   "headroom": {
-    "decodedJsBytes": 145221,
-    "gzipJsBytes": 57469,
+    "decodedJsBytes": 138904,
+    "gzipJsBytes": 55283,
     "decodedCssBytes": 49152
   },
   "modules": [

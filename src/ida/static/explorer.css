@@ -1215,3 +1215,6 @@ input:focus-visible {
     background: none;
   }
 }
+
+[data-therapeutics-focus-match="true"]{outline:3px solid var(--accent);outline-offset:2px}
+.therapeutic-chart{min-height:280px}
