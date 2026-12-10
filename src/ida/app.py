@@ -50,9 +50,12 @@ from ida.overview import (
 from ida.therapeutics import (
     IdentityIndex,
     InvalidDetailFilters,
+    PublishedAggregates,
+    PublishedAggregatesError,
     build_identity_index,
     detail_controls,
     detail_state,
+    load_published_aggregates,
     parse_detail_query,
     selected_rows,
 )
@@ -259,6 +262,21 @@ def _therapeutic_snapshot() -> tuple[Snapshot | None, JSONResponse | None]:
         return None, _overview_error(503, "therapeutic_evidence_unavailable")
 
 
+def _published_aggregates(snapshot: Snapshot) -> PublishedAggregates | None:
+    """Load E8's separately declared input; any failure is E8-local only.
+
+    The digest pins the source commit and successful verification is memoized.
+    A missing file, wrong digest or structural failure returns none so the E
+    page stays usable and shows only `Published IDC aggregates unavailable`.
+    """
+    try:
+        data_dir = Path(os.environ.get("IDA_DATA_DIR", DEFAULT_DATA_DIR))
+        return load_published_aggregates(snapshot, data_dir)
+    except (PublishedAggregatesError, OSError) as error:
+        logger.error("Published IDC aggregates unavailable: %s", type(error).__name__)
+        return None
+
+
 def _same_origin_with_query(request: Request) -> str:
     """The current same-origin path plus its raw query, for a Retry link.
 
@@ -413,7 +431,7 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
         {
             "entry": entry,
             "filters": filters,
-            "controls": detail_controls(entry, snapshot, filters),
+            "controls": detail_controls(entry, snapshot, filters, _published_aggregates(snapshot)),
             "state": detail_state(rows),
             "exploratory": filters.has_active_filters,
         },

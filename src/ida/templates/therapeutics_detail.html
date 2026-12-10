@@ -570,4 +570,36 @@
 </table>
 <details id="why-e7" class="why-view"><summary aria-label="Why this view? Panel E7 other immunogenicity evidence">Why this view?</summary><p>Each present NAb count keeps its own denominator and is never substituted with the ADA or titer denominator; a missing value stays missing and a zero stays zero, and the source reporting classification is unchanged. This view cannot establish a protective threshold, a causal effect or an ordering. See <a href="/about/methods#methods-terms">Methods: Terms</a> and reporting limitations in IDC reference <a href="/about/methods#ref-1">[1]</a>.</p></details>
 </section>
+<details id="panel-e8" class="e8-panel why-view" aria-labelledby="e8-heading">
+<summary id="e8-heading">E8 Published IDC aggregates{% if p.panels.e8.state != "ready" %} (unavailable){% endif %}</summary>
+<p id="e8-warning" class="design-caveat">Single aggregate values should not be used in isolation because they obscure heterogeneity arising from trial design and cohort context (IDC Discussion).</p>
+{% if p.panels.e8.state != "ready" %}
+<p id="e8-unavailable" role="status">Published IDC aggregates unavailable</p>
+{% else %}
+<p id="e8-published-note">Values are published source percentages shown exactly as reported at their own source scope; they are not recalculated, carry no recomputed x or confidence interval, and never feed the other panels or the KPI line.</p>
+{% if p.panels.e8.diagnostics and (p.panels.e8.diagnostics.missing_product_id or p.panels.e8.diagnostics.unknown_product_id or p.panels.e8.diagnostics.missing_or_mismatched_inn) %}
+<p id="e8-diagnostics" class="design-caveat" data-missing-product-id="{{ p.panels.e8.diagnostics.missing_product_id }}" data-unknown-product-id="{{ p.panels.e8.diagnostics.unknown_product_id }}" data-missing-or-mismatched-inn="{{ p.panels.e8.diagnostics.missing_or_mismatched_inn }}">Source rows without a safe assessed-identity assignment are excluded from these values ({{ p.panels.e8.diagnostics.missing_product_id }} missing product ID, {{ p.panels.e8.diagnostics.unknown_product_id }} unknown product, {{ p.panels.e8.diagnostics.missing_or_mismatched_inn }} missing or disagreeing INN).</p>
+{% endif %}
+{% if p.panels.e8.groups %}
+<table class="evidence-table" id="e8-groups">
+<caption>Deduplicated published aggregates at their own source scope, exposed before therapeutic-naive baseline; a missing or inconsistent cell is shown as unavailable, never zero</caption>
+<thead><tr><th scope="col">Level</th><th scope="col">Source group</th><th scope="col">Exposure partition</th><th scope="col">Published percent</th><th scope="col">Source denominator</th></tr></thead>
+<tbody>
+{% for group in p.panels.e8.groups %}
+<tr class="e8-group-row" data-level="{{ group.level }}" data-group-id="{{ group.group_id }}" data-exposure="{{ group.exposure }}" data-percent="{% if group.percent is not none %}{{ group.percent }}{% endif %}" data-n="{% if group.n is not none %}{{ group.n }}{% endif %}">
+<th scope="row" data-label="Level">{{ group.level }}</th>
+<td data-label="Source group">{{ group.group_id }}</td>
+<td data-label="Exposure partition">{% if group.exposure == "naive" %}Therapeutic-naive baseline (published){% else %}Therapeutic exposed (published){% endif %}</td>
+<td data-label="Published percent">{% if group.percent is none %}<span class="missing-value e8-unavailable-value">unavailable</span>{% else %}{{ "%.2f"|format(group.percent) }}%{% endif %}</td>
+<td data-label="Source denominator">{% if group.n is none %}<span class="missing-value">unavailable</span>{% else %}{{ group.n }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p id="e8-empty">No published aggregate is recorded for this assessed active substance in the current publication scope.</p>
+{% endif %}
+{% endif %}
+</details>
+<details id="why-e8" class="why-view"><summary aria-label="Why this view? Panel E8 published IDC aggregates">Why this view?</summary><p>These are published source aggregates for the whole INN or a named source group, independent of the active E filters and linked selection. They are shown exactly as published at their own level, without a recalculated x, denominator or Wilson interval, and they never feed E1–E7 or the KPI line. A single aggregate obscures heterogeneity from trial design and cohort context, so this view cannot establish an incidence, a pooled rate, an ordering or a clinical recommendation. Traceable to the IDC Discussion and supplement; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a> and <a href="/about/methods#ref-1">IDC reference [1]</a>.</p></details>
 {% endblock %}

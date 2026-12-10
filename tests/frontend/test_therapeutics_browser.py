@@ -27,6 +27,7 @@ from conftest import (
 import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
+from ida.therapeutics import PublishedAggregates, PublishedGroup
 
 pytestmark = pytest.mark.browser
 
@@ -1243,3 +1244,278 @@ def test_e4_e6_zero_reference_line_is_painted_and_contrasts(
     assert e6_zero.locator(".zero-reference-text").inner_text().strip() == "0 pp"
     assert e6_zero.locator(".e6-difference").inner_text().strip() == "0.00 pp (zero)"
     assert "Wilson" not in e6_zero.locator(".e6-difference").inner_text()
+
+
+@pytest.fixture
+def e8_pair_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Dedicated E8 browser fixture: an E5- and E6-eligible Pairmab page.
+
+    A test-local variant of the shared equal-rate snapshot with a second
+    indication category, so the E8 disclosure equality covers a real rendered
+    E5 indication distribution as well as the eligible E6 route contrast.
+    """
+    originator = {
+        "Therapeutic ID": "PR_0003",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_0004",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_0003",
+    }
+
+    def row(
+        index: int,
+        trial: str,
+        arm: str,
+        product: str,
+        route: str,
+        x: int,
+        n: int,
+        indication: str = "Cancer and neoplasms",
+    ) -> ProjectedRow:
+        return make_row(
+            index,
+            "Pairmab",
+            product,
+            "Pair brand",
+            trial_id=trial,
+            arm=arm,
+            route=route,
+            x=x,
+            n=n,
+            indication=indication,
+            therapeutic=originator if product == "PR_0003" else biosimilar,
+        )
+
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            row(1, "CT0100", "A1", "PR_0003", "Subcutaneous", 5, 50),
+            row(2, "CT0100", "A2", "PR_0004", "Subcutaneous", 5, 50),
+            row(3, "CT0100", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(4, "CT0100", "A4", "PR_0004", "Intravenous", 2, 10),
+            row(5, "CT0200", "A1", "PR_0003", "Subcutaneous", 1, 10, "Healthy volunteers"),
+            row(6, "CT0200", "A2", "PR_0004", "Subcutaneous", 2, 10, "Healthy volunteers"),
+            # CT0400 gives E6's own exact-zero route contrast: 10% and 20% on
+            # each route place both medians at exactly 15.00%, so the SC minus
+            # IV difference is exactly zero without any rounding involved.
+            row(7, "CT0400", "A1", "PR_0003", "Subcutaneous", 1, 10),
+            row(8, "CT0400", "A2", "PR_0003", "Subcutaneous", 2, 10),
+            row(9, "CT0400", "A3", "PR_0003", "Intravenous", 1, 10),
+            row(10, "CT0400", "A4", "PR_0003", "Intravenous", 2, 10),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.fixture
+def e8_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
+    """Serve deduplicated published aggregates for the controlled Adalimumab page."""
+    value = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Adalimumab": (
+                PublishedGroup("cohort", "GC1", "exposed", 12.5, 100),
+                PublishedGroup("trial", "GT1", "exposed", 12.5, 100),
+                PublishedGroup("product", "GP1", "exposed", 12.5, 100),
+                PublishedGroup("inn", "GI1", "exposed", 12.5, 100),
+                PublishedGroup("cohort", "GN1", "naive", 3.0, 40),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: value)
+    return value
+
+
+@pytest.fixture
+def e8_pair_published(monkeypatch: pytest.MonkeyPatch) -> PublishedAggregates:
+    """Serve published aggregates for the E6-eligible Pairmab page."""
+    value = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Pairmab": (
+                PublishedGroup("cohort", "GC_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("trial", "GT_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("product", "GP_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("inn", "GI_PAIR", "exposed", 5.0, 50),
+                PublishedGroup("cohort", "GN_PAIR", "naive", 2.0, 30),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: value)
+    return value
+
+
+def _rendered_baseline(page: Any) -> dict[str, str]:
+    """Actual outerHTML of the KPI block and every rendered E1–E7 panel."""
+    return page.evaluate(
+        """() => {
+            const ids = ['therapeutic-kpi', 'panel-e1', 'panel-e2', 'panel-e3',
+                         'panel-e4', 'panel-e5', 'panel-e6', 'panel-e7'];
+            return Object.fromEntries(ids.flatMap((id) => {
+                const node = document.getElementById(id);
+                return node ? [[id, node.outerHTML]] : [];
+            }));
+        }"""
+    )
+
+
+def test_e8_disclosure_keeps_e1_to_e7_and_kpi_on_an_e6_eligible_page(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e8_pair_snapshot: Snapshot,
+    e8_pair_published: PublishedAggregates,
+) -> None:
+    """Opening E8 changes no rendered E1–E7 panel or KPI on a page with E5 and E6."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert response is not None and response.status == 200
+
+    # The fixture genuinely renders the eligible E6 comparison the equality
+    # must cover, including its CT0400 exact-zero route contrast.
+    e6 = page.locator("#panel-e6")
+    assert e6.count() == 1
+    assert e6.is_visible()
+    assert e6.locator("#e6-contrasts").count() == 1
+    assert e6.locator('#e6-contrasts tr[data-trial-id="CT0400"]').count() == 1
+    assert e6.locator('#e6-contrasts tr[data-trial-id="CT0100"]').count() == 1
+
+    # The fixture genuinely renders the eligible E5 indication panel too, so the
+    # equality below protects a real indication distribution, not an absent one.
+    e5 = page.locator("#panel-e5")
+    assert e5.count() == 1
+    assert e5.is_visible()
+    assert e5.locator("#e5-categories").count() == 1
+    assert e5.locator("tbody.e5-group").count() == 2
+    healthy = e5.locator('tbody.e5-group[data-category-label="Healthy volunteers"]')
+    assert healthy.count() == 1
+    assert healthy.get_attribute("data-cohorts") == "2"
+    assert healthy.locator("tr.e5-row").count() == 2
+    assert healthy.locator('tr.e5-row[data-ref="5"]').count() == 1
+    assert e5.locator("tr.e5-row").count() == 10
+
+    panel = page.locator("#panel-e8")
+    assert panel.evaluate("element => element.open") is False
+    assert page.locator("#e8-groups").is_visible() is False
+
+    # The disclosure summary is a real 44 x 44 CSS px touch target at 390 px.
+    summary_box = page.locator("#panel-e8 > summary").bounding_box()
+    assert summary_box is not None
+    assert summary_box["width"] >= 44 and summary_box["height"] >= 44, summary_box
+
+    before = _rendered_baseline(page)
+    # The fixture renders every panel including the eligible E5 and E6; the
+    # equality below must protect both of them.
+    assert set(before) == {
+        "therapeutic-kpi",
+        "panel-e1",
+        "panel-e2",
+        "panel-e3",
+        "panel-e4",
+        "panel-e5",
+        "panel-e6",
+        "panel-e7",
+    }
+
+    page.locator("#panel-e8 > summary").focus()
+    page.keyboard.press("Enter")
+    assert panel.evaluate("element => element.open") is True
+    assert page.locator("#e8-groups").is_visible()
+    assert page.locator("#e8-groups tbody tr").count() == 4
+    assert "5.00%" in page.locator("#e8-groups").inner_text()
+    assert (
+        "Single aggregate values should not be used in isolation"
+        in page.locator("#e8-warning").inner_text()
+    )
+    warning_precedes_values = page.evaluate(
+        """() => {
+            const warning = document.querySelector('#e8-warning');
+            const table = document.querySelector('#e8-groups');
+            return Boolean(
+                warning && table
+                && (warning.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+        }"""
+    )
+    assert warning_precedes_values is True
+
+    after = _rendered_baseline(page)
+    assert after == before
+
+    # Touch opens the disclosure too, and baseline is the only added naive group.
+    page.goto(f"{live_server}/therapeutics/pairmab?baseline=1", wait_until="load")
+    page.locator("#panel-e8 > summary").tap()
+    assert page.locator("#e8-groups").is_visible()
+    baseline_text = page.locator("#e8-groups").inner_text()
+    assert "Therapeutic-naive baseline (published)" in baseline_text
+    assert "2.00%" in baseline_text
+    assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")
+
+
+def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    snapshot: Snapshot,
+    e8_published: PublishedAggregates,
+) -> None:
+    """E8 is a closed disclosure, warns before values and gates naive by baseline."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    response = page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
+    assert response is not None and response.status == 200
+
+    panel = page.locator("#panel-e8")
+    assert panel.evaluate("element => element.open") is False
+    assert page.locator("#e8-groups").is_visible() is False
+
+    # The disclosure summary is a real 44 x 44 CSS px touch target at 390 px.
+    summary_box = page.locator("#panel-e8 > summary").bounding_box()
+    assert summary_box is not None
+    assert summary_box["width"] >= 44 and summary_box["height"] >= 44, summary_box
+
+    page.locator("#panel-e8 > summary").focus()
+    page.keyboard.press("Enter")
+    assert panel.evaluate("element => element.open") is True
+    assert page.locator("#e8-groups").is_visible()
+    assert page.locator("#e8-groups tbody tr").count() == 4
+    assert (
+        "Single aggregate values should not be used in isolation"
+        in page.locator("#e8-warning").inner_text()
+    )
+    warning_precedes_values = page.evaluate(
+        """() => {
+            const warning = document.querySelector('#e8-warning');
+            const table = document.querySelector('#e8-groups');
+            return Boolean(
+                warning && table
+                && (warning.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+        }"""
+    )
+    assert warning_precedes_values is True
+    assert "Therapeutic-naive baseline (published)" not in page.locator("#e8-groups").inner_text()
+
+    page.goto(f"{live_server}/therapeutics/adalimumab?baseline=1", wait_until="load")
+    page.locator("#panel-e8 > summary").tap()
+    assert page.locator("#e8-groups").is_visible()
+    baseline_text = page.locator("#e8-groups").inner_text()
+    assert "Therapeutic-naive baseline (published)" in baseline_text
+    assert "3.00%" in baseline_text
+    assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")

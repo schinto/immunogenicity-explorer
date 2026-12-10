@@ -13,6 +13,9 @@ patching the application's snapshot accessor.
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import ida.app as app_module
+from ida import idc_manifest
 from ida.app import DataUnavailableError, app, get_cohorts
 from ida.data_v2 import (
     CLINICAL_FIELDS,
@@ -34,15 +38,22 @@ from ida.data_v2 import (
 )
 from ida.models import Cohort
 from ida.therapeutics import (
+    PUBLISHED_FIELDS,
+    PUBLISHED_FILE,
+    PUBLISHED_LEVELS,
     IdentityIndex,
     InvalidDetailFilters,
+    PublishedAggregates,
+    PublishedAggregatesError,
     build_identity_index,
     build_therapeutic_projection,
     canonical_query,
     filter_chips,
     inn_slug,
+    load_published_aggregates,
     observation_panel,
     parse_detail_query,
+    project_published_aggregates,
     selected_rows,
     year_key,
 )
@@ -2582,7 +2593,7 @@ def test_every_why_disclosure_names_its_panel() -> None:
         r'id="why-(e\d)" class="why-view"><summary aria-label="([^"]+)"',
         html,
     )
-    assert [panel for panel, _ in names] == ["e1", "e2", "e3", "e4", "e5", "e7"]
+    assert [panel for panel, _ in names] == ["e1", "e2", "e3", "e4", "e5", "e7", "e8"]
     labels = [label for _, label in names]
     assert len(set(labels)) == len(labels)
     for panel, label in names:
@@ -4319,3 +4330,657 @@ def test_e4_modes_do_not_enable_a_successful_data_response() -> None:
     assert response.status_code == 503
     assert response.json() == {"error": "therapeutic_evidence_unavailable"}
     assert not SUCCESS_KEYS.intersection(response.json())
+
+
+# ---------------------------------------------------------------------------
+# E8: published IDC aggregates (AC6)
+# ---------------------------------------------------------------------------
+
+
+def e8_row(
+    gid: str = "G1",
+    *,
+    product_id: str = "PR_REF",
+    inn: str = "Adalimumab",
+    exposure: str = "Therapeutic Exposed",
+    percent: str = "10",
+    count: str = "100",
+    **overrides: str,
+) -> dict[str, str]:
+    """One published E8 source row; every level defaults to the same group/value."""
+    row: dict[str, str] = {
+        "Therapeutic Assessed for ADA ID": product_id,
+        "Therapeutic Assessed for ADA INN Name": inn,
+        "Therapeutic Exposure Status": exposure,
+    }
+    for _, group_column, percent_column, count_column in PUBLISHED_LEVELS:
+        row[group_column] = gid
+        row[percent_column] = percent
+        row[count_column] = count
+    row.update(overrides)
+    return row
+
+
+def published_bytes(rows: list[dict[str, str]]) -> bytes:
+    """Serialize synthetic E8 rows through the real required header."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(PUBLISHED_FIELDS)
+    for row in rows:
+        writer.writerow([row.get(field, "") for field in PUBLISHED_FIELDS])
+    return buffer.getvalue().encode("utf-8")
+
+
+def published_for(snapshot: Snapshot, rows: list[dict[str, str]]) -> PublishedAggregates:
+    """Project synthetic E8 bytes with the production assignment and dedup rules."""
+    return project_published_aggregates(snapshot, published_bytes(rows))
+
+
+def e8_cohort_map(projection: dict) -> dict[str, tuple[object, object]]:
+    """Map each published cohort group ID to its rendered (percent, n) pair."""
+    groups = projection["panels"]["e8"]["groups"]
+    return {
+        group["group_id"]: (group["percent"], group["n"])
+        for group in groups
+        if group["level"] == "cohort"
+    }
+
+
+def test_e8_loader_verifies_digest_structure_and_source_version(tmp_path) -> None:
+    """E8 rejects a wrong digest, absent file, bad header and mismatched version."""
+    payload = published_bytes([e8_row(gid="G_LOAD")])
+    (tmp_path / PUBLISHED_FILE).write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+
+    loaded = load_published_aggregates(
+        snapshot, tmp_path, expected_digests={PUBLISHED_FILE: digest}
+    )
+    assert [group.group_id for group in loaded.groups["Adalimumab"]] == ["G_LOAD"] * 4
+
+    with pytest.raises(PublishedAggregatesError):
+        load_published_aggregates(
+            make_snapshot([make_row(1, "Adalimumab", "PR_REF")]),
+            tmp_path,
+            expected_digests={PUBLISHED_FILE: "0" * 64},
+        )
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    recovered = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    with pytest.raises(PublishedAggregatesError):
+        load_published_aggregates(
+            recovered,
+            empty_dir,
+            expected_digests={PUBLISHED_FILE: digest},
+        )
+    # A failed verification is not cached: fixing the file makes the next call work.
+    (empty_dir / PUBLISHED_FILE).write_bytes(payload)
+    recovered_result = load_published_aggregates(
+        recovered, empty_dir, expected_digests={PUBLISHED_FILE: digest}
+    )
+    assert [group.group_id for group in recovered_result.groups["Adalimumab"]] == ["G_LOAD"] * 4
+
+    bad_payload = b"no-required-headers\n1\n"
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    (bad_dir / PUBLISHED_FILE).write_bytes(bad_payload)
+    with pytest.raises(PublishedAggregatesError):
+        load_published_aggregates(
+            make_snapshot([make_row(1, "Adalimumab", "PR_REF")]),
+            bad_dir,
+            expected_digests={PUBLISHED_FILE: hashlib.sha256(bad_payload).hexdigest()},
+        )
+
+    wrong_version = Snapshot(
+        dataset_version="0.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(make_row(1, "Adalimumab", "PR_REF"),),
+        controlled_values={},
+        column_definitions={},
+    )
+    with pytest.raises(PublishedAggregatesError):
+        load_published_aggregates(
+            wrong_version, tmp_path, expected_digests={PUBLISHED_FILE: digest}
+        )
+
+
+def test_e8_assignment_is_product_first_with_shared_ids_and_exact_diagnostics() -> None:
+    """Missing ID, unknown product and missing/disagreeing INN each count once."""
+    snapshot = make_snapshot(
+        [
+            make_row(1, "Adalimumab", "PR_A"),
+            make_row(2, "Adalimumab", "PR_SHARED"),
+            make_row(3, "Beta", "PR_SHARED"),
+        ]
+    )
+    rows = [
+        e8_row("G_MISSING", product_id="", inn="Adalimumab"),
+        e8_row("G_MISSING_BETA", product_id="", inn="Beta"),
+        e8_row("G_UNKNOWN", product_id="PR_ZZZ", inn="Adalimumab"),
+        e8_row("G_BLANK_INN", product_id="PR_A", inn=""),
+        e8_row("G_DISAGREE", product_id="PR_A", inn="Beta"),
+        e8_row("G_OK_A", product_id="PR_A", inn="Adalimumab"),
+        e8_row("G_SHARED_BETA", product_id="PR_SHARED", inn="Beta"),
+        e8_row("G_SHARED_BLANK", product_id="PR_SHARED", inn=""),
+        e8_row("G_SHARED_A", product_id="PR_SHARED", inn="Adalimumab"),
+    ]
+    published = published_for(snapshot, rows)
+
+    assert published.diagnostics == {
+        "missing_product_id": 2,
+        "unknown_product_id": 1,
+        "missing_or_mismatched_inn": 3,
+    }
+    adalimumab = {group.group_id for group in published.groups["Adalimumab"]}
+    beta = {group.group_id for group in published.groups["Beta"]}
+    assert adalimumab == {"G_OK_A", "G_SHARED_A"}
+    assert beta == {"G_SHARED_BETA"}
+    assert {"G_MISSING", "G_UNKNOWN", "G_BLANK_INN", "G_DISAGREE", "G_SHARED_BLANK"}.isdisjoint(
+        adalimumab | beta
+    )
+
+
+def test_e8_overlapping_faults_count_once_by_product_first_precedence() -> None:
+    """A row with several faults counts once, under the first applicable rule."""
+    snapshot = make_snapshot(
+        [
+            make_row(1, "Adalimumab", "PR_A"),
+            make_row(2, "Beta", "PR_SHARED"),
+            make_row(3, "Adalimumab", "PR_SHARED"),
+        ]
+    )
+    rows = [
+        # A missing product ID outranks an invalid INN on the same row.
+        e8_row("R1", product_id="", inn=""),
+        e8_row("R2", product_id="", inn="Unknown"),
+        # An unknown product ID outranks an invalid INN on the same row.
+        e8_row("R3", product_id="PR_ZZZ", inn=""),
+        e8_row("R4", product_id="PR_ZZZ", inn="Unknown"),
+        # A known product ID leaves only the missing/mismatched INN rule.
+        e8_row("R5", product_id="PR_A", inn=""),
+        e8_row("R6", product_id="PR_A", inn="Beta"),
+        # Boundary whitespace trims to missing before anything else applies.
+        e8_row("R7", product_id="   ", inn="   "),
+        # One valid control row proves product-first assignment still happens.
+        e8_row("R8", product_id="PR_A", inn="Adalimumab"),
+    ]
+    published = published_for(snapshot, rows)
+
+    assert published.diagnostics == {
+        "missing_product_id": 3,
+        "unknown_product_id": 2,
+        "missing_or_mismatched_inn": 2,
+    }
+    assert [
+        (group.level, group.group_id, group.percent, group.n)
+        for group in published.groups["Adalimumab"]
+    ] == [
+        ("cohort", "R8", 10.0, 100),
+        ("trial", "R8", 10.0, 100),
+        ("product", "R8", 10.0, 100),
+        ("inn", "R8", 10.0, 100),
+    ]
+    assert set(published.groups) == {"Adalimumab"}
+
+
+def test_e8_each_level_reads_its_own_source_columns() -> None:
+    """Distinct IDs, percentages and denominators prove no level column swap."""
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    row = e8_row(
+        "G_DEFAULT_IGNORED",
+        cohort_group_id="GC",
+        cohort_ADA="11.5",
+        N_at_max_ADA="101",
+        trial_group_id="GT",
+        trial_ADA="22.5",
+        N_of_trial_ADA="202",
+        PR_group_id="GP",
+        PRID_ADA="33.5",
+        N_of_PRID_ADA="303",
+        INN_group_id="GI",
+        INN_ADA="44.5",
+        N_of_INN_ADA="404",
+    )
+    published = published_for(snapshot, [row])
+
+    assert [
+        (group.level, group.group_id, group.percent, group.n)
+        for group in published.groups["Adalimumab"]
+    ] == [
+        ("cohort", "GC", 11.5, 101),
+        ("trial", "GT", 22.5, 202),
+        ("product", "GP", 33.5, 303),
+        ("inn", "GI", 44.5, 404),
+    ]
+
+
+def test_e8_dedupes_levels_separates_exposures_and_gates_naive() -> None:
+    """Repeated level rows collapse; naive groups appear only with baseline."""
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    rows = [
+        e8_row("GC1", percent="12.5", count="100"),
+        e8_row("GC1", percent="12.5", count="100"),
+        e8_row("GC2", exposure="Therapeutic Naive", percent="3", count="40"),
+    ]
+    published = published_for(snapshot, rows)
+    entry = identity(snapshot).resolve_slug("adalimumab")
+    assert entry is not None
+    off = build_therapeutic_projection(
+        entry, snapshot, parse_detail_query([], entry, snapshot), published
+    )
+    on = build_therapeutic_projection(
+        entry,
+        snapshot,
+        parse_detail_query([("baseline", "1")], entry, snapshot),
+        published,
+    )
+
+    off_groups = off["panels"]["e8"]["groups"]
+    assert [(group["level"], group["exposure"], group["group_id"]) for group in off_groups] == [
+        ("cohort", "exposed", "GC1"),
+        ("trial", "exposed", "GC1"),
+        ("product", "exposed", "GC1"),
+        ("inn", "exposed", "GC1"),
+    ]
+
+    on_groups = on["panels"]["e8"]["groups"]
+    assert len(on_groups) == 8
+    assert len({(g["level"], g["group_id"], g["exposure"]) for g in on_groups}) == 8
+    for level in ("cohort", "trial", "product", "inn"):
+        level_groups = [group for group in on_groups if group["level"] == level]
+        assert [group["exposure"] for group in level_groups] == ["exposed", "naive"]
+        assert [group["group_id"] for group in level_groups] == ["GC1", "GC2"]
+    assert e8_cohort_map(on)["GC1"] == (12.5, 100)
+    assert e8_cohort_map(on)["GC2"] == (3.0, 40)
+
+
+def test_e8_zero_blank_invalid_and_conflicting_cells_are_never_zero() -> None:
+    """A zero stays zero; each blank, invalid or conflicting cell is independent."""
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    rows = [
+        e8_row("GC_ZERO", percent="0", count="40"),
+        e8_row("GC_BLANK", percent="", count="100"),
+        e8_row("GC_INVALID", percent="abc", count="100"),
+        e8_row("GC_CONFLICT", percent="10", count="100"),
+        e8_row("GC_CONFLICT", percent="20", count="100"),
+        e8_row("GC_NBLANK", percent="22", count=""),
+        e8_row("GC_NINVALID", percent="22", count="n/a"),
+        e8_row("GC_NCONFLICT", percent="7.5", count="50"),
+        e8_row("GC_NCONFLICT", percent="7.5", count="60"),
+        e8_row("GC_PCONFLICT_KEEP_N", percent="10", count="100"),
+        e8_row("GC_PCONFLICT_KEEP_N", percent="20", count="100"),
+        e8_row("GC_PKEEP_NCONFLICT", percent="8", count="100"),
+        e8_row("GC_PKEEP_NCONFLICT", percent="8", count="200"),
+    ]
+    published = published_for(snapshot, rows)
+    entry = identity(snapshot).resolve_slug("adalimumab")
+    assert entry is not None
+    projection = build_therapeutic_projection(
+        entry, snapshot, parse_detail_query([], entry, snapshot), published
+    )
+    cohorts = e8_cohort_map(projection)
+
+    assert cohorts["GC_ZERO"] == (0.0, 40)
+    # A blank or invalid percentage never erases a valid denominator.
+    assert cohorts["GC_BLANK"] == (None, 100)
+    assert cohorts["GC_INVALID"] == (None, 100)
+    # A conflicting percentage never erases an identical valid denominator.
+    assert cohorts["GC_CONFLICT"] == (None, 100)
+    assert cohorts["GC_PCONFLICT_KEEP_N"] == (None, 100)
+    # A blank, invalid or conflicting denominator never erases a valid percentage.
+    assert cohorts["GC_NBLANK"] == (22.0, None)
+    assert cohorts["GC_NINVALID"] == (22.0, None)
+    assert cohorts["GC_NCONFLICT"] == (7.5, None)
+    assert cohorts["GC_PKEEP_NCONFLICT"] == (8.0, None)
+
+
+def test_e8_pinned_benralizumab_blank_percent_keeps_source_denominators() -> None:
+    """The pinned naive cohorts keep 559/561/557 denominators with no percentage."""
+    snapshot = make_snapshot([make_row(1, "Benralizumab", "PR_BEN")])
+    rows = [
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A1",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="559",
+        ),
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A2",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="561",
+        ),
+        e8_row(
+            "PR_0062_Therapeutic Naive_CT0355_A3",
+            product_id="PR_BEN",
+            inn="Benralizumab",
+            exposure="Therapeutic Naive",
+            percent="",
+            count="557",
+        ),
+    ]
+    published = published_for(snapshot, rows)
+    entry = identity(snapshot).resolve_slug("benralizumab")
+    assert entry is not None
+    projection = build_therapeutic_projection(
+        entry,
+        snapshot,
+        parse_detail_query([("baseline", "1")], entry, snapshot),
+        published,
+    )
+    cohorts = e8_cohort_map(projection)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A1"] == (None, 559)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A2"] == (None, 561)
+    assert cohorts["PR_0062_Therapeutic Naive_CT0355_A3"] == (None, 557)
+
+
+def test_e8_excluded_row_poisons_only_the_matching_level_group() -> None:
+    """A rejected row sharing a level/group/exposure makes that group unavailable."""
+    snapshot = make_snapshot(
+        [
+            make_row(1, "Adalimumab", "PR_REF"),
+            make_row(2, "Adalimumab", "PR_KNOWN"),
+        ]
+    )
+    clean = published_for(snapshot, [e8_row("GC_SHARED", percent="5", count="80")])
+    poisoned = published_for(
+        snapshot,
+        [
+            e8_row("GC_SHARED", percent="5", count="80"),
+            e8_row(
+                "GC_SHARED",
+                product_id="PR_UNKNOWN",
+                percent="99",
+                count="999",
+                trial_group_id="GC_UNRELATED_TRIAL",
+                PR_group_id="GC_UNRELATED_PRODUCT",
+                INN_group_id="GC_UNRELATED_INN",
+            ),
+        ],
+    )
+
+    entry = identity(snapshot).resolve_slug("adalimumab")
+    assert entry is not None
+    filters = parse_detail_query([], entry, snapshot)
+    clean_projection = build_therapeutic_projection(entry, snapshot, filters, clean)
+    poisoned_projection = build_therapeutic_projection(entry, snapshot, filters, poisoned)
+
+    assert e8_cohort_map(clean_projection)["GC_SHARED"] == (5.0, 80)
+    assert e8_cohort_map(poisoned_projection)["GC_SHARED"] == (None, None)
+    trial_rows = {
+        group["group_id"]: group
+        for group in poisoned_projection["panels"]["e8"]["groups"]
+        if group["level"] == "trial"
+    }
+    assert trial_rows["GC_SHARED"]["percent"] == 5.0
+    assert "GC_UNRELATED_TRIAL" not in trial_rows
+
+
+def test_e8_never_joins_on_row_id_so_different_row_ids_still_dedupe() -> None:
+    """Different source row IDs with valid identity collapse to one source group."""
+    snapshot = make_snapshot([make_row(1, "Adalimumab", "PR_REF")])
+    fields = PUBLISHED_FIELDS + ("IDC Row identifier",)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(fields)
+    for row_id in ("ROW_A", "ROW_B"):
+        row = e8_row("GC_ROWID", percent="7.5", count="60")
+        row["IDC Row identifier"] = row_id
+        writer.writerow([row.get(field, "") for field in fields])
+    published = project_published_aggregates(snapshot, buffer.getvalue().encode("utf-8"))
+
+    assert published.diagnostics == {
+        "missing_product_id": 0,
+        "unknown_product_id": 0,
+        "missing_or_mismatched_inn": 0,
+    }
+    groups = published.groups["Adalimumab"]
+    assert [(group.level, group.group_id, group.percent, group.n) for group in groups] == [
+        ("cohort", "GC_ROWID", 7.5, 60),
+        ("trial", "GC_ROWID", 7.5, 60),
+        ("product", "GC_ROWID", 7.5, 60),
+        ("inn", "GC_ROWID", 7.5, 60),
+    ]
+
+
+def test_e8_failure_is_isolated_and_never_recomputes_e1_to_e7_or_kpi(tmp_path) -> None:
+    """E1–E7 and the KPI line are byte-identical with and without E8."""
+    snapshot = make_snapshot(evidence_rows())
+    entry = identity(snapshot).resolve_slug("adalimumab")
+    assert entry is not None
+    filters = parse_detail_query([], entry, snapshot)
+
+    payload = published_bytes([e8_row("GC_SRC", percent="99", count="7")])
+    published = project_published_aggregates(snapshot, payload)
+    without = build_therapeutic_projection(entry, snapshot, filters)
+    with_e8 = build_therapeutic_projection(entry, snapshot, filters, published)
+
+    for key in ("kpi", "e1", "e2", "e3", "e4", "e5", "e6", "e7"):
+        assert with_e8["panels"][key] == without["panels"][key]
+    assert without["panels"]["e8"] == {
+        "state": "unavailable",
+        "diagnostics": None,
+        "groups": [],
+    }
+    assert with_e8["panels"]["e8"]["state"] == "ready"
+    assert with_e8["panels"]["e8"]["diagnostics"] is not None
+    assert e8_cohort_map(with_e8)["GC_SRC"] == (99.0, 7)
+
+    filtered = build_therapeutic_projection(
+        entry,
+        snapshot,
+        parse_detail_query([("route", "Intravenous")], entry, snapshot),
+        published,
+    )
+    assert filtered["panels"]["e8"] == with_e8["panels"]["e8"]
+
+
+@contextmanager
+def served_e8_route(snapshot: Snapshot) -> Iterator[TestClient]:
+    """Serve a controlled snapshot for a test that exercises the real E8 loader.
+
+    Unlike `served`, this leaves `app._published_aggregates` in place so the
+    production loader reads, digest-verifies and projects `IDA_DATA_DIR`'s E8
+    input. No projection is injected and no loader is stubbed.
+    """
+    original = app_module._verified_v2_snapshot
+
+    def snapshot_accessor() -> Snapshot:
+        return snapshot
+
+    app_module._verified_v2_snapshot = snapshot_accessor
+    try:
+        yield client
+    finally:
+        app_module._verified_v2_snapshot = original
+
+
+def rendered_baseline(html: str) -> str:
+    """Extract the KPI line and every rendered E1–E7 panel from a detail page.
+
+    The slice ends exactly where the E8 disclosure begins, so conditional
+    panels (for example a valid but absent E6) are compared as rendered.
+    """
+    return html[html.index('id="therapeutic-kpi"') : html.index('id="panel-e8"')]
+
+
+def test_e8_route_is_closed_warning_first_and_shows_published_values(tmp_path, monkeypatch) -> None:
+    """The native E8 details stay closed, warn before values and label naive."""
+    snapshot = make_snapshot(evidence_rows())
+    payload = published_bytes(
+        [
+            e8_row("GC_ROUTE", percent="12.5", count="100"),
+            e8_row("GC_HEADLINE", percent="87.65", count="123"),
+            e8_row("GN_ROUTE", exposure="Therapeutic Naive", percent="3", count="40"),
+        ]
+    )
+    data_dir = tmp_path / "e8-route"
+    data_dir.mkdir()
+    (data_dir / PUBLISHED_FILE).write_bytes(payload)
+    monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    with served_e8_route(snapshot) as controlled:
+        html = controlled.get("/therapeutics/adalimumab").text
+        with_baseline = controlled.get("/therapeutics/adalimumab?baseline=1").text
+
+    details_tag = re.search(r'<details id="panel-e8"[^>]*>', html)
+    assert details_tag is not None
+    assert " open" not in details_tag.group(0)
+    segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
+    warning = "Single aggregate values should not be used in isolation"
+    assert warning in segment
+    assert segment.index(warning) < segment.index("12.50%")
+    assert "Published IDC aggregates unavailable" not in segment
+    assert "Wilson" not in segment
+    assert "Therapeutic-naive baseline (published)" not in segment
+    assert "Published percent" in segment and "Source denominator" in segment
+    assert 'id="e8-groups"' in segment
+    assert 'id="panel-e7"' in html
+    # A published aggregate never reaches the headline or any earlier panel.
+    assert "87.65" not in html[: html.index('id="panel-e8"')]
+
+    assert "Therapeutic-naive baseline (published)" in with_baseline
+    assert "3.00%" in with_baseline
+
+
+def test_e8_route_digest_verified_success_shows_published_values(tmp_path, monkeypatch) -> None:
+    """The production loader serves verified published values on the real route."""
+    snapshot = make_snapshot(evidence_rows())
+    payload = published_bytes([e8_row("GC_SUCCESS", percent="12.5", count="100")])
+    data_dir = tmp_path / "e8-success"
+    data_dir.mkdir()
+    (data_dir / PUBLISHED_FILE).write_bytes(payload)
+    monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    with served_e8_route(snapshot) as controlled:
+        response = controlled.get("/therapeutics/adalimumab")
+
+    assert response.status_code == 200
+    html = response.text
+    segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
+    assert "Published IDC aggregates unavailable" not in segment
+    assert 'id="e8-groups"' in segment
+    assert "12.50%" in segment
+    assert "GC_SUCCESS" in segment
+
+
+def e5_e6_snapshot() -> Snapshot:
+    """The Pairmab fixture with two indication categories for an eligible E5.
+
+    `pair_rows` keeps one exact indication category, so E5 stays conditional and
+    absent. This dedicated variant moves CT0200's four exposed cohorts to a
+    second category without changing any derived field, so E5 renders alongside
+    the existing E4/E6 comparisons.
+    """
+    rows = pair_rows()
+    for row in rows:
+        if row.source_index in {5, 6, 7, 8}:
+            row.clinical["Disease Indication Category"] = "Healthy volunteers"
+    return make_snapshot(rows)
+
+
+def test_e8_route_corrupt_and_missing_bytes_keep_e1_to_e7_and_kpi(tmp_path, monkeypatch) -> None:
+    """Digest-mismatched and absent E8 bytes show the E8 gap only, HTTP 200.
+
+    The snapshot has an eligible E5 indication panel and an eligible E6
+    comparison, so the rendered equality covers every E1–E7 panel rather than
+    an empty conditional one.
+    """
+    snapshot = e5_e6_snapshot()
+    entry = pair_entry(snapshot)
+    unfiltered = build_therapeutic_projection(
+        entry, snapshot, parse_detail_query([], entry, snapshot)
+    )["panels"]
+    assert unfiltered["e5"] is not None
+    assert unfiltered["e6"] is not None
+    payload = published_bytes(
+        [e8_row("GC_SUCCESS", product_id="PR_REF", inn="Pairmab", percent="41.75", count="321")]
+    )
+
+    success_dir = tmp_path / "e8-success"
+    success_dir.mkdir()
+    (success_dir / PUBLISHED_FILE).write_bytes(payload)
+
+    corrupt_dir = tmp_path / "e8-corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / PUBLISHED_FILE).write_bytes(payload[:-8] + b"tampered")
+
+    missing_dir = tmp_path / "e8-missing"
+    missing_dir.mkdir()
+
+    monkeypatch.setitem(idc_manifest.FILES, PUBLISHED_FILE, hashlib.sha256(payload).hexdigest())
+
+    responses: dict[str, str] = {}
+    for name, directory in (
+        ("success", success_dir),
+        ("corrupt", corrupt_dir),
+        ("missing", missing_dir),
+    ):
+        monkeypatch.setenv("IDA_DATA_DIR", str(directory))
+        with served_e8_route(snapshot) as controlled:
+            response = controlled.get("/therapeutics/pairmab")
+        assert response.status_code == 200
+        responses[name] = response.text
+
+    success_baseline = rendered_baseline(responses["success"])
+    success_segment = responses["success"][
+        responses["success"].index('id="panel-e8"') : responses["success"].index('id="why-e8"')
+    ]
+    assert 'id="e8-groups"' in success_segment
+    assert "41.75%" in success_segment
+    assert "GC_SUCCESS" in success_segment
+    assert "41.75%" not in success_baseline
+    assert "GC_SUCCESS" not in success_baseline
+
+    # Every rendered E1–E7 panel, including the eligible E5 indication panel and
+    # the eligible E6 comparison, is present with its expected content in all
+    # three paths.
+    e5_segments: dict[str, str] = {}
+    for name, html in responses.items():
+        assert 'id="therapeutic-kpi"' in html, name
+        for panel_id in ("panel-e1", "panel-e2", "panel-e3", "panel-e4"):
+            assert f'id="{panel_id}"' in html, name
+        assert 'id="panel-e5"' in html, name
+        e5_segment = html[html.index('id="panel-e5"') : html.index('id="panel-e6"')]
+        e5_segments[name] = e5_segment
+        assert 'id="e5-categories"' in e5_segment, name
+        assert 'data-category-label="Healthy volunteers"' in e5_segment, name
+        assert 'data-category-label="Cancer and neoplasms"' in e5_segment, name
+        assert e5_segment.count('class="e5-group"') == 2, name
+        assert e5_segment.count('class="e5-row"') == 11, name
+        assert 'data-category-key="Healthy volunteers"' in e5_segment, name
+        assert 'data-cohorts="4"' in e5_segment, name
+        assert 'data-category-key="Cancer and neoplasms"' in e5_segment, name
+        assert 'data-cohorts="7"' in e5_segment, name
+
+        assert 'id="panel-e6"' in html, name
+        assert 'id="e7-cohorts"' in html, name
+        e6_segment = html[html.index('id="panel-e6"') : html.index('id="panel-e7"')]
+        assert 'id="e6-contrasts"' in e6_segment, name
+        assert 'data-trial-id="CT0100"' in e6_segment, name
+        assert 'data-sc="1,2"' in e6_segment, name
+        assert 'data-iv="3,4"' in e6_segment, name
+        assert "2 / 20" in e6_segment, name
+        assert "3 / 9" in e6_segment, name
+        assert 'data-label="SC median (%)"' in e6_segment, name
+        assert 'class="e6-difference"' in e6_segment, name
+
+    # The rendered E5 indication panel is identical in success and both failures.
+    assert e5_segments["success"] == e5_segments["corrupt"] == e5_segments["missing"]
+
+    for failure in ("corrupt", "missing"):
+        html = responses[failure]
+        # Only the E8 gap is shown; the page and every other panel stay intact.
+        segment = html[html.index('id="panel-e8"') : html.index('id="why-e8"')]
+        assert "Published IDC aggregates unavailable" in segment
+        assert 'id="e8-groups"' not in segment
+        assert "41.75%" not in segment
+        assert "GC_SUCCESS" not in segment
+        assert rendered_baseline(html) == success_baseline, failure
