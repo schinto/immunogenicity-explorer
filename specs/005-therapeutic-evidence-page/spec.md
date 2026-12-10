@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 2 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-10 |
 
 Revision 2 updates the E JavaScript budget and its evidence protocol relative to [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/82dd4a358e02b821ba4d69ebe342f301f8bb3700/specs/005-therapeutic-evidence-page/spec.md). It also documents existing native source-text rendering, E1 label representation, and E8 input handling from Slices 1–4. The pinned stack, required chart modules, CSS, data, timing, and scientific and interaction contracts are unchanged by these clarifications.
 
