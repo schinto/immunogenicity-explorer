@@ -228,6 +228,30 @@
   let lastRequestedSearch: string | null = null;
   let summaryConflict = false;
   let themeScheme = "light";
+  // Spec 005 slice 3: server-owned INN to evidence-URL map embedded in the
+  // shell. Reading it adds no request and no wire field to the overview JSON;
+  // only canonical same-origin destinations from the shared resolver are kept.
+  let therapeuticLinks: Record<string, string> = {};
+  function readTherapeuticLinks(): Record<string, string> {
+    const node = document.getElementById("therapeutic-link-context");
+    if (!node) return {};
+    try {
+      const parsed = JSON.parse(node.textContent || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const links: Record<string, string> = {};
+      for (const [inn, href] of Object.entries(parsed)) {
+        if (typeof inn === "string" && typeof href === "string" && href.startsWith("/therapeutics/")) {
+          links[inn] = href;
+        }
+      }
+      return links;
+    } catch {
+      return {};
+    }
+  }
+  onMount(() => {
+    therapeuticLinks = readTherapeuticLinks();
+  });
 
   // Chart-data tables are native disclosures that start closed. Their rows are
   // only mounted while open, so a closed disclosure exposes no row actions to
@@ -2988,10 +3012,10 @@
           </div>
             <table id="c4-contrasts-table">
               <caption>Within-trial SC minus IV median differences in percentage points</caption>
-              <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th></tr></thead>
+              <thead><tr><th scope="col">Trial</th><th scope="col">INN</th><th scope="col">ADA target</th><th scope="col">SC arms</th><th scope="col">IV arms</th><th scope="col">SC median</th><th scope="col">IV median</th><th scope="col">Difference (pp)</th><th scope="col">Group note</th></tr></thead>
               <tbody>
                 {#each summary.panels.c4.contrasts as contrast}
-                  <tr data-trial={contrast.trial_id} data-inn={contrast.inn} data-ada-target={contrast.ada_target}><th scope="row">{contrast.trial_id}</th><td>{contrast.inn}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td></tr>
+                  <tr data-trial={contrast.trial_id} data-inn={contrast.inn} data-ada-target={contrast.ada_target}><th scope="row">{contrast.trial_id}</th><td>{#if therapeuticLinks[contrast.inn]}<a class="inn-evidence-link" href={therapeuticLinks[contrast.inn]} aria-label={`${contrast.inn} — therapeutic evidence`}>{contrast.inn}</a>{:else}{contrast.inn}{/if}</td><td>{contrast.ada_target}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.sc) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{#if detailsPhase === "ready"}{#each observationsFor(contrast.iv) as observation}<div>{armContext(observation)}{#if observation.source_href}<a href={observation.source_href} target="_blank" rel="noopener noreferrer">{sourceText(observation)}{@render newTabCue()}</a>{:else}{sourceText(observation)}{/if}</div>{/each}{/if}</td><td>{formatPct(contrast.sc_median_pct)}</td><td>{formatPct(contrast.iv_median_pct)}</td><td>{formatNumber(contrast.difference_pp)}</td><td class="c4-group-note">{#if contrast.all_small}<span class="small-group-label">Small cohorts (all arms n &lt; 10)</span>{:else}<span class="not-small-group">Not all arms below 10 patients</span>{/if}</td></tr>
                 {/each}
               </tbody>
             </table>

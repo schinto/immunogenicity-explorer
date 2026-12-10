@@ -3,17 +3,17 @@
   "node": "v24.22.3",
   "zlib": "1.3.2.1-motley-285e94b",
   "entry": "src/main.ts",
-  "entry_file": "entry-Cb8bmbcv.js",
-  "entry_url": "/assets/overview/entry-Cb8bmbcv.js",
+  "entry_file": "entry-CDmokfaD.js",
+  "entry_url": "/assets/overview/entry-CDmokfaD.js",
   "files": [
     {
       "key": "src/main.ts",
-      "file": "entry-Cb8bmbcv.js",
-      "url": "/assets/overview/entry-Cb8bmbcv.js",
+      "file": "entry-CDmokfaD.js",
+      "url": "/assets/overview/entry-CDmokfaD.js",
       "lazy": false,
-      "bytes": 647997,
-      "gzipBytes": 210256,
-      "sha256": "a925e1b9d1c7eaa3b432f71367a53f3725d554c86011eccf4665626c591cb97c"
+      "bytes": 649074,
+      "gzipBytes": 210593,
+      "sha256": "f9bcd9444a4360e4a2e5e2faf4fb27a8c9c60451a5cc31f330c5217ea824d0cb"
     }
   ],
   "css": [
@@ -26,8 +26,8 @@
       "sha256": "e11cc8467608f9c084f5f60ec99787a114f4240bedc1d3f17295ea8e6f6e619c"
     }
   ],
-  "decodedJsBytes": 647997,
-  "gzipJsBytes": 210256,
+  "decodedJsBytes": 649074,
+  "gzipJsBytes": 210593,
   "decodedCssBytes": 14001,
   "caps": {
     "decodedJsBytes": 655360,
@@ -36,10 +36,10 @@
   },
   "modules": [
     "\u0000rolldown/runtime.js",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_809f8594/frontend/overview/src/App.svelte",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_809f8594/frontend/overview/src/App.svelte?svelte&type=style&lang.css",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_809f8594/frontend/overview/src/charts.ts",
-    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_809f8594/frontend/overview/src/main.ts",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_09ee70d5/frontend/overview/src/App.svelte",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_09ee70d5/frontend/overview/src/App.svelte?svelte&type=style&lang.css",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_09ee70d5/frontend/overview/src/charts.ts",
+    "/opt/data/projects/immunogenicity-explorer/.worktrees/t_09ee70d5/frontend/overview/src/main.ts",
     "echarts/lib/animation/basicTransition.js",
     "echarts/lib/chart/bar/BarSeries.js",
     "echarts/lib/chart/bar/BarView.js",

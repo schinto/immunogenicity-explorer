@@ -724,9 +724,66 @@ input:focus-visible {
 /* Spec 005 slice 1: every directory/detail control is a real 44 x 44 CSS px
  * touch target at the 390 px phone width, including checkbox labels, result
  * links, active-filter chips and recovery actions. */
+/* Spec 005 slice 3: native E4 presentation control. A radio group is a real
+ * touch target per mode, so both mode choice and submission are operable
+ * without a scripted select and without client JavaScript. */
+#e4-mode-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 16px;
+  margin: 0 0 20px;
+  padding: 16px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+#e4-mode-form .mode-field {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+#e4-mode-form legend {
+  padding: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.mode-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--outline);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.mode-option:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  font-weight: 600;
+}
+
+.mode-option input {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
 #directory-search button,
 #therapeutic-search button,
-#therapeutic-filters button {
+#therapeutic-filters button,
+#e4-mode-form button {
   min-height: 44px;
   min-width: 44px;
   padding: 0 16px;
@@ -742,7 +799,8 @@ input:focus-visible {
 #directory-search input,
 #therapeutic-search input,
 #therapeutic-filters input[type="number"],
-#therapeutic-filters select {
+#therapeutic-filters select,
+#e4-mode-form select {
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--outline);
@@ -789,6 +847,7 @@ input:focus-visible {
 
   #directory-search button,
   #therapeutic-filters button,
+  #e4-mode-form button,
   #therapeutic-filters .reset-link {
     justify-self: start;
   }
@@ -895,6 +954,63 @@ input:focus-visible {
   display: block;
   color: var(--text-secondary);
   font-size: 13px;
+}
+
+/* Spec 005 slice 3: shared "all arms small" presentation and E4/E6 zero line. */
+.small-group-label {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.not-small-group {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.e4-zero,
+.e4-difference,
+.e6-difference {
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-zero {
+  font-weight: 600;
+}
+
+.zero-reference {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 8px;
+  vertical-align: middle;
+}
+
+.zero-line {
+  display: inline-block;
+  width: 24px;
+  height: 2px;
+  background: var(--text);
+}
+
+.zero-reference-text {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-product,
+.e6-arm-id {
+  font-variant-numeric: tabular-nums;
+}
+
+.e6-arm {
+  display: inline;
+}
+
+.e4-arm-id {
+  font-weight: 600;
 }
 
 .source-type {

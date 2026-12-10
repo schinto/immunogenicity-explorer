@@ -16,6 +16,7 @@ import csv
 import gzip
 import hashlib
 import io
+import json
 import math
 import re
 from collections.abc import Iterator, Sequence
@@ -3044,3 +3045,47 @@ def test_overview_shell_links_the_manifest_stylesheet() -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0].strip() == "text/css"
     assert len(response.content) > 0
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 3: Overview evidence links alongside known INNs
+# ---------------------------------------------------------------------------
+
+
+def test_overview_shell_embeds_the_bounded_server_resolver_map(
+    monkeypatch: pytest.MonkeyPatch, overview_data_dir: Path
+) -> None:
+    """The shell carries exactly the linkable INN map, not a second wire field."""
+    from ida.therapeutics import build_identity_index
+
+    _prepare(monkeypatch, overview_data_dir)
+    html = client.get("/overview").text
+
+    match = re.search(r'<div id="therapeutic-link-context" hidden>(.*?)</div>', html, re.S)
+    assert match is not None
+    links = json.loads(match.group(1))
+
+    index = build_identity_index(load_snapshot(overview_data_dir))
+    assert links == {entry.inn: entry.href for entry in index.entries}
+    assert len(links) == len(index.entries)
+    assert len(links) == len(set(links))
+    for inn, href in links.items():
+        assert inn == inn.strip()
+        assert href == index.href_for_inn(inn)
+        assert href.startswith("/therapeutics/")
+        assert "//" not in href and "?" not in href and "#" not in href
+
+    # The map must not become a second script or an overview wire field.
+    assert len(re.findall(r"<script\b", html)) == 1
+    payload = _data().json()
+    assert "href" not in json.dumps(payload["panels"]["c4"])
+    assert "therapeutic" not in json.dumps(payload["panels"]["c4"])
+
+
+def test_overview_shell_keeps_working_without_an_identity_snapshot() -> None:
+    """An unavailable snapshot removes the optional links, never the shell."""
+    html = client.get("/overview")
+    assert html.status_code == 200
+    assert 'id="overview-dashboard"' in html.text
+    assert "therapeutic-link-context" not in html.text
+    assert "no-script-notice" in html.text

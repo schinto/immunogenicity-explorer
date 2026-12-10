@@ -2996,6 +2996,14 @@ def test_source_links_activate_only_the_fixed_stubbed_destinations(
             for index in range(page.locator(surface).count()):
                 anchor = page.locator(surface).nth(index)
                 href = anchor.get_attribute("href")
+                if "inn-evidence-link" in (anchor.get_attribute("class") or ""):
+                    # Spec 005 slice 3: the INN itself is a canonical internal
+                    # evidence link, not an external source destination. It must
+                    # not present as a new-tab/external anchor.
+                    assert href == "/therapeutics/alpha", href
+                    assert anchor.get_attribute("target") in (None, ""), href
+                    assert anchor.get_attribute("rel") in (None, ""), href
+                    continue
                 assert href in SOURCE_DESTINATIONS.values(), href
                 with page.expect_popup() as popup_info:
                     anchor.click()
@@ -11824,3 +11832,94 @@ def test_overview_external_links_paint_a_local_new_tab_cue(
     assert named.count() >= 1
     assert loopback_guard.blocked == []
     page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 3: canonical INN evidence links and the shared C4 label
+# ---------------------------------------------------------------------------
+
+
+def test_c4_inn_evidence_links_and_all_arms_small_label(
+    chromium_browser: Any,
+    overview_server: str,
+    tmp_path: Path,
+) -> None:
+    """C4 links each known INN from the server map and marks all-small groups."""
+    directory = tmp_path / "c4-links"
+    directory.mkdir()
+    rows = [
+        _clinical(
+            **{
+                "Trial ID": "CT3001",
+                "IDC Row identifier": "CT3001_A1_001",
+                "Number of Patients analyzed for ADA": "9",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "11.1",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT3001",
+                "IDC Row identifier": "CT3001_A2_001",
+                "Therapeutic Route of Administration": "Intravenous",
+                "Number of Patients analyzed for ADA": "8",
+                "Number of ADA+ patients": "2",
+                "Frequency of ADA+ patients": "25",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT3002",
+                "IDC Row identifier": "CT3002_A1_001",
+                "Number of Patients analyzed for ADA": "20",
+                "Number of ADA+ patients": "10",
+                "Frequency of ADA+ patients": "50",
+            }
+        ),
+        _clinical(
+            **{
+                "Trial ID": "CT3002",
+                "IDC Row identifier": "CT3002_A2_001",
+                "Therapeutic Route of Administration": "Intravenous",
+                "Number of Patients analyzed for ADA": "9",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "11.1",
+            }
+        ),
+    ]
+    with _scoped_dataset(directory, rows):
+        page = open_page(chromium_browser)
+        page.set_viewport_size(PHONE_VIEWPORT)
+        collected = collectors(page)
+        page.goto(f"{overview_server}/overview", wait_until="load")
+        wait_ready(page)
+        open_chart_data(page, "c4-contrasts-data")
+        page.wait_for_selector("#c4-contrasts-table")
+
+        links = page.locator("#c4-contrasts-table a.inn-evidence-link")
+        assert links.count() == 2
+        assert [text.strip() for text in links.all_inner_texts()] == ["Alpha", "Alpha"]
+        for index in range(links.count()):
+            assert links.nth(index).get_attribute("href") == "/therapeutics/alpha"
+            assert links.nth(index).get_attribute("aria-label") == "Alpha — therapeutic evidence"
+
+        notes = [
+            text.strip()
+            for text in page.locator("#c4-contrasts-table .c4-group-note").all_inner_texts()
+        ]
+        assert notes == [
+            "Small cohorts (all arms n < 10)",
+            "Not all arms below 10 patients",
+        ]
+        label = page.locator("#c4-contrasts-table .small-group-label")
+        assert label.count() == 1
+        assert label.inner_text().strip() == "Small cohorts (all arms n < 10)"
+
+        # The embedded link map adds no request: the only overview traffic is
+        # the existing summary and observation stages.
+        therapeutics_requests = [url for url in collected["requests"] if "/therapeutics" in url]
+        assert therapeutics_requests == []
+
+        with page.expect_navigation(wait_until="load"):
+            links.first.click()
+        assert page.url.endswith("/therapeutics/alpha")
