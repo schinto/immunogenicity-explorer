@@ -350,6 +350,32 @@ REGISTRATION_CONTROLS = {
     "svg": "SVGRenderer",
 }
 
+#: The registry/model state each pinned control reports when only its target is
+#: missing. These readings come from the control's own ECharts state on the
+#: ordinary page, so the untouched registrations stay corroborated instead of
+#: being covered by an accepted-missing branch. BarChart and SVGRenderer are the
+#: two whose missing model aborts the evidence chart itself, so their readings
+#: record the unusable series/painter while the other four installers still ran.
+CONTROL_REGISTRY = {
+    "bar": {"series": [], "grid": False, "tooltip": False, "painter": "svg", "error": True},
+    "scatter": {"series": ["bar"], "grid": True, "tooltip": True, "painter": "svg", "error": False},
+    "grid": {
+        "series": ["bar", "scatter"],
+        "grid": True,
+        "tooltip": True,
+        "painter": "svg",
+        "error": False,
+    },
+    "tooltip": {
+        "series": ["bar", "scatter"],
+        "grid": True,
+        "tooltip": False,
+        "painter": "svg",
+        "error": False,
+    },
+    "svg": {"series": [], "grid": False, "tooltip": False, "painter": None, "error": True},
+}
+
 #: Reads the record of install calls the real emitted entry already made.
 #: `import(entry_url)` resolves to the module instance the page loaded, so this
 #: is the ordinary page's registration state, not a fresh or test-only entry.
@@ -369,28 +395,28 @@ def registration_evidence(page: Any) -> dict[str, Any]:
     return page.evaluate(REGISTRATION_EVIDENCE_SCRIPT, therapeutics_entry_url())
 
 
-def assert_registration_evidence(
-    evidence: dict[str, Any], *, expected_missing: frozenset[str] = frozenset()
-) -> None:
+def assert_registration_evidence(evidence: dict[str, Any]) -> None:
     """The one registration assertion shared by the positive and negative cases.
 
-    Every required installer is reported individually. A missing registration
-    is rejected for that particular module; the other four must still be
-    recorded active, so no generic startup or build failure can pass. When no
-    registration is missing the ECharts registry/model must also corroborate
-    every entry, including the SVG painter and the Cartesian grid.
+    Every required installer is reported individually and none may be missing:
+    there is no accepted-missing parameter, so an inactive registration can
+    never pass this assertion. The ECharts registry/model must also corroborate
+    every entry, including the SVG painter and the Cartesian grid, so no
+    generic startup or build failure can pass either.
     """
     assert not evidence.get("missingExport"), "the served entry exposes no registration record"
     installers = evidence["installers"]
     assert set(installers) == set(THERAPEUTICS_REQUIRED_REGISTRATIONS)
     missing = {name for name in THERAPEUTICS_REQUIRED_REGISTRATIONS if not installers[name]}
-    assert missing == set(expected_missing), (missing, expected_missing)
-    if not expected_missing:
-        assert "bar" in evidence["series"], evidence
-        assert "scatter" in evidence["series"], evidence
-        assert evidence["grid"] is True, evidence
-        assert evidence["tooltip"] is True, evidence
-        assert evidence["painter"] == "svg", evidence
+    if missing:
+        # Reject with the exact set of inactive registrations, so the negative
+        # controls can assert which registration the assertion rejected.
+        raise AssertionError(missing)
+    assert "bar" in evidence["series"], evidence
+    assert "scatter" in evidence["series"], evidence
+    assert evidence["grid"] is True, evidence
+    assert evidence["tooltip"] is True, evidence
+    assert evidence["painter"] == "svg", evidence
 
 
 def test_the_served_entry_registers_all_five_modules_on_the_ordinary_page(
@@ -428,9 +454,13 @@ def test_conditional_registration_production_control_is_rejected(
     only when `typeof document === "undefined"` or an unset dataset flag is
     true, so it is inactive on the ordinary page while the Node build stage (no
     document) still sees it. The ordinary detail page is served unchanged; only
-    the entry response is the production variant. No generic failure counts:
-    the page must load, execute the entry, and report the other four modules
-    active.
+    the entry response is the production variant.
+
+    The very same positive assertion runs on the control's evidence with no
+    expected-missing override, and it must reject for exactly that one
+    registration. The other four installers and the observable registry/model
+    corroboration are asserted independently, so a generic navigation, startup
+    or build failure cannot pass.
     """
     target = REGISTRATION_CONTROLS[control]
     directory = REGISTRATION_FIXTURES / control
@@ -448,34 +478,65 @@ def test_conditional_registration_production_control_is_rejected(
     assert len(body) == metadata["entryBytes"]
     assert hashlib.sha256(body).hexdigest() == metadata["entrySha256"]
 
+    # The served page keeps pointing at the one manifest-selected entry; the
+    # control only replaces the bytes that URL returns.
+    bundle = therapeutics_bundle()
+    entry_url = therapeutics_entry_url()
+    assert entry_url == bundle["entry_url"]
+
     page = page_for(browser, open_page, "light", viewport={"width": 1440, "height": 900})
     page_errors: list[str] = []
+    entry_requests: list[str] = []
+
+    def serve_control(route: Any) -> None:
+        entry_requests.append(route.request.url)
+        route.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=body)
+
     page.on("pageerror", lambda error: page_errors.append(str(error)))
-    page.route(
-        f"**{therapeutics_entry_url()}",
-        lambda route: route.fulfill(
-            status=200,
-            content_type="text/javascript; charset=utf-8",
-            body=body,
-        ),
-    )
+    page.route(f"**{entry_url}", serve_control)
 
     response = page.goto(f"{live_server}/therapeutics/adalimumab", wait_until="load")
     assert response is not None and response.status == 200
-    # The negative reaches the same ordinary detail page and executes its
-    # progressive enhancement; only the one registration is inactive.
+    # The negative reaches the same ordinary detail page, loads that page's
+    # single manifest entry and executes its progressive enhancement.
     assert page.locator("#panel-e1").is_visible()
     assert page.locator("#panel-e2").is_visible()
     page.wait_for_function("() => document.documentElement.dataset.therapeuticsEnhanced === 'true'")
+    assert entry_url in page.content()
+    assert entry_requests, "the ordinary page never requested the manifest entry"
+    requested = {url.split("?", 1)[0] for url in entry_requests}
+    assert all(url.endswith(entry_url) for url in requested), requested
     assert page_errors == []
 
     evidence = registration_evidence(page)
-    assert_registration_evidence(evidence, expected_missing=frozenset({target}))
+    # The other four registrations are recorded active on this same page.
+    assert set(evidence["installers"]) == set(THERAPEUTICS_REQUIRED_REGISTRATIONS)
+    assert evidence["installers"] == {
+        name: name != target for name in THERAPEUTICS_REQUIRED_REGISTRATIONS
+    }
+    # Independent registry/model corroboration of the untouched registrations.
+    # Bar and SVG are the two controls whose missing model makes ECharts abort
+    # the evidence chart, so what remains observable there is that the chart
+    # family/painter is unusable while the renderer/other four still work.
+    registry = CONTROL_REGISTRY[control]
+    assert evidence["series"] == registry["series"], evidence
+    assert evidence["grid"] is registry["grid"], evidence
+    assert evidence["tooltip"] is registry["tooltip"], evidence
+    assert evidence["painter"] == registry["painter"], evidence
+    assert (evidence.get("error") is not None) is registry["error"], evidence
+
+    # The unchanged positive assertion rejects this fixture for exactly the
+    # targeted registration; absence is never a passing result.
+    with pytest.raises(AssertionError) as rejection:
+        assert_registration_evidence(evidence)
+    assert rejection.value.args[0] == {target}
+
     if target == "GridComponent":
-        # ScatterChart still installs the transitive simple grid, so working
-        # axes exist: the explicit GridComponent evidence must reject anyway.
-        assert evidence["grid"] is True
-        assert {"bar", "scatter"} <= set(evidence["series"])
+        # ScatterChart still installs the transitive simple grid, so the bar and
+        # scatter series paint against working Cartesian axes; the explicit
+        # GridComponent evidence must reject regardless.
+        assert evidence["grid"] is True, evidence
+        assert {"bar", "scatter"} <= set(evidence["series"]), evidence
     page.close()
 
 
