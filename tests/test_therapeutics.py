@@ -5315,3 +5315,67 @@ def test_native_focus_offers_and_marks_an_actual_multi_year_range(
     assert f"Focus: year = {token}" in page.text
     assert re.search(rf'<option value="{re.escape(token)}"', page.text)
     assert 'data-therapeutics-focus-match="true"' in page.text
+
+
+def test_native_focus_marks_e4_arms_and_e6_contrast_constituents() -> None:
+    """Every composite mark is judged by its own constituent references, no JS.
+
+    A product focus covers exactly one arm of each pair, so the pair row is a
+    partial membership while the matching arm span is a full member and the
+    other arm span a nonmember. The E6 contrast row carries the union of its
+    SC and IV arms as its own references.
+    """
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        page = controlled.get("/therapeutics/pairmab?focus_kind=product&focus_value=PR_BIO")
+    assert page.status_code == 200
+    html = page.text
+
+    biosimilar_spans = re.findall(r'<span class="e4-product" data-product-id="PR_BIO"[^>]*>', html)
+    reference_spans = re.findall(r'<span class="e4-product" data-product-id="PR_REF"[^>]*>', html)
+    assert biosimilar_spans and reference_spans
+    for span in biosimilar_spans:
+        assert 'data-focus-refs="' in span
+        assert 'data-therapeutics-focus-match="true"' in span
+    for span in reference_spans:
+        assert 'data-focus-refs="' in span
+        assert 'data-therapeutics-focus-match="none"' in span
+
+    pair_rows = re.findall(r'<tr class="e4-pair-row"[^>]*>', html)
+    assert pair_rows
+    for row in pair_rows:
+        assert 'data-therapeutics-focus-match="partial"' in row
+
+    contrast_rows = re.findall(r'<tr class="e6-contrast-row"[^>]*>', html)
+    assert contrast_rows
+    for row in contrast_rows:
+        refs = re.search(r'data-focus-refs="([^"]*)"', row)
+        assert refs is not None and refs.group(1)
+        sc = re.search(r'data-sc="([^"]*)"', row).group(1)
+        iv = re.search(r'data-iv="([^"]*)"', row).group(1)
+        expected = [part for part in (sc + "," + iv).split(",") if part]
+        assert refs.group(1).split(",") == expected
+
+
+def test_native_unchanged_apply_is_a_redirect_that_replaces_the_entry() -> None:
+    """An unchanged native Apply answers 303 to the same canonical URL.
+
+    The browser replaces the submitted entry with the redirect target, so the
+    no-op adds no history entry and Back reaches the preceding destination. A
+    committed change lands on its canonical URL with exactly one new entry.
+    """
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        unchanged = controlled.get(
+            "/therapeutics/pairmab?comparison=both&product=&indication=&route=&year_from=&year_to=",
+            follow_redirects=False,
+        )
+        changed = controlled.get(
+            "/therapeutics/pairmab?comparison=head-to-head", follow_redirects=False
+        )
+        blank_fields = controlled.get("/therapeutics/pairmab?product=", follow_redirects=False)
+    assert unchanged.status_code == 303
+    assert unchanged.headers["location"] == "/therapeutics/pairmab"
+    assert blank_fields.status_code == 303
+    assert blank_fields.headers["location"] == "/therapeutics/pairmab"
+    assert changed.status_code == 200

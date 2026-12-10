@@ -53,6 +53,8 @@ interface FocusEntry {
 }
 
 interface TherapeuticData {
+  view_version: number;
+  dataset_version: string;
   slug: string;
   query: Record<string, string>;
   state: "ready" | "empty";
@@ -69,8 +71,14 @@ let charts: ECharts[] = [];
 let selectedFocus: { kind: string; value: string } | null = null;
 let focusSelection = new Set<number>();
 let retried = false;
+let loadSequence = 0;
+let latchedVersion: string | null = null;
+let staleVersion: string | null = null;
 type ChartSeries = { values: (number | number[] | null)[]; refs: number[] };
 const chartSources = new WeakMap<ECharts, ChartSeries[]>();
+
+//: Enhanced data requests give up after this many milliseconds.
+const LOAD_TIMEOUT_MS = 10_000;
 
 function element<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
@@ -308,8 +316,17 @@ function renderCharts(data: TherapeuticData): void {
     const seriesData = categories.map((category) => {
       const observed = category.observations
         .map((ref) => byRef.get(ref))
-        .filter((item): item is Observation => !!item && item.n !== null);
-      return { category, observed };
+        .filter(
+          (item): item is Observation =>
+            !!item && item.n !== null && item.rate_pct !== null,
+        );
+      return {
+        category,
+        observed,
+        values: observed.map(
+          (observation) => [observation.n as number, observation.rate_pct as number],
+        ),
+      };
     });
     chart.setOption({
       animation: false,
@@ -318,16 +335,16 @@ function renderCharts(data: TherapeuticData): void {
       grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
       xAxis: { type: "value", axisLabel: { show: false } },
       yAxis: { type: "value", max: 100, axisLabel: { show: false } },
-      series: seriesData.map(({ category, observed }) => ({
+      series: seriesData.map(({ category, values }) => ({
         type: "scatter",
         name: category.label,
-        data: observed.map((observation) => [observation.n, observation.rate_pct]),
+        data: values,
       })),
     });
     chartSources.set(
       chart,
-      seriesData.map(({ observed }) => ({
-        values: observed.map((observation) => [observation.n ?? 0, observation.rate_pct ?? 0]),
+      seriesData.map(({ observed, values }) => ({
+        values,
         refs: observed.map((observation) => observation.source_index),
       })),
     );
@@ -364,15 +381,21 @@ function renderChartSelectors(data: TherapeuticData): void {
   for (const category of data.panels.e5?.categories ?? []) {
     add("indication", category.key, `Focus indication ${category.label}`);
   }
-  const trials = new Set<string>();
+  // Every dimension represented in the current view gets a named control next
+  // to the charts; a year range is offered as an explicit token so dragging is
+  // never required.
+  const represented = new Set<string>();
   for (const observation of data.observations) {
-    const entry = data.focus.entries.find(
-      (item) => item.kind === "trial" && item.observations.includes(observation.source_index),
-    );
-    if (entry && !trials.has(entry.value)) {
-      trials.add(entry.value);
-      add("trial", entry.value, `Focus trial ${entry.value}`);
+    represented.add(String(observation.source_index));
+  }
+  for (const entry of data.focus.entries) {
+    if (!entry.observations.some((ref) => represented.has(String(ref)))) continue;
+    if (entry.kind === "indication") continue;
+    if (entry.kind === "year") {
+      add("year", `${entry.value}..${entry.value}`, `Focus year ${entry.value}`);
+      continue;
     }
+    add(entry.kind, entry.value, `Focus ${entry.kind} ${entry.value}`);
   }
 }
 
@@ -390,15 +413,60 @@ function hideRecovery(): void {
   if (region) region.hidden = true;
 }
 
+function validPayload(data: TherapeuticData, slug: string): boolean {
+  if (data.view_version !== 1) return false;
+  if (data.slug !== slug) return false;
+  if (data.state !== "ready" && data.state !== "empty") return false;
+  if (typeof data.dataset_version !== "string" || data.dataset_version === "") return false;
+  if (!Array.isArray(data.observations)) return false;
+  if (!data.panels || typeof data.panels !== "object") return false;
+  if (!data.focus || !Array.isArray(data.focus.entries)) return false;
+  if (typeof data.query !== "object" || data.query === null) return false;
+  return true;
+}
+
+function pageSlug(): string {
+  const base = document.querySelector<HTMLElement>("[data-therapeutics-detail]");
+  return base?.dataset.slug ?? window.location.pathname.replace(/\/$/, "").split("/").pop() ?? "";
+}
+
 async function load(): Promise<void> {
+  if (staleVersion !== null) {
+    // A latched dataset change is only cleared by a real reload.
+    showRecovery(
+      `This page was built from dataset ${latchedVersion ?? "unknown"}, but the served dataset is now ${staleVersion}. Reload the page to see current evidence.`,
+    );
+    return;
+  }
+  const sequence = ++loadSequence;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LOAD_TIMEOUT_MS);
   try {
     const response = await fetch(dataUrl(), {
       credentials: "same-origin",
       headers: { accept: "application/json" },
+      signal: controller.signal,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = (await response.json()) as TherapeuticData;
-    if (data.state !== "ready" && data.state !== "empty") throw new Error("invalid state");
+    // A superseded response never replaces a newer one.
+    if (sequence !== loadSequence) return;
+    if (!validPayload(data, pageSlug())) throw new Error("invalid response");
+    if (latchedVersion === null) {
+      latchedVersion = data.dataset_version;
+    } else if (data.dataset_version !== latchedVersion) {
+      staleVersion = data.dataset_version;
+      current = null;
+      showRecovery(
+        `This page was built from dataset ${latchedVersion}, but the served dataset is now ${data.dataset_version}. Reload the page to see current evidence.`,
+      );
+      announce("The dataset version changed; reload the page before using these charts.");
+      return;
+    }
     current = data;
     hideRecovery();
     const section = element("therapeutic-charts");
@@ -412,10 +480,17 @@ async function load(): Promise<void> {
         : `Enhanced charts are ready. ${data.observations.length} referenced source rows are documented.`,
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    if (sequence !== loadSequence) return;
+    const message = timedOut
+      ? "The data request timed out."
+      : error instanceof Error
+        ? error.message
+        : String(error);
     showRecovery(`The enhanced view could not load its data (${message}).`);
     announce("The enhanced charts are unavailable; the native page above is complete.");
   } finally {
+    clearTimeout(timer);
+    if (sequence !== loadSequence) return;
     // One retry per activation, and the recovery control stays usable after a
     // failed retry.
     retried = false;

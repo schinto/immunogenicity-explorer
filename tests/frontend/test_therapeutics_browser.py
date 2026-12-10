@@ -1410,7 +1410,8 @@ def test_e4_mode_control_operates_and_submits_by_keyboard(
             "e4-mode-submit"
         )
         if mode == "both":
-            # Owner sequencing: the unchanged default Apply adds no history entry.
+            # Owner sequencing: the unchanged default Apply adds no history entry,
+            # and the real activation still completes on the rendered page.
             history_before = page.evaluate("() => history.length")
             before_url = page.url
             page.keyboard.press("Enter")
@@ -1420,9 +1421,10 @@ def test_e4_mode_control_operates_and_submits_by_keyboard(
             )
             assert page.url == before_url
             assert page.evaluate("() => history.length") == history_before
-            continue
-        _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
-        _assert_e4_mode_content(page, mode)
+            _assert_e4_mode_content(page, "both")
+        else:
+            _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
+            _assert_e4_mode_content(page, mode)
 
     # Reload keeps the submitted mode; native no-op history stays a Slice 6
     # deferral.
@@ -1462,9 +1464,10 @@ def test_e4_mode_control_operates_and_submits_by_touch(
             )
             assert page.url == before_url
             assert page.evaluate("() => history.length") == history_before
-            continue
-        _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
-        _assert_e4_mode_content(page, mode)
+            _assert_e4_mode_content(page, "both")
+        else:
+            _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
+            _assert_e4_mode_content(page, mode)
 
 
 def test_e4_mode_history_restores_url_mode_subsections_and_control(
@@ -2318,3 +2321,49 @@ def test_enhanced_recovery_offers_one_retry_per_activation(
     _wait_enhanced(page)
     assert len([url for url in attempts if "/data" in url]) == 1
     assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def test_no_script_unchanged_apply_keeps_back_reachable_and_a_change_adds_one_entry(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The real no-script form proves native no-op history, not a simulation.
+
+    An unchanged Apply answers the app's canonical redirect, which replaces the
+    submitted entry: the URL and the history length are unchanged and Back
+    reaches the preceding directory. A committed mode change adds exactly one
+    entry, and Back restores the previous presentation.
+    """
+    page = page_for(
+        browser,
+        open_page,
+        "light",
+        viewport=PHONE,
+        has_touch=True,
+        java_script_enabled=False,
+    )
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert page.locator("#filter-comparison-both").is_checked()
+    history_before = page.evaluate("() => history.length")
+
+    with page.expect_navigation(wait_until="load"):
+        page.click("#e4-mode-submit")
+    assert page.url.endswith("/therapeutics/pairmab")
+    assert page.evaluate("() => history.length") == history_before
+    assert page.locator("#filter-comparison-both").is_checked()
+
+    page.go_back(wait_until="load")
+    assert page.url.endswith("/therapeutics")
+    page.go_forward(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab")
+
+    page.check("#filter-comparison-originator-only")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#e4-mode-submit")
+    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
+    assert page.evaluate("() => history.length") == history_before + 1
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+    page.go_back(wait_until="load")
+    assert page.url.endswith("/therapeutics/pairmab")
+    assert page.locator("#filter-comparison-both").is_checked()
