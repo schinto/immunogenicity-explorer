@@ -2,7 +2,11 @@ export const ENTRY_KEY: string;
 export const URL_PREFIX: string;
 export const METRICS_FILE: string;
 export const MODULES_FILE: string;
-export const CAPS: { decodedJsBytes: number; decodedCssBytes: number };
+export const CAPS: {
+  decodedJsBytes: number;
+  gzipJsBytes: number;
+  decodedCssBytes: number;
+};
 export function inventory(directory: string): {
   entryKey: string;
   entryFile: string;
@@ -26,4 +30,8 @@ export function inventory(directory: string): {
   jsBytes: number;
   cssBytes: number;
 };
+export function measureBundle(
+  directory: string,
+  caps?: typeof CAPS,
+): { report: Record<string, unknown>; problems: string[] };
 export function main(argv?: string[], caps?: typeof CAPS): number;

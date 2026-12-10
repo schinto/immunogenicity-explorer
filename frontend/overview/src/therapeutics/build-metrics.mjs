@@ -1,15 +1,22 @@
-// Build-time early budget gate for the therapeutics enhancement entry
-// (spec 005 AC9). After `vite build --config vite.therapeutics.config.ts`,
-// this walks the emitted manifest exactly like the Python installed-image
-// inventory, measures every distinct reachable JavaScript and CSS file, and
-// fails the build when the owner-approved caps are exceeded or a required
-// module is missing.
+// Build-time early installed-budget gate for the therapeutics enhancement
+// entry (spec 005 revision 2, AC9). After
+// `vite build --config vite.therapeutics.config.ts`, this walks the emitted
+// manifest exactly like the Python installed-image inventory, measures every
+// distinct reachable JavaScript and CSS file, and fails the build when a cap is
+// exceeded or a required ECharts registration is missing.
 //
-// Caps (spec 005, Frontend permission and Owner-approved budgets):
-//   - decoded JavaScript reachable from the E detail entry, including shared
-//     and lazy chunks, counted once per URL: 350 KiB;
-//   - page CSS including the shared shell: 48 KiB. The build can only measure
-//     the E CSS here; the installed-image check adds `explorer.css`.
+// Caps (spec 005 revision 2, Frontend permission and Owner-approved budgets):
+//   - decoded JavaScript reachable from the E detail entry, including eager,
+//     shared and lazy chunks, counted once per URL: 640 KiB (655,360 bytes);
+//   - the same files compressed separately with this pinned build Node's
+//     `node:zlib` `gzipSync` at level 6 with default remaining options:
+//     224 KiB (229,376 bytes);
+//   - page CSS including the shared shell: 48 KiB (49,152 bytes). The build can
+//     only measure the E CSS here; the installed-image check adds
+//     `explorer.css`.
+//
+// `measureBundle()` is exported so the regression suite executes the real
+// measurement against fixture builds; each cap fails independently.
 //
 // Usage: node src/therapeutics/build-metrics.mjs [dist-dir]
 
@@ -19,13 +26,16 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
+import { REQUIRED_MODULES, REQUIRED_REGISTRATIONS } from "./registration.mjs";
+
 export const ENTRY_KEY = "src/therapeutics/main.ts";
 export const URL_PREFIX = "/assets/therapeutics";
 export const METRICS_FILE = "therapeutics-metrics.json";
 export const MODULES_FILE = "therapeutics-modules.json";
 
 export const CAPS = Object.freeze({
-  decodedJsBytes: 350 * 1024,
+  decodedJsBytes: 640 * 1024,
+  gzipJsBytes: 224 * 1024,
   decodedCssBytes: 48 * 1024,
 });
 
@@ -69,6 +79,7 @@ export function inventory(directory) {
       if (!file) return;
       const existing = byFile.get(file);
       if (existing) {
+        // Eager wins when one file is reached over both edge kinds.
         if (!keyLazy) existing.lazy = false;
         return;
       }
@@ -99,13 +110,16 @@ export function inventory(directory) {
   };
 }
 
-/** Measure, persist the metrics and return the process exit code. */
-export function main(argv = process.argv.slice(2), caps = CAPS) {
-  const directory = argv[0] ?? "dist-therapeutics";
+/**
+ * Measure every distinct reachable asset and return the report plus problems.
+ * `caps` may be overridden by the regression suite; the production gate always
+ * uses the frozen `CAPS`.
+ */
+export function measureBundle(directory, caps = CAPS) {
   const shipped = inventory(directory);
   const record = existsSync(join(directory, MODULES_FILE))
     ? JSON.parse(readFileSync(join(directory, MODULES_FILE), "utf8"))
-    : { requiredModules: [], modules: [] };
+    : { requiredModules: [...REQUIRED_MODULES], requiredRegistrations: [], modules: [] };
 
   const measure = (item, withGzip) => {
     const data = readFileSync(join(directory, item.file));
@@ -124,7 +138,7 @@ export function main(argv = process.argv.slice(2), caps = CAPS) {
   const files = shipped.js.map((item) => measure(item, true));
   const css = shipped.css.map((item) => measure(item, false));
   const report = {
-    gate: "spec 005 AC9 early installed bundle budget",
+    gate: "spec 005 revision 2 early installed bundle budget",
     node: process.version,
     zlib: process.versions.zlib,
     entry: shipped.entryKey,
@@ -133,32 +147,60 @@ export function main(argv = process.argv.slice(2), caps = CAPS) {
     files,
     css,
     decodedJsBytes: files.reduce((sum, item) => sum + item.bytes, 0),
+    gzipJsBytes: files.reduce((sum, item) => sum + item.gzipBytes, 0),
     decodedCssBytes: css.reduce((sum, item) => sum + item.bytes, 0),
     caps: {
       decodedJsBytes: caps.decodedJsBytes,
+      gzipJsBytes: caps.gzipJsBytes,
       decodedCssBytes: caps.decodedCssBytes,
+    },
+    headroom: {
+      decodedJsBytes: caps.decodedJsBytes - files.reduce((sum, item) => sum + item.bytes, 0),
+      gzipJsBytes:
+        caps.gzipJsBytes - files.reduce((sum, item) => sum + item.gzipBytes, 0),
+      decodedCssBytes: caps.decodedCssBytes - css.reduce((sum, item) => sum + item.bytes, 0),
     },
     modules: record.modules ?? [],
     requiredModules: record.requiredModules ?? [],
+    requiredRegistrations: record.requiredRegistrations ?? [],
   };
-
-  writeFileSync(join(directory, METRICS_FILE), JSON.stringify(report, null, 2) + "\n");
 
   const problems = [];
   if (report.decodedJsBytes > caps.decodedJsBytes) {
-    problems.push(`decoded JavaScript is ${report.decodedJsBytes} bytes, cap is ${caps.decodedJsBytes}`);
+    problems.push(
+      `decoded JavaScript is ${report.decodedJsBytes} bytes, cap is ${caps.decodedJsBytes}`,
+    );
+  }
+  if (report.gzipJsBytes > caps.gzipJsBytes) {
+    problems.push(`gzip JavaScript is ${report.gzipJsBytes} bytes, cap is ${caps.gzipJsBytes}`);
   }
   if (report.decodedCssBytes > caps.decodedCssBytes) {
-    problems.push(`decoded CSS is ${report.decodedCssBytes} bytes, cap is ${caps.decodedCssBytes}`);
-  }
-  for (const required of report.requiredModules) {
-    const present = report.modules.some(
-      (id) => id === required || String(id).endsWith(`/${required}`),
+    problems.push(
+      `decoded CSS is ${report.decodedCssBytes} bytes, cap is ${caps.decodedCssBytes}`,
     );
-    if (!present) {
+  }
+  const modules = new Set(report.modules);
+  for (const required of report.requiredModules) {
+    if (!modules.has(required)) {
       problems.push(`required module is missing from the build output: ${required}`);
     }
   }
+  const registrations = new Set(report.requiredRegistrations);
+  for (const required of REQUIRED_REGISTRATIONS) {
+    if (!registrations.has(required)) {
+      problems.push(`required registration is missing from the build output: ${required}`);
+    }
+  }
+
+  return { report, problems };
+}
+
+/** Measure, persist the metrics and return the process exit code. */
+export function main(argv = process.argv.slice(2), caps = CAPS) {
+  const directory = argv[0] ?? "dist-therapeutics";
+  const { report, problems } = measureBundle(directory, caps);
+  writeFileSync(join(directory, METRICS_FILE), JSON.stringify(report, null, 2) + "\n");
+  console.log(JSON.stringify(report, null, 2));
   if (problems.length > 0) {
     console.error(problems.join("\n"));
     return 1;

@@ -5,27 +5,34 @@ single progressive-enhancement entry loaded by the detail shell. Slice 5 ships
 packaging only. Linked focus, detail, filter/history and recovery behaviour
 remain Slice 6.
 
-## Budget decision
+## Module registration and early budget
 
-AC9 caps the decoded production JavaScript reachable from the E detail entry at
-350 KiB (358,400 bytes), counting shared and lazy chunks once per URL. The
-frozen spec asks for a measurement with the required ECharts modules before
-frontend work. Measured with the pinned Vite 8 / ECharts 6.1.0 toolchain
-(production build, one entry, no sourcemap):
+Spec 005 revision 2 sets the early installed budget at 640 KiB (655,360 bytes)
+decoded JavaScript and 224 KiB (229,376 bytes) build-gzip over every distinct
+manifest-reachable URL, counted once and including eager, shared and lazy
+chunks. Page CSS including the shared shell stays at 48 KiB (49,152 bytes). The
+gzip total compresses each of the same files separately with the pinned build
+Node's `node:zlib` `gzipSync` at explicit level 6 and default remaining options.
 
-| Registration | Decoded bytes |
+The frozen enhanced view requires five ECharts registrations: `BarChart`,
+`ScatterChart`, `GridComponent`, `TooltipComponent` and `SVGRenderer`.
+`charts.ts` is their single registration point and `registration.mjs` is the
+build-output gate: it inspects the emitted chunk modules, fails when a required
+installer is tree-shaken away, and fails on an unapproved chart, component or
+renderer installer. `therapeutics-modules.json` records the emitted inventory
+and the required registrations next to the manifest.
+
+Measured with the pinned Vite 8.3.8 / ECharts 6.1.0 toolchain (production
+build, one entry, no sourcemap), registered modules and installed decoded bytes:
+
+| Registered ECharts modules | Decoded bytes |
 |---|---|
-| ScatterChart + GridComponent + CanvasRenderer | 451,567 |
-| ScatterChart + GridComponent + SVGRenderer | 459,152 |
-| BarChart + GridComponent + TooltipComponent + SVGRenderer | 495,342 |
-| BarChart + ScatterChart + GridComponent + TooltipComponent + SVGRenderer | 508,868 |
+| Bar, Scatter, Grid, Tooltip, SVGRenderer (this entry) | 508,175 |
 
-Every ECharts registration exceeds the 350 KiB cap before any page code, and
-the measured bytes cannot be reduced by dropping a mandatory module without
-changing the chart. The frozen E view explicitly allows an accessible
-distribution summary instead of a client-rendered chart, so the entry imports
-no chart library and the server-rendered panels remain the complete view. This
-is reported to the owner; Slice 6 does not raise the cap or remove a required
+`therapeutics-metrics.json` records the exact Node and zlib versions, every
+reachable URL with its decoded bytes, SHA-256 and level-6 gzip length, both
+totals and their signed headroom. The build gate fails independently on a
+decoded-only or gzip-only overage and never raises a cap or drops a required
 module.
 
 ## Build
@@ -34,10 +41,15 @@ module.
 cd frontend/overview
 ./node_modules/.bin/vite build --config vite.therapeutics.config.ts
 node src/therapeutics/build-metrics.mjs dist-therapeutics
+node --test src/therapeutics/gate.test.mjs
 cp -r dist-therapeutics/. ../../src/ida/static/therapeutics/
 ```
 
-The image build runs the same two commands with the pinned Node 24.22.3 and
-installs the output as `ida/static/therapeutics/`. The committed copy exists so
-the browser CI job, which serves checkout sources, has the same manifest-selected
-entry. `therapeutics-metrics.json` records the measured files and caps.
+The image build runs the same build and metrics commands with the pinned Node
+24.22.3 and installs the output as `ida/static/therapeutics/`, then runs the
+gate regression suite against the fresh output. The committed copy exists so
+the browser CI job, which serves checkout sources, has the same
+manifest-selected entry. Browser CI and image CI must serve equal
+relative-path -> decoded-byte SHA-256 maps; the installed-image suite checks
+that equality and rejects a changed executable body under an unchanged manifest
+and path.

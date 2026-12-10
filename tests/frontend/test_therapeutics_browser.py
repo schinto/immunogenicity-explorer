@@ -7,10 +7,13 @@ Chromium engine only; the full two-engine matrix stays in the CI browser job.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
+from urllib.request import urlopen
 
 import pytest
 from conftest import (
@@ -27,7 +30,12 @@ from conftest import (
 import ida.app as app_module
 from ida.data_v2 import CLINICAL_FIELDS, DataSnapshotError, ProjectedRow, Snapshot
 from ida.models import Cohort
-from ida.therapeutics import PublishedAggregates, PublishedGroup, therapeutics_entry_url
+from ida.therapeutics import (
+    PublishedAggregates,
+    PublishedGroup,
+    therapeutics_bundle,
+    therapeutics_entry_url,
+)
 
 pytestmark = pytest.mark.browser
 
@@ -202,9 +210,6 @@ def test_directory_search_follows_to_the_canonical_detail(
     """Search is a real GET form; the canonical detail keeps its identity."""
     page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
     page.goto(f"{live_server}/therapeutics", wait_until="load")
-    directory_html = page.content()
-    assert "<script" not in directory_html.lower()
-    assert "/assets/therapeutics/" not in directory_html
     page.fill("#directory-q", " HUMIRA ")
     with page.expect_navigation(wait_until="load"):
         page.click("#directory-search button")
@@ -246,6 +251,55 @@ def test_directory_search_follows_to_the_canonical_detail(
     assert detail_html.count(f'src="{entry_url}"') == 1
     assert_no_horizontal_scroll(layout(page), "therapeutic detail")
     page.close()
+
+
+def test_directory_stays_script_free(browser: Any, open_page: Any, live_server: str) -> None:
+    """The directory remains server-rendered; no E asset reaches it."""
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    html = page.content()
+    assert "<script" not in html.lower()
+    assert "/assets/therapeutics/" not in html
+    page.close()
+
+
+def test_browser_ci_serves_the_committed_checkout_build(live_server: str) -> None:
+    """Bind browser CI's served bytes to the committed checkout build.
+
+    Browser CI serves this checkout, not the rebuilt image. Recording the
+    SHA-256 of every served manifest-reachable asset (entry, shared/lazy JS and
+    CSS, plus the required shared shell CSS) against the committed files is what
+    lets the installed-image suite compare the image build with the same
+    relative served paths.
+    """
+    checkout_static = Path(__file__).resolve().parents[2] / "src" / "ida" / "static"
+    bundle = therapeutics_bundle()
+    urls = {
+        bundle["entry_url"],
+        *(item["url"] for item in bundle["js"]),
+        *(item["url"] for item in bundle["css"]),
+        "/assets/explorer.css",
+    }
+
+    def relative_static_path(url: str) -> Path:
+        prefix = "/assets/"
+        assert url.startswith(prefix), url
+        return checkout_static / url[len(prefix) :]
+
+    served: dict[str, str] = {}
+    for url in sorted(urls):
+        path = relative_static_path(url)
+        with urlopen(f"{live_server}{url}", timeout=30) as response:  # noqa: S310 - loopback
+            assert response.status == 200, url
+            body = response.read()
+        assert body, url
+        served[url] = hashlib.sha256(body).hexdigest()
+        assert path.is_file(), path
+        assert served[url] == hashlib.sha256(path.read_bytes()).hexdigest(), url
+
+    assert bundle["entry_url"] in served
+    assert "/assets/explorer.css" in served
+    assert set(served) == urls
 
 
 def test_enhanced_entry_loads_only_for_rendered_detail_states(

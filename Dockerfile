@@ -22,11 +22,18 @@ COPY frontend/overview/scripts ./scripts
 RUN npm run build
 
 # Distinct enhanced entry for the server-rendered therapeutic detail page
-# (spec 005 AC9). It reuses the same pinned toolchain and node_modules but emits
-# its own manifest under `dist-therapeutics/`; no E asset is part of the
-# overview build and no overview asset is part of this one.
+# (spec 005 revision 2, AC9). It reuses the same pinned toolchain and
+# node_modules but emits its own manifest under `dist-therapeutics/`; no E asset
+# is part of the overview build and no overview asset is part of this one. The
+# build-output gate verifies the five required ECharts installers, then the
+# metrics gate measures the exact decoded and level-6 build-gzip bytes.
 RUN ./node_modules/.bin/vite build --config vite.therapeutics.config.ts \
     && node src/therapeutics/build-metrics.mjs dist-therapeutics
+
+# Behavioral regression suite for the E build-output gate: required and
+# unapproved ECharts installers, distinct-URL inventory, exact per-file level-6
+# gzip lengths, and each byte cap failing independently.
+RUN node --test src/therapeutics/gate.test.mjs
 
 # Behavioral regression suite for the production gates: the real Node
 # measurement (distinct-URL inventory, per-file level-6 gzip, each cap failing
@@ -235,12 +242,14 @@ print(
 )
 PY
 
-# Therapeutics enhanced-entry gate (spec 005 AC9). The installed wheel must
-# carry the E Vite manifest, the manifest-selected entry and every reachable
-# chunk; the detail shell must reference that entry; the installed bytes must
-# satisfy the owner-approved 350 KiB decoded JavaScript and 48 KiB page CSS
-# (including the shared shell) budgets; and no other page may reference the E
-# mount. It never raises a cap and never removes a required module.
+# Therapeutics enhanced-entry gate (spec 005 revision 2, AC9). The installed
+# wheel must carry the E Vite manifest, the manifest-selected entry and every
+# reachable chunk; the detail shell must reference that entry; the installed
+# bytes must satisfy the owner-approved 640 KiB decoded JavaScript, 224 KiB
+# build-gzip (pinned build Node, level 6) and 48 KiB page CSS (including the
+# shared shell) budgets; all five required ECharts registrations must be
+# recorded; and no other page may reference the E mount. It never raises a cap
+# and never removes a required module.
 RUN python - <<'PY'
 import json
 import sys
@@ -251,7 +260,10 @@ from ida.therapeutics import (
     THERAPEUTICS_ASSET_MOUNT,
     THERAPEUTICS_CSS_CAP_BYTES,
     THERAPEUTICS_JS_CAP_BYTES,
+    THERAPEUTICS_JS_GZIP_CAP_BYTES,
+    THERAPEUTICS_REQUIRED_REGISTRATIONS,
     TherapeuticsBundleError,
+    therapeutics_metrics,
     verify_therapeutics_bundle,
 )
 
@@ -269,12 +281,8 @@ if f'src="{bundle["entry_url"]}"' not in shell:
 # it plus the E build's own CSS.
 shell_css = (package_dir / "static" / "explorer.css").stat().st_size
 page_css = shell_css + bundle["decoded_css_bytes"]
+metrics = therapeutics_metrics()
 problems = []
-if bundle["decoded_js_bytes"] > THERAPEUTICS_JS_CAP_BYTES:
-    problems.append(
-        f"decoded JavaScript is {bundle['decoded_js_bytes']} bytes, "
-        f"cap is {THERAPEUTICS_JS_CAP_BYTES}"
-    )
 if page_css > THERAPEUTICS_CSS_CAP_BYTES:
     problems.append(f"page CSS is {page_css} bytes, cap is {THERAPEUTICS_CSS_CAP_BYTES}")
 
@@ -291,15 +299,36 @@ print(
     + json.dumps(
         {
             "entry": bundle["entry_url"],
+            "node": metrics["node"],
+            "zlib": metrics["zlib"],
+            "registrations": metrics["requiredRegistrations"],
+            "required_registrations": list(THERAPEUTICS_REQUIRED_REGISTRATIONS),
             "decoded_js_bytes": bundle["decoded_js_bytes"],
+            "gzip_js_bytes": bundle["gzip_js_bytes"],
             "decoded_css_bytes": bundle["decoded_css_bytes"],
             "page_css_bytes": page_css,
             "caps": {
                 "decodedJsBytes": THERAPEUTICS_JS_CAP_BYTES,
+                "gzipJsBytes": THERAPEUTICS_JS_GZIP_CAP_BYTES,
                 "decodedCssBytes": THERAPEUTICS_CSS_CAP_BYTES,
             },
+            "headroom": {
+                "decodedJsBytes": THERAPEUTICS_JS_CAP_BYTES - bundle["decoded_js_bytes"],
+                "gzipJsBytes": THERAPEUTICS_JS_GZIP_CAP_BYTES - bundle["gzip_js_bytes"],
+                "decodedCssBytes": THERAPEUTICS_CSS_CAP_BYTES - bundle["decoded_css_bytes"],
+                "pageCssBytes": THERAPEUTICS_CSS_CAP_BYTES - page_css,
+            },
             "files": [
-                {"url": item["url"], "bytes": item["bytes"], "lazy": item["lazy"]}
+                {
+                    "url": item["url"],
+                    "bytes": item["bytes"],
+                    "gzipBytes": next(
+                        record["gzipBytes"]
+                        for record in metrics["files"]
+                        if record["url"] == item["url"]
+                    ),
+                    "lazy": item["lazy"],
+                }
                 for item in bundle["js"]
             ],
         },

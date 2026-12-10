@@ -12,6 +12,7 @@ exposure partitions, ADA availability and the success of the therapeutic join.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -1843,9 +1844,31 @@ THERAPEUTICS_ENTRY_KEY = "src/therapeutics/main.ts"
 THERAPEUTICS_MANIFEST_FILE = "manifest.json"
 THERAPEUTICS_METRICS_FILE = "therapeutics-metrics.json"
 THERAPEUTICS_MODULES_FILE = "therapeutics-modules.json"
-#: Owner-approved budgets (spec 005, Frontend permission and budgets).
-THERAPEUTICS_JS_CAP_BYTES = 350 * 1024
+#: Owner-approved budgets (spec 005 revision 2, Frontend permission and budgets).
+THERAPEUTICS_JS_CAP_BYTES = 640 * 1024
+THERAPEUTICS_JS_GZIP_CAP_BYTES = 224 * 1024
 THERAPEUTICS_CSS_CAP_BYTES = 48 * 1024
+
+#: The five required ECharts registrations of the frozen enhanced view (AC9).
+THERAPEUTICS_REQUIRED_REGISTRATIONS = (
+    "BarChart",
+    "ScatterChart",
+    "GridComponent",
+    "TooltipComponent",
+    "SVGRenderer",
+)
+
+#: ECharts installer module ids the approved build may contain (mirrors
+#: `registration.mjs`). Any other chart, component or renderer installer is an
+#: unapproved registration change and must fail the gate.
+THERAPEUTICS_APPROVED_CHART_DIRECTORIES = ("bar", "scatter")
+THERAPEUTICS_APPROVED_RENDERERS = ("installSVGRenderer.js",)
+THERAPEUTICS_APPROVED_COMPONENT_INSTALLERS = (
+    "echarts/lib/component/axisPointer/install.js",
+    "echarts/lib/component/grid/install.js",
+    "echarts/lib/component/grid/installSimple.js",
+    "echarts/lib/component/tooltip/install.js",
+)
 
 
 class TherapeuticsBundleError(RuntimeError):
@@ -1957,8 +1980,11 @@ def therapeutics_entry_url(directory: Path | None = None) -> str:
 def verify_therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
     """Raise unless the manifest, metrics, module inventory and caps agree.
 
-    Returns the resolved bundle for convenience. The numbers here are the ones
-    the installed image proves; nothing is recomputed from a second source.
+    The manifest is the source of truth for which files are reachable; the
+    installed files are the source of truth for decoded bytes and SHA-256; the
+    metrics carry the pinned build Node's gzip measurement. Every number is
+    cross-checked so a stale or edited metrics file cannot ship. Each byte cap
+    fails independently.
     """
     root = directory or therapeutics_static_directory()
     bundle = therapeutics_bundle(root)
@@ -1976,35 +2002,39 @@ def verify_therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
         problems.append("metrics decoded JavaScript bytes disagree with the emitted files")
     if metrics.get("decodedCssBytes") != bundle["decoded_css_bytes"]:
         problems.append("metrics decoded CSS bytes disagree with the emitted files")
-    if metrics.get("caps") != {
+    approved_caps = {
         "decodedJsBytes": THERAPEUTICS_JS_CAP_BYTES,
+        "gzipJsBytes": THERAPEUTICS_JS_GZIP_CAP_BYTES,
         "decodedCssBytes": THERAPEUTICS_CSS_CAP_BYTES,
-    }:
+    }
+    if metrics.get("caps") != approved_caps:
         problems.append("metrics caps do not match the owner-approved budgets")
-    if bundle["decoded_js_bytes"] > THERAPEUTICS_JS_CAP_BYTES:
-        problems.append(
-            f"decoded JavaScript {bundle['decoded_js_bytes']} exceeds {THERAPEUTICS_JS_CAP_BYTES}"
-        )
-    if bundle["decoded_css_bytes"] > THERAPEUTICS_CSS_CAP_BYTES:
-        problems.append(
-            f"decoded CSS {bundle['decoded_css_bytes']} exceeds {THERAPEUTICS_CSS_CAP_BYTES}"
-        )
 
     measured = {item["url"]: item for item in metrics.get("files", [])}
+    css_measured = {item["url"]: item for item in metrics.get("css", [])}
 
-    def check(item: dict[str, Any], collection: dict[str, Any]) -> None:
+    def installed_bytes(item: dict[str, Any]) -> bytes:
+        return (root / item["file"]).read_bytes()
+
+    def check(item: dict[str, Any], collection: dict[str, Any], *, gzip: bool) -> None:
         record = collection.get(item["url"])
         if record is None:
             problems.append(f"metrics omit reachable asset: {item['url']}")
             return
-        if record.get("bytes") != item["bytes"]:
+        data = installed_bytes(item)
+        if record.get("bytes") != len(data):
             problems.append(f"metrics bytes disagree for {item['url']}")
+        if record.get("sha256") != hashlib.sha256(data).hexdigest():
+            problems.append(f"metrics SHA-256 disagrees for {item['url']}")
+        if gzip:
+            length = record.get("gzipBytes")
+            if not isinstance(length, int) or length <= 0:
+                problems.append(f"metrics omit a positive gzip length for {item['url']}")
 
     for item in bundle["js"]:
-        check(item, measured)
-    css_measured = {item["url"]: item for item in metrics.get("css", [])}
+        check(item, measured, gzip=True)
     for item in bundle["css"]:
-        check(item, css_measured)
+        check(item, css_measured, gzip=False)
     for url in measured:
         if url not in {item["url"] for item in bundle["js"]}:
             problems.append(f"metrics declare an unreachable JavaScript asset: {url}")
@@ -2012,14 +2042,58 @@ def verify_therapeutics_bundle(directory: Path | None = None) -> dict[str, Any]:
         if url not in {item["url"] for item in bundle["css"]}:
             problems.append(f"metrics declare an unreachable CSS asset: {url}")
 
+    gzip_total = sum(int(record.get("gzipBytes", 0)) for record in measured.values())
+    if metrics.get("gzipJsBytes") != gzip_total:
+        problems.append("metrics build-gzip total disagrees with the per-file lengths")
+    if bundle["decoded_js_bytes"] > THERAPEUTICS_JS_CAP_BYTES:
+        problems.append(
+            f"decoded JavaScript is {bundle['decoded_js_bytes']} bytes, "
+            f"cap is {THERAPEUTICS_JS_CAP_BYTES}"
+        )
+    if gzip_total > THERAPEUTICS_JS_GZIP_CAP_BYTES:
+        problems.append(
+            f"build-gzip JavaScript is {gzip_total} bytes, cap is {THERAPEUTICS_JS_GZIP_CAP_BYTES}"
+        )
+    if bundle["decoded_css_bytes"] > THERAPEUTICS_CSS_CAP_BYTES:
+        problems.append(
+            f"decoded CSS is {bundle['decoded_css_bytes']} bytes, "
+            f"cap is {THERAPEUTICS_CSS_CAP_BYTES}"
+        )
+
+    registrations = [str(value) for value in metrics.get("requiredRegistrations", [])]
+    if registrations != list(THERAPEUTICS_REQUIRED_REGISTRATIONS):
+        problems.append(
+            "metrics do not record the five required ECharts registrations: "
+            + ", ".join(THERAPEUTICS_REQUIRED_REGISTRATIONS)
+        )
     module_ids = [str(value) for value in modules.get("modules", [])]
     for required in modules.get("requiredModules", []):
         if not any(item == required or item.endswith(f"/{required}") for item in module_ids):
             problems.append(f"required module missing from the build output: {required}")
+    for value in module_ids:
+        chart = re.match(r"echarts/lib/chart/([^/]+)/install[^/]*\.js$", value)
+        if chart and chart.group(1) not in THERAPEUTICS_APPROVED_CHART_DIRECTORIES:
+            problems.append(f"unapproved chart installer present in the build output: {value}")
+        renderer = re.match(r"echarts/lib/renderer/(install[^/]*\.js)$", value)
+        if renderer and renderer.group(1) not in THERAPEUTICS_APPROVED_RENDERERS:
+            problems.append(f"unapproved renderer installer present in the build output: {value}")
+        if (
+            re.match(r"echarts/lib/component/[^/]+/install[^/]*\.js$", value)
+            and value not in THERAPEUTICS_APPROVED_COMPONENT_INSTALLERS
+        ):
+            problems.append(f"unapproved component installer present in the build output: {value}")
+        if value in {"echarts/index.js", "echarts/dist/echarts.js"}:
+            problems.append(f"all-in-one ECharts bundle present in the build output: {value}")
     for prefix in modules.get("forbiddenPrefixes", []):
         if any(item.startswith(prefix) for item in module_ids):
             problems.append(f"forbidden module present in the build output: {prefix}")
 
+    bundle["gzip_js_bytes"] = gzip_total
+    bundle["headroom"] = {
+        "decodedJsBytes": THERAPEUTICS_JS_CAP_BYTES - bundle["decoded_js_bytes"],
+        "gzipJsBytes": THERAPEUTICS_JS_GZIP_CAP_BYTES - gzip_total,
+        "decodedCssBytes": THERAPEUTICS_CSS_CAP_BYTES - bundle["decoded_css_bytes"],
+    }
     if problems:
         raise TherapeuticsBundleError("; ".join(problems))
     return bundle
