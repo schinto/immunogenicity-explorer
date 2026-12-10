@@ -2,9 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Status | **Frozen** |
+| Status | Draft |
+| Revision | 2 |
 | Risk | medium |
-| Frozen on | 2026-12-01 |
+| Frozen on | — |
+
+Revision 2 updates only the E JavaScript budget and its evidence protocol relative to [frozen revision 1](https://github.com/schinto/immunogenicity-explorer/blob/82dd4a358e02b821ba4d69ebe342f301f8bb3700/specs/005-therapeutic-evidence-page/spec.md). The pinned stack, required chart modules, CSS, data, timing, and all scientific and interaction contracts stay unchanged.
 
 ## Goal
 
@@ -96,15 +99,18 @@ HTTP 200 data only: `{view_version: integer(1), dataset_version: string, slug: s
 
 ### Owner-approved budgets
 
-These thresholds were confirmed by the owner at freeze. Use [004's budget protocol](https://github.com/schinto/immunogenicity-explorer/blob/9cb3ae6e41a5ba8fda6e8e4ff099f0ea05108361/specs/004-overview-dashboard/spec.md#owner-approved-budgets), including installed image and pinned data, 512 MB / 0.5 CPU, a single client, one warm-up, cold run reported separately, fresh browser contexts, 20 samples per operation/profile, nearest-rank p95 and no discarded failures. Report p95 separately for desktop and the 390 CSS px Android profile, and record Jinja-only first view separately. Record the exact representative slug, filter query, runner profile and host in the handoff.
+Use [004's budget protocol](https://github.com/schinto/immunogenicity-explorer/blob/9cb3ae6e41a5ba8fda6e8e4ff099f0ea05108361/specs/004-overview-dashboard/spec.md#owner-approved-budgets), including installed image and pinned data, 512 MB / 0.5 CPU, a single client, one warm-up, cold run reported separately, fresh browser contexts, 20 samples per operation/profile, nearest-rank p95 and no discarded failures. Report p95 separately for desktop and the 390 CSS px Android profile, and record Jinja-only first view separately. Record the exact representative slug, filter query, runner profile and host in the handoff.
 
 | Metric | Approved threshold and scope |
 |---|---|
-| JavaScript | ≤ 350 KiB decoded production assets reachable from an E detail entry, including shared and lazy chunks. Count each asset URL once, even if not requested at first paint. Measure with required ECharts modules in the first frontend slice before subsequent frontend work; if the approved cap is missed, stop for the owner's decision. Recheck at implementation acceptance. |
+| Early JavaScript (Slice 5) | ≤ **640 KiB (655,360 bytes) decoded** and ≤ **224 KiB (229,376 bytes) build-gzip** on the installed Slice 5 production image, with the required ECharts module registrations verified. Block subsequent frontend work if either cap is exceeded or evidence is missing; report the exact totals or gap to the owner. |
+| Final JavaScript (implementation acceptance) | Independently require ≤ **640 KiB (655,360 bytes) decoded** and ≤ **224 KiB (229,376 bytes) build-gzip** with the same module and inventory checks on the final installed production image. Early measurements cannot satisfy this gate. |
 | CSS | ≤ 48 KiB decoded production CSS reachable from that entry, including shared and lazy CSS, with the same asset inventory rule. 003's independent asset gates remain in force. |
 | Data | ≤ 512 KiB decoded JSON across all data responses needed for the first meaningful E view, including the complete initial detail projection when fetched. Record decoded HTML and any inline bootstrap bytes separately; do not move a JSON payload inline to evade the budget. Measure unfiltered on the INN with the largest initial projection in the pinned snapshot. |
 | First meaningful view | p95 ≤ 2.5 s from navigation start to first painted populated KPI line plus an exposed distribution chart or accessible distribution summary; shell/loading alone does not count. Use the largest-projection default view. |
 | E detail data API | p95 ≤ 900 ms per operation for default and representative nondefault filtered detail requests, measured separately, including full response completion (not just headers). Use the same default profile INN and a recorded nonempty filter on that INN. |
+
+**JavaScript measurement method (both gates).** Use the final JS limits and artifact gzip method from [004 revision 4](https://github.com/schinto/immunogenicity-explorer/blob/bf9698b09c4be2b8b2a97f9b38e0f25e38ad151e/specs/004-overview-dashboard/spec.md#owner-approved-budgets), applied to E at both checkpoints, not 004's separate early thresholds. Start from the installed production manifest's E detail entry. Inventory every distinct reachable JavaScript URL, including eager, shared and lazy chunks, even if not requested before first paint. Count each URL once and sum exact installed file lengths. For build-gzip, compress each of those same files separately with `node:zlib` `gzipSync` at explicit level 6 and default remaining options on the pinned build Node version; sum exact gzip member lengths including framing. Record Node and zlib versions, module registrations, URL inventory, per-file bytes and both totals. Missing modules or a placeholder entry cannot pass. CSS is measured separately. Build-gzip is not an HTTP gzip requirement or a proxy for actual transfer size; record any observed HTTP encoding separately and keep normal browser negotiation for timing. Size and timing gates must each pass on their own evidence.
 
 ## Acceptance criteria
 
@@ -119,6 +125,8 @@ Use controlled public fixtures and verify key membership as well as counts. R1�
 - **AC7 — Linked focus vs persistent filters (`e_linked_selection`).** Given overlapping and nonmatching cohorts in E2–E7, when selecting each supported dimension (including years) from chart/table controls, then matching cohorts are highlighted across panels and KPI line, mixed marks signal partial selection, nonmatches remain dimmed and readable, no row or total changes, and Clear restores the view. When applying each filter, removing its chip and traversing reload, direct load and Back/Forward, then canonical query and scientific results round-trip with R11, and the native form matches the enhanced data and actions. Given valid values of all five focus kinds (including valid zero-visible-match values), and invalid unknown, wrong-case, half-pair, empty, duplicate and reversed/out-of-range year inputs, when submitting the native GET and detail JSON routes, then valid values preserve results and invalid values return 422 with the offending field names. Focus alone neither changes scientific membership nor triggers R11.
 - **AC8 — Contract and recovery (`e_recovery`).** Given valid/invalid query, unknown slug, zero matches, snapshot failure, timeout, out-of-order requests and mismatched dataset version, when using native and enhanced routes, then statuses, loading/empty/error UI, JSON types, references, Retry/Reset and reload latching match the design. Verify one user-triggered retry per activation, unchanged history on Retry, no stale data, no HTML fragments, and identical data/rendered values across paths. Record only same-origin automatic requests through ready, focus, filtering and disclosure; exercise no-script source/methods links without live registry dependencies.
 - **AC9 — UI parity and installed delivery (`e_phone_and_assets`).** Given desktop and 390 CSS px portrait, light and dark system themes, and the directory/detail/loading/expanded/empty/error states, when performing the applicable AC1–AC8 flows, then navigation, search, filters, comparison, focus, source links, `Why this view?`, tooltips/disclosures and recovery are keyboard and touch operable without hover or drag alone. Verify viewport meta without zoom lock, no horizontal scrolling/clipping (including wide tables and errors), visible focus and actual touch target areas at least 44 × 44 CSS px. Run desktop Chromium and B's iPhone/WebKit and Android/Chromium profiles; record each separately. Test the installed image's local asset URLs, content types and no E bundle on existing pages. Exercise the measurement protocol and evaluate the thresholds approved at freeze. Record separate post-deploy real-device Safari/iOS and Chrome/Android smoke results, not a substitute or a pre-deploy gate.
+
+  **AC9 JS evidence.** Given the installed Slice 5 image and, independently, the final installed image, when measuring the E entry's complete manifest-reachable JS inventory under the method above, then verify the required modules and pass both byte caps on each image. A green build, a placeholder, or the early result alone is not final evidence.
 
 ## File plan
 
@@ -136,8 +144,10 @@ Use controlled public fixtures and verify key membership as well as counts. R1�
 2. Cohorts, dispositions, source details, baseline, indication and other evidence (AC2–AC3).
 3. Product pair and route evidence, shared C4 small-group display and Overview links (AC4–AC5).
 4. Published-source disclosure, versioned verification, assignment diagnostics and failure isolation (AC6).
-5. After the guidance PR merges, package the local enhanced entry with all required chart modules and check the initial decoded production JS inventory and approved cap (AC9).
-6. Complete linked focus, details, filter/history and recovery; verify browser parity and final delivery budgets (AC7–AC9). This is one spec; no work starts before this freeze PR merges.
+5. After the required guidance and revision freeze are on `main` and the owner separately authorizes resumption, package the local enhanced entry with all required chart modules. Apply the early installed JS gate, including both totals, before Slice 6 (AC9).
+6. Complete linked focus, details, filter/history and recovery only after the early gate is evidenced. Verify browser parity and all final delivery budgets, including fresh installed JS measurements (AC7–AC9).
+
+Slices 1–4 were merged under revision 1; their contracts are unchanged.
 
 ## Risks and open points
 
