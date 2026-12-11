@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 3 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-11 |
 
 Revision 3 proposes moving semantic response checks from browser recovery to producer-side test coverage relative to [frozen revision 2](https://github.com/schinto/immunogenicity-explorer/blob/f5fe9ce99ad7237722f58ceeed056ecbac56aba4/specs/005-therapeutic-evidence-page/spec.md). It changes neither the wire schema nor scientific rules, budgets, native behavior, focus or chart-detail requirements. The Slice 6a review (card `t_4dfadeb9`, comment 256, implementation PR #76 at `95a9102`) found that duplicating producer rules in the browser both rejected valid responses and missed inconsistencies. Retaining a second scientific validator in the browser is not the proposed solution.
 
