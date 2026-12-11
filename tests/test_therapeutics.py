@@ -6325,3 +6325,164 @@ def test_native_general_year_range_helper_rejects_invalid_ranges() -> None:
         assert 'data-invalid-field="focus_value"' in response.text
         assert "focus_year_from" not in response.text
         assert "2015" not in response.text
+
+
+def _year_range_mode_rows() -> list[ProjectedRow]:
+    """Two products per trial so a non-default comparison mode is applicable."""
+    originator = {
+        "Therapeutic ID": "PR_ORIG",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    biosimilar = {
+        "Therapeutic ID": "PR_BIO",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "Yes",
+        "Progeny of": "PR_ORIG",
+    }
+    rows: list[ProjectedRow] = []
+    for offset, (trial, year) in enumerate(
+        (("CT2010", "2010"), ("CT2020", "2020"), ("CT2030", "2030"))
+    ):
+        for arm, product, therapeutic, x in (
+            ("A1", "PR_ORIG", originator, 5),
+            ("A2", "PR_BIO", biosimilar, 2),
+        ):
+            rows.append(
+                make_row(
+                    2 * offset + (1 if arm == "A1" else 2),
+                    "Yearmab",
+                    product,
+                    "Year brand",
+                    trial_id=trial,
+                    arm=arm,
+                    x=x,
+                    n=20,
+                    start_date=f"{year}-01-01",
+                    therapeutic=therapeutic,
+                )
+            )
+    return rows
+
+
+def test_detail_get_keeps_the_public_grammar_free_of_range_helper_fields() -> None:
+    """A detail GET carrying a native range helper field is an unknown field."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        for query, fields in (
+            ("focus_year_from=2015", ["focus_year_from"]),
+            ("focus_year_to=2025", ["focus_year_to"]),
+            (
+                "focus_kind=year&focus_year_from=2015&focus_year_to=2025",
+                ["focus_year_from", "focus_year_to"],
+            ),
+            (
+                "focus_value=2015..2025&focus_year_from=2015&focus_year_to=2025",
+                ["focus_year_from", "focus_year_to"],
+            ),
+        ):
+            html = controlled.get(f"/therapeutics/yearmab?{query}")
+            assert html.status_code == 422, query
+            for field in fields:
+                assert f'data-invalid-field="{field}"' in html.text, (query, field)
+            assert "2015" not in html.text and "2025" not in html.text, query
+            data = controlled.get(f"/therapeutics/yearmab/data?{query}")
+            assert data.status_code == 422, query
+            assert data.json() == {"error": "invalid_filters", "fields": fields}, query
+            assert "2015" not in data.text and "2025" not in data.text, query
+
+
+def test_detail_get_still_rejects_repeated_and_missing_focus_fields_alone() -> None:
+    """The unchanged frozen focus grammar keeps its named-field 422s."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        repeated = controlled.get(
+            "/therapeutics/yearmab?focus_kind=year&focus_value=2015..2025&focus_value=2020..2020"
+        )
+        missing = controlled.get("/therapeutics/yearmab?focus_kind=year")
+        empty = controlled.get("/therapeutics/yearmab?focus_kind=year&focus_value=")
+    assert repeated.status_code == 422
+    assert 'data-invalid-field="focus_value"' in repeated.text
+    assert "2015..2025" not in repeated.text
+    for response in (missing, empty):
+        assert response.status_code == 422
+        assert 'data-invalid-field="focus_value"' in response.text
+
+
+def test_native_range_post_rejects_repeated_or_conflicting_helper_input() -> None:
+    """Ambiguous helper transport is rejected by name, never silently overridden."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        literal_pair = controlled.post(
+            "/therapeutics/yearmab",
+            data={
+                "focus_kind": "year",
+                "focus_value": "2015..2025",
+                "focus_year_from": "2015",
+                "focus_year_to": "2025",
+            },
+        )
+        other_kind = controlled.post(
+            "/therapeutics/yearmab",
+            data={
+                "focus_kind": "trial",
+                "focus_year_from": "2015",
+                "focus_year_to": "2025",
+            },
+        )
+        repeated = controlled.post(
+            "/therapeutics/yearmab",
+            content=(
+                "focus_kind=year&focus_year_from=2015&focus_year_from=2016&focus_year_to=2025"
+            ),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+    assert literal_pair.status_code == 422
+    assert 'data-invalid-field="focus_kind"' in literal_pair.text
+    assert 'data-invalid-field="focus_value"' in literal_pair.text
+    assert "2015" not in literal_pair.text and "2025" not in literal_pair.text
+    assert other_kind.status_code == 422
+    assert 'data-invalid-field="focus_kind"' in other_kind.text
+    assert repeated.status_code == 422
+    assert 'data-invalid-field="focus_year_from"' in repeated.text
+    assert "2016" not in repeated.text
+
+
+def test_native_range_post_keeps_filters_and_mode_without_helper_keys() -> None:
+    """A real 2015..2025 submission lands on a canonical share URL."""
+    with served(make_snapshot(_year_range_mode_rows())) as controlled:
+        response = controlled.post(
+            "/therapeutics/yearmab",
+            data={
+                "focus_kind": "year",
+                "focus_year_from": "2015",
+                "focus_year_to": "2025",
+                "year_from": "2000",
+                "comparison": "originator-only",
+                "applied": "year_from=2000&comparison=originator-only",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        location = response.headers["location"]
+        assert location == (
+            "/therapeutics/yearmab?year_from=2000&comparison=originator-only"
+            "&focus_kind=year&focus_value=2015..2025"
+        )
+        assert "focus_year_from" not in location and "focus_year_to" not in location
+        page = controlled.get(location)
+    assert page.status_code == 200
+    html = page.text
+    assert "Focus: year = 2015..2025" in html
+    assert 'name="focus_applied_kind" value="year"' in html
+    assert 'name="focus_applied_value" value="2015..2025"' in html
+    assert 'name="year_from" value="2000"' in html
+    assert (
+        'id="filter-comparison-originator-only" name="comparison" '
+        'value="originator-only" checked' in html
+    )
+    # Only the two 2020 cohorts (source rows 3 and 4) belong to 2015..2025.
+    for ref in ("1", "2", "5", "6"):
+        assert not re.search(rf'data-ref="{ref}"[^>]*data-therapeutics-focus-match="true"', html), (
+            ref
+        )
+    for ref in ("3", "4"):
+        assert re.search(rf'data-ref="{ref}"[^>]*data-therapeutics-focus-match="true"', html), ref

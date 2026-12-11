@@ -5319,3 +5319,310 @@ def test_chart_detail_trigger_expanded_state_and_focus_restore(
     assert button.get_attribute("aria-expanded") == "false"
     restored = page.evaluate("""() => document.activeElement?.getAttribute('data-chart-details')""")
     assert restored == ref
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 3, slice 6b rework: native focus ownership through recovery
+# ---------------------------------------------------------------------------
+
+MARK_STATE_JS = """
+    (selected) => {
+        const chosen = new Set(selected);
+        const wrong = [];
+        for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+            const refs = (mark.getAttribute('data-focus-refs') || '')
+                .split(',').filter((part) => part !== '').map(Number);
+            if (!refs.length) continue;
+            const hits = refs.filter((ref) => chosen.has(ref)).length;
+            const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+            const got = mark.getAttribute('data-therapeutics-focus-match');
+            if (got !== want) wrong.push({ refs, want, got });
+        }
+        return wrong;
+    }
+"""
+
+
+def _versioned(snapshot: Snapshot, version: str) -> Snapshot:
+    """The same real rows under another dataset version."""
+    return Snapshot(
+        dataset_version=version,
+        source_commit=snapshot.source_commit,
+        rows=snapshot.rows,
+        controlled_values=snapshot.controlled_values,
+        column_definitions=snapshot.column_definitions,
+    )
+
+
+def _assert_marks_match_server(
+    page: Any, live_server: str, kind: str, value: str, suffix: str = ""
+) -> int:
+    """Every rendered mark must equal the server's independent membership."""
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind={kind}&focus_value={value}{suffix}"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == kind and entry["value"] == value
+        for ref in entry["observations"]
+    }
+    assert expected
+    assert page.evaluate(MARK_STATE_JS, sorted(expected)) == []
+    matching = page.locator('[data-therapeutics-focus-match="true"]').count()
+    return matching
+
+
+def _assert_native_focus_state(
+    page: Any, live_server: str, value: str, *, expected: int | None = None
+) -> int:
+    """Status, URL, hidden applied token and exact marks of a native focus page."""
+    assert "focus_kind=trial" in page.url and f"focus_value={value}" in page.url
+    assert f"Focus: trial = {value}" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").first.get_attribute("value") == "trial"
+    assert page.locator("input[name='focus_applied_value']").first.get_attribute("value") == value
+    matching = _assert_marks_match_server(page, live_server, "trial", value)
+    assert matching > 0
+    if expected is not None:
+        assert matching == expected
+    return matching
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_initial_loading(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """While the first data request is pending the native marks stay intact."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    matching = _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert matching == 41
+
+    # The pending request is discarded; a real failure keeps the same marks.
+    for route in held:
+        with contextlib.suppress(Exception):
+            route.abort()
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100")
+
+    # Clear is a real native navigation that reconciles the URL and the token.
+    before = page.evaluate("() => history.length")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert page.evaluate("() => history.length") == before + 1
+    assert "focus_kind" not in page.url and "focus_value" not in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_value']").count() == 0
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_a_failed_initial_load_and_reapply(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A failed first load leaves the server-rendered focus fully usable."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?comparison=originator-only"
+        "&focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100")
+    assert "comparison=originator-only" in page.url
+
+    # Clear is native, then the same trial is re-applied through the real POST.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    _assert_native_focus_state(page, live_server, "CT0100")
+    assert "comparison=originator-only" in page.url
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_retry_progress_failure_and_success(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Retry in progress, a failed retry and a successful retry keep the marks."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    attempts = {"count": 0}
+    release = {"value": False}
+    held: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        elif release["value"]:
+            route.continue_()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    history = page.evaluate("() => history.length")
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # Retry in progress: the request is pending, the native marks are not ours.
+    with page.expect_request(lambda req: "/data" in req.url):
+        page.click("#therapeutic-retry")
+    assert len(held) == 1
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert page.evaluate("() => history.length") == history
+    assert page.locator("#therapeutic-charts").is_hidden()
+
+    # A failed retry returns to recovery without touching the native marks.
+    with contextlib.suppress(Exception):
+        held.pop().abort()
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        " && document.getElementById('therapeutic-retry')?.getAttribute('aria-disabled') === null"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # A successful retry exposes exactly the same membership from the payload.
+    release["value"] = True
+    with page.expect_request(lambda req: "/data" in req.url):
+        page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.evaluate("() => history.length") == history
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_dataset_rollover_preserves_native_focus_marks(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+) -> None:
+    """The version latch keeps the native focus the served document rendered."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    holder = {"snapshot": paired_snapshot}
+    newer = _versioned(paired_snapshot, "9.9.9")
+    requests = {"count": 0}
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: holder["snapshot"])
+
+    def handle(route: Any) -> None:
+        # The ordinary rollover: the first data request sees a newer dataset
+        # than the HTML document was rendered from. Later pages keep native
+        # ownership by failing their own enhanced load.
+        requests["count"] += 1
+        if requests["count"] == 1:
+            holder["snapshot"] = newer
+            route.fallback()
+        else:
+            route.abort()
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    assert (
+        page.locator("[data-therapeutics-detail]").get_attribute("data-dataset-version") == "1.0.0"
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert "1.0.0" in message and "9.9.9" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
+    history = page.evaluate("() => history.length")
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert page.evaluate("() => history.length") == history
+
+    # Clear is a real native navigation, and reselecting restores the marks.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert page.evaluate("() => history.length") == history + 1
+    assert "focus_kind" not in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_same_dataset_version_keeps_native_focus_marks(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The unmodified control exposes the same membership without recovery."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # Once the validated enhanced view owns the page, Clear is transient.
+    history = page.evaluate("() => history.length")
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.evaluate("() => history.length") == history
+    page.close()

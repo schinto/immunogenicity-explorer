@@ -1273,7 +1273,12 @@ async function load(): Promise<void> {
     if (data.dataset_version !== pageVersion) {
       staleVersion = data.dataset_version;
       current = null;
-      clearFocusMarks();
+      // Native state owns the page again: the server-rendered focus marks,
+      // controls, status, URL and applied token stay exactly as served. Only
+      // the client-side enhanced selection is dropped here.
+      selectedFocus = null;
+      focusSelection = new Set();
+      focusCharts(null);
       hideCharts();
       showRecovery(
         `This page was built from dataset ${pageVersion}, but the served dataset is now ${data.dataset_version}. Reload the page to see current evidence.`,

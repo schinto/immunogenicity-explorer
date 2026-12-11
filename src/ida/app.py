@@ -437,19 +437,41 @@ def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]
             "Back to the therapeutic directory",
             404,
         )
-    state_pairs = [
-        (key, value)
-        for key, value in pairs
-        if key not in FORM_STATE_PARAMS and key not in RANGE_FORM_PARAMS
-    ]
-    range_from = _form_state(pairs, "focus_year_from")
-    range_to = _form_state(pairs, "focus_year_to")
-    if (range_from is not None or range_to is not None) and _form_state(
-        pairs, "focus_kind"
-    ) == "year":
-        # Fold the general range entry into the one frozen focus pair, then let
-        # the existing focus grammar and vocabulary validation decide.
-        state_pairs = [(key, value) for key, value in state_pairs if key not in FOCUS_PARAMS]
+    state_pairs = [(key, value) for key, value in pairs if key not in FORM_STATE_PARAMS]
+    # The general year-range helper is POST transport only: a GET carrying one
+    # keeps the frozen public grammar, where the key is unknown and rejected by
+    # `parse_detail_query` like any other unaccepted query field.
+    range_helpers = [key for key, _ in state_pairs if key in RANGE_FORM_PARAMS]
+    if range_helpers and request.method == "POST":
+        repeated = sorted({key for key in range_helpers if range_helpers.count(key) > 1})
+        focus_fields = sorted({key for key, _ in state_pairs if key in FOCUS_PARAMS})
+        # The range form itself carries one `focus_kind=year`. Any other focus
+        # field alongside the helper is ambiguous: reject it by name instead of
+        # deleting or overriding the submitted focus state.
+        allowed = [value for key, value in state_pairs if key == "focus_kind"] == [
+            "year"
+        ] and "focus_value" not in focus_fields
+        conflicting = [] if allowed else focus_fields
+        invalid = sorted(set(repeated) | set(conflicting))
+        if invalid:
+            return _therapeutic_recovery(
+                request,
+                "The filters are not valid.",
+                entry.href,
+                "Reset",
+                422,
+                recovery_id="therapeutic-reset",
+                invalid_fields=invalid,
+            )
+        range_from = _form_state(state_pairs, "focus_year_from")
+        range_to = _form_state(state_pairs, "focus_year_to")
+        # Fold one unambiguous pair into the frozen focus grammar, then let the
+        # existing validation decide.
+        state_pairs = [
+            (key, value)
+            for key, value in state_pairs
+            if key not in RANGE_FORM_PARAMS and key not in FOCUS_PARAMS
+        ]
         state_pairs.append(("focus_kind", "year"))
         state_pairs.append(("focus_value", f"{range_from or ''}..{range_to or ''}"))
     try:
