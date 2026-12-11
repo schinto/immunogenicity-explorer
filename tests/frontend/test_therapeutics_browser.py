@@ -7109,3 +7109,382 @@ def test_expected_panel_mark_check_detects_a_missing_e3_row_and_a_hidden_mark(
     finally:
         _abort_held(held)
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 282 option 1):
+# after the user activates Retry, every independently expected panel mark
+# (member, nonmember and applicable composite) and the server projection are
+# checked while the identified Retry request is still held, so a slow check may
+# not silently turn the journey into a timeout recovery. The timeout-before-
+# Clear sensitivity controls use exactly the per-mode guard arguments of each
+# clean positive journey, before and at the actual Clear activation, and
+# require the request timeout/abort boundary rule itself to trip. The cases
+# above stay read-only controls; these are test-local sensitivity controls, not
+# claims of a product defect.
+# ---------------------------------------------------------------------------
+
+#: Clean initial-load boundary: the first request is outstanding, recovery is
+#: hidden and the message element is empty.
+_INITIAL_LOAD_BOUNDARY: dict[str, Any] = {
+    "request_states": ["pending"],
+    "recovery_hidden": True,
+    "recovery_text": "",
+}
+
+#: Clean Retry boundary: the first request completed, the user-triggered Retry
+#: request is outstanding and the prior HTTP 500 recovery stays visible.
+_RETRY_BOUNDARY: dict[str, Any] = {
+    "request_states": ["completed", "pending"],
+    "recovery_hidden": False,
+    "recovery_text": "The enhanced view could not load its data (HTTP 500).",
+}
+
+#: The app's own message once its five-second load timer has aborted the request.
+_TIMEOUT_RECOVERY_TEXT = "The enhanced view could not load its data (The data request timed out.)."
+
+#: The boundary rule a clean journey must never trip before the Clear click.
+_TIMEOUT_VIOLATION = "the app load timeout fired before the Clear activation"
+
+
+def _boundary_expectations(mode: str) -> dict[str, Any]:
+    """The exact state-specific guard arguments of each clean positive journey."""
+    return dict(_RETRY_BOUNDARY if mode == "retry" else _INITIAL_LOAD_BOUNDARY)
+
+
+def _assert_outstanding_boundary(
+    page: Any,
+    mode: str,
+    *,
+    history_before: int,
+) -> dict[str, Any]:
+    """The identified request is still outstanding right now, not in recovery."""
+    boundary = _read_boundary_state(page)
+    violations = _clear_boundary_violations(
+        boundary,
+        history_before=history_before,
+        **_boundary_expectations(mode),
+    )
+    assert violations == [], "the boundary state changed while observing:\n" + "\n".join(violations)
+    return boundary
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_expected_panel_marks_while_the_retry_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Expected panel marks and server projection hold during the held Retry."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        assert len(attempts) == 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        # The Retry click is exactly the second /data request and it is held.
+        with page.expect_request(
+            lambda request: "/therapeutics/pairmab/data" in request.url
+        ) as seen:
+            page.click("#therapeutic-retry")
+        retry_request = seen.value
+        assert len(attempts) == 2
+        assert attempts[-1].url == retry_request.url
+        for marker in (
+            "product=PR_0003",
+            "route=Subcutaneous",
+            "year_from=2020",
+            "year_to=2020",
+            "comparison=originator-only",
+            "focus_kind=trial",
+            "focus_value=CT0100",
+        ):
+            assert marker in retry_request.url
+        assert retry_request.resource_type == "fetch" and retry_request.method == "GET"
+        _wait_for_routes(page, held, 1)
+
+        # Outstanding before the mark round-trips, so the check starts in the
+        # pending Retry state and not in a recovery state.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+
+        # Every expected member, nonmember and composite mark by its own panel
+        # selector, plus the server's independent projection, while the
+        # identified Retry request remains held.
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+
+        # The mark checks did not let the app timeout silently take over: the
+        # identified request is still outstanding and no recovery was entered.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+        assert page.evaluate("() => history.length") == history
+
+        # A real native Clear, proved at the activation itself, then the real
+        # native reapply, each with URL/history/filter/mode parity.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                **_RETRY_BOUNDARY,
+            )
+            == []
+        )
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        _wait_for_routes(page, held, 2)
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _wait_for_routes(page, held, 3)
+
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _assert_filtered_enhanced_history_free(page, history + 1)
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+def test_panel_mark_sensitivity_while_a_retry_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """Test-local sensitivity control, not a product defect.
+
+    The isolated E3 missing/hidden mark control runs while the user-triggered
+    Retry request is held: dropping only E3's focused copy (its E2 counterpart
+    stays rendered) and hiding one individual mark must each trip the per-panel
+    assertion, and the pending state must survive the control into the real
+    Clear activation.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        _wait_for_routes(page, held, 1)
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+
+        filtered, focused = _fixture_focus_membership(paired_snapshot)
+        member = next(iter(focused))
+        _open_mark_disclosures(page)
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Drop only E3's focused row; its E2 counterpart stays rendered.
+        page.evaluate(
+            """(ref) => {
+                const row = document.querySelector(
+                    '#panel-e3 tr.e3-row[data-ref="' + ref + '"]'
+                );
+                window.__removedE3 = { row: row, parent: row.parentNode, next: row.nextSibling };
+                row.remove();
+            }""",
+            member,
+        )
+        assert page.locator(f'#panel-e2 tr.cohort-row[data-ref="{member}"]').count() == 1
+        missing = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any("e3/cohort-member" in violation for violation in missing)
+        assert not any("e2/cohort-member" in violation for violation in missing)
+        page.evaluate(
+            """() => {
+                const saved = window.__removedE3;
+                saved.parent.insertBefore(saved.row, saved.next);
+            }"""
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Hide one individual expected mark.
+        hidden_selector = f'#panel-e7 tr.e7-cohort-row[data-ref="{member}"]'
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.dataset.savedVisibility = mark.style.visibility;
+                mark.style.visibility = "hidden";
+            }""",
+            hidden_selector,
+        )
+        hidden = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any(
+            "e7/cohort-member" in violation and "not visible" in violation for violation in hidden
+        )
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.style.visibility = mark.dataset.savedVisibility || "";
+            }""",
+            hidden_selector,
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+        assert page.locator(f'#panel-e3 tr.e3-row[data-ref="{member}"]').count() == 1
+
+        # The sensitivity control never left the pending Retry state, and the
+        # real Clear activation still satisfies the same-state guard.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+        assert page.evaluate("() => history.length") == history
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                **_RETRY_BOUNDARY,
+            )
+            == []
+        )
+        _assert_filtered_native_clear(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("mode", ["initial-load", "retry"])
+def test_timeout_before_clear_trips_the_state_specific_boundary_rule(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mode: str,
+) -> None:
+    """Test-local counterexample, not a product defect.
+
+    The clean guard is satisfied with exactly the arguments of the
+    corresponding positive journey, then the app's own five-second timer fires.
+    At the actual Clear activation the same arguments must now report the
+    request timeout/abort boundary itself (the fired timer and the aborted
+    request), not merely a recovery-text or state-configuration mismatch.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if mode == "retry" and len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        if mode == "retry":
+            _wait_for_recovery_message(
+                page, "The enhanced view could not load its data (HTTP 500)."
+            )
+            with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+                page.click("#therapeutic-retry")
+            _wait_for_routes(page, held, 1)
+        else:
+            _wait_for_routes(page, held, 1)
+
+        expectations = _boundary_expectations(mode)
+        history = page.evaluate("() => history.length")
+
+        # The clean state is accepted with the same arguments the positive
+        # journey uses for this mode.
+        before = _read_boundary_state(page)
+        assert (
+            _clear_boundary_violations(
+                before,
+                history_before=history,
+                **expectations,
+            )
+            == []
+        )
+
+        # Wait for the app's own timeout to fire (event, not a fixed sleep).
+        page.wait_for_function(
+            "() => (window.__appTimers || []).some("
+            "(timer) => timer.delay === 5000 && timer.fired === true)",
+            timeout=20000,
+        )
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+
+        record = _activation_boundary(page)
+        violations = _clear_boundary_violations(
+            record,
+            history_before=history,
+            **expectations,
+        )
+        assert violations, f"the timed-out {mode} state passed the clean guard"
+        # The fired app timer is the actual timeout boundary rule.
+        assert _TIMEOUT_VIOLATION in violations
+        # The request itself crossed the abort boundary: it is no longer pending.
+        states_at_activation = [item["state"] for item in record["dataRequests"]]
+        assert states_at_activation[-1] == "aborted"
+        assert states_at_activation != expectations["request_states"]
+        assert any(
+            "data request states" in violation and "aborted" in violation
+            for violation in violations
+        )
+        assert record["recoveryText"] == _TIMEOUT_RECOVERY_TEXT
+        # The interaction itself still reaches the native Clear page.
+        _assert_filtered_native_clear(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
