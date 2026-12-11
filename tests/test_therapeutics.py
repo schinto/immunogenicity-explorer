@@ -5517,3 +5517,62 @@ def test_native_repeated_focus_activation_clears_the_token() -> None:
     assert changed.headers["location"] == (
         "/therapeutics/pairmab?focus_kind=trial&focus_value=CT0200"
     )
+
+
+# ---------------------------------------------------------------------------
+# Slice 6 rework: named table-context focus controls and chart-detail region
+# ---------------------------------------------------------------------------
+
+
+def test_table_context_focus_controls_are_named_in_every_applicable_panel() -> None:
+    """Each applicable table carries its own labelled focus controls, no script."""
+    with served(pair_snapshot()) as controlled:
+        page = controlled.get("/therapeutics/pairmab")
+        assert page.status_code == 200
+        html = page.text
+
+    for scope in ("e2", "e3", "e4", "e5", "e6", "e7"):
+        # A conditional panel (E4/E5/E6) only exists when the view has data for
+        # it; every rendered panel carries its own controls.
+        if f'id="panel-{scope}"' not in html:
+            assert scope in {"e4", "e5", "e6"}
+            continue
+        marker = f'data-focus-scope="{scope}"'
+        assert marker in html, scope
+        block = html.split(marker, 1)[1].split("</div>", 1)[0]
+        assert f'aria-label="Focus controls for the {scope} table"' in html
+        # Named controls cover the represented dimensions with real inputs.
+        for kind in ("trial", "product", "year"):
+            assert f'id="focus-{scope}-{kind}"' in block, (scope, kind)
+            form = block.split(f'id="focus-{scope}-{kind}"', 1)[1].split("</form>", 1)[0]
+            assert 'name="focus_kind"' in form
+            assert 'name="focus_value"' in form
+            assert f'for="focus-{scope}-value-{kind}"' in form
+            assert "Apply" in form
+            assert 'name="applied"' in form
+        # A genuine inclusive year range, not only single-year endpoints.
+        assert re.search(r'<option value="\d{4}\.\.\d{4}"', block), scope
+
+
+def test_table_context_focus_controls_preserve_the_active_filters(
+    catalogue_client: TestClient,
+) -> None:
+    """A table-context focus form round-trips the active canonical filters."""
+    page = catalogue_client.get("/therapeutics/adalimumab?year_from=2019")
+    assert page.status_code == 200
+    scope = page.text.split('data-focus-scope="e2"', 1)[1].split("</div>", 1)[0]
+    assert 'name="year_from" value="2019"' in scope
+    assert 'name="applied" value="year_from=2019"' in scope
+
+
+def test_chart_detail_region_is_enhanced_only_and_starts_closed() -> None:
+    """The disclosure surface exists for the entry but is closed without data."""
+    with served(pair_snapshot()) as controlled:
+        html = controlled.get("/therapeutics/pairmab").text
+    assert 'id="chart-detail"' in html
+    assert 'id="chart-detail-body"' in html
+    assert 'id="chart-detail-close"' in html
+    assert 'id="chart-detail-source"' in html
+    assert re.search(r'<div id="chart-detail"[^>]*hidden', html)
+    # The native tables remain the complete fallback in the same document.
+    assert 'id="panel-e4"' in html and 'id="e7-cohorts"' in html

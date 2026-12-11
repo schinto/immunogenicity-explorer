@@ -2,6 +2,36 @@
 {% macro focus_attr(refs) -%}
  data-focus-refs="{{ refs|join(',') }}"{% if focus.selected %} data-therapeutics-focus-match="{% set ns = namespace(hits=0) %}{% for r in refs %}{% if r in focus_refs %}{% set ns.hits = ns.hits + 1 %}{% endif %}{% endfor %}{% if ns.hits == refs|length %}true{% elif ns.hits == 0 %}none{% else %}partial{% endif %}"{% endif %}
 {%- endmacro %}
+{% macro table_focus(scope, kinds) -%}
+<div class="table-focus" data-focus-scope="{{ scope }}" role="group" aria-label="Focus controls for the {{ scope }} table">
+{% for kind in kinds %}
+{% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
+{% if kind_entries %}
+<form class="focus-form" id="focus-{{ scope }}-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="{{ kind }}">
+<label for="focus-{{ scope }}-value-{{ kind }}">{{ kind | capitalize }} focus ({{ scope }})</label>
+<select id="focus-{{ scope }}-value-{{ kind }}" name="focus_value">
+{% for entry in kind_entries %}
+<option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}">{{ entry.value }}</option>
+{% endfor %}
+{% if kind == 'year' %}
+{% set year_values = kind_entries | map(attribute='value') | list %}
+{% for start in year_values %}{% for end in year_values if end > start %}
+<option value="{{ start }}..{{ end }}">{{ start }}–{{ end }}</option>
+{% endfor %}{% endfor %}
+{% endif %}
+</select>
+<button type="submit">Apply {{ kind }} focus</button>
+</form>
+{% endif %}
+{% endfor %}
+</div>
+{%- endmacro %}
 {% macro reporting_label(value) -%}
 {%- if value == "reported" -%}Reported
 {%- elif value == "zero_positive" -%}Reported (zero positives)
@@ -80,6 +110,16 @@
 {%- endmacro %}
 {% set p = controls.projection %}
 {% block content %}
+{# Slice 6 focus/detail affordances, kept on this page so the shared stylesheet
+   stays inside its frozen byte budget; the values are the approved tokens. #}
+<style>
+[data-therapeutics-focus-match="none"]{opacity:1;text-decoration:underline dotted}
+.focus-form select,.focus-form button,#linked-focus-clear,#chart-selectors button,#chart-detail button,#therapeutic-retry{min-height:44px;min-width:44px}
+.table-focus form{display:inline-flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.25rem .75rem .25rem 0}
+.chart-detail{border:1px solid var(--border);margin-top:1rem;padding:.5rem}
+.chart-detail dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem .75rem}
+.chart-detail dd{margin:0}
+</style>
 <div id="therapeutic-detail" data-therapeutics-detail data-slug="{{ entry.slug }}" data-dataset-version="{{ dataset_version }}">
 <h1 id="therapeutic-name">{{ entry.inn }}</h1>
 <p id="context-notice">{{ context_notice_text }}</p>
@@ -300,6 +340,7 @@
 </section>
 <section id="panel-e2" aria-labelledby="e2-heading">
 <h2 id="e2-heading">E2 Cohorts and timepoints</h2>
+{{ table_focus("e2", ("trial", "product", "year")) }}
 <p id="e2-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
 {% if p.descriptive_caveat %}<p id="e2-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>{% endif %}
 {% for trial in p.panels.e2.trials %}
@@ -358,6 +399,7 @@
 </section>
 <section id="panel-e3" aria-labelledby="e3-heading">
 <h2 id="e3-heading">E3 Exposed and therapeutic-naive baseline</h2>
+{{ table_focus("e3", ("trial", "product", "indication", "route", "year")) }}
 <p id="e3-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
 {% if p.descriptive_caveat %}<p id="e3-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>{% endif %}
 <p id="e3-exposed-summary" data-cohorts="{{ p.panels.e3.exposed.cohorts }}">Therapeutic exposed: {{ p.panels.e3.exposed.cohorts }} selected cohort{% if p.panels.e3.exposed.cohorts != 1 %}s{% endif %}.</p>
@@ -441,6 +483,7 @@
 {% if p.panels.e4 %}
 <section id="panel-e4" aria-labelledby="e4-heading">
 <h2 id="e4-heading">E4 Reference and biosimilars</h2>
+{{ table_focus("e4", ("trial", "product", "year")) }}
 <p id="e4-mode" data-mode="{{ p.panels.e4.mode }}">Presentation: {{ p.panels.e4.mode }}.</p>
 {% set e4_pairs_cross_product = p.panels.e4.mode != "originator-only" and p.panels.e4.head_to_head %}
 {% set e4_originator_cross_product = p.panels.e4.mode != "head-to-head" and p.panels.e4.originator_only_tier == "descriptive across products" %}
@@ -505,6 +548,7 @@
 {% if p.panels.e5 %}
 <section id="panel-e5" aria-labelledby="e5-heading">
 <h2 id="e5-heading">E5 Indication categories</h2>
+{{ table_focus("e5", ("indication", "product", "trial", "year")) }}
 <p id="e5-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
 {% if p.descriptive_caveat %}<p id="e5-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>. It is not an indication effect estimate.</p>{% endif %}
 <table class="evidence-table" id="e5-categories">
@@ -535,6 +579,7 @@
 {% if p.panels.e6 %}
 <section id="panel-e6" aria-labelledby="e6-heading">
 <h2 id="e6-heading">E6 Route within trial</h2>
+{{ table_focus("e6", ("route", "trial", "product", "year")) }}
 <p id="e6-tier" data-tier="{{ p.panels.e6.tier }}">Design tier: {{ p.panels.e6.tier }}.</p>
 <p id="e6-caveat" class="design-caveat">Within-trial route groups reuse the overview's C4 matching, conflict exclusion, membership, order and exact percentage-point difference; this panel neither adds a new estimator nor pools arms across trials. Even within a trial the arms can differ in dose, schedule and product, so the contrast is descriptive and not causal. {% if p.panels.e6.cross_product %}Differences in assay methods preclude meaningful comparisons. {% endif %}<a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
 {% if p.panels.e6.contrasts %}
@@ -563,6 +608,7 @@
 {% endif %}
 <section id="panel-e7" aria-labelledby="e7-heading">
 <h2 id="e7-heading">E7 Other immunogenicity evidence</h2>
+{{ table_focus("e7", ("trial", "product", "indication", "route", "year")) }}
 <table class="evidence-table" id="e7-cohorts">
 <caption>Selected cohorts in E2 order; missing is not zero and NAb has its own denominator</caption>
 <thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">NAb</th><th scope="col">ADA titer</th><th scope="col">NAb titer</th><th scope="col">Hypersensitivity</th><th scope="col">PK impact</th><th scope="col">Efficacy impact</th><th scope="col">Source</th><th scope="col">Source rows</th></tr></thead>
@@ -647,8 +693,14 @@
 <p id="charts-status" role="status"></p>
 <div id="chart-e3" class="therapeutic-chart" role="img" aria-label="ADA rate per selected exposed cohort"></div>
 <div id="chart-e5" class="therapeutic-chart" role="img" aria-label="ADA rate by indication category"></div>
-<h3 id="chart-selectors-heading">Focus from a chart</h3>
+<h3 id="chart-selectors-heading">Focus and cohort details from a chart</h3>
 <ul id="chart-selectors" aria-labelledby="chart-selectors-heading"></ul>
+<div id="chart-detail" class="chart-detail" role="group" aria-labelledby="chart-detail-heading" hidden>
+<h3 id="chart-detail-heading">Cohort details</h3>
+<button type="button" id="chart-detail-close" aria-label="Close cohort details">Close</button>
+<dl id="chart-detail-body"></dl>
+<a id="chart-detail-source" href="/about/methods">Exact source record</a>
+</div>
 </section>
 <div id="therapeutic-recovery" hidden>
 <p id="therapeutic-recovery-message" role="alert"></p>

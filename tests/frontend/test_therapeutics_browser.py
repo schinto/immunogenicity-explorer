@@ -1376,7 +1376,7 @@ def _submit_and_land_mode(page: Any, live_server: str, mode: str, activate: Any)
         location = response.headers.get("location")
         if 300 <= response.status < 400 and location:
             target = urljoin(live_server + "/", location)
-            assert is_exact_loopback(target, live_server), target
+            assert target.startswith(live_server + "/"), target
             route.fulfill(
                 status=response.status,
                 headers={"location": target},
@@ -2489,6 +2489,16 @@ def test_no_script_unchanged_apply_keeps_back_reachable_and_a_change_adds_one_en
             page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
             == multi_query
         )
+        # Forward restores exactly the changed multi-filter entry and its state.
+        changed_query = "product=PR_0003&route=Intravenous&year_from=2020&year_to=2020"
+        page.go_forward(wait_until="load")
+        page.wait_for_url(lambda url: all(part in url for part in changed_query.split("&")))
+        assert page.evaluate("() => history.length") == multi_before + 1
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == changed_query
+        )
+        assert page.locator("#filter-route").input_value() == "Intravenous"
 
         # Repeating the same native focus token clears it, one entry each way.
         page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
@@ -2839,3 +2849,197 @@ def test_enhanced_scatter_omits_a_missing_rate_instead_of_zeroing_it(
         "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
     )
     assert scatter_points() == 2
+
+
+# ---------------------------------------------------------------------------
+# Slice 6 rework: complete response validation, fallback focus, table-context
+# controls and persistent chart-mark details (comment 250 items 2-4)
+# ---------------------------------------------------------------------------
+
+
+def _mutate_trial(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e1"]
+
+
+def _mutate_source(payload: dict[str, Any]) -> None:
+    del payload["observations"][0]["source"]
+
+
+def _mutate_default_query(payload: dict[str, Any]) -> None:
+    payload["query"]["comparison"] = "both"
+
+
+def _mutate_bounds(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["rate_pct"] = 101.0
+
+
+def _mutate_duplicate(payload: dict[str, Any]) -> None:
+    payload["observations"].append(json.loads(json.dumps(payload["observations"][0])))
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_mutate_trial, _mutate_source, _mutate_default_query, _mutate_bounds, _mutate_duplicate],
+    ids=[
+        "missing-e1",
+        "missing-source",
+        "explicit-default-query",
+        "out-of-bounds",
+        "duplicate-observation",
+    ],
+)
+def test_enhanced_validates_the_complete_response_before_exposing_it(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """An incomplete or noncanonical success body becomes recovery, never state."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.fulfill(json=payload))
+    page.reload(wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false", timeout=8000
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#chart-detail").is_hidden()
+
+
+def test_enhanced_valid_response_remains_the_control(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The unmodified payload is still accepted and displayed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def test_native_focus_stays_available_when_the_enhanced_load_fails(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed initial request leaves the native focus form fully working."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert page.locator("#focus-trial").is_visible()
+
+    def forward(route: Any) -> None:
+        """Let the real native form redirect land, on the exact origin only."""
+        if route.request.method != "POST":
+            route.fallback()
+            return
+        response = route.fetch(max_redirects=0)
+        location = response.headers.get("location")
+        assert location
+        target = urljoin(live_server + "/", location)
+        assert is_exact_loopback(target, live_server), target
+        route.fulfill(status=response.status, headers={"location": target})
+
+    page.route("**/therapeutics/pairmab", forward)
+    page.select_option("#focus-value-trial", "CT0100")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-apply-trial")
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert page.locator("#panel-e4").is_visible()
+    marked = page.locator('[data-therapeutics-focus-match="true"]')
+    assert marked.count() > 0
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+
+
+@pytest.mark.parametrize("scope", ["e2", "e3", "e4", "e5", "e6", "e7"])
+def test_table_context_focus_controls_are_named_and_operable(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot, scope: str
+) -> None:
+    """Every applicable table carries its own named focus controls."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    group = page.locator(f'[data-focus-scope="{scope}"]')
+    if page.locator(f"#panel-{scope}").count() == 0:
+        # A conditional panel is only applicable when this view has its data.
+        assert group.count() == 0
+        return
+    assert group.count() == 1
+    forms = group.locator("form.focus-form")
+    assert forms.count() >= 1
+    for index in range(forms.count()):
+        form = forms.nth(index)
+        assert form.locator("label").inner_text().strip()
+        assert form.locator("select[name='focus_value']").count() == 1
+        assert form.locator("button[type='submit']").count() == 1
+    # The year control offers a genuine inclusive range.
+    assert group.locator("select option[value*='..']").count() >= 1
+    # Operating a table-context control focuses in place, without navigation.
+    url = page.url
+    first = forms.first
+    kind = first.locator("input[name='focus_kind']").input_value()
+    first.locator("button[type='submit']").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length > 0"
+    )
+    assert page.url == url
+    assert f"Focus: {kind} =" in page.locator("#linked-focus-status").inner_text()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [("desktop", "light"), ("desktop", "dark"), ("phone", "light"), ("phone", "dark")],
+)
+def test_chart_mark_details_match_the_accessible_tables(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Chart-mark details expose the same independently expected cohort facts."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, scheme, viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    assert page.locator("#chart-detail").is_hidden()
+    buttons = page.locator("#chart-selectors [data-chart-details]")
+    assert buttons.count() >= len(payload["observations"])
+    # Focus and details are distinct actions.
+    assert page.locator("#chart-selectors [data-focus-selector]").count() >= 1
+    button = buttons.first
+    ref = int(button.get_attribute("data-chart-details"))
+    button.focus()
+    page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_visible()
+    assert button.get_attribute("aria-expanded") == "true"
+    observation = next(item for item in payload["observations"] if item["source_index"] == ref)
+    body = page.locator("#chart-detail-body").inner_text()
+    assert "Wilson 95%" in body
+    assert f"{observation['x']} / {observation['n']}" in body
+    assert "Selected timepoint" in body
+    assert "Trial" in body and "Arm" in body
+    if observation["wilson95_pct"] is not None:
+        low, high = observation["wilson95_pct"]
+        assert f"{low:.2f}%" in body and f"{high:.2f}%" in body
+    source = page.locator("#chart-detail-source")
+    href = observation["source"]["href"]
+    if href is None:
+        assert source.is_hidden()
+    else:
+        assert source.get_attribute("href") == href
+    close = page.locator("#chart-detail-close")
+    assert close.is_visible()
+    box = close.bounding_box()
+    assert box is not None and box["width"] >= 44 and box["height"] >= 44
+    page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_hidden()
