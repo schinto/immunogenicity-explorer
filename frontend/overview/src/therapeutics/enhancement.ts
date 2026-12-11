@@ -78,8 +78,20 @@ interface Observation {
   wilson95_pct: [number, number] | null;
   product_id: string | null;
   trade_name: string | null;
+  trial_id: string | null;
+  trial_start_date: string | null;
+  arm_description: string | null;
   indication: string | null;
+  indication_description: string | null;
   route: string | null;
+  population: string | null;
+  dose_text: string | null;
+  schedule_text: string | null;
+  co_medication: string | null;
+  assay_description: string | null;
+  assay_sensitivity: string | null;
+  source_rate_pct: number | null;
+  discrepancy_pp: number | null;
   start_year: string | null;
   timepoint_text: string | null;
   horizon_days: number | null;
@@ -467,6 +479,49 @@ function requiredObservation(byRef: Map<number, Observation>, ref: number): Obse
   return observation;
 }
 
+//: Painted, pointer-transparent ordinals over the E3 bars. HTML labels avoid
+//: the SVG-text intrinsic-clipping signal of the shared layout gate and make the
+//: bar-to-control association visible without a hover.
+function addBarOrdinals(host: HTMLElement, chart: ECharts, count: number): void {
+  for (const stale of host.querySelectorAll(".chart-bar-ordinal")) stale.remove();
+  if (count === 0) return;
+  const width = chart.getWidth();
+  const height = chart.getHeight();
+  for (let index = 0; index < count; index += 1) {
+    const ordinal = document.createElement("span");
+    ordinal.className = "chart-bar-ordinal";
+    ordinal.setAttribute("aria-hidden", "true");
+    ordinal.textContent = String(index + 1);
+    ordinal.style.cssText = [
+      "position:absolute",
+      `left:${((index + 0.5) * width) / count}px`,
+      `top:${height - 16}px`,
+      "transform:translateX(-50%)",
+      "font-size:10px",
+      "line-height:1",
+      `color:${chartTextColor()}`,
+      "pointer-events:none",
+    ].join(";");
+    host.append(ordinal);
+  }
+}
+
+function describeBars(
+  data: TherapeuticData,
+  host: HTMLElement,
+  rows: Observation[],
+): void {
+  const base = host.dataset.baseAriaLabel ?? host.getAttribute("aria-label") ?? "";
+  host.dataset.baseAriaLabel = base;
+  const key = rows
+    .map(
+      (observation, index) =>
+        `Bar ${index + 1}: ${cohortIdentity(data, observation)}, ${percentText(observation.rate_pct)}`,
+    )
+    .join("; ");
+  host.setAttribute("aria-label", `${base}. Bars left to right: ${key}`);
+}
+
 function renderCharts(data: TherapeuticData): void {
   const byRef = observationByRef(data);
   const e3 = element("chart-e3");
@@ -497,17 +552,17 @@ function renderCharts(data: TherapeuticData): void {
     const chart = init(e3, null, { renderer: "svg" }) as ECharts;
     chart.setOption({
       animation: false,
-      tooltip: {
-        renderMode: "richText",
-        confine: true,
-        trigger: "item",
-        formatter: (params: unknown) =>
-          observationPreview(data, rows[(params as { dataIndex: number }).dataIndex]),
-      },
-      grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
+      tooltip: previewTooltip(e3, (params: unknown) =>
+        previewHtml(data, rows[(params as { dataIndex: number }).dataIndex]),
+      ),
+      grid: { left: 0, right: 0, top: 4, bottom: 18, containLabel: false },
       xAxis: {
         type: "category",
-        data: rows.map((_, index) => `#${index + 1}`),
+        data: rows.map((_, index) => String(index + 1)),
+        axisLine: { show: false },
+        axisTick: { show: false },
+        // No SVG text: an HTML ordinal over each bar names the mark without a
+        // hover, and HTML text does not report intrinsic SVG clipping.
         axisLabel: { show: false },
       },
       yAxis: { type: "value", max: 100, axisLabel: { show: false } },
@@ -518,6 +573,8 @@ function renderCharts(data: TherapeuticData): void {
         },
       ],
     });
+    addBarOrdinals(e3, chart, rows.length);
+    describeBars(data, e3, rows);
     chartSources.set(chart, [
       { values: rows.map((row) => row.rate_pct), refs: rows.map((row) => row.source_index) },
     ]);
@@ -537,11 +594,7 @@ function renderCharts(data: TherapeuticData): void {
     const seriesData = e5Series;
     chart.setOption({
       animation: false,
-      tooltip: {
-        renderMode: "richText",
-        confine: true,
-        trigger: "item",
-      },
+      tooltip: previewTooltip(e5, () => ""),
       legend: { show: false },
       grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
       xAxis: { type: "value", axisLabel: { show: false } },
@@ -554,10 +607,7 @@ function renderCharts(data: TherapeuticData): void {
         // the default series/value pair.
         tooltip: {
           formatter: (params: unknown) =>
-            observationPreview(
-              data,
-              observed[(params as { dataIndex: number }).dataIndex],
-            ),
+            previewHtml(data, observed[(params as { dataIndex: number }).dataIndex]),
         },
       })),
     });
@@ -613,29 +663,46 @@ function textOrNotReported(value: string | null): string {
 }
 
 //: The cohort facts shared by the hover preview and the persistent detail.
-//: `full` includes every reporting state and value; the hover preview omits
-//: absent optional blocks so it stays inside the chart's confined tooltip.
+//: `full` includes every reporting state and value; both surfaces now carry the
+//: same cohort context so the preview stays at parity with the accessible table.
 function detailPairs(
   data: TherapeuticData,
   observation: Observation,
   full = true,
 ): [string, string][] {
-  const trial = trialByRef(data).get(observation.source_index) ?? "Not reported";
-  const arm = observation.cohort_key?.[1] ?? "Not reported";
+  const trial = observation.trial_id ?? trialByRef(data).get(observation.source_index) ?? "Not reported";
+  const arm = observation.arm_description ?? observation.cohort_key?.[1] ?? "Not reported";
   const target = observation.cohort_key?.[2] ?? "Not reported";
   const bounds = observation.wilson95_pct;
   const nab = observation.nab;
   const adaTiter = observation.ada_titer;
   const nabTiter = observation.nab_titer;
   const hypersensitivity = observation.hypersensitivity;
+  const discrepancy =
+    observation.source_rate_pct === null || observation.discrepancy_pp === null
+      ? "Not flagged"
+      : `Source ${observation.source_rate_pct.toFixed(2)}%; difference ${observation.discrepancy_pp.toFixed(2)} pp`;
   const pairs: [string, string][] = [
+    ["Product ID", textOrNotReported(observation.product_id)],
+    ["Trade name", textOrNotReported(observation.trade_name)],
+    ["Indication", textOrNotReported(observation.indication)],
+    ["Indication description", textOrNotReported(observation.indication_description)],
+    ["Route", textOrNotReported(observation.route)],
+    ["Source discrepancy", discrepancy],
     ["Trial", trial],
+    ["Trial start date", textOrNotReported(observation.trial_start_date)],
     ["Arm", arm],
     ["ADA target", target],
     [
       "Partition",
       observation.exposure === "naive" ? "Therapeutic-naive baseline" : "Therapeutic exposed",
     ],
+    ["Patient population", textOrNotReported(observation.population)],
+    ["Dose", textOrNotReported(observation.dose_text)],
+    ["Schedule", textOrNotReported(observation.schedule_text)],
+    ["Co-administered drugs", textOrNotReported(observation.co_medication)],
+    ["ADA assay used", textOrNotReported(observation.assay_description)],
+    ["Assay sensitivity or calculation", textOrNotReported(observation.assay_sensitivity)],
     ["Selected timepoint", textOrNotReported(observation.timepoint_text)],
     [
       "ADA x / n",
@@ -693,38 +760,90 @@ function detailPairs(
       [`${prefix} impact source text`, textOrNotReported(impact.source_text)],
     );
   }
-  pairs.push(["Source", observation.source?.identifier ?? "Not reported"]);
+  pairs.push(["Source", observation.source?.type ?? "Not reported"]);
+  if (full) {
+    pairs.push(["Source identifier", observation.source?.identifier ?? "Not reported"]);
+  }
   return pairs;
 }
 
-//: The hover preview: the same facts the accessible table renders, as one
-//: literal rich-text block, plus the exact safe source destination. A pointer
-//: cannot follow a link in a tooltip, so the persistent detail keeps it usable.
-//: Rich text does not wrap, so long literal lines are broken here; the break
-//: keeps any separating space and ECharts drops the newline between blocks, so
-//: the rendered characters still contain each source string unchanged.
-function wrapPreviewLine(line: string, width = 40): string[] {
-  const chunks: string[] = [];
-  let rest = line;
-  while (rest.length > width) {
-    const space = rest.lastIndexOf(" ", width);
-    const cut = space > 0 ? space + 1 : width;
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut);
-  }
-  chunks.push(rest);
-  return chunks;
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-function observationPreview(data: TherapeuticData, observation: Observation): string {
-  const lines = [literalObservation(observation)];
-  for (const [label, value] of detailPairs(data, observation, false)) {
-    lines.push(`${label}: ${value}`);
-  }
-  lines.push(
-    ["Source link", safeSourceHref(observation.source?.href ?? null) ?? "Not available"].join(": "),
+function prefersDarkScheme(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
   );
-  return lines.flatMap((line) => wrapPreviewLine(line)).join("\n");
+}
+
+function chartTextColor(): string {
+  return prefersDarkScheme() ? "#b4c8d8" : "#455e71";
+}
+
+//: One HTML tooltip for both charts. HTML keeps every literal source string as
+//: text (ECharts rich text would parse `{style|text}`) and a non-confined
+//: tooltip is painted beyond the 280 px chart box instead of being clipped.
+function previewTooltip(
+  host: HTMLElement,
+  formatter: (params: unknown) => string,
+): Record<string, unknown> {
+  const dark = prefersDarkScheme();
+  return {
+    renderMode: "html",
+    confine: false,
+    trigger: "item",
+    className: "chart-preview-tooltip",
+    backgroundColor: dark ? "#1b2a3a" : "#ffffff",
+    borderColor: dark ? "#5d7c95" : "#c9d4de",
+    borderWidth: 1,
+    padding: 8,
+    textStyle: { color: dark ? "#edf5fc" : "#17283a", fontSize: 12 },
+    extraCssText:
+      "position:fixed;white-space:normal;word-break:break-word;max-width:min(520px,calc(100vw - 16px));line-height:1.3;",
+    // A fixed tooltip is clamped to the viewport, so every line stays painted
+    // even when the chart itself sits at the edge of the screen.
+    position: (
+      _point: [number, number],
+      _params: unknown,
+      _dom: HTMLElement,
+      _rect: unknown,
+      size: { viewSize: [number, number]; contentSize: [number, number] },
+    ): [number, number] => {
+      const box = host.getBoundingClientRect();
+      const [width, height] = size.contentSize;
+      const maxX = Math.max(8, window.innerWidth - width - 8);
+      const maxY = Math.max(8, window.innerHeight - height - 8);
+      const x = Math.min(Math.max(8, box.left + 8), maxX);
+      const y = Math.min(Math.max(8, box.top + 8), maxY);
+      return [x, y];
+    },
+    formatter,
+  };
+}
+
+//: The hover preview: the same facts the accessible table renders, as one
+//: escaped HTML block, plus the exact safe source destination. A pointer cannot
+//: follow a link in a tooltip, so the persistent detail keeps it usable.
+function previewHtml(data: TherapeuticData, observation: Observation): string {
+  const rows: [string, string][] = [
+    ["", literalObservation(observation)],
+    ...detailPairs(data, observation, true),
+    ["Source link", safeSourceHref(observation.source?.href ?? null) ?? "Not available"],
+  ];
+  const lines = rows.map(([label, value]) => {
+    const text = label ? `${label}: ${value}` : value;
+    const name = label || "__summary";
+    return `<div class="chart-preview-line" data-preview-label="${escapeHtml(name)}">${escapeHtml(text)}</div>`;
+  });
+  return `<div class="chart-preview">${lines.join("")}</div>`;
 }
 
 function showChartDetail(data: TherapeuticData, observation: Observation): void {
@@ -759,6 +878,15 @@ function showChartDetail(data: TherapeuticData, observation: Observation): void 
   }
   region.hidden = false;
   element<HTMLButtonElement>("chart-detail-close")?.focus();
+}
+
+function cohortIdentity(data: TherapeuticData, observation: Observation): string {
+  const trial = observation.trial_id ?? trialByRef(data).get(observation.source_index) ?? "Not reported";
+  const timepoint = observation.timepoint_text ?? "Not reported";
+  const counts = `${observation.x === null ? "unavailable" : observation.x} / ${
+    observation.n === null ? "unavailable" : observation.n
+  }`;
+  return `${trial} ${timepoint} ${counts}`;
 }
 
 function renderChartSelectors(data: TherapeuticData): void {
@@ -807,7 +935,11 @@ function renderChartSelectors(data: TherapeuticData): void {
     for (const ref of category.observations) {
       const observation = byRef.get(ref);
       if (observation) {
-        addDetails(item, observation, `Details cohort ${observation.source_index} in ${category.label}`);
+        addDetails(
+          item,
+          observation,
+          `Details cohort ${observation.source_index}: ${cohortIdentity(data, observation)} in ${category.label}`,
+        );
       }
     }
     if (item.childElementCount) list.append(item);
@@ -852,11 +984,18 @@ function renderChartSelectors(data: TherapeuticData): void {
   // Every plotted E3 bar gets its own keyboard/touch detail control at the end
   // of the list, so the persistent disclosure never depends on a pointer
   // resting on a mark and the focus selectors keep their established order.
-  for (const ref of data.panels.e3.exposed.observations) {
+  // The visible bar ordinal and the same cohort identity label the control, so
+  // the visual (chronological) order and the source reference order can differ
+  // without an ambiguous association.
+  for (const [index, ref] of data.panels.e3.exposed.observations.entries()) {
     const observation = byRef.get(ref);
     if (!observation) continue;
     const item = document.createElement("li");
-    addDetails(item, observation, `Details ADA bar ${ref}`);
+    addDetails(
+      item,
+      observation,
+      `Details bar ${index + 1}: ${cohortIdentity(data, observation)} (source row ${ref})`,
+    );
     if (item.childElementCount) list.append(item);
   }
 }

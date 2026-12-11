@@ -7921,3 +7921,561 @@ def test_persistent_chart_details_survive_pointer_movement(
         _assert_chart_surface_fits(page, f"chart details on {profile}/{scheme}")
     finally:
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework: visible previews, literal ECharts syntax, mark association
+# and activated source destinations (comment 288 findings 1-4).
+# ---------------------------------------------------------------------------
+
+R3_TOKENS_TRADE = "Tokensmab {danger|brand}"
+R3_TOKENS_DETECTION = "Yes {style|detect} text"
+R3_TOKENS_PK = "{emphasis|PK} exposure reduction"
+R3_TOKENS_EFFICACY = "No {style|effect} on efficacy"
+R3_TOKENS_ARM = "Arm {note|one}"
+R3_TOKENS_TIMEPOINT = "Day 28 {visit|A}"
+R3_TOKENS_ASSAY = "ELISA {assay|first}"
+R3_TOKENS_POPULATION = "Adults with solid tumours"
+R3_TOKENS_DOSE = "40 mg weekly"
+R3_TOKENS_SCHEDULE = "Every 2 weeks"
+R3_TOKENS_COMEDICATION = "Methotrexate"
+R3_SOURCE_HREF_1 = "https://clinicaltrials.gov/study/NCT00000001"
+R3_SOURCE_HREF_2 = "https://clinicaltrials.gov/study/NCT00000002"
+
+
+def chart_tokens_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Reordered, sparse, token-syntax source rows projected by the real producer.
+
+    Chronological E3 order (2010, 2012, 2024) differs from source order and the
+    first source row is plotted last. Row 4 has no ADA denominator, so the E3
+    reference list is sparse (2, 3, 1) even though fine-grained source rows 1-4
+    exist. Each token field is raw source text, never markup.
+    """
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7001",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2024-01-15",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": R3_TOKENS_ARM,
+                "Trial Arm Timepoint Description": R3_TOKENS_TIMEPOINT,
+                "Disease Indication Description": "Solid tumour cohort",
+                "Patient Population": R3_TOKENS_POPULATION,
+                "Dosing Description": R3_TOKENS_DOSE,
+                "Therapeutic Dosing Schedule Description": R3_TOKENS_SCHEDULE,
+                "Co-administered drugs": R3_TOKENS_COMEDICATION,
+                "ADA detection assay used": R3_TOKENS_ASSAY,
+                "ADA assay sensitivity or calculation": "0.5 ng/mL",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": R3_TOKENS_DETECTION,
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "Number of patients analyzed for nADAs titers": "8",
+                "Average nADA's titers": "20",
+                "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+                "ADA interpreted to impact PK": R3_TOKENS_PK,
+                "ADA interpreted to impact Efficacy": R3_TOKENS_EFFICACY,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000001",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7002",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2010-05-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": "A2",
+                "Trial Arm Timepoint Description": "Week 24",
+                "Patient Population": R3_TOKENS_POPULATION,
+                "Dosing Description": "80 mg",
+                "Therapeutic Dosing Schedule Description": "Every 4 weeks",
+                "ADA detection assay used": "ELISA",
+                "Number of patients analyzed for nADA": "20",
+                "Number of patients with nADAs": "2",
+                "Frequency nADA+ patients reported": "10.0",
+                "nADAs detected": "Neutralising positive",
+                "Number of patients analyzed for ADA titers": "5",
+                "Average ADA titers": "20",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000002",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7003",
+            arm="A1",
+            x=7,
+            n=100,
+            start="2012-03-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": "A1",
+                "Trial Arm Timepoint Description": "Week 12",
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000003",
+            },
+        ),
+        _raw_clinical_row(
+            4,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7004",
+            arm="A9",
+            x=0,
+            n=0,
+            start="2015-07-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Disease Indication Category": "Infections and infestations",
+                "Number of Patients analyzed for ADA": "",
+                "Number of ADA+ patients": "",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000004",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_T1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_tokens_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the token/reordered/sparse source rows through the real routes."""
+    return chart_tokens_source(tmp_path, monkeypatch)
+
+
+def _preview_visibility(page: Any, selector: str, labels: list[str]) -> dict[str, Any]:
+    """Measure every named preview line inside the viewport and its own surface."""
+    return page.evaluate(
+        """([selector, labels]) => {
+            const chart = document.querySelector(selector);
+            const report = {
+                tooltip: null, lines: {}, viewport: { w: innerWidth, h: innerHeight },
+            };
+            if (!chart) { report.error = 'no chart'; return report; }
+            const tooltip = chart.querySelector('.chart-preview');
+            if (!tooltip) { report.error = 'no .chart-preview'; return report; }
+            const rect = tooltip.getBoundingClientRect();
+            const style = getComputedStyle(tooltip);
+            report.tooltip = {
+                display: style.display,
+                visibility: style.visibility,
+                opacity: style.opacity,
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                width: rect.width, height: rect.height,
+                scrollHeight: tooltip.scrollHeight,
+                clientHeight: tooltip.clientHeight,
+            };
+            for (const label of labels) {
+                const line = tooltip.querySelector('[data-preview-label="' + label + '"]');
+                if (!line) { report.lines[label] = null; continue; }
+                const lineRect = line.getBoundingClientRect();
+                report.lines[label] = {
+                    text: line.textContent || '',
+                    visible: !!(lineRect.width && lineRect.height),
+                    left: lineRect.left, top: lineRect.top,
+                    right: lineRect.right, bottom: lineRect.bottom,
+                };
+            }
+            return report;
+        }""",
+        [selector, labels],
+    )
+
+
+def _assert_preview_is_painted(page: Any, selector: str, expected: dict[str, str]) -> None:
+    """Every required line is painted, readable and wholly inside the viewport."""
+    report = _preview_visibility(page, selector, list(expected))
+    assert "error" not in report, report
+    tooltip = report["tooltip"]
+    assert tooltip is not None, report
+    assert tooltip["display"] != "none" and tooltip["visibility"] != "hidden", tooltip
+    assert float(tooltip["opacity"] or 0) > 0.9, tooltip
+    assert tooltip["width"] > 0 and tooltip["height"] > 0, tooltip
+    assert tooltip["scrollHeight"] <= tooltip["clientHeight"] + 1, tooltip
+    viewport = report["viewport"]
+    assert tooltip["top"] >= -0.5 and tooltip["left"] >= -0.5, tooltip
+    assert tooltip["bottom"] <= viewport["h"] + 0.5, tooltip
+    assert tooltip["right"] <= viewport["w"] + 0.5, tooltip
+    for label, expected_text in expected.items():
+        line = report["lines"][label]
+        assert line is not None, f"{selector}: missing preview line {label!r}: {report}"
+        assert line["visible"], f"{selector}: {label} is not painted: {line}"
+        assert expected_text in line["text"], f"{selector}: {label}: {line['text']!r}"
+        assert line["top"] >= -0.5 and line["left"] >= -0.5, (label, line)
+        assert line["bottom"] <= viewport["h"] + 0.5, (label, line)
+        assert line["right"] <= viewport["w"] + 0.5, (label, line)
+
+
+PREVIEW_FIELDS_AFTER_NAB_REF1 = {
+    "NAb x / n": "NAb x / n: 6 / 40",
+    "NAb source percentage": "NAb source percentage: 15.00%",
+    "NAb detection": f"NAb detection: {R3_TOKENS_DETECTION}",
+    "ADA titer average": "ADA titer average: <10",
+    "PK impact classification": "PK impact classification: Inconclusive",
+    "PK impact source text": f"PK impact source text: {R3_TOKENS_PK}",
+    "Source link": f"Source link: {R3_SOURCE_HREF_1}",
+}
+PREVIEW_FIELDS_AFTER_NAB_REF2 = {
+    "NAb x / n": "NAb x / n: 2 / 20",
+    "NAb source percentage": "NAb source percentage: 10.00%",
+    "NAb detection": "NAb detection: Neutralising positive",
+    "ADA titer average": "ADA titer average: 20",
+    "PK impact classification": "PK impact classification: Not reported",
+    "Source link": f"Source link: {R3_SOURCE_HREF_2}",
+}
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_hover_previews_are_painted_in_full_on_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 1: the fields after NAb x/n are readable in the painted surface."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        _hover_chart_mark(page, "#chart-e3", 0, "4 / 50")
+        _assert_preview_is_painted(page, "#chart-e3", PREVIEW_FIELDS_AFTER_NAB_REF2)
+        # The whole preview stays literal text: no parsed markup elements.
+        assert page.locator("#chart-e3 .chart-preview b").count() == 0
+        assert page.locator("#chart-e3 .chart-preview script").count() == 0
+        _assert_chart_surface_fits(page, f"E3 painted preview on {profile}/{scheme}")
+
+        marks = _tag_chart_marks(page, "#chart-e5")
+        _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        _assert_preview_is_painted(page, "#chart-e5", PREVIEW_FIELDS_AFTER_NAB_REF1)
+        assert page.locator("#chart-e5 .chart-preview b").count() == 0
+        _assert_chart_surface_fits(page, f"E5 painted preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_chart_surfaces_render_echarts_token_syntax_literally(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 2: `{style|text}` and HTML-like source cells stay literal text."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        # The third bar is the token source row (12 / 90).
+        _hover_chart_mark(page, "#chart-e3", 2, "12 / 90")
+        e3 = page.locator("#chart-e3 .chart-preview")
+        assert e3.count() == 1
+        text = e3.inner_text()
+        for literal in (R3_TOKENS_TRADE, R3_TOKENS_ARM, R3_TOKENS_ASSAY, R3_TOKENS_DETECTION):
+            assert literal in text, (literal, text)
+        assert e3.locator("b, i, span").count() == 0
+
+        # The persistent detail renders the same raw source cells literally.
+        button = page.locator('#chart-selectors [data-chart-details="1"]').first
+        button.focus()
+        page.keyboard.press("Enter")
+        body = page.locator("#chart-detail-body")
+        assert body.is_visible()
+        detail_text = body.inner_text()
+        for literal in (
+            R3_TOKENS_TRADE,
+            R3_TOKENS_ARM,
+            R3_TOKENS_ASSAY,
+            R3_TOKENS_DETECTION,
+            R3_TOKENS_PK,
+            R3_TOKENS_EFFICACY,
+        ):
+            assert literal in detail_text, (literal, detail_text)
+        assert body.locator("b, i, script").count() == 0
+
+        marks = _tag_chart_marks(page, "#chart-e5")
+        _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        e5 = page.locator("#chart-e5 .chart-preview")
+        assert e5.count() == 1
+        e5_text = e5.inner_text()
+        for literal in (R3_TOKENS_TRADE, R3_TOKENS_DETECTION, R3_TOKENS_PK):
+            assert literal in e5_text, (literal, e5_text)
+        assert e5.locator("b, i, span").count() == 0
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e3_detail_controls_associate_with_the_visual_bar_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 3: ordinals and identities match the chronological bar order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == 3
+        # The chronological visual order is CT7002 (2010), CT7003 (2012), CT7001
+        # (2024); source order and reference order differ.
+        expected_order = [
+            ("CT7002", "4 / 50"),
+            ("CT7003", "7 / 100"),
+            ("CT7001", "12 / 90"),
+        ]
+        for index, (trial, counts) in enumerate(expected_order):
+            _hover_chart_mark(page, "#chart-e3", index, trial)
+            preview = page.locator("#chart-e3 .chart-preview").inner_text()
+            assert f"Trial: {trial}" in preview, (index, preview)
+            assert f"ADA x / n: {counts}" in preview, (index, preview)
+
+        # The visible ordinals identify the same marks without hover.
+        ordinals = page.evaluate(
+            "() => [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]"
+            ".map((node) => node.textContent)"
+        )
+        assert ordinals == ["1", "2", "3"], ordinals
+        aria = page.locator("#chart-e3").get_attribute("aria-label") or ""
+        for trial, counts in expected_order:
+            assert trial in aria and counts in aria, aria
+
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == 3, labels
+        for index, (trial, counts) in enumerate(expected_order):
+            assert labels[index].startswith(f"Details bar {index + 1}"), labels
+            assert trial in labels[index], labels
+            assert counts in labels[index], labels
+
+        # Keyboard or touch activation opens exactly that visual mark's cohort.
+        for index, (trial, counts) in enumerate(expected_order):
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {index + 1}",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            body = page.locator("#chart-detail-body").inner_text()
+            assert "Trial" in body and trial in body, (index, body)
+            assert "ADA x / n" in body and counts in body, (index, body)
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _detail_pairs_by_label(page: Any) -> dict[str, str]:
+    """Read the persistent disclosure's term/description pairs."""
+    return page.evaluate(
+        """() => {
+            const body = document.querySelector('#chart-detail-body');
+            const pairs = {};
+            const terms = [...body.querySelectorAll('dt')];
+            for (const term of terms) {
+                const description = term.nextElementSibling;
+                pairs[term.textContent || ''] = description ? (description.textContent || '') : '';
+            }
+            return pairs;
+        }"""
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_composite_contributors_expose_every_field_and_the_source_link_activates(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: every contributor's fields, then a real stubbed source visit."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    expected = {
+        1: {
+            "Product ID": "PR_T1",
+            "Trade name": R3_TOKENS_TRADE,
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Solid tumour cohort",
+            "Route": "Subcutaneous",
+            "Trial": "CT7001",
+            "Arm": R3_TOKENS_ARM,
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Selected timepoint": R3_TOKENS_TIMEPOINT,
+            "Patient population": R3_TOKENS_POPULATION,
+            "Dose": R3_TOKENS_DOSE,
+            "Schedule": R3_TOKENS_SCHEDULE,
+            "Co-administered drugs": R3_TOKENS_COMEDICATION,
+            "ADA assay used": R3_TOKENS_ASSAY,
+            "Assay sensitivity or calculation": "0.5 ng/mL",
+            "ADA x / n": "12 / 90",
+            "ADA frequency at a timepoint": "13.33%",
+            "Wilson 95%": _wilson_text(12, 90),
+            "Assay reporting": "reported",
+            "NAb reporting": "reported",
+            "NAb x / n": "6 / 40",
+            "NAb source percentage": "15.00%",
+            "NAb detection": R3_TOKENS_DETECTION,
+            "ADA titer reporting": "reported",
+            "ADA titer denominator": "12",
+            "ADA titer average": "<10",
+            "NAb titer reporting": "reported",
+            "NAb titer denominator": "8",
+            "NAb titer average": "20",
+            "Hypersensitivity reporting": "reported",
+            "Hypersensitivity source percentage": "3.00%",
+            "PK impact classification": "Inconclusive",
+            "PK impact source text": R3_TOKENS_PK,
+            "Efficacy impact classification": "Inconclusive",
+            "Efficacy impact source text": R3_TOKENS_EFFICACY,
+            "Source": "Clinicaltrials.gov",
+        },
+        2: {
+            "Product ID": "PR_T1",
+            "Trade name": R3_TOKENS_TRADE,
+            "Indication": "Cancer and neoplasms",
+            "Route": "Subcutaneous",
+            "Trial": "CT7002",
+            "Arm": "A2",
+            "Partition": "Therapeutic exposed",
+            "Selected timepoint": "Week 24",
+            "Patient population": R3_TOKENS_POPULATION,
+            "Dose": "80 mg",
+            "Schedule": "Every 4 weeks",
+            "ADA assay used": "ELISA",
+            "ADA x / n": "4 / 50",
+            "ADA frequency at a timepoint": "8.00%",
+            "Wilson 95%": _wilson_text(4, 50),
+            "NAb reporting": "reported",
+            "NAb x / n": "2 / 20",
+            "NAb source percentage": "10.00%",
+            "NAb detection": "Neutralising positive",
+            "ADA titer denominator": "5",
+            "ADA titer average": "20",
+            "Source": "Clinicaltrials.gov",
+        },
+    }
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        item = page.locator(
+            "#chart-selectors li:has([data-focus-selector]"
+            '[data-focus-value="Cancer and neoplasms"])'
+        )
+        assert item.count() == 1
+        assert sorted(
+            int(button.get_attribute("data-chart-details"))
+            for button in item.locator("[data-chart-details]").all()
+        ) == [1, 2]
+        for ref, fields in expected.items():
+            button = item.locator(f'[data-chart-details="{ref}"]').first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            pairs = _detail_pairs_by_label(page)
+            for label, value in fields.items():
+                assert label in pairs, (ref, label, pairs)
+                assert pairs[label] == value, (ref, label, pairs[label], value)
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+
+        # Activate the actual source link after pointer movement. The stubbed
+        # destination is fulfilled locally, so no request leaves the browser.
+        assert loopback_guard.blocked == []
+        requests: list[str] = []
+
+        def stub_source(route: Any) -> None:
+            requests.append(route.request.url)
+            route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body='<!doctype html><h1 id="stub-destination">STUB SOURCE</h1>',
+            )
+
+        page.route("https://clinicaltrials.gov/**", stub_source)
+        button = item.locator('[data-chart-details="1"]').first
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        source = page.locator("#chart-detail-source")
+        assert source.is_visible()
+        assert source.get_attribute("href") == R3_SOURCE_HREF_1
+        page.mouse.move(4, 4)
+        assert source.get_attribute("href") == R3_SOURCE_HREF_1
+        source.focus()
+        with page.expect_navigation(wait_until="load", timeout=8000):
+            page.keyboard.press("Enter")
+        assert page.url == R3_SOURCE_HREF_1, page.url
+        assert page.locator("#stub-destination").inner_text() == "STUB SOURCE"
+        assert requests == [R3_SOURCE_HREF_1], requests
+        assert loopback_guard.blocked == [], loopback_guard.blocked
+    finally:
+        page.close()
