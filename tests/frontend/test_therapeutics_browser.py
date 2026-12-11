@@ -4527,15 +4527,18 @@ def _visible_e8_rows(page: Any) -> list[tuple[str, str, str, str, str]]:
     return rows
 
 
-def _forward_native_post_redirects(page: Any, live_server: str) -> None:
+def _forward_native_post_redirects(page: Any, live_server: str) -> list[str]:
     """Fulfil a same-origin native form POST and forward only a same-origin redirect.
 
-    The shared loopback guard intentionally aborts every redirect, so a real
-    no-script form submission needs its one server-issued 303 forwarded here.
-    Both the POST target and the resolved redirect target must be the exact
-    loopback origin; anything else is not forwarded.
+    The shared loopback guard intentionally aborts every redirect, and Playwright
+    cannot fulfil a 3xx status. The server-issued `Location` is therefore turned
+    into a zero-delay HTML refresh to that exact target, which is requested
+    normally (and guarded). Both the POST target and the resolved redirect target
+    must be the exact loopback origin; anything else is not forwarded. The
+    returned list records each forwarded POST URL for the test to assert.
     """
     pattern = "**/therapeutics/*"
+    forwarded: list[str] = []
 
     def handler(route: Any) -> None:
         request = route.request
@@ -4549,13 +4552,16 @@ def _forward_native_post_redirects(page: Any, live_server: str) -> None:
         assert location
         target = urljoin(request.url, location)
         assert is_exact_loopback(target, live_server)
+        forwarded.append(request.url)
+        refreshed = target.replace("&", "&amp;")
         route.fulfill(
-            status=response.status,
-            headers={"location": target},
-            body=response.body(),
+            status=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=(f'<!doctype html><meta http-equiv="refresh" content="0; url={refreshed}">'),
         )
 
     page.route(pattern, handler)
+    return forwarded
 
 
 @pytest.mark.parametrize("profile", AC8_PROFILES)
@@ -4734,9 +4740,11 @@ def test_raw_source_missing_product_keeps_the_cohort_and_native_focus_works(
     assert page.locator('tr.e3-row[data-product=""]').count() == 1
     assert page.locator("#focus-value-trial").is_visible()
     assert page.locator('#focus-value-trial option[value="CT0100"]').count() == 1
+    forwarded = _forward_native_post_redirects(page, live_server)
     page.locator("#focus-value-trial").select_option("CT0100")
     with page.expect_navigation(wait_until="load"):
         page.locator("#focus-apply-trial").click()
+    assert len(forwarded) == 1 and forwarded[0].endswith("/therapeutics/orphansourcemab")
     assert page.locator("#focus-value-trial").input_value() == "CT0100"
     assert "Focus: trial = CT0100" in page.content()
     assert page.locator('[data-therapeutics-focus-match="true"]').count() >= 1
