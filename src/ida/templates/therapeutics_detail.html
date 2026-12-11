@@ -33,6 +33,22 @@
 </form>
 {% endif %}
 {% endfor %}
+{% set year_entries = focus.entries | selectattr("kind", "equalto", "year") | list %}
+{% if year_entries %}
+<form class="focus-range-form" id="focus-range-{{ scope }}" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="year">
+<label for="focus-range-{{ scope }}-from">Year range from ({{ scope }})</label>
+<input type="number" id="focus-range-{{ scope }}-from" name="focus_year_from" min="1900" max="2099" inputmode="numeric" placeholder="From">
+<label for="focus-range-{{ scope }}-to">Year range to ({{ scope }})</label>
+<input type="number" id="focus-range-{{ scope }}-to" name="focus_year_to" min="1900" max="2099" inputmode="numeric" placeholder="To">
+<button type="submit" id="focus-range-{{ scope }}-apply">Focus year range</button>
+</form>
+{% endif %}
 </div>
 {%- endmacro %}
 {% macro reporting_label(value) -%}
@@ -117,8 +133,8 @@
    stays inside its frozen byte budget; the values are the approved tokens. #}
 <style>
 [data-therapeutics-focus-match="none"]{opacity:1;text-decoration:underline dotted}
-.focus-form select,.focus-form button,#linked-focus-clear,#chart-selectors button,#chart-detail button,#therapeutic-retry{min-height:44px;min-width:44px}
-.table-focus form{display:inline-flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.25rem .75rem .25rem 0}
+.focus-form select,.focus-form button,.focus-range-form input,.focus-range-form button,#linked-focus-clear,#chart-selectors button,#chart-detail button,#therapeutic-retry{min-height:44px;min-width:44px}
+.table-focus form,.focus-range-form{display:inline-flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.25rem .75rem .25rem 0}
 .chart-detail{border:1px solid var(--border);margin-top:1rem;padding:.5rem}
 .chart-detail dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem .75rem}
 .chart-detail dd{margin:0}
@@ -260,6 +276,22 @@
 </form>
 {% endif %}
 {% endfor %}
+{% set year_entries = focus.entries | selectattr("kind", "equalto", "year") | list %}
+{% if year_entries %}
+<form class="focus-range-form" id="focus-year-range" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="year">
+<label for="focus-range-from">Year range from</label>
+<input type="number" id="focus-range-from" name="focus_year_from" min="1900" max="2099" inputmode="numeric" placeholder="From">
+<label for="focus-range-to">Year range to</label>
+<input type="number" id="focus-range-to" name="focus_year_to" min="1900" max="2099" inputmode="numeric" placeholder="To">
+<button type="submit" id="focus-range-apply">Focus year range</button>
+</form>
+{% endif %}
 <p><a id="linked-focus-clear" href="{{ controls.action }}{% if filters.as_query() %}?{{ filters.as_query() | urlencode }}{% endif %}">Clear focus</a></p>
 </section>
 <section id="therapeutic-state" aria-labelledby="state-heading">

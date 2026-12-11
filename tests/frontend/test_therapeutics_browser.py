@@ -5056,3 +5056,232 @@ def test_nonpositive_unused_reference_is_structurally_accepted(
     assert (
         page.locator('[data-focus-selector][data-focus-value="Unrepresented route"]').count() == 0
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 3, slice 6b: fallback Clear/reapply, general year ranges and
+# disclosure state
+# ---------------------------------------------------------------------------
+
+
+def test_native_clear_and_reapply_when_the_initial_enhanced_load_fails(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed initial load leaves Clear and reselection as real native actions."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(
+        f"{live_server}/therapeutics/pairmab"
+        "?comparison=originator-only&focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+
+    # While the native page owns the document, Clear is a real native GET.
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url and "focus_value" not in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator("#filter-comparison-originator-only").is_checked()
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+
+    # Reselecting the very same trial after Clear applies it again, and the
+    # applied scientific filter/comparison mode survives the native round trip.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+
+    # Once a validated enhanced view owns the page, Clear is transient and adds
+    # no history entry.
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    url = page.url
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.url == url
+
+
+@pytest.fixture
+def ac8_years_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose cohorts start in 2010, 2020 and 2030."""
+    clinical = [
+        _raw_clinical_row(1, "Yearrangemab", "PR_YR", trial="CT2010", arm="A1", start="2010-01-01"),
+        _raw_clinical_row(2, "Yearrangemab", "PR_YR", trial="CT2020", arm="A2", start="2020-01-01"),
+        _raw_clinical_row(3, "Yearrangemab", "PR_YR", trial="CT2030", arm="A3", start="2030-01-01"),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_YR")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+def _year_marks(page: Any) -> dict[str, str | None]:
+    """The focus state of every rendered E2 cohort row, keyed by trial ID."""
+    states = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 tr.cohort-row')]
+            .map((row) => ({
+                key: row.getAttribute('data-cohort-key') || '',
+                mark: row.getAttribute('data-therapeutics-focus-match'),
+            }))"""
+    )
+    return {state["key"].split(" / ")[0]: state["mark"] for state in states}
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_general_inclusive_year_range_operates_in_enhanced_controls(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_years_source: Snapshot,
+    profile: str,
+) -> None:
+    """An arbitrary inclusive range focuses, shows zero matches and clears in place."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/yearrangemab", wait_until="load")
+    _wait_enhanced(page)
+    url = page.url
+    kpi = page.locator("#therapeutic-kpi").inner_text()
+
+    # The table-context control offers the same general range entry.
+    page.fill("#focus-range-e2-from", "2025")
+    page.fill("#focus-range-e2-to", "2035")
+    page.click("#focus-range-e2-apply")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.url == url
+    assert "year = 2025..2035" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "true"}
+
+    # The global control takes an arbitrary inclusive 2015..2025 entry.
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    page.click("#focus-range-apply")
+    page.wait_for_function(
+        "() => (document.getElementById('linked-focus-status')?.textContent || '')"
+        ".includes('year = 2015..2025')"
+    )
+    assert page.url == url
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+    # A range with no visible match still selects the token, keeps totals and
+    # marks every visible row as a readable nonmatch.
+    page.fill("#focus-range-from", "1990")
+    page.fill("#focus-range-to", "1995")
+    page.click("#focus-range-apply")
+    page.wait_for_function(
+        "() => (document.getElementById('linked-focus-status')?.textContent || '')"
+        ".includes('0 selected rows')"
+    )
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "none"}
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.url == url
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_general_year_range_round_trips_with_filters(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_years_source: Snapshot,
+    profile: str,
+) -> None:
+    """The no-script range helper feeds the native focus validation and keeps filters."""
+    page = _ac8_page(
+        request, playwright_session, browser, open_page, profile, java_script_enabled=False
+    )
+    _forward_native_post_redirects(page, live_server)
+    page.goto(f"{live_server}/therapeutics/yearrangemab?year_from=2000", wait_until="load")
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=2015\.\.2025"))
+    assert "focus_kind=year" in page.url and "focus_value=2015..2025" in page.url
+    assert "year_from=2000" in page.url
+    assert "Focus: year = 2015..2025" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+
+    # Clear is a real native navigation that drops the focus pair but keeps the
+    # scientific filter, and the same range can then be applied again.
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url
+    assert "year_from=2000" in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=2015\.\.2025"))
+    assert "focus_value=2015..2025" in page.url
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+
+    # A range with no visible match is still a valid token and marks none.
+    page.fill("#focus-range-from", "1990")
+    page.fill("#focus-range-to", "1995")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=1990\.\.1995"))
+    assert "focus_value=1990..1995" in page.url
+    assert "Focus: year = 1990..1995" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "none"}
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_chart_detail_trigger_expanded_state_and_focus_restore(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Open/Close keeps aria-expanded truthful and returns focus to the trigger."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    button = page.locator("#chart-selectors [data-chart-details]").first
+    ref = button.get_attribute("data-chart-details")
+    assert ref is not None
+    if profile == "desktop-chromium":
+        button.focus()
+        page.keyboard.press("Enter")
+    else:
+        button.tap()
+    assert page.locator("#chart-detail").is_visible()
+    assert button.get_attribute("aria-expanded") == "true"
+    close = page.locator("#chart-detail-close")
+    if profile == "desktop-chromium":
+        page.keyboard.press("Enter")
+    else:
+        close.tap()
+    assert page.locator("#chart-detail").is_hidden()
+    assert button.get_attribute("aria-expanded") == "false"
+    restored = page.evaluate("""() => document.activeElement?.getAttribute('data-chart-details')""")
+    assert restored == ref

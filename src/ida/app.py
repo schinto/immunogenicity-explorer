@@ -390,6 +390,11 @@ def therapeutic_data(request: Request, slug: str) -> Response:
 #: document, URL and history entry instead of pushing a duplicate one.
 FORM_STATE_PARAMS: tuple[str, ...] = ("applied", "focus_applied_kind", "focus_applied_value")
 
+#: The native general year-range helper fields. They are form transport only:
+#: they are folded into one frozen `focus_kind=year`/`focus_value=FROM..TO`
+#: pair before validation and never become scientific filters.
+RANGE_FORM_PARAMS: tuple[str, ...] = ("focus_year_from", "focus_year_to")
+
 
 def _form_state(pairs: list[tuple[str, str]], name: str) -> str | None:
     """Return the single value of one transient form field, empty included."""
@@ -432,7 +437,21 @@ def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]
             "Back to the therapeutic directory",
             404,
         )
-    state_pairs = [(key, value) for key, value in pairs if key not in FORM_STATE_PARAMS]
+    state_pairs = [
+        (key, value)
+        for key, value in pairs
+        if key not in FORM_STATE_PARAMS and key not in RANGE_FORM_PARAMS
+    ]
+    range_from = _form_state(pairs, "focus_year_from")
+    range_to = _form_state(pairs, "focus_year_to")
+    if (range_from is not None or range_to is not None) and _form_state(
+        pairs, "focus_kind"
+    ) == "year":
+        # Fold the general range entry into the one frozen focus pair, then let
+        # the existing focus grammar and vocabulary validation decide.
+        state_pairs = [(key, value) for key, value in state_pairs if key not in FOCUS_PARAMS]
+        state_pairs.append(("focus_kind", "year"))
+        state_pairs.append(("focus_value", f"{range_from or ''}..{range_to or ''}"))
     try:
         filters = parse_detail_query(state_pairs, entry, snapshot)
         focus = parse_focus(state_pairs, entry, snapshot)

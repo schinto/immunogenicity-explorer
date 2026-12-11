@@ -6228,3 +6228,100 @@ def test_producer_reset_and_chip_urls_on_dedicated_source_rows(tmp_path) -> None
             "/therapeutics/urlm?product=PR_ORIG&route=Subcutaneous&comparison=originator-only",
         ),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 3, slice 6b: the general inclusive year-range helper
+# ---------------------------------------------------------------------------
+
+
+def _year_range_rows() -> list[ProjectedRow]:
+    """Three cohorts whose source years are 2010, 2020 and 2030."""
+    return [
+        make_row(1, "Yearmab", "PR_Y", "Year brand", trial_id="CT2010", start_date="2010-01-01"),
+        make_row(2, "Yearmab", "PR_Y", "Year brand", trial_id="CT2020", start_date="2020-01-01"),
+        make_row(3, "Yearmab", "PR_Y", "Year brand", trial_id="CT2030", start_date="2030-01-01"),
+    ]
+
+
+def test_native_general_year_range_helper_feeds_the_focus_validation() -> None:
+    """The native range helper becomes one frozen year focus pair."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        response = controlled.post(
+            "/therapeutics/yearmab",
+            data={
+                "focus_kind": "year",
+                "focus_year_from": "2015",
+                "focus_year_to": "2025",
+                "applied": "",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        location = response.headers["location"]
+        assert "focus_kind=year" in location
+        assert "focus_value=2015..2025" in location
+        page = controlled.get(location)
+    assert page.status_code == 200
+    html = page.text
+    # The general entry sits beside the unchanged labelled year picker.
+    assert 'id="focus-year-range"' in html
+    assert 'id="focus-range-from"' in html
+    assert 'id="focus-range-to"' in html
+    assert 'id="focus-year"' in html
+    assert '<option value="2010..2020"' in html
+    assert "Focus: year = 2015..2025" in html
+    # Only the 2020 cohort is a member of the inclusive range.
+    for ref, state in {"1": "none", "2": "true", "3": "none"}.items():
+        assert re.search(rf'data-ref="{ref}"[^>]*data-therapeutics-focus-match="{state}"', html), (
+            ref,
+            state,
+        )
+    assert not re.search(r'data-ref="1"[^>]*data-therapeutics-focus-match="true"', html)
+
+
+def test_native_general_year_range_helper_preserves_the_active_filters() -> None:
+    """The range helper never leaks into the canonical scientific filters."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        response = controlled.post(
+            "/therapeutics/yearmab",
+            data={
+                "focus_kind": "year",
+                "focus_year_from": "2015",
+                "focus_year_to": "2025",
+                "year_from": "2000",
+                "applied": "year_from=2000",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        location = response.headers["location"]
+        assert "year_from=2000" in location
+        assert "focus_year_from" not in location and "focus_year_to" not in location
+        assert "focus_value=2015..2025" in location
+        page = controlled.get(location)
+    assert page.status_code == 200
+    assert 'name="year_from" value="2000"' in page.text
+    assert "Focus: year = 2015..2025" in page.text
+
+
+def test_native_general_year_range_helper_rejects_invalid_ranges() -> None:
+    """Malformed helper pairs reach the same named-field 422 as a bad token."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        reversed_range = controlled.post(
+            "/therapeutics/yearmab",
+            data={"focus_kind": "year", "focus_year_from": "2025", "focus_year_to": "2015"},
+        )
+        short_years = controlled.post(
+            "/therapeutics/yearmab",
+            data={"focus_kind": "year", "focus_year_from": "15", "focus_year_to": "25"},
+        )
+        missing_bound = controlled.post(
+            "/therapeutics/yearmab",
+            data={"focus_kind": "year", "focus_year_from": "2015", "focus_year_to": ""},
+        )
+    for response in (reversed_range, short_years, missing_bound):
+        assert response.status_code == 422
+        assert 'data-invalid-field="focus_value"' in response.text
+        assert "focus_year_from" not in response.text
+        assert "2015" not in response.text

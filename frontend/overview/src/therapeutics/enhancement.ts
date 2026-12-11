@@ -196,6 +196,7 @@ interface TherapeuticData {
 let current: TherapeuticData | null = null;
 let charts: ECharts[] = [];
 let selectedFocus: { kind: string; value: string } | null = null;
+let chartDetailTrigger: HTMLButtonElement | null = null;
 let focusSelection = new Set<number>();
 let retried = false;
 let loadSequence = 0;
@@ -335,20 +336,43 @@ function clearFocus(): void {
   announce("Focus cleared. Filters and totals are unchanged.");
 }
 
+function focusFormValue(form: HTMLFormElement): { kind: string; value: string } | null {
+  const kind = form.querySelector<HTMLInputElement>("input[name='focus_kind']")?.value;
+  if (!kind) return null;
+  const from = form.querySelector<HTMLInputElement>("input[name='focus_year_from']");
+  const to = form.querySelector<HTMLInputElement>("input[name='focus_year_to']");
+  if (from && to) {
+    const start = from.value.trim();
+    const end = to.value.trim();
+    // A malformed general range is left to the real native validation, which
+    // answers the same named-field 422 as any other invalid focus token.
+    if (!/^[0-9]{4}$/.test(start) || !/^[0-9]{4}$/.test(end)) return null;
+    if (Number(start) > Number(end)) return null;
+    return { kind: "year", value: `${start}..${end}` };
+  }
+  const value = form.querySelector<HTMLSelectElement>("select[name='focus_value']")?.value;
+  return value ? { kind, value } : null;
+}
+
 function bindFocusForms(): void {
-  for (const form of document.querySelectorAll<HTMLFormElement>(".focus-form")) {
+  const forms = document.querySelectorAll<HTMLFormElement>(".focus-form, .focus-range-form");
+  for (const form of forms) {
     form.addEventListener("submit", (event) => {
       // Until a validated enhanced view exists (initial loading, failure,
       // retry or a latched dataset change) the native form is the complete
       // fallback and submits exactly as it does without scripting.
       if (current === null) return;
+      const selection = focusFormValue(form);
+      if (!selection) return;
       event.preventDefault();
-      const kind = form.querySelector<HTMLInputElement>("input[name='focus_kind']")?.value;
-      const value = form.querySelector<HTMLSelectElement>("select[name='focus_value']")?.value;
-      if (kind && value) applyFocus(kind, value);
+      applyFocus(selection.kind, selection.value);
     });
   }
   element("linked-focus-clear")?.addEventListener("click", (event) => {
+    // While the native document owns the page, Clear is a real navigation that
+    // reconciles the URL and the hidden applied focus token. Only a validated
+    // enhanced view makes Clear transient and history-free.
+    if (current === null) return;
     event.preventDefault();
     clearFocus();
   });
@@ -643,6 +667,7 @@ function renderChartSelectors(data: TherapeuticData): void {
         open.setAttribute("aria-expanded", "false");
       }
       button.setAttribute("aria-expanded", "true");
+      chartDetailTrigger = button;
       showChartDetail(data, observation);
     });
     (item ?? list).append(button);
@@ -1315,9 +1340,14 @@ function bindChartDetail(): void {
   element("chart-detail-close")?.addEventListener("click", () => {
     const region = element("chart-detail");
     if (region) region.hidden = true;
-    document
-      .querySelector<HTMLButtonElement>("[data-chart-details][aria-expanded='true']")
-      ?.focus();
+    // The disclosure trigger mirrors the visible region in both directions and
+    // receives focus back when the region is dismissed.
+    const trigger = chartDetailTrigger;
+    chartDetailTrigger = null;
+    for (const open of document.querySelectorAll("[data-chart-details][aria-expanded='true']")) {
+      open.setAttribute("aria-expanded", "false");
+    }
+    trigger?.focus();
   });
 }
 
