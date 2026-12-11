@@ -4758,6 +4758,9 @@ def test_raw_source_missing_product_keeps_the_cohort_and_native_focus_works(
 # ---------------------------------------------------------------------------
 # Representation-only integers: well-typed values never trigger recovery, while
 # a reference actually needed for rendering still aborts (comment 262 finding 4).
+# These tests mutate a real success body in the browser only; they are isolated
+# browser response controls, labelled apart from the unmodified producer
+# controls above.
 # ---------------------------------------------------------------------------
 
 
@@ -4810,3 +4813,246 @@ def test_unused_observation_is_not_a_rendering_dependency(
     assert page.locator("#therapeutic-recovery").is_hidden()
     assert page.locator("#therapeutic-charts").is_visible()
     assert page.locator('#chart-selectors [data-chart-details="99999"]').count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a evidence delta (owner work order, comment 264 option 1): the real
+# E8 disclosure is actually opened and its cells are visible, the enhanced
+# missing-product path runs on every named profile, and the representation-only
+# integer/reference acceptance cases run under those same profiles. Additive
+# only: every fixture, helper and test above stays unchanged.
+# ---------------------------------------------------------------------------
+
+_E8_CELL_LABELS = (
+    "Level",
+    "Source group",
+    "Exposure partition",
+    "Published percent",
+    "Source denominator",
+)
+
+
+def _open_e8_disclosure(page: Any) -> None:
+    """Activate the real E8 disclosure and require the details element to open."""
+    panel = page.locator("#panel-e8")
+    assert panel.count() == 1
+    assert panel.get_attribute("open") is None, "E8 starts closed"
+    page.locator("#panel-e8 > summary#e8-heading").click()
+    page.wait_for_function("() => document.getElementById('panel-e8')?.open === true")
+    assert panel.get_attribute("open") is not None
+    assert page.locator("#e8-groups").is_visible()
+
+
+def _opened_e8_entries(page: Any) -> list[tuple[str, str, str, str, str]]:
+    """The visible, opened E8 table as complete level/group/exposure/pct/n rows."""
+    rows: list[tuple[str, str, str, str, str]] = []
+    for row in page.locator("#e8-groups tr.e8-group-row").all():
+        values: list[str] = []
+        for label in _E8_CELL_LABELS:
+            cell = row.locator(f'[data-label="{label}"]')
+            assert cell.count() == 1, f"E8 row has no single {label} cell"
+            assert cell.is_visible(), f"E8 {label} cell is not visible after opening"
+            values.append(" ".join((cell.inner_text() or "").split()))
+        rows.append((values[0], values[1], values[2], values[3], values[4]))
+    return rows
+
+
+_EXPOSED_E8_TEXT = "Therapeutic exposed (published)"
+_NAIVE_E8_TEXT = "Therapeutic-naive baseline (published)"
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_every_naive_only_entry(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_naive_only_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals all eight naive-only entries in order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/naivesourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("product", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("product", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("inn", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("inn", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_both_level_reuse_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_levels_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals the complete reused-level entries."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/levelsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_both_exposure_reuse_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_exposures_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals exposed before naive, each complete."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/exposuresourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_unicode_entries_in_code_point_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_unicode_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals both Unicode entries with all cells."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/unicodesourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "\ue000", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "\U0001f48a", _EXPOSED_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_real_missing_product_source_keeps_the_enhanced_cohort_and_another_focus(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_missing_product_source: Snapshot,
+    profile: str,
+) -> None:
+    """The enhanced path keeps the cohort, never offers the empty key, and focuses."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/orphansourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    empty = [
+        entry
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "product" and entry["value"] == ""
+    ]
+    assert empty and empty[0]["observations"] == [1]
+    cohort = page.locator('#e3-exposed-marks tr.e3-row[data-product=""]')
+    assert cohort.count() == 1
+    assert cohort.is_visible()
+    # No native or enhanced product control offers the empty option.
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    values = page.locator('select[id^="focus"] option').evaluate_all(
+        "(nodes) => nodes.map((node) => node.value)"
+    )
+    assert values and "" not in values
+    assert (
+        page.locator('#chart-selectors [data-focus-selector][data-focus-kind="product"]').count()
+        == 0
+    )
+    # Another applicable selector actually operates on that exact cohort.
+    selector = page.locator(
+        '#chart-selectors [data-focus-selector][data-focus-kind="trial"][data-focus-value="CT0100"]'
+    )
+    assert selector.count() == 1
+    selector.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert cohort.get_attribute("data-therapeutics-focus-match") == "true"
+    assert page.locator("#linked-focus-status").inner_text().startswith("Focus: trial = CT0100")
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+@pytest.mark.parametrize(
+    "case,mutate", _INTEGER_MUTATIONS, ids=[case[0] for case in _INTEGER_MUTATIONS]
+)
+def test_representation_only_integers_are_accepted_on_each_named_profile(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    case: str,
+    mutate: Any,
+) -> None:
+    """Every declared integer representation applies without recovery per profile."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_nonpositive_unused_reference_is_structurally_accepted(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A nonpositive unused `Ref` is a declared integer, not a rendering dependency."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    payload["focus"]["entries"].append(
+        {"kind": "route", "value": "Unrepresented route", "observations": [-9]}
+    )
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert (
+        page.locator('[data-focus-selector][data-focus-value="Unrepresented route"]').count() == 0
+    )
