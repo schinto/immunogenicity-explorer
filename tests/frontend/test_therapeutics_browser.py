@@ -3218,3 +3218,399 @@ def test_chart_mark_details_match_the_accessible_tables(
     else:
         page.keyboard.press("Enter")
     assert page.locator("#chart-detail").is_hidden()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a: accept every valid producer response and reject the complete
+# malformed nested-schema class before exposure (comment 254, findings 1-2)
+# ---------------------------------------------------------------------------
+
+
+def _naive_only_snapshot() -> Snapshot:
+    """One therapeutic-naive cohort and no exposed cohort of the same product."""
+    product = {
+        "Therapeutic ID": "PR_N1",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(
+                1,
+                "Naivemab",
+                "PR_N1",
+                "Naive brand",
+                x=0,
+                n=18,
+                exposure="Therapeutic Naive",
+                therapeutic=product,
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def naive_only_view(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The real producer view of a baseline-enabled, zero-exposed cohort.
+
+    The published aggregates reuse one group ID at a different level and again
+    at a different exposure: both are distinct identities in the frozen wire
+    shape, so both responses are valid.
+    """
+    value = _naive_only_snapshot()
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    published = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Naivemab": (
+                PublishedGroup("cohort", "SHARED", "exposed", 12.5, 100),
+                PublishedGroup("cohort", "SHARED", "naive", 3.0, 40),
+                PublishedGroup("trial", "SHARED", "exposed", 12.5, 100),
+                PublishedGroup("inn", "SHARED", "exposed", 12.5, 100),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+def test_ready_naive_only_response_and_reused_e8_identities_are_accepted(
+    browser: Any, open_page: Any, live_server: str, naive_only_view: Snapshot
+) -> None:
+    """A real `state=ready` body with zero exposed cohorts still displays.
+
+    The same group ID appears at a different level and at a different exposure;
+    only an exact `(level, group_id, exposure)` triple is a duplicate.
+    """
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+    payload = page.request.get(f"{live_server}/therapeutics/naivemab/data?baseline=1").json()
+    assert payload["state"] == "ready"
+    assert payload["dataset_version"] == naive_only_view.dataset_version
+    assert payload["panels"]["e3"]["exposed"] == {"cohorts": 0, "observations": []}
+    assert payload["panels"]["e3"]["naive"]["cohorts"] == 1
+    assert payload["panels"]["kpi"]["naive_cohorts"] == 1
+    identities = [
+        (group["level"], group["group_id"], group["exposure"])
+        for group in payload["panels"]["e8"]["groups"]
+    ]
+    assert len(identities) == len(set(identities))
+    assert ("cohort", "SHARED", "exposed") in identities
+    assert ("cohort", "SHARED", "naive") in identities
+    assert ("trial", "SHARED", "exposed") in identities
+
+
+def test_genuine_empty_producer_view_is_accepted(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The producer's own empty state is a valid response, not recovery."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab?year_from=2010&year_to=2011", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?year_from=2010&year_to=2011"
+    ).json()
+    assert payload["state"] == "empty"
+    assert payload["observations"] == []
+    assert payload["panels"]["e3"]["exposed"]["cohorts"] == 0
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def _reload_with_payload(page: Any, live_server: str, payload: dict[str, Any]) -> None:
+    """Serve exactly this success body and reload the real detail page."""
+    page.unroute("**/therapeutics/*/data*")
+    page.route("**/therapeutics/*/data*", lambda route: route.fulfill(json=payload))
+    page.goto(page.url, wait_until="load")
+
+
+def _assert_rejected(page: Any) -> None:
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false",
+        timeout=8000,
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#chart-detail").is_hidden()
+
+
+def _first_relation(payload: dict[str, Any]) -> dict[str, Any]:
+    for product in payload["panels"]["e1"]["products"]:
+        if product["related"]:
+            return product["related"][0]
+    raise AssertionError("the paired fixture carries no product relation to mutate")
+
+
+def _drop_e1_species(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e1"]["products"][0]["species"]
+
+
+def _extra_e1_product_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e1"]["products"][0]["trade_name"] = "Unexpected"
+
+
+def _drop_relation_key(payload: dict[str, Any]) -> None:
+    del _first_relation(payload)["href"]
+
+
+def _invalid_relation_role(payload: dict[str, Any]) -> None:
+    _first_relation(payload)["role"] = "sibling"
+
+
+def _duplicate_product(payload: dict[str, Any]) -> None:
+    products = payload["panels"]["e1"]["products"]
+    products.append(json.loads(json.dumps(products[0])))
+
+
+def _unsorted_case_variants(payload: dict[str, Any]) -> None:
+    payload["panels"]["e1"]["case_variants"] = [
+        {"field": "trade_names", "values": ["brand"]},
+        {"field": "inn_labels", "values": ["Brand"]},
+    ]
+
+
+def _drop_trial_year(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e2"]["trials"][0]["year"]
+
+
+def _invalid_trial_year(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["trials"][0]["year"] = "20xx"
+
+
+def _extra_trial_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["trials"][0]["arms"] = []
+
+
+def _invalid_tier(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["tier"] = "pooled across everything"
+
+
+def _invalid_nab_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["nab"]["state"] = "maybe"
+
+
+def _invalid_assay_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["assay_state"] = "maybe"
+
+
+def _invalid_hypersensitivity_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["hypersensitivity"]["state"] = "maybe"
+
+
+def _short_cohort_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["cohort_key"] = payload["observations"][0]["cohort_key"][:2]
+
+
+def _null_indication(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["indication"] = None
+
+
+def _null_route(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["route"] = None
+
+
+def _invalid_start_year(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["start_year"] = "2020-01-01"
+
+
+def _invalid_wilson_bounds(payload: dict[str, Any]) -> None:
+    """An interval is only valid together with its rate/denominator pair."""
+    for observation in payload["observations"]:
+        if observation["rate_pct"] is None:
+            observation["wilson95_pct"] = [1.0, 2.0]
+            return
+    observation = payload["observations"][0]
+    observation["wilson95_pct"] = [1.0, 2.0]
+    if observation["rate_pct"] is not None:
+        observation.update({"x": None, "n": None, "rate_pct": None})
+
+
+def _unreferenced_observation(payload: dict[str, Any]) -> None:
+    extra = json.loads(json.dumps(payload["observations"][0]))
+    extra["source_index"] = 9999
+    payload["observations"].append(extra)
+
+
+def _missing_observation(payload: dict[str, Any]) -> None:
+    payload["observations"].pop()
+
+
+def _invalid_facet_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["controls"]["facets"][0]["key"] = "year"
+
+
+def _invalid_chip_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["controls"]["chips"] = [
+        {
+            "key": "sort",
+            "label": "Sorted",
+            "remove_href": "/therapeutics/pairmab",
+        }
+    ]
+
+
+def _noncanonical_reset_href(payload: dict[str, Any]) -> None:
+    payload["panels"]["controls"]["reset_href"] = "https://example.invalid/therapeutics/pairmab"
+
+
+def _non_string_query(payload: dict[str, Any]) -> None:
+    payload["query"]["comparison"] = 1
+
+
+def _invalid_comparison(payload: dict[str, Any]) -> None:
+    payload["query"]["comparison"] = "sideways"
+
+
+def _inflated_kpi_trials(payload: dict[str, Any]) -> None:
+    payload["panels"]["kpi"]["trials"] += 1
+
+
+def _inconsistent_pre_existing(payload: dict[str, Any]) -> None:
+    payload["panels"]["e3"]["pre_existing_observed"] = True
+
+
+def _partition_count_mismatch(payload: dict[str, Any]) -> None:
+    payload["panels"]["e3"]["exposed"]["cohorts"] += 1
+
+
+def _invalid_focus_kind(payload: dict[str, Any]) -> None:
+    payload["focus"]["entries"] = [{"kind": "trial_id", "value": "CT0100", "observations": []}]
+
+
+def _duplicate_focus_ref(payload: dict[str, Any]) -> None:
+    ref = payload["panels"]["e3"]["exposed"]["observations"][0]
+    payload["focus"]["entries"] = [{"kind": "trial", "value": "CT0100", "observations": [ref, ref]}]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _drop_e1_species,
+        _extra_e1_product_key,
+        _drop_relation_key,
+        _invalid_relation_role,
+        _duplicate_product,
+        _unsorted_case_variants,
+        _drop_trial_year,
+        _invalid_trial_year,
+        _extra_trial_key,
+        _invalid_tier,
+        _invalid_nab_state,
+        _invalid_assay_state,
+        _invalid_hypersensitivity_state,
+        _short_cohort_key,
+        _null_indication,
+        _null_route,
+        _invalid_start_year,
+        _invalid_wilson_bounds,
+        _unreferenced_observation,
+        _missing_observation,
+        _invalid_facet_key,
+        _invalid_chip_key,
+        _noncanonical_reset_href,
+        _non_string_query,
+        _invalid_comparison,
+        _inflated_kpi_trials,
+        _inconsistent_pre_existing,
+        _partition_count_mismatch,
+        _invalid_focus_kind,
+        _duplicate_focus_ref,
+    ],
+    ids=[
+        "missing-e1-species",
+        "extra-e1-product-key",
+        "missing-relation-key",
+        "invalid-relation-role",
+        "duplicate-product",
+        "unsorted-case-variants",
+        "missing-trial-year",
+        "invalid-trial-year",
+        "extra-trial-key",
+        "invalid-tier",
+        "invalid-nab-state",
+        "invalid-assay-state",
+        "invalid-hypersensitivity-state",
+        "short-cohort-key",
+        "null-indication",
+        "null-route",
+        "invalid-start-year",
+        "invalid-wilson-bounds",
+        "unreferenced-observation",
+        "missing-observation",
+        "invalid-facet-key",
+        "invalid-chip-key",
+        "noncanonical-reset-href",
+        "non-string-query",
+        "invalid-comparison",
+        "inflated-kpi-trials",
+        "inconsistent-pre-existing",
+        "partition-count-mismatch",
+        "invalid-focus-kind",
+        "duplicate-focus-ref",
+    ],
+)
+def test_enhanced_rejects_each_malformed_schema_variant(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """Every malformed nested variant becomes recovery, never enhanced state."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+
+
+def _duplicate_e8_identity(payload: dict[str, Any]) -> None:
+    groups = payload["panels"]["e8"]["groups"]
+    groups.append(json.loads(json.dumps(groups[0])))
+
+
+def _invalid_e8_level(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["level"] = "study"
+
+
+def _e8_diagnostics_missing_key(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e8"]["diagnostics"]["missing_product_id"]
+
+
+def _e8_out_of_bounds(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["percent"] = 250.0
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_duplicate_e8_identity, _invalid_e8_level, _e8_diagnostics_missing_key, _e8_out_of_bounds],
+    ids=["duplicate-e8-identity", "invalid-e8-level", "e8-diagnostics-key", "e8-out-of-bounds"],
+)
+def test_enhanced_rejects_a_malformed_e8_variant(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    naive_only_view: Snapshot,
+    mutate: Any,
+) -> None:
+    """The E8 diagnostics and group identities are validated, not trusted."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/naivemab/data?baseline=1").json()
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
