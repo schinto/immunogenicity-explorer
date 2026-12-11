@@ -2037,6 +2037,42 @@ def _wait_enhanced(page: Any) -> None:
     page.wait_for_function("() => document.getElementById('therapeutic-charts')?.hidden === false")
 
 
+def _rendered_contrast(locator: Any) -> float:
+    """Contrast of one rendered mark or text against its painted background.
+
+    The colour is read from the computed style (`fill` for SVG marks, `color`
+    for text), composited over the first opaque ancestor background, and never
+    assumes a scheme: light and dark are measured from what the engine paints.
+    """
+    sample = locator.evaluate(
+        """(el) => {
+            const style = getComputedStyle(el);
+            const svg = el.namespaceURI === 'http://www.w3.org/2000/svg';
+            let background = 'rgb(255, 255, 255)';
+            for (let node = el; node; node = node.parentElement) {
+                const candidate = getComputedStyle(node).backgroundColor;
+                if (candidate && candidate !== 'rgba(0, 0, 0, 0)' &&
+                    candidate !== 'transparent') {
+                    background = candidate;
+                    break;
+                }
+            }
+            return {color: svg ? style.fill : style.color, background};
+        }"""
+    )
+    foreground = _parse_rgb(sample["color"])
+    background = _parse_rgb(sample["background"])
+    alpha = foreground["a"]
+    if alpha < 1.0:
+        foreground = {
+            "r": foreground["r"] * alpha + background["r"] * (1 - alpha),
+            "g": foreground["g"] * alpha + background["g"] * (1 - alpha),
+            "b": foreground["b"] * alpha + background["b"] * (1 - alpha),
+            "a": 1.0,
+        }
+    return contrast_ratio(foreground, background)
+
+
 @pytest.mark.parametrize(
     ("engine_name", "scheme"),
     [("chromium", "light"), ("chromium", "dark"), ("webkit", "light"), ("webkit", "dark")],
@@ -2138,36 +2174,14 @@ def test_focus_marks_partial_membership_and_dims_nonmatches(
     # text colour, so the source text keeps its contrast on this painted surface.
     dimmed = page.locator('#panel-e2 .cohort-row[data-therapeutics-focus-match="none"]')
     assert dimmed.count() > 0
-    sample = dimmed.first.evaluate(
-        """(el) => {
-            const style = getComputedStyle(el);
-            let background = 'rgb(255, 255, 255)';
-            for (let node = el; node; node = node.parentElement) {
-                const candidate = getComputedStyle(node).backgroundColor;
-                if (candidate && candidate !== 'rgba(0, 0, 0, 0)' &&
-                    candidate !== 'transparent') {
-                    background = candidate;
-                    break;
-                }
-            }
-            return {color: style.color, opacity: style.opacity,
-                    decoration: style.textDecorationLine, background};
-        }"""
-    )
-    assert float(sample["opacity"]) == 1
-    assert "underline" in sample["decoration"]
-    foreground = _parse_rgb(sample["color"])
-    background = _parse_rgb(sample["background"])
-    alpha = foreground["a"]
-    if alpha < 1.0:
-        foreground = {
-            "r": foreground["r"] * alpha + background["r"] * (1 - alpha),
-            "g": foreground["g"] * alpha + background["g"] * (1 - alpha),
-            "b": foreground["b"] * alpha + background["b"] * (1 - alpha),
-            "a": 1.0,
-        }
-    assert contrast_ratio(foreground, background) >= 4.5
+    assert float(dimmed.first.evaluate("(el) => getComputedStyle(el).opacity")) == 1
+    assert "underline" in dimmed.first.evaluate("(el) => getComputedStyle(el).textDecorationLine")
+    assert _rendered_contrast(dimmed.first) >= 4.5
     assert dimmed.first.inner_text().strip()
+    # The cue is scheme-independent: the same text stays readable in dark.
+    page.emulate_media(color_scheme="dark")
+    assert _rendered_contrast(dimmed.first) >= 4.5
+    page.emulate_media(color_scheme="light")
 
     # The KPI line reports the same partial selection without changing a total.
     kpi_state = page.locator("#therapeutic-kpi").get_attribute("data-therapeutics-focus-match")
@@ -2221,6 +2235,32 @@ def test_focus_marks_partial_membership_and_dims_nonmatches(
     assert marked_refs
     assert marked_refs == expected_refs & present_refs
     assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_nonmatching_chart_marks_reach_the_graphical_contrast_floor(
+    browser: Any, open_page: Any, live_server: str, markup_snapshot: Snapshot, scheme: str
+) -> None:
+    """A nonmatch stays a readable mark in both themes, never a faded phantom."""
+    page = page_for(browser, open_page, scheme, viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/markupmab", wait_until="load")
+    _wait_enhanced(page)
+    page.select_option("#focus-value-product", "PR_M1")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"none\"]').length > 0"
+    )
+    # ECharts repaints after the focus setOption; wait for the neutral mark.
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#chart-e3 svg path')]
+            .some((el) => getComputedStyle(el).fill === 'rgb(138, 138, 138)')"""
+    )
+    index = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-e3 svg path')]
+            .findIndex((el) => getComputedStyle(el).fill === 'rgb(138, 138, 138)')"""
+    )
+    assert index >= 0
+    assert _rendered_contrast(page.locator("#chart-e3 svg path").nth(index)) >= 3.0
 
 
 def test_unchanged_apply_adds_no_history_and_a_change_adds_exactly_one(
@@ -3026,6 +3066,42 @@ def test_native_focus_stays_available_when_the_enhanced_load_fails(
     assert marked.count() > 0
     assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
 
+    # Every rendered mark carries the state its own constituent references
+    # imply, checked against the server's independent focus membership rather
+    # than against the marks themselves. A failed enhanced load must not turn a
+    # real trial into "zero selected rows".
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind=trial&focus_value=CT0100"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        for ref in entry["observations"]
+    }
+    assert expected
+    mismatches = page.evaluate(
+        """(selected) => {
+            const chosen = new Set(selected);
+            const wrong = [];
+            for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+                const refs = (mark.getAttribute('data-focus-refs') || '')
+                    .split(',').filter((part) => part !== '').map(Number);
+                if (!refs.length) continue;
+                const hits = refs.filter((ref) => chosen.has(ref)).length;
+                const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+                const got = mark.getAttribute('data-therapeutics-focus-match');
+                if (got !== want) wrong.push({
+                    refs, want, got,
+                    text: (mark.textContent || '').trim().slice(0, 60),
+                });
+            }
+            return wrong;
+        }""",
+        sorted(expected),
+    )
+    assert mismatches == []
+
 
 @pytest.mark.parametrize("scope", ["e2", "e3", "e4", "e5", "e6", "e7"])
 def test_table_context_focus_controls_are_named_and_operable(
@@ -3085,10 +3161,37 @@ def test_chart_mark_details_match_the_accessible_tables(
     assert buttons.count() >= len(payload["observations"])
     # Focus and details are distinct actions.
     assert page.locator("#chart-selectors [data-focus-selector]").count() >= 1
-    button = buttons.first
+    # A composite focus mark lists every contributing cohort, so details remain
+    # selectable on the composite itself.
+    composite = page.evaluate(
+        """() => {
+            const item = [...document.querySelectorAll('#chart-selectors li')]
+                .find((li) => li.querySelector(
+                    '[data-focus-selector][data-focus-value="CT0100"]'));
+            if (!item) return null;
+            return [...item.querySelectorAll('[data-chart-details]')]
+                .map((button) => Number(button.getAttribute('data-chart-details')));
+        }"""
+    )
+    assert composite is not None
+    trial_refs = sorted(
+        next(
+            entry["observations"]
+            for entry in payload["focus"]["entries"]
+            if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        )
+    )
+    assert sorted(composite) == trial_refs
+    button = page.locator(
+        '#chart-selectors li:has([data-focus-selector][data-focus-value="CT0100"])'
+        f' [data-chart-details="{trial_refs[-1]}"]'
+    ).first
     ref = int(button.get_attribute("data-chart-details"))
-    button.focus()
-    page.keyboard.press("Enter")
+    if profile == "phone":
+        button.tap()
+    else:
+        button.focus()
+        page.keyboard.press("Enter")
     assert page.locator("#chart-detail").is_visible()
     assert button.get_attribute("aria-expanded") == "true"
     observation = next(item for item in payload["observations"] if item["source_index"] == ref)
@@ -3110,5 +3213,8 @@ def test_chart_mark_details_match_the_accessible_tables(
     assert close.is_visible()
     box = close.bounding_box()
     assert box is not None and box["width"] >= 44 and box["height"] >= 44
-    page.keyboard.press("Enter")
+    if profile == "phone":
+        close.tap()
+    else:
+        page.keyboard.press("Enter")
     assert page.locator("#chart-detail").is_hidden()
