@@ -8278,6 +8278,29 @@ def test_e3_detail_controls_associate_with_the_visual_bar_order(
             ".map((node) => node.textContent)"
         )
         assert ordinals == ["1", "2", "3"], ordinals
+        geometry = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#chart-e3').getBoundingClientRect();
+                return [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                    .map((node) => {
+                        const box = node.getBoundingClientRect();
+                        const style = getComputedStyle(node);
+                        return {
+                            text: node.textContent,
+                            width: box.width, height: box.height,
+                            insideChart:
+                                box.top >= chart.top - 0.5 && box.bottom <= chart.bottom + 0.5,
+                            insideViewport: box.left >= 0 && box.right <= innerWidth
+                                && box.top >= 0 && box.bottom <= innerHeight,
+                            display: style.display, visibility: style.visibility,
+                        };
+                    });
+            }"""
+        )
+        for item in geometry:
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
         aria = page.locator("#chart-e3").get_attribute("aria-label") or ""
         for trial, counts in expected_order:
             assert trial in aria and counts in aria, aria
@@ -8470,6 +8493,8 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
         assert source.get_attribute("href") == R3_SOURCE_HREF_1
         page.mouse.move(4, 4)
         assert source.get_attribute("href") == R3_SOURCE_HREF_1
+        # Merely rendering the link performs no outbound request.
+        assert requests == [] and loopback_guard.blocked == []
         source.focus()
         with page.expect_navigation(wait_until="load", timeout=8000):
             page.keyboard.press("Enter")
