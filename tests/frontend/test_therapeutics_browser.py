@@ -7488,3 +7488,436 @@ def test_timeout_before_clear_trips_the_state_specific_boundary_rule(
     finally:
         _abort_held(held)
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c: chart preview and persistent-detail parity (comment 254 findings
+# 4 and 6). The oracle is this module's own raw source input and the frozen
+# Wilson definition, never the enhanced response the scenario exercises.
+# ---------------------------------------------------------------------------
+
+#: Literal source strings that look like markup on every chart surface.
+CHART_PARITY_TRADE_NAME = "Parity <b>brand</b>"
+CHART_PARITY_DETECTION = "Yes (<b>neutralising</b>)"
+CHART_PARITY_PK_TEXT = "Antibodies <b>reduced</b> exposure"
+CHART_PARITY_TIMEPOINT = "Day 28 (± 2 days)"
+CHART_PARITY_SOURCE_HREF = "https://clinicaltrials.gov/study/NCT00000001"
+
+
+def _wilson_text(x: int, n: int) -> str:
+    """The frozen two-sided 95% Wilson interval, derived from x and n here."""
+    import math
+
+    z = 1.959963984540054
+    p = x / n
+    denominator = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denominator
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+    return f"{(centre - half) * 100:.2f}%\u2013{(centre + half) * 100:.2f}%"
+
+
+def chart_parity_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Two exposed cohorts of one indication whose source cells carry every detail."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7001",
+            arm="A1",
+            x=12,
+            n=90,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A1 (<b>cohort</b>)",
+                "Trial Arm Timepoint Description": CHART_PARITY_TIMEPOINT,
+                "ADA detection assay used": "ELISA <b>screen</b>",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": CHART_PARITY_DETECTION,
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "ADA interpreted to impact PK": CHART_PARITY_PK_TEXT,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000001",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7002",
+            arm="A2",
+            x=4,
+            n=50,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A2 (<b>cohort</b>)",
+                "Trial Arm Timepoint Description": "Week 24",
+                "ADA detection assay used": "ELISA",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000002",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7003",
+            arm="A1",
+            x=7,
+            n=100,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A1",
+                "Trial Arm Timepoint Description": "Week 8",
+                "ADA detection assay used": "ELISA",
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000003",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_P1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_parity_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the dedicated chart-parity source rows through the real routes."""
+    return chart_parity_source(tmp_path, monkeypatch)
+
+
+def _tag_chart_marks(page: Any, selector: str) -> int:
+    """Tag the plotted marks of one chart in visual order and return the count."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            if (!chart) return 0;
+            const marks = [...chart.querySelectorAll('svg path')]
+                .filter((element) => {
+                    const box = element.getBoundingClientRect();
+                    return box.width > 2 && box.height > 2
+                        && box.width < 800 && box.height < 120;
+                })
+                .sort((left, right) => {
+                    const a = left.getBoundingClientRect();
+                    const b = right.getBoundingClientRect();
+                    return a.x - b.x || a.y - b.y;
+                });
+            marks.forEach((element, index) => {
+                element.setAttribute('data-parity-mark', String(index));
+            });
+            return marks.length;
+        }""",
+        selector,
+    )
+
+
+def _hover_chart_mark(page: Any, selector: str, index: int, needle: str) -> None:
+    """Hover one tagged mark and wait for its own tooltip text."""
+    page.locator(selector).scroll_into_view_if_needed()
+    assert _point_at(page, selector, index)
+    try:
+        page.wait_for_function(
+            "([selector, needle]) => (document.querySelector(selector)?.textContent || '')"
+            ".includes(needle)",
+            arg=[selector, needle],
+            timeout=8000,
+        )
+    except Exception:
+        print("PREVIEW", selector, page.locator(selector).text_content()[:1200])
+        print(
+            "POINT",
+            page.evaluate(
+                "() => ({x: window.scrollX, y: window.scrollY, w: innerWidth, h: innerHeight})"
+            ),
+        )
+        raise
+
+
+def _point_at(page: Any, selector: str, index: int) -> bool:
+    """Move the pointer to the centre of one tagged mark, if it is reachable."""
+    point = page.evaluate(
+        """([selector, index]) => {
+            const element = document.querySelector(
+                selector + ' [data-parity-mark="' + index + '"]');
+            if (!element) return null;
+            const box = element.getBoundingClientRect();
+            const x = box.x + box.width / 2;
+            const y = box.y + box.height / 2;
+            if (x < 1 || y < 1 || x > window.innerWidth - 1 || y > window.innerHeight - 1) {
+                return null;
+            }
+            return { x, y };
+        }""",
+        [selector, index],
+    )
+    if point is None:
+        return False
+    page.mouse.move(point["x"], point["y"])
+    return True
+
+
+def _hover_chart_mark_with(page: Any, selector: str, count: int, needle: str) -> int:
+    """Hover each tagged mark until the tooltip names `needle`; return its index."""
+    page.wait_for_selector(f"{selector} svg", state="visible", timeout=8000)
+    page.locator(selector).scroll_into_view_if_needed()
+    assert count > 0, f"no plotted mark was found in {selector}"
+    for index in range(count):
+        if not _point_at(page, selector, index):
+            continue
+        try:
+            page.wait_for_function(
+                "([selector, needle]) => (document.querySelector(selector)?.textContent || '')"
+                ".includes(needle)",
+                arg=[selector, needle],
+                timeout=2000,
+            )
+            return index
+        except Exception:
+            continue
+    raise AssertionError(f"no hovered mark in {selector} exposed {needle!r}")
+
+
+def _assert_literal_markup(page: Any, surface: str) -> None:
+    """A markup-like source string stays literal text on a chart surface."""
+    text = page.locator(surface).text_content() or ""
+    assert "<b>" in text and "</b>" in text, text
+    assert page.locator(f"{surface} b").count() == 0
+    assert page.locator(f"{surface} script").count() == 0
+
+
+def _assert_chart_surface_fits(page: Any, label: str) -> None:
+    """The page never scrolls sideways and the new detail region fits the viewport."""
+    report = layout(page)
+    assert report["document"] <= report["viewport"], f"{label}: {report['offenders']}"
+    assert report["offenders"] == [], f"{label}: {report['offenders']}"
+    fits = page.evaluate(
+        """() => {
+            const element = document.querySelector('#chart-detail');
+            const box = element.getBoundingClientRect();
+            return {
+                left: box.left,
+                right: box.right,
+                scroll: element.scrollWidth,
+                client: element.clientWidth,
+                viewport: window.innerWidth,
+            };
+        }"""
+    )
+    assert fits["left"] >= -0.5 and fits["right"] <= fits["viewport"] + 0.5, fits
+    assert fits["scroll"] <= fits["client"] + 1, fits
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e3_bar_hover_preview_matches_the_accessible_table(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: an actual E3 hover exposes the table's cohort facts, literally."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        # E3 lists the exposed cohorts in E2 order: the first bar is row 1.
+        _hover_chart_mark(page, "#chart-e3", 0, "12 / 90")
+
+        preview = page.locator("#chart-e3").text_content() or ""
+        assert "Parity <b>brand</b>: 12/90 (13.33%)" in preview
+        assert "Trial: CT7001" in preview
+        assert "Arm: A1" in preview
+        assert f"Selected timepoint: {CHART_PARITY_TIMEPOINT}" in preview
+        assert "ADA x / n: 12 / 90" in preview
+        assert "ADA frequency at a timepoint: 13.33%" in preview
+        assert f"Wilson 95%: {_wilson_text(12, 90)}" in preview
+        assert "Assay reporting: reported" in preview
+        assert "NAb reporting: reported" in preview
+        assert "NAb x / n: 6 / 40" in preview
+        assert "NAb source percentage: 15.00%" in preview
+        assert f"NAb detection: {CHART_PARITY_DETECTION}" in preview
+        assert "ADA titer reporting: reported" in preview
+        assert "ADA titer denominator: 12" in preview
+        assert "ADA titer average: <10" in preview
+        assert "PK impact classification: Inconclusive" in preview
+        assert f"PK impact source text: {CHART_PARITY_PK_TEXT}" in preview
+        assert f"Source link: {CHART_PARITY_SOURCE_HREF}" in preview
+        # The same facts are rendered by the native accessible table.
+        native = page.locator("#panel-e2").inner_text()
+        assert "12" in native and "90" in native and CHART_PARITY_TIMEPOINT in native
+        _assert_literal_markup(page, "#chart-e3")
+        _assert_chart_surface_fits(page, f"E3 hover preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_scatter_hover_preview_and_composite_contributors(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: an actual scatter hover and the composite list its cohorts."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        marks = _tag_chart_marks(page, "#chart-e5")
+        index = _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        assert index >= 0
+
+        preview = page.locator("#chart-e5").text_content() or ""
+        assert "Parity <b>brand</b>: 12/90 (13.33%)" in preview
+        assert "Trial: CT7001" in preview
+        assert f"Selected timepoint: {CHART_PARITY_TIMEPOINT}" in preview
+        assert "ADA x / n: 12 / 90" in preview
+        assert f"Wilson 95%: {_wilson_text(12, 90)}" in preview
+        assert f"NAb detection: {CHART_PARITY_DETECTION}" in preview
+        assert "ADA titer average: <10" in preview
+        assert "PK impact classification: Inconclusive" in preview
+        assert f"Source link: {CHART_PARITY_SOURCE_HREF}" in preview
+        _assert_literal_markup(page, "#chart-e5")
+
+        # The composite category offers every contributing cohort as details.
+        item = page.locator(
+            "#chart-selectors li:has([data-focus-selector]"
+            '[data-focus-value="Cancer and neoplasms"])'
+        )
+        assert item.count() == 1
+        contributor_refs = sorted(
+            int(button.get_attribute("data-chart-details"))
+            for button in item.locator("[data-chart-details]").all()
+        )
+        assert contributor_refs == [1, 2]
+        expected = {1: ("12 / 90", "CT7001"), 2: ("4 / 50", "CT7002")}
+        for ref, (counts, trial) in expected.items():
+            mark = item.locator(f'[data-chart-details="{ref}"]').first
+            if touch:
+                mark.tap()
+            else:
+                mark.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.locator("#chart-detail-body").inner_text()
+            assert counts in body
+            assert trial in body
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+        _assert_chart_surface_fits(page, f"E5 hover preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_persistent_chart_details_survive_pointer_movement(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 6: keyboard/touch details keep their exact fields and source link."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.locator("#chart-detail").is_hidden()
+
+        button = page.locator('#chart-selectors [data-chart-details="1"]').first
+        box = button.bounding_box()
+        assert box is not None and box["width"] >= 44 and box["height"] >= 44
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_visible()
+        assert button.get_attribute("aria-expanded") == "true"
+        # Focus and disclosure stay distinct named controls.
+        assert (
+            page.locator("#chart-selectors [data-focus-selector][aria-pressed='true']").count() == 0
+        )
+
+        body = page.locator("#chart-detail-body").inner_text()
+        assert "Trial" in body and "CT7001" in body
+        assert "Arm" in body and "A1" in body
+        assert "Selected timepoint" in body and CHART_PARITY_TIMEPOINT in body
+        assert "ADA x / n" in body and "12 / 90" in body
+        assert "Wilson 95%" in body and _wilson_text(12, 90) in body
+        assert "NAb reporting" in body and "reported" in body
+        assert "NAb source percentage" in body and "15.00%" in body
+        assert "NAb detection" in body and CHART_PARITY_DETECTION in body
+        assert "ADA titer reporting" in body and "reported" in body
+        assert "ADA titer denominator" in body and "12" in body
+        assert "ADA titer average" in body and "<10" in body
+        assert "PK impact classification" in body and "Inconclusive" in body
+        assert CHART_PARITY_PK_TEXT in body
+        assert page.locator("#chart-detail-body b, #chart-detail-body script").count() == 0
+
+        source = page.locator("#chart-detail-source")
+        assert source.is_visible()
+        assert source.get_attribute("href") == CHART_PARITY_SOURCE_HREF
+        # A persistent disclosure does not depend on pointer position.
+        page.mouse.move(4, 4)
+        assert page.locator("#chart-detail").is_visible()
+        assert source.get_attribute("href") == CHART_PARITY_SOURCE_HREF
+        assert button.get_attribute("aria-expanded") == "true"
+
+        # An independent focus selector does not replace the open disclosure.
+        focus = page.locator(
+            '#chart-selectors [data-focus-selector][data-focus-kind="trial"]'
+            '[data-focus-value="CT7001"]'
+        ).first
+        assert focus.count() == 1
+        focus.click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+        )
+        assert focus.get_attribute("aria-pressed") == "true"
+        assert page.locator("#chart-detail").is_visible()
+        assert button.get_attribute("aria-expanded") == "true"
+
+        if touch:
+            page.locator("#chart-detail-close").tap()
+        else:
+            page.locator("#chart-detail-close").focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_hidden()
+        assert button.get_attribute("aria-expanded") == "false"
+        restored = page.evaluate("() => document.activeElement?.getAttribute('data-chart-details')")
+        assert restored == "1"
+        _assert_chart_surface_fits(page, f"chart details on {profile}/{scheme}")
+    finally:
+        page.close()

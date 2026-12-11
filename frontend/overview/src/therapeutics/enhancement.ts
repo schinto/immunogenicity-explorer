@@ -86,10 +86,16 @@ interface Observation {
   small: boolean | null;
   source: { type: string | null; identifier: string | null; href: string | null } | null;
   assay_state: string;
-  nab: { state: string; x: number | null; n: number | null };
-  ada_titer: { state: string; n: number | null };
-  nab_titer: { state: string; n: number | null };
-  hypersensitivity: { state: string };
+  nab: {
+    state: string;
+    x: number | null;
+    n: number | null;
+    source_pct: number | null;
+    detection_text: string | null;
+  };
+  ada_titer: { state: string; n: number | null; average_text: string | null };
+  nab_titer: { state: string; n: number | null; average_text: string | null };
+  hypersensitivity: { state: string; source_pct: number | null };
   pk_impact: { state: string; source_text: string | null };
   efficacy_impact: { state: string; source_text: string | null };
 }
@@ -496,7 +502,7 @@ function renderCharts(data: TherapeuticData): void {
         confine: true,
         trigger: "item",
         formatter: (params: unknown) =>
-          literalObservation(rows[(params as { dataIndex: number }).dataIndex]),
+          observationPreview(data, rows[(params as { dataIndex: number }).dataIndex]),
       },
       grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
       xAxis: {
@@ -531,15 +537,28 @@ function renderCharts(data: TherapeuticData): void {
     const seriesData = e5Series;
     chart.setOption({
       animation: false,
-      tooltip: { renderMode: "richText", confine: true, trigger: "item" },
+      tooltip: {
+        renderMode: "richText",
+        confine: true,
+        trigger: "item",
+      },
       legend: { show: false },
       grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
       xAxis: { type: "value", axisLabel: { show: false } },
       yAxis: { type: "value", max: 100, axisLabel: { show: false } },
-      series: seriesData.map(({ category, values }) => ({
+      series: seriesData.map(({ category, observed, values }) => ({
         type: "scatter",
         name: category.label,
         data: values,
+        // Hovering an actual scatter mark shows that cohort's own facts, not
+        // the default series/value pair.
+        tooltip: {
+          formatter: (params: unknown) =>
+            observationPreview(
+              data,
+              observed[(params as { dataIndex: number }).dataIndex],
+            ),
+        },
       })),
     });
     chartSources.set(
@@ -568,38 +587,144 @@ function trialByRef(data: TherapeuticData): Map<number, string> {
   return trials;
 }
 
-function detailPairs(data: TherapeuticData, observation: Observation): [string, string][] {
+function impactClassification(state: string): string {
+  switch (state) {
+    case "documented":
+      return "Documented";
+    case "investigated_without_effect":
+      return "Investigated without effect";
+    case "inconclusive":
+      return "Inconclusive";
+    default:
+      return "Not reported";
+  }
+}
+
+function percentText(value: number | null): string {
+  return value === null ? "unavailable" : `${value.toFixed(2)}%`;
+}
+
+function countText(value: number | null): string {
+  return value === null ? "unavailable" : String(value);
+}
+
+function textOrNotReported(value: string | null): string {
+  return value ?? "Not reported";
+}
+
+//: The cohort facts shared by the hover preview and the persistent detail.
+//: `full` includes every reporting state and value; the hover preview omits
+//: absent optional blocks so it stays inside the chart's confined tooltip.
+function detailPairs(
+  data: TherapeuticData,
+  observation: Observation,
+  full = true,
+): [string, string][] {
   const trial = trialByRef(data).get(observation.source_index) ?? "Not reported";
   const arm = observation.cohort_key?.[1] ?? "Not reported";
   const target = observation.cohort_key?.[2] ?? "Not reported";
   const bounds = observation.wilson95_pct;
-  return [
+  const nab = observation.nab;
+  const adaTiter = observation.ada_titer;
+  const nabTiter = observation.nab_titer;
+  const hypersensitivity = observation.hypersensitivity;
+  const pairs: [string, string][] = [
     ["Trial", trial],
     ["Arm", arm],
     ["ADA target", target],
-    ["Partition", observation.exposure === "naive" ? "Therapeutic-naive baseline" : "Therapeutic exposed"],
-    ["Selected timepoint", observation.timepoint_text ?? "Not reported"],
-    ["ADA x / n", `${observation.x ?? "unavailable"} / ${observation.n ?? "unavailable"}`],
     [
-      "ADA frequency at a timepoint",
-      observation.rate_pct === null ? "unavailable" : `${observation.rate_pct.toFixed(2)}%`,
+      "Partition",
+      observation.exposure === "naive" ? "Therapeutic-naive baseline" : "Therapeutic exposed",
     ],
+    ["Selected timepoint", textOrNotReported(observation.timepoint_text)],
+    [
+      "ADA x / n",
+      `${observation.x === null ? "unavailable" : observation.x} / ${observation.n === null ? "unavailable" : observation.n}`,
+    ],
+    ["ADA frequency at a timepoint", percentText(observation.rate_pct)],
     [
       "Wilson 95%",
       bounds === null ? "unavailable" : `${bounds[0].toFixed(2)}%–${bounds[1].toFixed(2)}%`,
     ],
     ["Assay reporting", observation.assay_state],
-    [
-      "NAb evidence",
-      `${observation.nab.state}: ${observation.nab.x ?? "unavailable"} / ${observation.nab.n ?? "unavailable"}`,
-    ],
-    ["ADA titer reporting", observation.ada_titer.state],
-    ["NAb titer reporting", observation.nab_titer.state],
-    ["Hypersensitivity reporting", observation.hypersensitivity.state],
-    ["PK impact", observation.pk_impact.source_text ?? observation.pk_impact.state],
-    ["Efficacy impact", observation.efficacy_impact.source_text ?? observation.efficacy_impact.state],
-    ["Source", observation.source?.identifier ?? "Not reported"],
   ];
+  const nabPresent =
+    full ||
+    nab.state !== "not_reported" ||
+    nab.x !== null ||
+    nab.n !== null ||
+    nab.source_pct !== null ||
+    nab.detection_text !== null;
+  if (nabPresent) {
+    pairs.push(
+      ["NAb reporting", nab.state],
+      ["NAb x / n", `${countText(nab.x)} / ${countText(nab.n)}`],
+      ["NAb source percentage", percentText(nab.source_pct)],
+      ["NAb detection", textOrNotReported(nab.detection_text)],
+    );
+  }
+  const titerPairs = (
+    prefix: string,
+    titer: { state: string; n: number | null; average_text: string | null },
+  ): [string, string][] => {
+    if (!full && titer.state === "not_reported" && titer.n === null && titer.average_text === null) {
+      return [];
+    }
+    return [
+      [`${prefix} titer reporting`, titer.state],
+      [`${prefix} titer denominator`, countText(titer.n)],
+      [`${prefix} titer average`, textOrNotReported(titer.average_text)],
+    ];
+  };
+  pairs.push(...titerPairs("ADA", adaTiter), ...titerPairs("NAb", nabTiter));
+  if (full || hypersensitivity.state !== "not_reported" || hypersensitivity.source_pct !== null) {
+    pairs.push(
+      ["Hypersensitivity reporting", hypersensitivity.state],
+      ["Hypersensitivity source percentage", percentText(hypersensitivity.source_pct)],
+    );
+  }
+  for (const [prefix, impact] of [
+    ["PK", observation.pk_impact],
+    ["Efficacy", observation.efficacy_impact],
+  ] as [string, { state: string; source_text: string | null }][]) {
+    if (!full && impact.state === "not_reported" && impact.source_text === null) continue;
+    pairs.push(
+      [`${prefix} impact classification`, impactClassification(impact.state)],
+      [`${prefix} impact source text`, textOrNotReported(impact.source_text)],
+    );
+  }
+  pairs.push(["Source", observation.source?.identifier ?? "Not reported"]);
+  return pairs;
+}
+
+//: The hover preview: the same facts the accessible table renders, as one
+//: literal rich-text block, plus the exact safe source destination. A pointer
+//: cannot follow a link in a tooltip, so the persistent detail keeps it usable.
+//: Rich text does not wrap, so long literal lines are broken here; the break
+//: keeps any separating space and ECharts drops the newline between blocks, so
+//: the rendered characters still contain each source string unchanged.
+function wrapPreviewLine(line: string, width = 40): string[] {
+  const chunks: string[] = [];
+  let rest = line;
+  while (rest.length > width) {
+    const space = rest.lastIndexOf(" ", width);
+    const cut = space > 0 ? space + 1 : width;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  chunks.push(rest);
+  return chunks;
+}
+
+function observationPreview(data: TherapeuticData, observation: Observation): string {
+  const lines = [literalObservation(observation)];
+  for (const [label, value] of detailPairs(data, observation, false)) {
+    lines.push(`${label}: ${value}`);
+  }
+  lines.push(
+    ["Source link", safeSourceHref(observation.source?.href ?? null) ?? "Not available"].join(": "),
+  );
+  return lines.flatMap((line) => wrapPreviewLine(line)).join("\n");
 }
 
 function showChartDetail(data: TherapeuticData, observation: Observation): void {
@@ -723,6 +848,16 @@ function renderChartSelectors(data: TherapeuticData): void {
       add("year", `${low}..${high}`, `Focus years ${low}\u2013${high}`, rangeItem);
       if (rangeItem.childElementCount) list.append(rangeItem);
     }
+  }
+  // Every plotted E3 bar gets its own keyboard/touch detail control at the end
+  // of the list, so the persistent disclosure never depends on a pointer
+  // resting on a mark and the focus selectors keep their established order.
+  for (const ref of data.panels.e3.exposed.observations) {
+    const observation = byRef.get(ref);
+    if (!observation) continue;
+    const item = document.createElement("li");
+    addDetails(item, observation, `Details ADA bar ${ref}`);
+    if (item.childElementCount) list.append(item);
   }
 }
 
