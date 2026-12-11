@@ -5356,26 +5356,164 @@ def test_native_focus_marks_e4_arms_and_e6_contrast_constituents() -> None:
         expected = [part for part in (sc + "," + iv).split(",") if part]
         assert refs.group(1).split(",") == expected
 
+    # Each E6 arm is its own mark: the biosimilar arm is a full member and the
+    # reference arm a nonmember, judged by its own constituent reference.
+    e6_arms = re.findall(r'<span class="e6-arm"[^>]*>', html)
+    assert e6_arms
+    arm_states: set[str] = set()
+    for span in e6_arms:
+        assert 'data-focus-refs="' in span
+        state = re.search(r'data-therapeutics-focus-match="(true|partial|none)"', span)
+        assert state is not None, span
+        arm_states.add(state.group(1))
+    assert {"true", "none"} <= arm_states
 
-def test_native_unchanged_apply_is_a_redirect_that_replaces_the_entry() -> None:
-    """An unchanged native Apply answers 303 to the same canonical URL.
+    # The E4 arm spans carry their own reference too, so trial/route/year focus
+    # reaches the composite row through its arms.
+    e4_arms = re.findall(r'<span class="e4-arm-id"[^>]*>', html)
+    assert e4_arms
+    for span in e4_arms:
+        assert 'data-focus-refs="' in span
+        assert re.search(r'data-therapeutics-focus-match="(true|partial|none)"', span)
 
-    The browser replaces the submitted entry with the redirect target, so the
-    no-op adds no history entry and Back reaches the preceding destination. A
-    committed change lands on its canonical URL with exactly one new entry.
-    """
+
+def test_kpi_marks_exposed_and_naive_partitions_from_their_own_references() -> None:
+    """The exposed and naive KPI figures are separate marks, no JS."""
+    snapshot = make_snapshot(
+        [
+            make_row(
+                1,
+                "Separated",
+                "PR_A",
+                "Brand A",
+                trial_id="CT_A",
+                indication="Indication A",
+                exposure="exposed",
+                x=1,
+                n=10,
+            ),
+            make_row(
+                2,
+                "Separated",
+                "PR_B",
+                "Brand B",
+                trial_id="CT_B",
+                indication="Indication B",
+                exposure="naive",
+                x=2,
+                n=20,
+            ),
+        ]
+    )
+    with served(snapshot) as controlled:
+        exposed_page = controlled.get(
+            "/therapeutics/separated?baseline=1&focus_kind=indication&focus_value=Indication%20A"
+        ).text
+        naive_page = controlled.get(
+            "/therapeutics/separated?baseline=1&focus_kind=indication&focus_value=Indication%20B"
+        ).text
+
+    def state(html: str, element_id: str) -> str:
+        match = re.search(rf'id="{element_id}"[^>]*data-therapeutics-focus-match="(\w+)"', html)
+        assert match is not None, (element_id, html)
+        return match.group(1)
+
+    # An exposed-only focus lights the exposed figures and never the naive one.
+    assert state(exposed_page, "kpi-trials") == "true"
+    assert state(exposed_page, "kpi-exposed-cohorts") == "true"
+    assert state(exposed_page, "kpi-patients-analyzed") == "true"
+    assert state(exposed_page, "kpi-naive-cohorts") == "none"
+    assert state(exposed_page, "therapeutic-kpi") == "partial"
+
+    # A naive-only focus lights only the naive figure.
+    assert state(naive_page, "kpi-trials") == "none"
+    assert state(naive_page, "kpi-exposed-cohorts") == "none"
+    assert state(naive_page, "kpi-patients-analyzed") == "none"
+    assert state(naive_page, "kpi-naive-cohorts") == "true"
+    assert state(naive_page, "therapeutic-kpi") == "partial"
+
+
+def test_native_no_op_post_is_204_and_a_change_is_a_canonical_303() -> None:
+    """An unchanged native Apply answers 204; a committed change answers 303."""
     snapshot = pair_snapshot()
     with served(snapshot) as controlled:
-        unchanged = controlled.get(
-            "/therapeutics/pairmab?comparison=both&product=&indication=&route=&year_from=&year_to=",
+        default_html = controlled.get("/therapeutics/pairmab").text
+        assert 'name="applied"' in default_html
+        unchanged = controlled.post(
+            "/therapeutics/pairmab",
+            data={
+                "comparison": "both",
+                "product": "",
+                "indication": "",
+                "route": "",
+                "year_from": "",
+                "year_to": "",
+                "applied": "",
+            },
             follow_redirects=False,
         )
-        changed = controlled.get(
-            "/therapeutics/pairmab?comparison=head-to-head", follow_redirects=False
+        filtered_html = controlled.get("/therapeutics/pairmab?comparison=head-to-head").text
+        assert 'name="applied" value="comparison=head-to-head"' in filtered_html
+        filtered = controlled.post(
+            "/therapeutics/pairmab",
+            data={"comparison": "head-to-head", "applied": "comparison=head-to-head"},
+            follow_redirects=False,
+        )
+        changed = controlled.post(
+            "/therapeutics/pairmab",
+            data={"comparison": "originator-only", "applied": "comparison=head-to-head"},
+            follow_redirects=False,
         )
         blank_fields = controlled.get("/therapeutics/pairmab?product=", follow_redirects=False)
-    assert unchanged.status_code == 303
-    assert unchanged.headers["location"] == "/therapeutics/pairmab"
+    assert unchanged.status_code == 204
+    assert "location" not in unchanged.headers
+    assert filtered.status_code == 204
+    assert changed.status_code == 303
+    assert changed.headers["location"] == "/therapeutics/pairmab?comparison=originator-only"
+    # A direct GET still canonicalises blank fields as before.
     assert blank_fields.status_code == 303
     assert blank_fields.headers["location"] == "/therapeutics/pairmab"
-    assert changed.status_code == 200
+
+
+def test_native_repeated_focus_activation_clears_the_token() -> None:
+    """Submitting the focus token the page was rendered from clears it."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        first = controlled.post(
+            "/therapeutics/pairmab",
+            data={"focus_kind": "trial", "focus_value": "CT0100", "applied": ""},
+            follow_redirects=False,
+        )
+        focused = controlled.get("/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100").text
+        repeated = controlled.post(
+            "/therapeutics/pairmab",
+            data={
+                "focus_kind": "trial",
+                "focus_value": "CT0100",
+                "focus_applied_kind": "trial",
+                "focus_applied_value": "CT0100",
+                "applied": "",
+            },
+            follow_redirects=False,
+        )
+        changed = controlled.post(
+            "/therapeutics/pairmab",
+            data={
+                "focus_kind": "trial",
+                "focus_value": "CT0200",
+                "focus_applied_kind": "trial",
+                "focus_applied_value": "CT0100",
+                "applied": "",
+            },
+            follow_redirects=False,
+        )
+    assert first.status_code == 303
+    assert first.headers["location"] == "/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100"
+    assert 'name="focus_applied_kind" value="trial"' in focused
+    assert 'name="focus_applied_value" value="CT0100"' in focused
+    assert repeated.status_code == 303
+    assert repeated.headers["location"] == "/therapeutics/pairmab"
+    assert changed.status_code == 303
+    assert changed.headers["location"] == (
+        "/therapeutics/pairmab?focus_kind=trial&focus_value=CT0200"
+    )

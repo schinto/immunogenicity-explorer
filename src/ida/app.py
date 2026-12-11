@@ -15,7 +15,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -384,9 +384,36 @@ def therapeutic_data(request: Request, slug: str) -> Response:
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
+#: Native form transport fields: they describe the state the form was rendered
+#: from and are never canonical filters. A POST whose submitted state equals
+#: this marker is a no-op and answers 204, so the browser keeps the current
+#: document, URL and history entry instead of pushing a duplicate one.
+FORM_STATE_PARAMS: tuple[str, ...] = ("applied", "focus_applied_kind", "focus_applied_value")
+
+
+def _form_state(pairs: list[tuple[str, str]], name: str) -> str | None:
+    """Return the single value of one transient form field, empty included."""
+    values = [value for key, value in pairs if key == name]
+    return values[0] if len(values) == 1 else None
+
+
 @app.get("/therapeutics/{slug}", response_class=HTMLResponse)
 def therapeutic_detail(request: Request, slug: str) -> Response:
     """Render the identity state of one canonical therapeutic detail page."""
+    pairs = [(str(key), str(value)) for key, value in request.query_params.multi_items()]
+    return _therapeutic_detail(request, slug, pairs)
+
+
+@app.post("/therapeutics/{slug}", response_class=HTMLResponse)
+async def therapeutic_detail_submit(request: Request, slug: str) -> Response:
+    """Apply one native form submission without leaving a duplicate history entry."""
+    body = await request.body()
+    pairs = parse_qsl(body.decode("utf-8"), keep_blank_values=True)
+    return _therapeutic_detail(request, slug, pairs)
+
+
+def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]]) -> Response:
+    """Render or canonicalise one detail request from query or form fields."""
     snapshot, error = _therapeutic_snapshot()
     if error is not None or snapshot is None:
         return _therapeutic_recovery(
@@ -405,9 +432,10 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "Back to the therapeutic directory",
             404,
         )
+    state_pairs = [(key, value) for key, value in pairs if key not in FORM_STATE_PARAMS]
     try:
-        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
-        focus = parse_focus(request.query_params.multi_items(), entry, snapshot)
+        filters = parse_detail_query(state_pairs, entry, snapshot)
+        focus = parse_focus(state_pairs, entry, snapshot)
     except InvalidDetailFilters as invalid:
         return _therapeutic_recovery(
             request,
@@ -418,14 +446,48 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             recovery_id="therapeutic-reset",
             invalid_fields=invalid.fields,
         )
+    canonical = filters.as_query()
+    applied = _form_state(pairs, "applied")
+    applied_focus = None
+    applied_kind = _form_state(pairs, "focus_applied_kind")
+    applied_value = _form_state(pairs, "focus_applied_value")
+    if applied_kind is not None and applied_value is not None:
+        applied_focus = {"kind": applied_kind, "value": applied_value}
+
+    def canonical_target() -> str:
+        query = urlencode(canonical)
+        return entry.href + ("?" + query if query else "")
+
+    # Reactivating the focus token the form was rendered from clears it.
+    if focus is not None and applied_focus == focus:
+        return RedirectResponse(canonical_target(), status_code=303)
+    # An unchanged native Apply leaves the document, URL, focus and history
+    # untouched. The marker is rendered from the page's own canonical state, so
+    # only a submission that really restates that state answers 204.
+    if (
+        request.method == "POST"
+        and applied is not None
+        and applied == urlencode(canonical)
+        and focus is None
+        and applied_focus is None
+    ):
+        return Response(status_code=204)
+    if request.method == "POST":
+        # A committed form change uses post/redirect/get, so the visited entry
+        # is the canonical GET state and Back/Forward re-request exactly it.
+        redirect_state = dict(canonical)
+        if focus is not None:
+            redirect_state["focus_kind"] = focus["kind"]
+            redirect_state["focus_value"] = focus["value"]
+        query = urlencode(redirect_state)
+        return RedirectResponse(entry.href + ("?" + query if query else ""), status_code=303)
     # A native GET form submits every field, including blank defaults. Send the
     # request to the canonical omitted-default URL so the address bar and any
     # shared link describe only permitted active state. The transient focus
     # pair is preserved on that redirect but never enters the canonical query.
-    canonical = filters.as_query()
     incoming: dict[str, str] = {}
     needs_redirect = False
-    for key, value in request.query_params.multi_items():
+    for key, value in state_pairs:
         if key in FOCUS_PARAMS:
             continue
         if value == "":
@@ -468,6 +530,7 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "exploratory": filters.has_active_filters,
             "focus": focus_view,
             "focus_refs": focus_refs,
+            "dataset_version": snapshot.dataset_version,
         },
     )
 

@@ -72,13 +72,16 @@ let selectedFocus: { kind: string; value: string } | null = null;
 let focusSelection = new Set<number>();
 let retried = false;
 let loadSequence = 0;
-let latchedVersion: string | null = null;
 let staleVersion: string | null = null;
 type ChartSeries = { values: (number | number[] | null)[]; refs: number[] };
 const chartSources = new WeakMap<ECharts, ChartSeries[]>();
 
-//: Enhanced data requests give up after this many milliseconds.
-const LOAD_TIMEOUT_MS = 10_000;
+//: Enhanced data requests give up after this many milliseconds (AC8).
+const LOAD_TIMEOUT_MS = 5_000;
+
+//: The frozen focus kinds and comparison vocabulary of the detail page.
+const FOCUS_KINDS = ["trial", "product", "indication", "route", "year"];
+const COMPARISON_MODES = ["head-to-head", "originator-only", "both"];
 
 function element<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
@@ -212,7 +215,7 @@ function canonicalForm(pairs: Iterable<[string, string]>): string {
 }
 
 function currentCanonical(): string {
-  if (current) return new URLSearchParams(current.query).toString();
+  if (current) return canonicalForm(Object.entries(current.query));
   return canonicalForm(new URLSearchParams(window.location.search));
 }
 
@@ -388,14 +391,26 @@ function renderChartSelectors(data: TherapeuticData): void {
   for (const observation of data.observations) {
     represented.add(String(observation.source_index));
   }
+  const representedYears: string[] = [];
   for (const entry of data.focus.entries) {
     if (!entry.observations.some((ref) => represented.has(String(ref)))) continue;
     if (entry.kind === "indication") continue;
     if (entry.kind === "year") {
+      if (!representedYears.includes(entry.value)) representedYears.push(entry.value);
       add("year", `${entry.value}..${entry.value}`, `Focus year ${entry.value}`);
       continue;
     }
     add(entry.kind, entry.value, `Focus ${entry.kind} ${entry.value}`);
+  }
+  // A real multi-year range is a named control too, so no drag or typing is
+  // required to focus an interval.
+  representedYears.sort();
+  for (let start = 0; start < representedYears.length; start += 1) {
+    for (let end = start + 1; end < representedYears.length; end += 1) {
+      const low = representedYears[start];
+      const high = representedYears[end];
+      add("year", `${low}..${high}`, `Focus years ${low}\u2013${high}`);
+    }
   }
 }
 
@@ -413,15 +428,154 @@ function hideRecovery(): void {
   if (region) region.hidden = true;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNumberArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every(isFiniteNumber);
+}
+
+function isNullableNumber(value: unknown): boolean {
+  return value === null || isFiniteNumber(value);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === "string";
+}
+
+function refsClosed(refs: number[], known: Set<number>): boolean {
+  return refs.every((ref) => known.has(ref));
+}
+
+function validObservation(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNumber(value.source_index)) return false;
+  for (const key of [
+    "rate_pct",
+    "x",
+    "n",
+    "source_rate_pct",
+    "discrepancy_pp",
+    "horizon_days",
+  ]) {
+    if (!isNullableNumber(value[key])) return false;
+  }
+  for (const key of ["product_id", "trade_name", "indication", "start_year"]) {
+    if (!isNullableString(value[key])) return false;
+  }
+  return value.small === null || typeof value.small === "boolean";
+}
+
+function validPanels(panels: unknown, known: Set<number>): boolean {
+  if (!isRecord(panels)) return false;
+  const kpi = panels.kpi;
+  if (!isRecord(kpi) || !isNumberArray(kpi.exposed) || !isNumberArray(kpi.naive)) return false;
+  if (!refsClosed(kpi.exposed, known) || !refsClosed(kpi.naive, known)) return false;
+
+  const e2 = panels.e2;
+  if (!isRecord(e2) || !Array.isArray(e2.trials)) return false;
+  for (const trial of e2.trials) {
+    if (!isRecord(trial) || !Array.isArray(trial.cohorts)) return false;
+    for (const cohort of trial.cohorts) {
+      if (!isRecord(cohort) || !isFiniteNumber(cohort.selected)) return false;
+      if (!isNumberArray(cohort.timepoints)) return false;
+      if (!known.has(cohort.selected) || !refsClosed(cohort.timepoints, known)) return false;
+    }
+  }
+
+  const e3 = panels.e3;
+  if (!isRecord(e3) || !isRecord(e3.exposed) || !isRecord(e3.naive)) return false;
+  if (!isNumberArray(e3.exposed.observations) || !isNumberArray(e3.naive.observations)) {
+    return false;
+  }
+  if (!refsClosed(e3.exposed.observations, known) || !refsClosed(e3.naive.observations, known)) {
+    return false;
+  }
+
+  const e4 = panels.e4;
+  if (e4 !== null) {
+    if (!isRecord(e4) || !Array.isArray(e4.head_to_head)) return false;
+    if (!isNumberArray(e4.originator_only) || !refsClosed(e4.originator_only, known)) {
+      return false;
+    }
+    for (const pair of e4.head_to_head) {
+      if (!isRecord(pair) || !isFiniteNumber(pair.biosimilar) || !isFiniteNumber(pair.reference)) {
+        return false;
+      }
+      if (!known.has(pair.biosimilar) || !known.has(pair.reference)) return false;
+    }
+  }
+
+  const e5 = panels.e5;
+  if (e5 !== null) {
+    if (!isRecord(e5) || !Array.isArray(e5.categories)) return false;
+    for (const category of e5.categories) {
+      if (!isRecord(category) || typeof category.key !== "string") return false;
+      if (!isNumberArray(category.observations)) return false;
+      if (!refsClosed(category.observations, known)) return false;
+    }
+  }
+
+  const e6 = panels.e6;
+  if (e6 !== null) {
+    if (!isRecord(e6) || !Array.isArray(e6.contrasts)) return false;
+    for (const contrast of e6.contrasts) {
+      if (!isRecord(contrast) || !isNumberArray(contrast.sc) || !isNumberArray(contrast.iv)) {
+        return false;
+      }
+      if (!refsClosed([...contrast.sc, ...contrast.iv], known)) return false;
+    }
+  }
+
+  const e7 = panels.e7;
+  if (!isRecord(e7) || !isNumberArray(e7.cohorts) || !refsClosed(e7.cohorts, known)) return false;
+  if (!isRecord(panels.e8) || !isRecord(panels.controls)) return false;
+  return true;
+}
+
+function validFocus(focus: unknown, known: Set<number>): boolean {
+  if (!isRecord(focus) || !Array.isArray(focus.entries)) return false;
+  for (const entry of focus.entries) {
+    if (!isRecord(entry) || !FOCUS_KINDS.includes(String(entry.kind))) return false;
+    if (typeof entry.value !== "string" || entry.value === "") return false;
+    if (!isNumberArray(entry.observations) || !refsClosed(entry.observations, known)) return false;
+  }
+  const selected = focus.selected;
+  if (selected !== null) {
+    if (!isRecord(selected) || !FOCUS_KINDS.includes(String(selected.kind))) return false;
+    if (typeof selected.value !== "string" || selected.value === "") return false;
+  }
+  return true;
+}
+
+function validQuery(query: unknown): boolean {
+  if (!isRecord(query)) return false;
+  const pairs: [string, string][] = [];
+  for (const [key, value] of Object.entries(query)) {
+    if (!(FILTER_PARAMS as readonly string[]).includes(key)) return false;
+    if (typeof value !== "string" || value === "") return false;
+    if (key === "comparison" && !COMPARISON_MODES.includes(value)) return false;
+    pairs.push([key, value]);
+  }
+  // The payload must describe exactly the canonical state of this page.
+  return canonicalForm(pairs) === canonicalForm(new URLSearchParams(window.location.search));
+}
+
 function validPayload(data: TherapeuticData, slug: string): boolean {
   if (data.view_version !== 1) return false;
   if (data.slug !== slug) return false;
   if (data.state !== "ready" && data.state !== "empty") return false;
   if (typeof data.dataset_version !== "string" || data.dataset_version === "") return false;
-  if (!Array.isArray(data.observations)) return false;
-  if (!data.panels || typeof data.panels !== "object") return false;
-  if (!data.focus || !Array.isArray(data.focus.entries)) return false;
-  if (typeof data.query !== "object" || data.query === null) return false;
+  if (!Array.isArray(data.observations) || !data.observations.every(validObservation)) return false;
+  const known = new Set(data.observations.map((observation) => observation.source_index));
+  if (!validQuery(data.query)) return false;
+  if (!validPanels(data.panels, known)) return false;
+  if (!validFocus(data.focus, known)) return false;
   return true;
 }
 
@@ -430,11 +584,31 @@ function pageSlug(): string {
   return base?.dataset.slug ?? window.location.pathname.replace(/\/$/, "").split("/").pop() ?? "";
 }
 
+function pageDatasetVersion(): string | null {
+  const base = document.querySelector<HTMLElement>("[data-therapeutics-detail]");
+  const version = base?.dataset.datasetVersion;
+  return version ? version : null;
+}
+
+function hideCharts(): void {
+  const section = element("therapeutic-charts");
+  if (section) section.hidden = true;
+}
+
 async function load(): Promise<void> {
+  const pageVersion = pageDatasetVersion();
   if (staleVersion !== null) {
     // A latched dataset change is only cleared by a real reload.
+    hideCharts();
     showRecovery(
-      `This page was built from dataset ${latchedVersion ?? "unknown"}, but the served dataset is now ${staleVersion}. Reload the page to see current evidence.`,
+      `This page was built from dataset ${pageVersion ?? "unknown"}, but the served dataset is now ${staleVersion}. Reload the page to see current evidence.`,
+    );
+    return;
+  }
+  if (pageVersion === null) {
+    hideCharts();
+    showRecovery(
+      "This page does not declare the dataset version it was built from, so enhanced charts stay off. Reload the page to see current evidence.",
     );
     return;
   }
@@ -456,13 +630,16 @@ async function load(): Promise<void> {
     // A superseded response never replaces a newer one.
     if (sequence !== loadSequence) return;
     if (!validPayload(data, pageSlug())) throw new Error("invalid response");
-    if (latchedVersion === null) {
-      latchedVersion = data.dataset_version;
-    } else if (data.dataset_version !== latchedVersion) {
+    // The latch is the server-rendered page version, never the first response,
+    // so a changed dataset cannot leak stale enhanced results — even when the
+    // new response selects no cohort.
+    if (data.dataset_version !== pageVersion) {
       staleVersion = data.dataset_version;
       current = null;
+      clearFocusMarks();
+      hideCharts();
       showRecovery(
-        `This page was built from dataset ${latchedVersion}, but the served dataset is now ${data.dataset_version}. Reload the page to see current evidence.`,
+        `This page was built from dataset ${pageVersion}, but the served dataset is now ${data.dataset_version}. Reload the page to see current evidence.`,
       );
       announce("The dataset version changed; reload the page before using these charts.");
       return;
@@ -487,6 +664,8 @@ async function load(): Promise<void> {
         ? error.message
         : String(error);
     showRecovery(`The enhanced view could not load its data (${message}).`);
+    // No stale enhanced result may survive a failed load or retry.
+    hideCharts();
     announce("The enhanced charts are unavailable; the native page above is complete.");
   } finally {
     clearTimeout(timer);

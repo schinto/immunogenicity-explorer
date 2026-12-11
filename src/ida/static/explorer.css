@@ -1111,7 +1111,8 @@ input:focus-visible {
   font-size: 13px;
 }
 
-.fig1c-detail-link {
+.fig1c-detail-link,
+#linked-focus-clear {
   display: inline-flex;
   align-items: center;
   min-width: 44px;

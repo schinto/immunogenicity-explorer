@@ -39,7 +39,7 @@
 <span class="{{ extra_class }}{% if value == 0 %} e4-zero{% endif %}">{{ "%.2f"|format(value) }} pp{% if value == 0 %} (zero){% endif %}</span>
 {%- endmacro %}
 {% macro arm_evidence(obs) -%}
-<span class="e6-arm" data-ref="{{ obs.source_index }}" data-arm-id="{{ obs.cohort_key[1] if obs.cohort_key else '' }}" data-n="{{ obs.n if obs.n is not none else '' }}"><span class="e6-arm-id">{{ obs.cohort_key[1] if obs.cohort_key else "Arm not reported" }}</span> {{ product_cell(obs) }} {{ ratio(obs.x, obs.n) }}{{ small_flag(obs) }}; {{ pct(obs.rate_pct) }}; Wilson {{ interval(obs.wilson_lo_pct, obs.wilson_hi_pct) }}{% if obs.source_rate_pct is not none %}; <span class="source-discrepancy">Source {{ "%.2f"|format(obs.source_rate_pct) }}%; difference {{ "%.2f"|format(obs.discrepancy_pp) }} pp</span>{% endif %}; {{ source_cell(obs.source) }}</span>
+<span class="e6-arm" data-ref="{{ obs.source_index }}"{{ focus_attr([obs.source_index]) }} data-arm-id="{{ obs.cohort_key[1] if obs.cohort_key else '' }}" data-n="{{ obs.n if obs.n is not none else '' }}"><span class="e6-arm-id">{{ obs.cohort_key[1] if obs.cohort_key else "Arm not reported" }}</span> {{ product_cell(obs) }} {{ ratio(obs.x, obs.n) }}{{ small_flag(obs) }}; {{ pct(obs.rate_pct) }}; Wilson {{ interval(obs.wilson_lo_pct, obs.wilson_hi_pct) }}{% if obs.source_rate_pct is not none %}; <span class="source-discrepancy">Source {{ "%.2f"|format(obs.source_rate_pct) }}%; difference {{ "%.2f"|format(obs.discrepancy_pp) }} pp</span>{% endif %}; {{ source_cell(obs.source) }}</span>
 {%- endmacro %}
 {% macro partition_label(value) -%}
 {%- if value == "exposed" -%}therapeutic exposed{%- else -%}therapeutic-naive baseline{%- endif -%}
@@ -80,6 +80,7 @@
 {%- endmacro %}
 {% set p = controls.projection %}
 {% block content %}
+<div id="therapeutic-detail" data-therapeutics-detail data-slug="{{ entry.slug }}" data-dataset-version="{{ dataset_version }}">
 <h1 id="therapeutic-name">{{ entry.inn }}</h1>
 <p id="context-notice">{{ context_notice_text }}</p>
 {% if exploratory %}<p id="exploratory-banner" role="note">Exploratory: many comparisons, not adjusted</p>{% endif %}
@@ -110,7 +111,7 @@
 </div>
 <button type="submit">Search</button>
 </form>
-<form id="therapeutic-filters" class="filter-form" method="get" action="{{ controls.action }}">
+<form id="therapeutic-filters" class="filter-form" method="post" action="{{ controls.action }}">
 <div class="filter-field">
 <label for="filter-product">Product</label>
 <select id="filter-product" name="product">
@@ -157,14 +158,16 @@
 {% if p.panels.e4 and filters.comparison != "both" %}
 <input type="hidden" id="filter-comparison-state" name="comparison" value="{{ filters.comparison }}">
 {% endif %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
 <button type="submit">Apply filters</button>
 <a class="reset-link" href="{{ controls.reset_href }}">Reset</a>
 </form>
 {% if p.panels.e4 %}
-<form id="e4-mode-form" class="filter-form mode-form" method="get" action="{{ controls.action }}" autocomplete="off">
+<form id="e4-mode-form" class="filter-form mode-form" method="post" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() if key != "comparison" %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">
 {% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
 <fieldset class="mode-field">
 <legend>E4 presentation</legend>
 <label class="mode-option" for="filter-comparison-both"><input type="radio" id="filter-comparison-both" name="comparison" value="both"{% if filters.comparison == "both" %} checked{% endif %}> <span>Both</span></label>
@@ -188,10 +191,12 @@
 {% for kind in ("trial", "product", "indication", "route", "year") %}
 {% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
 {% if kind_entries %}
-<form class="focus-form" id="focus-{{ kind }}" method="get" action="{{ controls.action }}" autocomplete="off">
+<form class="focus-form" id="focus-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">
 {% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
 <input type="hidden" name="focus_kind" value="{{ kind }}">
 <label for="focus-value-{{ kind }}">{{ kind | capitalize }}</label>
 <select id="focus-value-{{ kind }}" name="focus_value">
@@ -220,15 +225,15 @@
 <p id="therapeutic-ready">Matching cohorts are recorded in the selected clinical context.</p>
 {% endif %}
 </section>
-<section id="therapeutic-kpi" aria-labelledby="kpi-heading"{{ focus_attr(p.panels.kpi.exposed) }}>
+<section id="therapeutic-kpi" aria-labelledby="kpi-heading"{{ focus_attr(p.panels.kpi.exposed + p.panels.kpi.naive) }}>
 <h2 id="kpi-heading">Key figures</h2>
 <p id="kpi-scope" class="design-caveat">Scope: selected exposed cohorts of {{ entry.inn }} after the active filters. A therapeutic-naive baseline is a separate partition and never contributes to these figures.</p>
 <ul class="kpi-list">
-<li class="kpi-item" id="kpi-trials" data-value="{{ p.panels.kpi.trials }}"><span class="kpi-label">Trials</span> <span class="kpi-value">{{ p.panels.kpi.trials }}</span></li>
-<li class="kpi-item" id="kpi-exposed-cohorts" data-value="{{ p.panels.kpi.exposed_cohorts }}"><span class="kpi-label">Selected exposed cohorts</span> <span class="kpi-value">{{ p.panels.kpi.exposed_cohorts }}</span></li>
-<li class="kpi-item" id="kpi-patients-analyzed" data-value="{{ p.panels.kpi.patients_analyzed }}"><span class="kpi-label">Patients analyzed at selected exposed rows (not unique patients)</span> <span class="kpi-value">{{ p.panels.kpi.patients_analyzed }}</span></li>
+<li class="kpi-item" id="kpi-trials" data-value="{{ p.panels.kpi.trials }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Trials</span> <span class="kpi-value">{{ p.panels.kpi.trials }}</span></li>
+<li class="kpi-item" id="kpi-exposed-cohorts" data-value="{{ p.panels.kpi.exposed_cohorts }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Selected exposed cohorts</span> <span class="kpi-value">{{ p.panels.kpi.exposed_cohorts }}</span></li>
+<li class="kpi-item" id="kpi-patients-analyzed" data-value="{{ p.panels.kpi.patients_analyzed }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Patients analyzed at selected exposed rows (not unique patients)</span> <span class="kpi-value">{{ p.panels.kpi.patients_analyzed }}</span></li>
 {% if p.panels.kpi.naive_cohorts is not none %}
-<li class="kpi-item" id="kpi-naive-cohorts" data-value="{{ p.panels.kpi.naive_cohorts }}"><span class="kpi-label">Therapeutic-naive baseline cohorts</span> <span class="kpi-value">{{ p.panels.kpi.naive_cohorts }}</span></li>
+<li class="kpi-item" id="kpi-naive-cohorts" data-value="{{ p.panels.kpi.naive_cohorts }}"{{ focus_attr(p.panels.kpi.naive) }}><span class="kpi-label">Therapeutic-naive baseline cohorts</span> <span class="kpi-value">{{ p.panels.kpi.naive_cohorts }}</span></li>
 {% endif %}
 </ul>
 <p id="kpi-patients-caveat" class="design-caveat">The patients-analyzed figure is the sum of the selected exposed cohort denominators (n). It is not a count of unique patients: one person can contribute to more than one cohort.</p>
@@ -453,8 +458,8 @@
 <tr class="e4-pair-row"{{ focus_attr([pair.biosimilar, pair.reference]) }} data-trial-id="{{ pair.trial_id }}" data-year="{{ pair.year }}" data-ada-target="{{ pair.ada_target }}" data-biosimilar-id="{{ pair.biosimilar_id }}" data-reference-id="{{ pair.reference_id }}" data-biosimilar-arm="{{ pair.biosimilar_arm }}" data-reference-arm="{{ pair.reference_arm }}" data-biosimilar="{{ pair.biosimilar }}" data-reference="{{ pair.reference }}" data-difference-pp="{{ pair.difference_pp }}">
 <th scope="row" data-label="Trial and year">{{ pair.trial_id }}{% if pair.year != "~missing" %} ({{ pair.year }}){% endif %}</th>
 <td data-label="ADA target">{{ pair.ada_target }}</td>
-<td data-label="Biosimilar arm"><span class="e4-arm-id" data-arm-id="{{ pair.biosimilar_arm }}">Arm {{ pair.biosimilar_arm }}</span> <span class="e4-product" data-product-id="{{ pair.biosimilar_id }}"{{ focus_attr([pair.biosimilar]) }}>{{ pair.biosimilar_id }}</span> {{ ratio(bio.x, bio.n) }}{{ small_flag(bio) }}; {{ pct(bio.rate_pct) }}; Wilson {{ interval(bio.wilson_lo_pct, bio.wilson_hi_pct) }}; {{ source_cell(bio.source) }}</td>
-<td data-label="Reference arm"><span class="e4-arm-id" data-arm-id="{{ pair.reference_arm }}">Arm {{ pair.reference_arm }}</span> <span class="e4-product" data-product-id="{{ pair.reference_id }}"{{ focus_attr([pair.reference]) }}>{{ pair.reference_id }}</span> {{ ratio(ref.x, ref.n) }}{{ small_flag(ref) }}; {{ pct(ref.rate_pct) }}; Wilson {{ interval(ref.wilson_lo_pct, ref.wilson_hi_pct) }}; {{ source_cell(ref.source) }}</td>
+<td data-label="Biosimilar arm"><span class="e4-arm-id" data-arm-id="{{ pair.biosimilar_arm }}"{{ focus_attr([pair.biosimilar]) }}>Arm {{ pair.biosimilar_arm }}</span> <span class="e4-product" data-product-id="{{ pair.biosimilar_id }}"{{ focus_attr([pair.biosimilar]) }}>{{ pair.biosimilar_id }}</span> {{ ratio(bio.x, bio.n) }}{{ small_flag(bio) }}; {{ pct(bio.rate_pct) }}; Wilson {{ interval(bio.wilson_lo_pct, bio.wilson_hi_pct) }}; {{ source_cell(bio.source) }}</td>
+<td data-label="Reference arm"><span class="e4-arm-id" data-arm-id="{{ pair.reference_arm }}"{{ focus_attr([pair.reference]) }}>Arm {{ pair.reference_arm }}</span> <span class="e4-product" data-product-id="{{ pair.reference_id }}"{{ focus_attr([pair.reference]) }}>{{ pair.reference_id }}</span> {{ ratio(ref.x, ref.n) }}{{ small_flag(ref) }}; {{ pct(ref.rate_pct) }}; Wilson {{ interval(ref.wilson_lo_pct, ref.wilson_hi_pct) }}; {{ source_cell(ref.source) }}</td>
 <td data-label="Difference (pp)">{{ difference_with_zero(pair.difference_pp, "e4-difference") }}</td>
 </tr>
 {% endfor %}
@@ -653,4 +658,5 @@
    static/therapeutics/manifest.json. It is the page's only script; the native
    server-rendered panels and forms remain the complete fallback. #}
 <script type="module" src="/assets/therapeutics/entry.js"></script>
+</div>
 {% endblock %}

@@ -7,10 +7,12 @@ Chromium engine only; the full two-engine matrix stays in the CI browser job.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from urllib.request import urlopen
 
 import pytest
 from conftest import (
+    DESKTOP_VIEWPORT,
     assert_no_horizontal_scroll,
     contrast_ratio,
     focus_by_keyboard,
@@ -1373,7 +1376,7 @@ def _submit_and_land_mode(page: Any, live_server: str, mode: str, activate: Any)
         location = response.headers.get("location")
         if 300 <= response.status < 400 and location:
             target = urljoin(live_server + "/", location)
-            assert target.startswith(live_server + "/"), target
+            assert is_exact_loopback(target, live_server), target
             route.fulfill(
                 status=response.status,
                 headers={"location": target},
@@ -2209,8 +2212,9 @@ def test_unchanged_apply_adds_no_history_and_a_change_adds_exactly_one(
 
     # A committed change navigates once and preserves canonical state.
     page.check("#filter-comparison-originator-only")
-    page.click("#e4-mode-submit")
-    page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+    _submit_and_land_mode(
+        page, live_server, "originator-only", lambda: page.click("#e4-mode-submit")
+    )
     assert page.evaluate("() => history.length") == history_before + 1
     assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
 
@@ -2323,47 +2327,515 @@ def test_enhanced_recovery_offers_one_retry_per_activation(
     assert page.locator("#therapeutic-recovery").is_hidden()
 
 
+def _route_closing(error: Exception) -> bool:
+    """Whether a route failed only because its page or context closed."""
+    message = str(error).lower()
+    return any(
+        token in message
+        for token in (
+            "disposed",
+            "target closed",
+            "route is already handled",
+            "browser has been closed",
+        )
+    )
+
+
+def _fulfil(route: Any, response: Any) -> None:
+    """Fulfil a guarded response, tolerating teardown while a request is late."""
+    try:
+        route.fulfill(response=response)
+    except Exception as error:
+        if not _route_closing(error):
+            raise
+
+
+class _ExactOriginRedirectGuard:
+    """A test-local guard that follows only validated exact-origin redirects.
+
+    The shared loopback guard refuses every redirect because it must never
+    follow one to a second origin. This guard keeps that property for every
+    other request and additionally allows a real application redirect: it
+    fetches without following, validates the target's exact loopback origin,
+    and only then hands the redirect back to the browser so the browser's own
+    request is guarded again.
+    """
+
+    def __init__(self, origin: str) -> None:
+        self.origin = origin
+        self.blocked: list[dict[str, str]] = []
+
+    def install(self, context: Any) -> None:
+        context.route("**/*", self.handle)
+
+    def handle(self, route: Any) -> None:
+        request = route.request
+        if not is_exact_loopback(request.url, self.origin):
+            self.blocked.append({"url": request.url, "reason": "origin"})
+            route.abort("blockedbyclient")
+            return
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception as error:  # fail closed on a broken fetch
+            if _route_closing(error):
+                return
+            self.blocked.append({"url": request.url, "reason": f"error: {error}"})
+            route.abort("blockedbyclient")
+            return
+        location = response.headers.get("location")
+        if 300 <= response.status < 400 or location:
+            target = urljoin(request.url, location or "")
+            if not location or not is_exact_loopback(target, self.origin):
+                self.blocked.append({"url": request.url, "reason": f"redirect:{location}"})
+                route.abort("blockedbyclient")
+                return
+            _fulfil(route, response)
+            return
+        _fulfil(route, response)
+
+
 def test_no_script_unchanged_apply_keeps_back_reachable_and_a_change_adds_one_entry(
-    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+    browser: Any, live_server: str, paired_snapshot: Snapshot
 ) -> None:
     """The real no-script form proves native no-op history, not a simulation.
 
-    An unchanged Apply answers the app's canonical redirect, which replaces the
-    submitted entry: the URL and the history length are unchanged and Back
-    reaches the preceding directory. A committed mode change adds exactly one
-    entry, and Back restores the previous presentation.
+    An unchanged Apply answers the app's 204 no-content response, so the browser
+    keeps the current document, URL, applied state and history entry and Back
+    reaches the preceding directory. A committed change is a post/redirect/get
+    that adds exactly one canonical entry, and Back/Forward re-request it.
     """
-    page = page_for(
-        browser,
-        open_page,
-        "light",
+    context = browser.new_context(
         viewport=PHONE,
+        color_scheme="light",
         has_touch=True,
         java_script_enabled=False,
     )
-    page.goto(f"{live_server}/therapeutics", wait_until="load")
+    guard = _ExactOriginRedirectGuard(live_server)
+    guard.install(context)
+    page = context.new_page()
+    try:
+        page.goto(f"{live_server}/therapeutics", wait_until="load")
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        assert page.locator("#filter-comparison-both").is_checked()
+        history_before = page.evaluate("() => history.length")
+
+        # Unchanged Apply: the server answers 204, so nothing navigates.
+        with page.expect_response(
+            lambda response: (
+                response.request.method == "POST"
+                and response.url == f"{live_server}/therapeutics/pairmab"
+            )
+        ) as noop:
+            page.click("#e4-mode-submit")
+        assert noop.value.status == 204
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.evaluate("() => history.length") == history_before
+        assert page.locator("#filter-comparison-both").is_checked()
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value") == ""
+        )
+
+        page.go_back(wait_until="load")
+        assert page.url.endswith("/therapeutics")
+        page.go_forward(wait_until="load")
+        assert page.url.endswith("/therapeutics/pairmab")
+
+        # A committed mode change adds exactly one canonical entry.
+        page.check("#filter-comparison-originator-only")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#e4-mode-submit")
+        page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+        assert page.evaluate("() => history.length") == history_before + 1
+        assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+        page.go_back(wait_until="load")
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.locator("#filter-comparison-both").is_checked()
+        page.go_forward(wait_until="load")
+        page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+        assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+        # Multi-filter state: unchanged Apply is a no-op, one change is one entry.
+        multi_query = "product=PR_0003&route=Subcutaneous&year_from=2020&year_to=2020"
+        page.goto(f"{live_server}/therapeutics/pairmab?{multi_query}", wait_until="load")
+        multi_before = page.evaluate("() => history.length")
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == multi_query
+        )
+        with page.expect_response(
+            lambda response: (
+                response.request.method == "POST"
+                and response.url == f"{live_server}/therapeutics/pairmab"
+            )
+        ) as multi_noop:
+            page.click("#therapeutic-filters button[type='submit']")
+        assert multi_noop.value.status == 204
+        assert page.url.endswith(f"?{multi_query}")
+        assert page.evaluate("() => history.length") == multi_before
+
+        page.select_option("#filter-route", "Intravenous")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#therapeutic-filters button[type='submit']")
+        page.wait_for_url(
+            lambda url: (
+                "product=PR_0003&route=Intravenous" in url and "year_from=2020&year_to=2020" in url
+            )
+        )
+        assert page.evaluate("() => history.length") == multi_before + 1
+        page.go_back(wait_until="load")
+        assert page.url.endswith(f"?{multi_query}")
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == multi_query
+        )
+
+        # Repeating the same native focus token clears it, one entry each way.
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        focus_before = page.evaluate("() => history.length")
+        page.select_option("#focus-value-trial", "CT0100")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#focus-apply-trial")
+        page.wait_for_url("**focus_kind=trial**")
+        assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+        with page.expect_navigation(wait_until="load"):
+            page.click("#focus-apply-trial")
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        assert page.evaluate("() => history.length") == focus_before + 2
+        assert guard.blocked == []
+    finally:
+        context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 6: recovery, supersession, version latch and target budgets
+# ---------------------------------------------------------------------------
+
+
+def _data_payload(page: Any, live_server: str) -> dict[str, Any]:
+    """The real frozen success body for the paired fixture page."""
+    response = page.request.get(f"{live_server}/therapeutics/pairmab/data")
+    assert response.ok
+    return response.json()
+
+
+def test_enhanced_rejects_an_incomplete_nested_response(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A nested panel that loses its reference list is not exposed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    payload = _data_payload(page, live_server)
+    payload["panels"]["e2"]["trials"][0]["cohorts"][0]["timepoints"] = "not-a-list"
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.fulfill(json=payload),
+    )
     page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
-    assert page.locator("#filter-comparison-both").is_checked()
-    history_before = page.evaluate("() => history.length")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert "invalid response" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
 
-    with page.expect_navigation(wait_until="load"):
-        page.click("#e4-mode-submit")
-    assert page.url.endswith("/therapeutics/pairmab")
-    assert page.evaluate("() => history.length") == history_before
-    assert page.locator("#filter-comparison-both").is_checked()
 
-    page.go_back(wait_until="load")
-    assert page.url.endswith("/therapeutics")
-    page.go_forward(wait_until="load")
-    assert page.url.endswith("/therapeutics/pairmab")
+def test_enhanced_timeout_is_the_five_second_deadline(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A request that never answers gives up inside the frozen deadline."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    started = time.monotonic()
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery-message')"
+        "?.textContent.includes('timed out')",
+        timeout=8000,
+    )
+    elapsed = time.monotonic() - started
+    assert 5.0 <= elapsed < 8.0
+    assert page.locator("#therapeutic-charts").is_hidden()
+    for route in held:
+        with contextlib.suppress(Exception):
+            route.abort()
 
-    page.check("#filter-comparison-originator-only")
-    with page.expect_navigation(wait_until="load"):
-        page.click("#e4-mode-submit")
-    assert page.url.endswith("/therapeutics/pairmab?comparison=originator-only")
-    assert page.evaluate("() => history.length") == history_before + 1
-    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
 
-    page.go_back(wait_until="load")
-    assert page.url.endswith("/therapeutics/pairmab")
-    assert page.locator("#filter-comparison-both").is_checked()
+def test_enhanced_latches_the_rendered_dataset_version_even_when_empty(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A changed dataset is refused before exposure, including an empty view."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    rendered = page.locator("[data-therapeutics-detail]").get_attribute("data-dataset-version")
+    assert rendered == paired_snapshot.dataset_version
+
+    payload = _data_payload(page, live_server)
+    payload["dataset_version"] = "9.9.9"
+    payload["state"] = "empty"
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.fulfill(json=payload),
+    )
+    page.reload(wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert paired_snapshot.dataset_version in message
+    assert "9.9.9" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
+
+
+def test_enhanced_retry_rearms_after_repeated_failures(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Each activation is one retry, and the control re-arms after a failure."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    attempts: list[str] = []
+    failures = {"left": 2}
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request.url)
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            route.abort()
+            return
+        route.fallback()
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert len(attempts) == 1
+    assert page.locator("#therapeutic-retry").is_visible()
+
+    with page.expect_event("requestfailed"):
+        page.click("#therapeutic-retry")
+    assert len(attempts) == 2
+    assert page.locator("#therapeutic-retry").is_visible()
+
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert len(attempts) == 3
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def test_enhanced_superseded_response_never_replaces_a_newer_one(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A slow earlier response is ignored after a newer one has landed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    status = page.evaluate(
+        """async () => {
+            const realFetch = window.fetch.bind(window);
+            const base = await (await realFetch('/therapeutics/pairmab/data')).json();
+            const first = JSON.parse(JSON.stringify(base));
+            const second = JSON.parse(JSON.stringify(base));
+            second.state = 'empty';
+            const module = await import('/assets/therapeutics/entry.js');
+            let calls = 0;
+            window.fetch = () => {
+                calls += 1;
+                if (calls === 1) {
+                    return new Promise((resolve) => {
+                        setTimeout(() => resolve(new Response(
+                            JSON.stringify(first),
+                            {status: 200, headers: {'content-type': 'application/json'}},
+                        )), 150);
+                    });
+                }
+                return Promise.resolve(new Response(
+                    JSON.stringify(second),
+                    {status: 200, headers: {'content-type': 'application/json'}},
+                ));
+            };
+            await Promise.all([module.load(), module.load()]);
+            return {
+                calls,
+                status: document.getElementById('charts-status')?.textContent ?? '',
+            };
+        }"""
+    )
+    assert status["calls"] == 2
+    assert "selects no cohort" in status["status"]
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+@pytest.mark.parametrize(
+    ("engine_name", "scheme"),
+    [("chromium", "light"), ("chromium", "dark"), ("webkit", "light"), ("webkit", "dark")],
+)
+def test_native_focus_controls_and_clear_measure_44px(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """Every represented dimension and Clear are named 44x44 CSS px targets."""
+    engine = browser if engine_name == "chromium" else request.getfixturevalue("webkit_browser")
+    page = phone_page_for(engine, playwright_session, open_page, engine_name, scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    for kind in ("trial", "product", "indication", "route", "year"):
+        form = page.locator(f"#focus-{kind}")
+        assert form.count() == 1
+        label = form.locator("label")
+        assert label.count() == 1 and label.inner_text().strip()
+        for selector in (f"#focus-value-{kind}", f"#focus-apply-{kind}"):
+            box = page.locator(selector).bounding_box()
+            assert box is not None
+            assert box["width"] >= MIN_TOUCH and box["height"] >= MIN_TOUCH, selector
+    clear = page.locator("#linked-focus-clear").bounding_box()
+    assert clear is not None
+    assert clear["width"] >= MIN_TOUCH and clear["height"] >= MIN_TOUCH
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [
+        ("desktop", "light"),
+        ("desktop", "dark"),
+        ("phone", "light"),
+        ("phone", "dark"),
+    ],
+)
+def test_enhanced_focus_and_clear_parity_across_profiles(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Focus/clear parity at the frozen desktop and 390px light/dark profiles."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, scheme, viewport=viewport)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    kpi = page.locator("#therapeutic-kpi").inner_text()
+    cohort_keys = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+            .map((row) => row.getAttribute('data-cohort-key'))"""
+    )
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert page.locator('[data-therapeutics-focus-match="none"]').count() > 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+    assert (
+        page.evaluate(
+            """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+                .map((row) => row.getAttribute('data-cohort-key'))"""
+        )
+        == cohort_keys
+    )
+
+    # Repeating the same activation clears the token.
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+
+def test_enhanced_scatter_omits_a_missing_rate_instead_of_zeroing_it(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing rate is absent from the scatter and stays absent through focus."""
+    first = make_row(
+        1,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0001",
+        indication="Category A",
+        x=1,
+        n=10,
+    )
+    second = make_row(
+        2,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0002",
+        indication="Category B",
+        x=2,
+        n=20,
+    )
+    missing = make_row(
+        3,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0003",
+        indication="Category C",
+    )
+    missing.clinical["Number of Patients analyzed for ADA"] = ""
+    missing.clinical["Number of ADA+ patients"] = ""
+    missing.derived["ada_n"] = None
+    missing.derived["ada_x"] = None
+    # Two rows carry an exact rate; the third has no rate at all.
+    first.derived["ada_rate_percent"] = 10
+    second.derived["ada_rate_percent"] = 10
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(first, second, missing),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/scattermab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#chart-e5 svg").is_visible()
+
+    def scatter_points() -> int:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('#chart-e5 svg path')]
+                .filter((el) => {
+                    const box = el.getBoundingClientRect();
+                    return box.width > 1 && box.height > 1;
+                }).length"""
+        )
+
+    # Two observations carry a rate; the third is missing and contributes no
+    # symbol. A zero substitution would paint three points.
+    assert scatter_points() == 2
+    page.select_option("#focus-value-product", "PR_A")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert scatter_points() == 2
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert scatter_points() == 2
