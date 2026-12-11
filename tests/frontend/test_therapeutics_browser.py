@@ -4187,3 +4187,618 @@ def test_missing_product_does_not_render_a_product_focus_form_without_scripting(
     assert "Focus: trial = CT0100" in page.content()
     assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
     assert page.locator("[data-therapeutics-enhanced]").count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a additive evidence (owner work order, comment 262 findings 1-4):
+# raw source rows projected by the real producer, served by the unmodified HTTP
+# route, with literal visible expectations and the named profile matrix.
+# The fixtures, helpers and tests above are unchanged.
+# ---------------------------------------------------------------------------
+
+AC8_PROFILES = ("desktop-chromium", "pixel7-chromium", "iphone-webkit")
+
+_RAW_CONTROLLED_FIELDS = ["Table", "Column Header", "Allowed Value", "Value Order"]
+_RAW_VARIABLES_FIELDS = ["Table", "Column Header", "Explanation"]
+
+
+def _raw_text_csv(fields: list[str], records: list[dict[str, str]]) -> bytes:
+    """Encode complete source records under an exact field header."""
+    import csv
+    import io
+
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(fields)
+    for record in records:
+        writer.writerow([record.get(field, "") for field in fields])
+    return buffer.getvalue().encode("utf-8")
+
+
+def _raw_therapeutic_row(
+    product_id: str, *, biosimilar: str = "No", progeny: str = ""
+) -> dict[str, str]:
+    """One complete therapeutics source row under the frozen allowlist."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS
+
+    values = dict.fromkeys(THERAPEUTIC_FIELDS, "")
+    values.update(
+        {
+            "Therapeutic ID": product_id,
+            "Protein Modality": "Protein",
+            "Labelled as Biosimilar?": biosimilar,
+            "Progeny of": progeny,
+        }
+    )
+    return values
+
+
+def _raw_clinical_row(
+    index: int,
+    inn: str,
+    product_id: str,
+    *,
+    trial: str,
+    arm: str,
+    x: int = 5,
+    n: int = 100,
+    route: str = "Subcutaneous",
+    target: str = "Anti-Testmab Antibodies",
+    exposure: str = "Therapeutic Exposed",
+    start: str = "2020-01-01",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """One complete clinical source row; only the input cells are set."""
+    values = dict.fromkeys(CLINICAL_FIELDS, "")
+    values.update(
+        {
+            "Trial ID": trial,
+            "Molecule Assessed for ADA INN Name": inn,
+            "Therapeutic Assessed for ADA Trade name": f"{inn} brand",
+            "Therapeutic Assessed for ADA ID": product_id,
+            "IDC Row identifier": f"{trial}_{arm}_{index:03d}",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
+            "Disease Indication Category": "Cancer and neoplasms",
+            "Therapeutic Route of Administration": route,
+            "Trial Start Date": start,
+            "Number of Patients analyzed for ADA": str(n),
+            "Number of ADA+ patients": str(x),
+        }
+    )
+    if extra:
+        values.update(extra)
+    return values
+
+
+def _raw_producer_snapshot(tmp_path: Path, clinical, therapeutic) -> Snapshot:
+    """Write raw source CSVs and project them with the real `load_snapshot`."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS, load_snapshot
+    from ida.idc_manifest import V2_RUNTIME_FILES
+
+    payloads = {
+        "clinical_trials.csv": _raw_text_csv(CLINICAL_FIELDS, clinical),
+        "therapeutics.csv": _raw_text_csv(THERAPEUTIC_FIELDS, therapeutic),
+        "controlled_language.csv": _raw_text_csv(
+            _RAW_CONTROLLED_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Allowed Value": "CT0001",
+                    "Value Order": "1",
+                }
+            ],
+        ),
+        "variables_explained.csv": _raw_text_csv(
+            _RAW_VARIABLES_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Explanation": "Trial identifier.",
+                }
+            ],
+        ),
+    }
+    for name, payload in payloads.items():
+        (tmp_path / name).write_bytes(payload)
+    digests = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in V2_RUNTIME_FILES
+    }
+    return load_snapshot(tmp_path, expected_digests=digests)
+
+
+def _raw_published_view(
+    snapshot: Snapshot, inn: str, product_id: str, groups: list[tuple[str, str, str]]
+):
+    """Project the dedicated E8 source rows with the real producer."""
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    by_level = {name: (column, percent, count) for name, column, percent, count in PUBLISHED_LEVELS}
+    exposure_text = {"exposed": "Therapeutic Exposed", "naive": "Therapeutic Naive"}
+    records = []
+    for level, group_id, exposure in groups:
+        record = dict.fromkeys(PUBLISHED_FIELDS, "")
+        record["Therapeutic Assessed for ADA INN Name"] = inn
+        record["Therapeutic Assessed for ADA ID"] = product_id
+        record["Therapeutic Exposure Status"] = exposure_text[exposure]
+        column, percent, count = by_level[level]
+        record[column] = group_id
+        record[percent] = "10"
+        record[count] = "50"
+        records.append(record)
+    payload = _raw_text_csv(list(PUBLISHED_FIELDS), records)
+    return project_published_aggregates(snapshot, payload)
+
+
+def _serve_raw_ac8(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot: Snapshot,
+    *,
+    inn: str | None = None,
+    product_id: str | None = None,
+    groups: list[tuple[str, str, str]] | None = None,
+) -> Snapshot:
+    """Serve the raw-producer snapshot, with optional real-projected E8 groups."""
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: snapshot)
+    if groups is not None:
+        assert inn is not None and product_id is not None
+        published = _raw_published_view(snapshot, inn, product_id, groups)
+        monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return snapshot
+
+
+@pytest.fixture
+def ac8_nab_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with independently parsed nADA cells x=12 over n=10."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Nabsourcemab",
+            "PR_NS",
+            trial="CT1400",
+            arm="A1",
+            x=5,
+            n=100,
+            extra={
+                "Number of patients analyzed for nADA": "10",
+                "Number of patients with nADAs": "12",
+            },
+        )
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_NS")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def ac8_naive_only_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with only a therapeutic-naive cohort and reused E8 identities."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Naivesourcemab",
+            "PR_NV",
+            trial="CT1500",
+            arm="A1",
+            x=0,
+            n=18,
+            exposure="Therapeutic Naive",
+        )
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_NV")])
+    groups = [
+        (level, "SHARED", exposure)
+        for level in ("cohort", "trial", "product", "inn")
+        for exposure in ("exposed", "naive")
+    ]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Naivesourcemab",
+        product_id="PR_NV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_e8_levels_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose E8 group ID is reused at cohort and trial level."""
+    clinical = [
+        _raw_clinical_row(1, "Levelsourcemab", "PR_LV", trial="CT1600", arm="A1", x=6, n=60)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_LV")])
+    groups = [("cohort", "SHARED", "exposed"), ("trial", "SHARED", "exposed")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Levelsourcemab",
+        product_id="PR_LV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_e8_exposures_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose E8 group ID is reused across the two exposure partitions."""
+    clinical = [
+        _raw_clinical_row(1, "Exposuresourcemab", "PR_EV", trial="CT1700", arm="A1", x=7, n=70),
+        _raw_clinical_row(
+            2,
+            "Exposuresourcemab",
+            "PR_EV",
+            trial="CT1700",
+            arm="A1",
+            x=1,
+            n=20,
+            exposure="Therapeutic Naive",
+            start="2019-01-01",
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_EV")])
+    groups = [("cohort", "SHARED", "exposed"), ("cohort", "SHARED", "naive")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Exposuresourcemab",
+        product_id="PR_EV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_unicode_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with E8 group IDs that differ only in code-point order."""
+    clinical = [
+        _raw_clinical_row(1, "Unicodesourcemab", "PR_UV", trial="CT1800", arm="A1", x=8, n=80)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_UV")])
+    groups = [("cohort", "\ue000", "exposed"), ("cohort", "\U0001f48a", "exposed")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Unicodesourcemab",
+        product_id="PR_UV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_missing_product_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with one visible cohort whose product ID is missing."""
+    clinical = [_raw_clinical_row(1, "Orphansourcemab", "", trial="CT0100", arm="A1", x=4, n=40)]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_UNUSED")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def ac8_empty_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose only cohort is excluded by a real year filter."""
+    clinical = [
+        _raw_clinical_row(1, "Emptysourcemab", "PR_ES", trial="CT1900", arm="A1", x=9, n=90)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_ES")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+def _ac8_page(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    *,
+    scheme: str = "light",
+    java_script_enabled: bool = True,
+) -> Any:
+    """Open the named frozen profile: desktop Chromium, Pixel 7 or iPhone."""
+    extra = {"java_script_enabled": java_script_enabled}
+    if profile == "desktop-chromium":
+        return page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT, **extra)
+    if profile == "pixel7-chromium":
+        return phone_page_for(browser, playwright_session, open_page, "chromium", scheme, **extra)
+    assert profile == "iphone-webkit"
+    engine = request.getfixturevalue("webkit_browser")
+    return phone_page_for(engine, playwright_session, open_page, "webkit", scheme, **extra)
+
+
+def _visible_e8_rows(page: Any) -> list[tuple[str, str, str, str, str]]:
+    """The exactly rendered E8 table: level, group, exposure, percent, denominator.
+
+    The E8 panel sits in a collapsed `<details>`, so its cells have text but no
+    layout; `text_content()` reads exactly the rendered characters.
+    """
+    rows = []
+    for row in page.locator("#e8-groups tr.e8-group-row").all():
+        rows.append(
+            (
+                row.get_attribute("data-level") or "",
+                (row.locator('[data-label="Source group"]').text_content() or "").strip(),
+                (row.locator('[data-label="Exposure partition"]').text_content() or "").strip(),
+                (row.locator('[data-label="Published percent"]').text_content() or "").strip(),
+                (row.locator('[data-label="Source denominator"]').text_content() or "").strip(),
+            )
+        )
+    return rows
+
+
+def _forward_native_post_redirects(page: Any, live_server: str) -> None:
+    """Fulfil a same-origin native form POST and forward only a same-origin redirect.
+
+    The shared loopback guard intentionally aborts every redirect, so a real
+    no-script form submission needs its one server-issued 303 forwarded here.
+    Both the POST target and the resolved redirect target must be the exact
+    loopback origin; anything else is not forwarded.
+    """
+    pattern = "**/therapeutics/*"
+
+    def handler(route: Any) -> None:
+        request = route.request
+        if request.method != "POST":
+            route.fallback()
+            return
+        assert is_exact_loopback(request.url, live_server)
+        response = route.fetch(max_redirects=0)
+        assert 300 <= response.status < 400
+        location = response.headers.get("location")
+        assert location
+        target = urljoin(request.url, location)
+        assert is_exact_loopback(target, live_server)
+        route.fulfill(
+            status=response.status,
+            headers={"location": target},
+            body=response.body(),
+        )
+
+    page.route(pattern, handler)
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_nab_x_over_n_renders_not_reported_cells(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_nab_source: Snapshot,
+    profile: str,
+) -> None:
+    """The visible NAb cell keeps the source-derived state and its own counts."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/nabsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    row = page.locator("#e7-cohorts tr.e7-cohort-row")
+    assert row.count() == 1
+    assert row.get_attribute("data-nab-state") == "not_reported"
+    cell = row.locator('td[data-label="NAb"]')
+    assert cell.get_attribute("data-nab-x") == "12"
+    assert cell.get_attribute("data-nab-n") == "10"
+    assert " ".join(cell.inner_text().split()) == ("Not reported nADA-positive 12 nADA analyzed 10")
+    assert page.locator(".nab-ratio").count() == 0
+    payload = _page_payload(page, live_server)
+    assert payload["observations"][0]["nab"]["state"] == "not_reported"
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_naive_only_view_renders_exact_e8_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_naive_only_source: Snapshot,
+    profile: str,
+) -> None:
+    """Zero exposed cohorts render, and every reused E8 identity is visible in order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/naivesourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#kpi-exposed-cohorts .kpi-value").inner_text() == "0"
+    assert page.locator("#kpi-naive-cohorts .kpi-value").inner_text() == "1"
+    assert page.locator("#e3-exposed-marks tbody tr").count() == 0
+    assert page.locator("#e3-naive-marks tbody tr").count() == 1
+    exposed_text = "Therapeutic exposed (published)"
+    naive_text = "Therapeutic-naive baseline (published)"
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", exposed_text, "10.00%", "50"),
+        ("cohort", "SHARED", naive_text, "10.00%", "50"),
+        ("trial", "SHARED", exposed_text, "10.00%", "50"),
+        ("trial", "SHARED", naive_text, "10.00%", "50"),
+        ("product", "SHARED", exposed_text, "10.00%", "50"),
+        ("product", "SHARED", naive_text, "10.00%", "50"),
+        ("inn", "SHARED", exposed_text, "10.00%", "50"),
+        ("inn", "SHARED", naive_text, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_e8_reuse_across_levels_renders_both_rows(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_levels_source: Snapshot,
+    profile: str,
+) -> None:
+    """A level reuse is one accepted response with two visible E8 rows."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/levelsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    exposed_text = "Therapeutic exposed (published)"
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", exposed_text, "10.00%", "50"),
+        ("trial", "SHARED", exposed_text, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_e8_reuse_across_exposures_renders_both_rows(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_exposures_source: Snapshot,
+    profile: str,
+) -> None:
+    """An exposure reuse is one accepted response with exposed before naive."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/exposuresourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", "Therapeutic exposed (published)", "10.00%", "50"),
+        ("cohort", "SHARED", "Therapeutic-naive baseline (published)", "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_unicode_group_ids_render_in_code_point_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_unicode_source: Snapshot,
+    profile: str,
+) -> None:
+    """U+E000 sorts before U+1F48A, as the producer emits it."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/unicodesourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert [row[1] for row in _visible_e8_rows(page)] == ["\ue000", "\U0001f48a"]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_empty_view_renders_the_exact_empty_ui(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_empty_source: Snapshot,
+    profile: str,
+) -> None:
+    """A genuinely empty filtered view shows the exact empty state, not recovery."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(
+        f"{live_server}/therapeutics/emptysourcemab?year_from=2010&year_to=2011",
+        wait_until="load",
+    )
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-empty").inner_text() == ("No cohorts match these filters.")
+    assert page.locator("#therapeutic-ready").count() == 0
+    assert page.locator("#e3-exposed-marks tbody tr").count() == 0
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#kpi-exposed-cohorts .kpi-value").inner_text() == "0"
+    payload = _page_payload(page, live_server)
+    assert payload["state"] == "empty"
+    assert payload["observations"] == []
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_missing_product_keeps_the_cohort_and_native_focus_works(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_missing_product_source: Snapshot,
+    profile: str,
+) -> None:
+    """The empty product key is never offered; a real native selector still applies."""
+    page = _ac8_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        java_script_enabled=False,
+    )
+    response = page.goto(f"{live_server}/therapeutics/orphansourcemab", wait_until="load")
+    assert response is not None and response.status == 200
+    _forward_native_post_redirects(page, live_server)
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    assert page.locator('tr.e3-row[data-product=""]').count() == 1
+    assert page.locator("#focus-value-trial").is_visible()
+    assert page.locator('#focus-value-trial option[value="CT0100"]').count() == 1
+    page.locator("#focus-value-trial").select_option("CT0100")
+    with page.expect_navigation(wait_until="load"):
+        page.locator("#focus-apply-trial").click()
+    assert page.locator("#focus-value-trial").input_value() == "CT0100"
+    assert "Focus: trial = CT0100" in page.content()
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() >= 1
+    assert (
+        page.locator('tr.e3-row[data-product=""]').get_attribute("data-therapeutics-focus-match")
+        == "true"
+    )
+    assert page.locator("[data-therapeutics-enhanced]").count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Representation-only integers: well-typed values never trigger recovery, while
+# a reference actually needed for rendering still aborts (comment 262 finding 4).
+# ---------------------------------------------------------------------------
+
+
+_INTEGER_MUTATIONS = [
+    ("negative-nab-n", lambda payload: payload["observations"][0]["nab"].__setitem__("n", -1)),
+    ("negative-nab-x", lambda payload: payload["observations"][0]["nab"].__setitem__("x", -3)),
+    ("negative-observation-n", lambda payload: payload["observations"][0].__setitem__("n", -5)),
+    ("negative-observation-x", lambda payload: payload["observations"][0].__setitem__("x", -2)),
+    (
+        "negative-kpi-count",
+        lambda payload: payload["panels"]["kpi"].__setitem__("exposed_cohorts", -1),
+    ),
+]
+
+
+@pytest.mark.parametrize("case,mutate", _INTEGER_MUTATIONS, ids=[c[0] for c in _INTEGER_MUTATIONS])
+def test_representation_only_integers_are_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    case: str,
+    mutate: Any,
+) -> None:
+    """Any declared integer is structurally valid, including a negative NAb count."""
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+def test_unused_observation_is_not_a_rendering_dependency(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """An extra well-typed observation that no panel references does not abort."""
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    template = json.loads(json.dumps(payload["observations"][0]))
+    template["source_index"] = 99999
+    payload["observations"].append(template)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert page.locator('#chart-selectors [data-chart-details="99999"]').count() == 0

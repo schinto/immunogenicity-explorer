@@ -5850,3 +5850,381 @@ def test_producer_reset_and_chip_removal_urls_are_exact_with_mode() -> None:
             "/therapeutics/pairmab?product=PR_REF&route=Subcutaneous&comparison=originator-only"
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a additive evidence (owner work order, comment 262 findings 1, 3):
+# raw source rows projected by the real producer, with literal expectations.
+# Existing tests above are unchanged; these controls are independent and do not
+# reuse the shared `pair_snapshot()` or any response-derived expectation.
+# ---------------------------------------------------------------------------
+
+_RAW_CONTROLLED_FIELDS = ["Table", "Column Header", "Allowed Value", "Value Order"]
+_RAW_VARIABLES_FIELDS = ["Table", "Column Header", "Explanation"]
+
+
+def _raw_csv_bytes(fields: list[str], records: list[dict[str, str]]) -> bytes:
+    """Encode complete source records under an exact field header."""
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(fields)
+    for record in records:
+        writer.writerow([record.get(field, "") for field in fields])
+    return buffer.getvalue().encode("utf-8")
+
+
+def _raw_therapeutic(
+    product_id: str, *, biosimilar: str = "No", progeny: str = ""
+) -> dict[str, str]:
+    """One complete therapeutics source row under the frozen allowlist."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS
+
+    values = dict.fromkeys(THERAPEUTIC_FIELDS, "")
+    values.update(
+        {
+            "Therapeutic ID": product_id,
+            "Protein Modality": "Protein",
+            "Labelled as Biosimilar?": biosimilar,
+            "Progeny of": progeny,
+        }
+    )
+    return values
+
+
+def _raw_clinical(
+    index: int,
+    inn: str,
+    product_id: str,
+    *,
+    trial: str,
+    arm: str,
+    x: int = 5,
+    n: int = 100,
+    route: str = "Subcutaneous",
+    target: str = "Anti-Testmab Antibodies",
+    exposure: str = "Therapeutic Exposed",
+    start: str = "2020-01-01",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """One complete clinical source row; only the input cells are set."""
+    values = dict.fromkeys(CLINICAL_FIELDS, "")
+    values.update(
+        {
+            "Trial ID": trial,
+            "Molecule Assessed for ADA INN Name": inn,
+            "Therapeutic Assessed for ADA Trade name": f"{inn} brand",
+            "Therapeutic Assessed for ADA ID": product_id,
+            "IDC Row identifier": f"{trial}_{arm}_{index:03d}",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
+            "Disease Indication Category": "Cancer and neoplasms",
+            "Therapeutic Route of Administration": route,
+            "Trial Start Date": start,
+            "Number of Patients analyzed for ADA": str(n),
+            "Number of ADA+ patients": str(x),
+        }
+    )
+    if extra:
+        values.update(extra)
+    return values
+
+
+def _raw_source_snapshot(tmp_path, clinical, therapeutic) -> Snapshot:
+    """Write raw source CSVs and project them with the real `load_snapshot`."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS, load_snapshot
+    from ida.idc_manifest import V2_RUNTIME_FILES
+
+    payloads = {
+        "clinical_trials.csv": _raw_csv_bytes(CLINICAL_FIELDS, clinical),
+        "therapeutics.csv": _raw_csv_bytes(THERAPEUTIC_FIELDS, therapeutic),
+        "controlled_language.csv": _raw_csv_bytes(
+            _RAW_CONTROLLED_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Allowed Value": "CT0001",
+                    "Value Order": "1",
+                }
+            ],
+        ),
+        "variables_explained.csv": _raw_csv_bytes(
+            _RAW_VARIABLES_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Explanation": "Trial identifier.",
+                }
+            ],
+        ),
+    }
+    for name, payload in payloads.items():
+        (tmp_path / name).write_bytes(payload)
+    digests = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in V2_RUNTIME_FILES
+    }
+    return load_snapshot(tmp_path, expected_digests=digests)
+
+
+def test_producer_nab_source_rows_keep_the_derived_not_reported_state(tmp_path) -> None:
+    """x=12 over n=10 is parsed independently and stays `not_reported` visibly."""
+    clinical = [
+        _raw_clinical(
+            1,
+            "Nabm",
+            "PR_N",
+            trial="CT1300",
+            arm="A1",
+            x=5,
+            n=100,
+            extra={
+                "Number of patients analyzed for nADA": "10",
+                "Number of patients with nADAs": "12",
+            },
+        )
+    ]
+    snapshot = _raw_source_snapshot(tmp_path, clinical, [_raw_therapeutic("PR_N")])
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/nabm/data").json()
+        html = controlled.get("/therapeutics/nabm").text
+    assert payload["observations"][0]["nab"] == {
+        "state": "not_reported",
+        "x": 12,
+        "n": 10,
+        "source_pct": None,
+        "detection_text": None,
+    }
+    assert 'data-nab-state="not_reported"' in html
+    assert 'data-nab-x="12"' in html and 'data-nab-n="10"' in html
+    assert "nADA-positive 12" in html and "nADA analyzed 10" in html
+    assert "12 / 10" not in html
+
+
+def test_producer_e6_multi_contrast_counts_distinct_matched_trials(tmp_path) -> None:
+    """Two contrasts in one trial and one in another give two matched trials."""
+    clinical = [
+        _raw_clinical(
+            1,
+            "Multim",
+            "PR_M1",
+            trial="CT5100",
+            arm="A1",
+            route="Subcutaneous",
+            x=5,
+            target="Anti-Multim Antibodies",
+        ),
+        _raw_clinical(
+            2,
+            "Multim",
+            "PR_M1",
+            trial="CT5100",
+            arm="A2",
+            route="Intravenous",
+            x=15,
+            target="Anti-Multim Antibodies",
+        ),
+        _raw_clinical(
+            3,
+            "Multim",
+            "PR_M1",
+            trial="CT5100",
+            arm="A3",
+            route="Subcutaneous",
+            x=25,
+            target="Anti-Second Antibodies",
+        ),
+        _raw_clinical(
+            4,
+            "Multim",
+            "PR_M1",
+            trial="CT5100",
+            arm="A4",
+            route="Intravenous",
+            x=35,
+            target="Anti-Second Antibodies",
+        ),
+        _raw_clinical(
+            5,
+            "Multim",
+            "PR_M1",
+            trial="CT5101",
+            arm="A1",
+            route="Subcutaneous",
+            x=10,
+            target="Anti-Multim Antibodies",
+        ),
+        _raw_clinical(
+            6,
+            "Multim",
+            "PR_M1",
+            trial="CT5101",
+            arm="A2",
+            route="Intravenous",
+            x=20,
+            target="Anti-Multim Antibodies",
+        ),
+    ]
+    snapshot = _raw_source_snapshot(tmp_path, clinical, [_raw_therapeutic("PR_M1")])
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/multim/data").json()
+    e6 = payload["panels"]["e6"]
+    assert e6["tier"] == "within-trial contrast"
+    assert e6["matched_trials"] == 2
+    assert e6["contrasts"] == [
+        {
+            "trial_id": "CT5100",
+            "inn": "Multim",
+            "ada_target": "Anti-Multim Antibodies",
+            "sc": [1],
+            "iv": [2],
+            "sc_median_pct": 5.0,
+            "iv_median_pct": 15.0,
+            "difference_pp": -10.0,
+            "all_arms_small": False,
+        },
+        {
+            "trial_id": "CT5100",
+            "inn": "Multim",
+            "ada_target": "Anti-Second Antibodies",
+            "sc": [3],
+            "iv": [4],
+            "sc_median_pct": 25.0,
+            "iv_median_pct": 35.0,
+            "difference_pp": -10.0,
+            "all_arms_small": False,
+        },
+        {
+            "trial_id": "CT5101",
+            "inn": "Multim",
+            "ada_target": "Anti-Multim Antibodies",
+            "sc": [5],
+            "iv": [6],
+            "sc_median_pct": 10.0,
+            "iv_median_pct": 20.0,
+            "difference_pp": -10.0,
+            "all_arms_small": False,
+        },
+    ]
+
+
+def test_producer_e2_distinct_source_timepoints_and_competing_cohorts(tmp_path) -> None:
+    """Two real timepoint descriptions stay owned by one cohort, trial and partition."""
+    clinical = [
+        _raw_clinical(
+            1,
+            "Timem",
+            "PR_T",
+            trial="CT6100",
+            arm="A1",
+            x=5,
+            n=50,
+            extra={"Trial Arm Timepoint Description": "Day 30"},
+        ),
+        _raw_clinical(
+            2,
+            "Timem",
+            "PR_T",
+            trial="CT6100",
+            arm="A1",
+            x=9,
+            n=50,
+            extra={"Trial Arm Timepoint Description": "Day 90"},
+        ),
+        _raw_clinical(
+            3,
+            "Timem",
+            "PR_T",
+            trial="CT6100",
+            arm="A1",
+            x=2,
+            n=40,
+            exposure="Therapeutic Naive",
+            extra={"Trial Arm Timepoint Description": "Day 90"},
+        ),
+        _raw_clinical(
+            4,
+            "Timem",
+            "PR_T",
+            trial="CT6101",
+            arm="A1",
+            x=3,
+            n=30,
+            start="2021-01-01",
+            extra={"Trial Arm Timepoint Description": "Baseline"},
+        ),
+    ]
+    snapshot = _raw_source_snapshot(tmp_path, clinical, [_raw_therapeutic("PR_T")])
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/timem/data?baseline=1").json()
+    observations = {item["source_index"]: item for item in payload["observations"]}
+    assert observations[1]["timepoint_text"] == "Day 30"
+    assert observations[2]["timepoint_text"] == "Day 90"
+    assert observations[3]["timepoint_text"] == "Day 90"
+    assert observations[4]["timepoint_text"] == "Baseline"
+    assert observations[2]["cohort_key"] == ["CT6100", "A1", "Anti-Testmab Antibodies"]
+    assert observations[3]["cohort_key"] == observations[2]["cohort_key"]
+    assert (observations[2]["exposure"], observations[3]["exposure"]) == ("exposed", "naive")
+    assert observations[4]["cohort_key"] == ["CT6101", "A1", "Anti-Testmab Antibodies"]
+    trials = payload["panels"]["e2"]["trials"]
+    assert [(trial["trial_id"], trial["year"]) for trial in trials] == [
+        ("CT6100", "2020"),
+        ("CT6101", "2021"),
+    ]
+    assert trials[0]["cohorts"] == [
+        {"selected": 2, "timepoints": [1, 2]},
+        {"selected": 3, "timepoints": [3]},
+    ]
+    assert trials[1]["cohorts"] == [{"selected": 4, "timepoints": [4]}]
+
+
+def test_producer_reset_and_chip_urls_on_dedicated_source_rows(tmp_path) -> None:
+    """Reset and each chip keep the other nondefault filters and the mode."""
+    clinical = [
+        _raw_clinical(1, "Urlm", "PR_ORIG", trial="CT1200", arm="A1", x=5),
+        _raw_clinical(2, "Urlm", "PR_BIO", trial="CT1200", arm="A2", route="Intravenous", x=15),
+        _raw_clinical(3, "Urlm", "PR_ORIG", trial="CT1201", arm="A1", x=9, start="2019-01-01"),
+        _raw_clinical(
+            4,
+            "Urlm",
+            "PR_BIO",
+            trial="CT1202",
+            arm="A1",
+            route="Intravenous",
+            x=7,
+            start="2021-01-01",
+        ),
+    ]
+    snapshot = _raw_source_snapshot(
+        tmp_path,
+        clinical,
+        [
+            _raw_therapeutic("PR_ORIG"),
+            _raw_therapeutic("PR_BIO", biosimilar="Yes", progeny="PR_ORIG"),
+        ],
+    )
+    with served(snapshot) as controlled:
+        payload = controlled.get(
+            "/therapeutics/urlm/data"
+            "?product=PR_ORIG&route=Subcutaneous&year_from=2020&year_to=2020"
+            "&comparison=originator-only"
+        ).json()
+    controls = payload["panels"]["controls"]
+    assert controls["reset_href"] == "/therapeutics/urlm"
+    assert [(chip["key"], chip["remove_href"]) for chip in controls["chips"]] == [
+        (
+            "product",
+            "/therapeutics/urlm?route=Subcutaneous&year_from=2020&year_to=2020"
+            "&comparison=originator-only",
+        ),
+        (
+            "route",
+            "/therapeutics/urlm?product=PR_ORIG&year_from=2020&year_to=2020"
+            "&comparison=originator-only",
+        ),
+        (
+            "year",
+            "/therapeutics/urlm?product=PR_ORIG&route=Subcutaneous&comparison=originator-only",
+        ),
+    ]
