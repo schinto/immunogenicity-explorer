@@ -209,6 +209,29 @@ const LOAD_TIMEOUT_MS = 5_000;
 //: The frozen focus kinds and comparison vocabulary of the detail page.
 const FOCUS_KINDS = ["trial", "product", "indication", "route", "year"];
 const COMPARISON_MODES = ["head-to-head", "originator-only", "both"];
+//: The fixed accepted source registries of the 004 revision 2 link contract.
+const SOURCE_HOSTS = new Set(["clinicaltrials.gov", "www.clinicaltrialsregister.eu", "doi.org"]);
+
+/**
+ * Sink-level source-link safety. A destination is activated only when it
+ * parses to this page's own origin or to one of the frozen registry hosts over
+ * HTTPS; the destination is not otherwise checked for canonicality.
+ */
+function safeSourceHref(href: string | null): string | null {
+  if (href === null) return null;
+  let url: URL;
+  try {
+    url = new URL(href, window.location.href);
+  } catch {
+    return null;
+  }
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.origin === window.location.origin) {
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  }
+  if (url.protocol === "https:" && SOURCE_HOSTS.has(url.hostname)) return url.href;
+  return null;
+}
 
 function element<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
@@ -577,12 +600,12 @@ function showChartDetail(data: TherapeuticData, observation: Observation): void 
   }
   if (source) {
     const href = observation.source?.href ?? null;
-    // Sink-level safety only: never activate an unsafe scheme or an
-    // off-origin destination. Whether a safe link is the canonical producer
-    // target is not a browser concern.
-    const safe = href !== null && (/^https:\/\//.test(href) || href.startsWith("/"));
-    source.hidden = !safe;
-    if (safe && href !== null) source.setAttribute("href", href);
+    // Sink-level safety only: parse the destination and activate only a fixed
+    // accepted-registry host or this same origin. Whether a safe link is the
+    // canonical producer target is not a browser concern.
+    const safeHref = safeSourceHref(href);
+    source.hidden = safeHref === null;
+    if (safeHref !== null) source.setAttribute("href", safeHref);
     else source.removeAttribute("href");
   }
   region.hidden = false;
@@ -773,19 +796,20 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   return actual.length === keys.length && keys.every((key) => key in value);
 }
 
-//: `N` on the frozen wire: a nonnegative integer.
-function isNonNegativeInteger(value: unknown): boolean {
-  return Number.isInteger(value) && (value as number) >= 0;
+//: The declared integer representation on the frozen wire. Numeric domain
+//: (for example nonnegativity) is a producer obligation, not a browser check.
+function isInteger(value: unknown): boolean {
+  return Number.isInteger(value);
 }
 
-/** A frozen `YearKey`: four ASCII digits or the shared `~missing` sentinel. */
+/** A `YearKey` is a declared string; its four-digit chronology is producer domain. */
 function validYearKey(value: unknown): boolean {
-  return typeof value === "string" && (value === "~missing" || /^\d{4}$/.test(value));
+  return typeof value === "string";
 }
 
 /** A `Refs` array: integers of the declared `Ref` representation. */
 function isRefArray(value: unknown): value is number[] {
-  return Array.isArray(value) && value.every(isNonNegativeInteger);
+  return Array.isArray(value) && value.every(isInteger);
 }
 
 /**
@@ -802,13 +826,14 @@ function validSource(value: unknown): boolean {
 function validTiter(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ["state", "n", "average_text"])) return false;
   if (!REPORTING_STATES.includes(value.state as (typeof REPORTING_STATES)[number])) return false;
-  if (value.n !== null && !isNonNegativeInteger(value.n)) return false;
+  if (value.n !== null && !isInteger(value.n)) return false;
   return isNullableString(value.average_text);
 }
 
 function validImpact(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ["state", "source_text"])) return false;
-  if (!["documented", "investigated_without_effect", "inconclusive", "not_reported"].includes(String(value.state))) {
+  if (typeof value.state !== "string") return false;
+  if (!["documented", "investigated_without_effect", "inconclusive", "not_reported"].includes(value.state)) {
     return false;
   }
   return isNullableString(value.source_text);
@@ -816,7 +841,7 @@ function validImpact(value: unknown): boolean {
 
 function validObservation(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, OBSERVATION_KEYS)) return false;
-  if (!isNonNegativeInteger(value.source_index)) return false;
+  if (!isInteger(value.source_index)) return false;
   for (const key of OBSERVATION_STRING_KEYS) {
     if (!isNullableString(value[key])) return false;
   }
@@ -828,12 +853,12 @@ function validObservation(value: unknown): boolean {
   if (typeof value.indication !== "string" || typeof value.route !== "string") return false;
   if (value.exposure !== "exposed" && value.exposure !== "naive") return false;
   for (const key of ["x", "n"]) {
-    if (value[key] !== null && !isNonNegativeInteger(value[key])) return false;
+    if (value[key] !== null && !isInteger(value[key])) return false;
   }
   for (const key of ["rate_pct", "source_rate_pct", "discrepancy_pp"]) {
     if (value[key] !== null && !isFiniteNumber(value[key])) return false;
   }
-  if (value.horizon_days !== null && !isNonNegativeInteger(value.horizon_days)) return false;
+  if (value.horizon_days !== null && !isInteger(value.horizon_days)) return false;
   if (value.small !== null && typeof value.small !== "boolean") return false;
   if (!validSource(value.source)) return false;
   if (!REPORTING_STATES.includes(value.assay_state as (typeof REPORTING_STATES)[number])) {
@@ -847,7 +872,7 @@ function validObservation(value: unknown): boolean {
     return false;
   }
   for (const key of ["x", "n"]) {
-    if (value.nab[key] !== null && !isNonNegativeInteger(value.nab[key])) return false;
+    if (value.nab[key] !== null && !isInteger(value.nab[key])) return false;
   }
   if (value.nab.source_pct !== null && !isFiniteNumber(value.nab.source_pct)) return false;
   if (!isNullableString(value.nab.detection_text)) return false;
@@ -916,7 +941,7 @@ function validE8(value: unknown): boolean {
     if (!isRecord(value.diagnostics) || !hasExactKeys(value.diagnostics, E8_DIAGNOSTIC_KEYS)) {
       return false;
     }
-    if (!Object.values(value.diagnostics).every(isNonNegativeInteger)) return false;
+    if (!Object.values(value.diagnostics).every(isInteger)) return false;
   }
   if (!Array.isArray(value.groups)) return false;
   for (const group of value.groups) {
@@ -926,7 +951,7 @@ function validE8(value: unknown): boolean {
     if (typeof group.group_id !== "string") return false;
     if (group.exposure !== "exposed" && group.exposure !== "naive") return false;
     if (group.percent !== null && !isFiniteNumber(group.percent)) return false;
-    if (group.n !== null && !isNonNegativeInteger(group.n)) return false;
+    if (group.n !== null && !isInteger(group.n)) return false;
   }
   return true;
 }
@@ -978,9 +1003,9 @@ function validPanels(panels: unknown): boolean {
     return false;
   }
   for (const key of ["trials", "exposed_cohorts", "patients_analyzed"]) {
-    if (!isNonNegativeInteger(kpi[key])) return false;
+    if (!isInteger(kpi[key])) return false;
   }
-  if (kpi.naive_cohorts !== null && !isNonNegativeInteger(kpi.naive_cohorts)) return false;
+  if (kpi.naive_cohorts !== null && !isInteger(kpi.naive_cohorts)) return false;
   if (!isRefArray(kpi.exposed) || !isRefArray(kpi.naive)) return false;
 
   const e2 = panels.e2;
@@ -998,7 +1023,7 @@ function validPanels(panels: unknown): boolean {
     }
     for (const cohort of trial.cohorts) {
       if (!isRecord(cohort) || !hasExactKeys(cohort, ["selected", "timepoints"])) return false;
-      if (!isNonNegativeInteger(cohort.selected)) return false;
+      if (!isInteger(cohort.selected)) return false;
       if (!isRefArray(cohort.timepoints)) return false;
     }
   }
@@ -1016,7 +1041,7 @@ function validPanels(panels: unknown): boolean {
   if (!TIERS.includes(e3.tier as (typeof TIERS)[number])) return false;
   for (const partition of [e3.exposed, e3.naive]) {
     if (!isRecord(partition) || !hasExactKeys(partition, ["cohorts", "observations"])) return false;
-    if (!isNonNegativeInteger(partition.cohorts) || !isRefArray(partition.observations)) return false;
+    if (!isInteger(partition.cohorts) || !isRefArray(partition.observations)) return false;
   }
 
   const e4 = panels.e4;
@@ -1027,7 +1052,8 @@ function validPanels(panels: unknown): boolean {
     ) {
       return false;
     }
-    if (!COMPARISON_MODES.includes(String(e4.mode))) return false;
+    if (typeof e4.mode !== "string") return false;
+    if (!COMPARISON_MODES.includes(e4.mode)) return false;
     if (!TIERS.includes(e4.head_to_head_tier as (typeof TIERS)[number])) return false;
     if (!TIERS.includes(e4.originator_only_tier as (typeof TIERS)[number])) return false;
     if (!isRefArray(e4.originator_only)) return false;
@@ -1049,7 +1075,7 @@ function validPanels(panels: unknown): boolean {
         return false;
       }
       if (typeof pair.trial_id !== "string" || typeof pair.ada_target !== "string") return false;
-      if (!isNonNegativeInteger(pair.biosimilar) || !isNonNegativeInteger(pair.reference)) return false;
+      if (!isInteger(pair.biosimilar) || !isInteger(pair.reference)) return false;
       if (!isFiniteNumber(pair.difference_pp)) return false;
       if (!validYearKey(pair.year)) return false;
       if (typeof pair.biosimilar_id !== "string" || typeof pair.reference_id !== "string") return false;
@@ -1068,7 +1094,7 @@ function validPanels(panels: unknown): boolean {
       }
       if (typeof category.key !== "string" || typeof category.label !== "string") return false;
       if (!isRefArray(category.observations)) return false;
-      if (!isNonNegativeInteger(category.cohorts)) return false;
+      if (!isInteger(category.cohorts)) return false;
     }
   }
 
@@ -1077,7 +1103,7 @@ function validPanels(panels: unknown): boolean {
     if (
       !isRecord(e6) ||
       !hasExactKeys(e6, ["tier", "matched_trials", "contrasts"]) ||
-      !isNonNegativeInteger(e6.matched_trials) ||
+      !isInteger(e6.matched_trials) ||
       !Array.isArray(e6.contrasts)
     ) {
       return false;
@@ -1121,14 +1147,15 @@ function validFocus(focus: unknown): boolean {
   if (!Array.isArray(focus.entries)) return false;
   for (const entry of focus.entries) {
     if (!isRecord(entry) || !hasExactKeys(entry, ["kind", "value", "observations"])) return false;
-    if (!FOCUS_KINDS.includes(String(entry.kind))) return false;
+    if (typeof entry.kind !== "string") return false;
+    if (!FOCUS_KINDS.includes(entry.kind)) return false;
     if (typeof entry.value !== "string") return false;
     if (!isRefArray(entry.observations)) return false;
   }
   const selection = focus.selected;
   if (selection !== null) {
     if (!isRecord(selection) || !hasExactKeys(selection, ["kind", "value"])) return false;
-    if (!FOCUS_KINDS.includes(String(selection.kind))) return false;
+    if (typeof selection.kind !== "string") return false;
     if (typeof selection.value !== "string") return false;
   }
   return true;

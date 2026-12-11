@@ -6,7 +6,8 @@
 <div class="table-focus" data-focus-scope="{{ scope }}" role="group" aria-label="Focus controls for the {{ scope }} table">
 {% for kind in kinds %}
 {% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
-{% if kind_entries %}
+{% set selectable_entries = kind_entries if kind != 'product' else kind_entries | selectattr("value", "ne", "") | list %}
+{% if selectable_entries %}
 <form class="focus-form" id="focus-{{ scope }}-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">
@@ -232,7 +233,8 @@
 <p id="linked-focus-status" role="status">{% if focus.selected %}Focus: {{ focus.selected.kind }} = {{ focus.selected.value }}{% else %}No focus selected.{% endif %}</p>
 {% for kind in ("trial", "product", "indication", "route", "year") %}
 {% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
-{% if kind_entries %}
+{% set selectable_entries = kind_entries if kind != 'product' else kind_entries | selectattr("value", "ne", "") | list %}
+{% if selectable_entries %}
 <form class="focus-form" id="focus-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
 {% for key, value in filters.as_query().items() %}
 <input type="hidden" name="{{ key }}" value="{{ value }}">

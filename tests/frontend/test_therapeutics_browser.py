@@ -3376,10 +3376,6 @@ def _drop_trial_year(payload: dict[str, Any]) -> None:
     del payload["panels"]["e2"]["trials"][0]["year"]
 
 
-def _invalid_trial_year(payload: dict[str, Any]) -> None:
-    payload["panels"]["e2"]["trials"][0]["year"] = "20xx"
-
-
 def _extra_trial_key(payload: dict[str, Any]) -> None:
     payload["panels"]["e2"]["trials"][0]["arms"] = []
 
@@ -3426,10 +3422,6 @@ def _null_indication(payload: dict[str, Any]) -> None:
 
 def _null_route(payload: dict[str, Any]) -> None:
     payload["observations"][0]["route"] = None
-
-
-def _invalid_start_year(payload: dict[str, Any]) -> None:
-    payload["observations"][0]["start_year"] = "2020-01-01"
 
 
 def _short_wilson_bounds(payload: dict[str, Any]) -> None:
@@ -3495,7 +3487,6 @@ def _extra_chip_key(payload: dict[str, Any]) -> None:
         _invalid_relation_role,
         _wrong_case_variant_type,
         _drop_trial_year,
-        _invalid_trial_year,
         _extra_trial_key,
         _invalid_tier,
         _invalid_e3_tier,
@@ -3507,7 +3498,6 @@ def _extra_chip_key(payload: dict[str, Any]) -> None:
         _short_cohort_key,
         _null_indication,
         _null_route,
-        _invalid_start_year,
         _short_wilson_bounds,
         _wrong_product_id_type,
         _extra_observation_key,
@@ -3527,7 +3517,6 @@ def _extra_chip_key(payload: dict[str, Any]) -> None:
         "invalid-relation-role",
         "wrong-case-variant-type",
         "missing-trial-year",
-        "invalid-trial-year",
         "extra-trial-key",
         "invalid-tier",
         "invalid-e3-tier",
@@ -3539,7 +3528,6 @@ def _extra_chip_key(payload: dict[str, Any]) -> None:
         "short-cohort-key",
         "null-indication",
         "null-route",
-        "invalid-start-year",
         "short-wilson-bounds",
         "wrong-product-id-type",
         "extra-observation-key",
@@ -3828,3 +3816,374 @@ def test_producer_unicode_code_point_order_is_accepted(
         assert level_ids == sorted(level_ids), level_ids
     assert groups[0]["group_id"] == "\ue000" and groups[1]["group_id"] == "\U0001f48a"
     assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a rework (owner option 1, comment 259): declared enums without
+# coercion, representation-only year/integer checks, sink-level source-link
+# safety, the empty product-form guard, and distinct real-producer acceptance
+# cases per finding class.
+# ---------------------------------------------------------------------------
+
+
+def _page_payload(page: Any, live_server: str) -> dict[str, Any]:
+    """The real success body for this page's own detail path and query."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(page.url)
+    response = page.request.get(
+        f"{live_server}{urlunsplit(('', '', parts.path + '/data', parts.query, ''))}"
+    )
+    assert response.ok
+    return response.json()
+
+
+def _set_year_strings(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["trials"][0]["year"] = "20xx"
+
+
+def _set_observation_start_year_text(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["start_year"] = "2020-01-01"
+
+
+def _set_observation_start_year_word(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["start_year"] = "unknown"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_set_year_strings, _set_observation_start_year_text, _set_observation_start_year_word],
+    ids=["trial-year-nonchronological", "start-year-date-text", "start-year-word"],
+)
+def test_structurally_valid_year_strings_do_not_cause_recovery(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """A `YearKey` is a declared string; only its own chronology is domain."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+    # The unmodified response remains a control in the same test.
+    page.unroute("**/therapeutics/*/data*")
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+def _coerced_impact_state(payload: dict[str, Any]) -> None:
+    state = payload["observations"][0]["pk_impact"]["state"]
+    payload["observations"][0]["pk_impact"]["state"] = [state]
+
+
+def _coerced_efficacy_impact_state(payload: dict[str, Any]) -> None:
+    state = payload["observations"][0]["efficacy_impact"]["state"]
+    payload["observations"][0]["efficacy_impact"]["state"] = [state]
+
+
+def _coerced_e4_mode(payload: dict[str, Any]) -> None:
+    payload["panels"]["e4"]["mode"] = [payload["panels"]["e4"]["mode"]]
+
+
+def _coerced_focus_entry_kind(payload: dict[str, Any]) -> None:
+    entries = payload["focus"]["entries"]
+    entries[0]["kind"] = [entries[0]["kind"]]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _coerced_impact_state,
+        _coerced_efficacy_impact_state,
+        _coerced_e4_mode,
+        _coerced_focus_entry_kind,
+    ],
+    ids=["impact-array-state", "efficacy-array-state", "e4-array-mode", "focus-array-kind"],
+)
+def test_declared_enum_fields_reject_a_coercible_wrong_wire_type(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """A one-element array is not the declared string enum member."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("#chart-e3 svg").count() == 0
+
+
+def test_selected_focus_kind_is_a_string_and_not_an_enum(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The selected kind is string-typed; wrong wire types are rejected and any
+    string is accepted without a browser-imposed focus vocabulary."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    payload["focus"]["selected"] = {"kind": 7, "value": "CT0100"}
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+    assert page.locator("#focus-apply-trial").is_visible()
+
+    payload = _data_payload(page, live_server)
+    payload["focus"]["selected"] = {"kind": "sector", "value": "oncology"}
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+def _source_href_variant(href: str) -> Any:
+    def mutate(payload: dict[str, Any]) -> None:
+        ref = payload["observations"][0]["source_index"]
+        for observation in payload["observations"]:
+            if observation["source_index"] == ref:
+                observation["source"]["href"] = href
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "//example.invalid/elsewhere",
+        "/\\example.invalid/elsewhere",
+        "https://example.invalid/elsewhere",
+        "https://clinicaltrials.gov.example.invalid/study/NCT01234567",
+        "javascript:alert(1)",
+        "data:text/html,<p>x</p>",
+    ],
+    ids=[
+        "protocol-relative",
+        "backslash-authority",
+        "off-registry-https",
+        "registry-lookalike-host",
+        "javascript-scheme",
+        "data-scheme",
+    ],
+)
+def test_source_link_sink_never_activates_an_off_registry_destination(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    href: str,
+) -> None:
+    """A parsed destination outside the accepted registries is not activated."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    _source_href_variant(href)(payload)
+    ref = payload["observations"][0]["source_index"]
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first.click()
+    assert page.locator("#chart-detail").is_visible()
+    source = page.locator("#chart-detail-source")
+    assert source.is_hidden()
+    assert source.get_attribute("href") in (None, "")
+    assert page.locator("#chart-detail a[href]").count() == 0
+
+
+@pytest.mark.parametrize(
+    ("href", "expected"),
+    [
+        (
+            "https://clinicaltrials.gov/study/NCT01234567",
+            "https://clinicaltrials.gov/study/NCT01234567",
+        ),
+        (
+            "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23",
+            "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23",
+        ),
+        ("https://doi.org/10.1002/example", "https://doi.org/10.1002/example"),
+        ("/therapeutics/pairmab", "{origin}/therapeutics/pairmab"),
+    ],
+    ids=["clinicaltrials", "eu-register", "doi", "same-origin-path"],
+)
+def test_source_link_sink_activates_registry_and_same_origin_destinations(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    href: str,
+    expected: str,
+) -> None:
+    """A safe but noncanonical destination still activates; no recovery."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    _source_href_variant(href)(payload)
+    ref = payload["observations"][0]["source_index"]
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first.click()
+    source = page.locator("#chart-detail-source")
+    assert source.is_visible()
+    assert (source.get_attribute("href") or "").endswith(expected.format(origin=""))
+
+
+def _published_e8_view(
+    monkeypatch: pytest.MonkeyPatch,
+    groups: list[tuple[str, str, str]],
+) -> Snapshot:
+    """Serve a real E8 CSV projected by the producer for these exact groups."""
+    import csv
+    import io
+
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    value = _edge_snapshot(
+        [make_row(1, "Reusemab", "PR_R", "Reuse brand", trial_id="CT7000", arm="A1")]
+    )
+    by_level = {name: (column, percent, count) for name, column, percent, count in PUBLISHED_LEVELS}
+    exposure_text = {"exposed": "Therapeutic Exposed", "naive": "Therapeutic Naive"}
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(PUBLISHED_FIELDS)
+    for level, group_id, exposure in groups:
+        row = {
+            "Therapeutic Assessed for ADA ID": "PR_R",
+            "Therapeutic Assessed for ADA INN Name": "Reusemab",
+            "Therapeutic Exposure Status": exposure_text[exposure],
+        }
+        for name, (column, percent, count) in by_level.items():
+            row[column] = group_id if name == level else ""
+            row[percent] = "10" if name == level else ""
+            row[count] = "50" if name == level else ""
+        writer.writerow([row.get(field, "") for field in PUBLISHED_FIELDS])
+    published = project_published_aggregates(value, buffer.getvalue().encode("utf-8"))
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+@pytest.fixture
+def producer_e8_reused_levels(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The same group ID reused at cohort and trial level."""
+    return _published_e8_view(
+        monkeypatch,
+        [("cohort", "SHARED", "exposed"), ("trial", "SHARED", "exposed")],
+    )
+
+
+@pytest.fixture
+def producer_e8_reused_exposures(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The same group ID reused across the exposed and naive partitions."""
+    return _published_e8_view(
+        monkeypatch,
+        [("cohort", "SHARED", "exposed"), ("cohort", "SHARED", "naive")],
+    )
+
+
+def _e8_identities(payload: dict[str, Any]) -> list[tuple[str, str, str]]:
+    return [
+        (group["level"], group["group_id"], group["exposure"])
+        for group in payload["panels"]["e8"]["groups"]
+    ]
+
+
+def test_producer_e8_identity_reuse_across_levels_is_accepted(
+    browser: Any, open_page: Any, live_server: str, producer_e8_reused_levels: Snapshot
+) -> None:
+    """The identity is the whole triple; a level reuse is not a duplicate."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/reusemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert _e8_identities(payload) == [
+        ("cohort", "SHARED", "exposed"),
+        ("trial", "SHARED", "exposed"),
+    ]
+
+
+def test_producer_e8_identity_reuse_across_exposures_is_accepted(
+    browser: Any, open_page: Any, live_server: str, producer_e8_reused_exposures: Snapshot
+) -> None:
+    """The identity includes exposure; exposed and naive reuse is valid."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/reusemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert _e8_identities(payload) == [
+        ("cohort", "SHARED", "exposed"),
+        ("cohort", "SHARED", "naive"),
+    ]
+
+
+def test_producer_naive_only_response_displays_without_recovery(
+    browser: Any, open_page: Any, live_server: str, naive_only_view: Snapshot
+) -> None:
+    """A genuinely naive-only ready view (zero exposed cohorts) is displayed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert payload["state"] == "ready"
+    assert payload["panels"]["kpi"]["exposed_cohorts"] == 0
+    assert payload["panels"]["kpi"]["naive_cohorts"] == 1
+    assert page.locator("#kpi-naive-cohorts .kpi-value").inner_text() == "1"
+    assert page.locator("#chart-e3").is_visible()
+
+
+def test_missing_product_does_not_render_a_product_focus_form_without_scripting(
+    browser: Any, open_page: Any, live_server: str, producer_missing_product: Snapshot
+) -> None:
+    """The two product forms are guarded and another native selector works."""
+    page = page_for(
+        browser,
+        open_page,
+        "light",
+        viewport=PHONE,
+        has_touch=True,
+        java_script_enabled=False,
+    )
+    response = page.goto(f"{live_server}/therapeutics/orphanmab", wait_until="load")
+    assert response is not None and response.status == 200
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    assert page.locator('tr.e3-row[data-product=""]').count() >= 1
+    assert page.locator("#focus-value-trial").is_visible()
+    assert page.locator('#focus-value-trial option[value="CT0100"]').count() == 1
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("form#focus-trial").get_attribute("action") == "/therapeutics/orphanmab"
+    # A directly loaded native focus token marks its rows without scripting.
+    page.goto(
+        f"{live_server}/therapeutics/orphanmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    response = page.request.get(
+        f"{live_server}/therapeutics/orphanmab?focus_kind=trial&focus_value=CT0100"
+    )
+    assert response.ok
+    assert "Focus: trial = CT0100" in page.content()
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert page.locator("[data-therapeutics-enhanced]").count() == 0

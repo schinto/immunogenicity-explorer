@@ -5685,3 +5685,168 @@ def test_producer_focus_references_match_exactly_their_selected_rows() -> None:
     ]
     assert len(empty) == 1
     assert empty[0]["observations"] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a rework (owner option 1, comment 259): independent producer checks
+# with dedicated test-local inputs and literal expectations, one per property
+# that moved out of the browser. Expectations are constants, never derived
+# from the response under test.
+# ---------------------------------------------------------------------------
+
+
+def test_producer_e6_route_identities_are_exact_on_dedicated_rows() -> None:
+    """E6 contrasts are exactly the SC and IV constitutents of one trial."""
+    rows = select_timepoints(
+        [
+            validated_row(
+                1, "Routemab", "PR_R1", trial_id="CT5000", arm="A1", route="Subcutaneous"
+            ),
+            validated_row(2, "Routemab", "PR_R1", trial_id="CT5000", arm="A2", route="Intravenous"),
+            validated_row(
+                3, "Routemab", "PR_R1", trial_id="CT5001", arm="A1", route="Subcutaneous"
+            ),
+        ]
+    )
+    with served(make_snapshot(rows)) as controlled:
+        payload = controlled.get("/therapeutics/routemab/data").json()
+    e6 = payload["panels"]["e6"]
+    assert e6 is not None
+    assert e6["matched_trials"] == 1
+    assert e6["contrasts"] == [
+        {
+            "trial_id": "CT5000",
+            "inn": "Routemab",
+            "ada_target": "Anti-Testmab Antibodies",
+            "sc": [1],
+            "iv": [2],
+            "sc_median_pct": 5.0,
+            "iv_median_pct": 5.0,
+            "difference_pp": 0.0,
+            "all_arms_small": False,
+        }
+    ]
+
+
+def test_producer_e2_timepoint_membership_is_exact_and_cohort_owned() -> None:
+    """E2 keeps every original timepoint of a cohort and nothing else."""
+    rows = select_timepoints(
+        [
+            validated_row(
+                1,
+                "Timemab",
+                "PR_T",
+                trial_id="CT6000",
+                arm="A1",
+                x=5,
+                start_date="2019-01-01",
+            ),
+            validated_row(
+                2,
+                "Timemab",
+                "PR_T",
+                trial_id="CT6000",
+                arm="A1",
+                x=9,
+                start_date="2020-01-01",
+            ),
+            validated_row(
+                3,
+                "Timemab",
+                "PR_T",
+                trial_id="CT6000",
+                arm="A2",
+                start_date="2020-01-01",
+            ),
+        ]
+    )
+    with served(make_snapshot(rows)) as controlled:
+        payload = controlled.get("/therapeutics/timemab/data").json()
+    e2 = payload["panels"]["e2"]
+    assert len(e2["trials"]) == 1
+    trial = e2["trials"][0]
+    assert trial["trial_id"] == "CT6000"
+    memberships = [(cohort["selected"], cohort["timepoints"]) for cohort in trial["cohorts"]]
+    assert memberships == [(2, [1, 2]), (3, [3])]
+    observations = {item["source_index"]: item for item in payload["observations"]}
+    assert observations[1]["cohort_key"] == ["CT6000", "A1", "Anti-Testmab Antibodies"]
+    assert observations[3]["cohort_key"] == ["CT6000", "A2", "Anti-Testmab Antibodies"]
+
+
+def test_producer_focus_entries_are_exact_complete_and_membership_owned() -> None:
+    """Every focus kind lists exactly the selected rows with its own value."""
+    rows = select_timepoints(
+        [
+            validated_row(
+                1,
+                "Focusmab",
+                "PR_F1",
+                trial_id="CT7000",
+                arm="A1",
+                indication="Indication X",
+                route="Subcutaneous",
+                start_date="2019-05-01",
+            ),
+            validated_row(
+                2,
+                "Focusmab",
+                "PR_F2",
+                trial_id="CT7001",
+                arm="A1",
+                indication="Indication Y",
+                route="Intravenous",
+                start_date="2020-05-01",
+            ),
+            validated_row(
+                3,
+                "Focusmab",
+                "",
+                trial_id="CT7000",
+                arm="A2",
+                indication="Indication X",
+                route="Subcutaneous",
+                start_date="2019-05-01",
+            ),
+        ]
+    )
+    with served(make_snapshot(rows)) as controlled:
+        payload = controlled.get("/therapeutics/focusmab/data").json()
+    entries = [
+        (entry["kind"], entry["value"], entry["observations"])
+        for entry in payload["focus"]["entries"]
+    ]
+    assert entries == [
+        ("trial", "CT7000", [1, 3]),
+        ("trial", "CT7001", [2]),
+        ("product", "", [3]),
+        ("product", "PR_F1", [1]),
+        ("product", "PR_F2", [2]),
+        ("indication", "Indication X", [1, 3]),
+        ("indication", "Indication Y", [2]),
+        ("route", "Intravenous", [2]),
+        ("route", "Subcutaneous", [1, 3]),
+        ("year", "2019", [1, 3]),
+        ("year", "2020", [2]),
+    ]
+
+
+def test_producer_reset_and_chip_removal_urls_are_exact_with_mode() -> None:
+    """Reset and each chip removal keep the other nondefault filters and mode."""
+    with served(pair_snapshot()) as controlled:
+        payload = controlled.get(
+            "/therapeutics/pairmab/data"
+            "?product=PR_REF&route=Subcutaneous&year_from=2020&year_to=2020"
+            "&comparison=originator-only"
+        ).json()
+    controls = payload["panels"]["controls"]
+    assert controls["reset_href"] == "/therapeutics/pairmab"
+    removals = {chip["key"]: chip["remove_href"] for chip in controls["chips"]}
+    assert removals == {
+        "product": "/therapeutics/pairmab?route=Subcutaneous&year_from=2020&year_to=2020"
+        "&comparison=originator-only",
+        "route": "/therapeutics/pairmab?product=PR_REF&year_from=2020&year_to=2020"
+        "&comparison=originator-only",
+        "year": (
+            "/therapeutics/pairmab?product=PR_REF&route=Subcutaneous&comparison=originator-only"
+        ),
+    }
