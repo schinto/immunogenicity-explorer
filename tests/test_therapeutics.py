@@ -6486,3 +6486,44 @@ def test_native_range_post_keeps_filters_and_mode_without_helper_keys() -> None:
         )
     for ref in ("3", "4"):
         assert re.search(rf'data-ref="{ref}"[^>]*data-therapeutics-focus-match="true"', html), ref
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 274 finding 2):
+# the exact combined repeated-focus/helper query from review comment 271, on
+# both public routes, as two independent regressions. Existing tests above are
+# read-only controls and are not modified.
+# ---------------------------------------------------------------------------
+
+_COMBINED_FOCUS_HELPER_QUERY = (
+    "focus_kind=year&focus_value=2015..2025&focus_value=2020..2020"
+    "&focus_year_from=2015&focus_year_to=2025"
+)
+
+
+def test_combined_repeated_focus_and_range_helper_query_is_422_on_html() -> None:
+    """The exact mixed GET is rejected by the HTML route, never a 200 page."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        response = controlled.get(f"/therapeutics/yearmab?{_COMBINED_FOCUS_HELPER_QUERY}")
+    assert response.status_code == 422
+    for field in ("focus_year_from", "focus_year_to"):
+        assert f'data-invalid-field="{field}"' in response.text, field
+    assert 'data-invalid-field="focus_value"' not in response.text
+    # Neither repeated focus token nor helper value is echoed back.
+    assert "2015..2025" not in response.text
+    assert "2020..2020" not in response.text
+    assert "2015" not in response.text and "2025" not in response.text
+
+
+def test_combined_repeated_focus_and_range_helper_query_is_422_on_json() -> None:
+    """The exact mixed GET is rejected by the JSON route with named fields."""
+    with served(make_snapshot(_year_range_rows())) as controlled:
+        response = controlled.get(f"/therapeutics/yearmab/data?{_COMBINED_FOCUS_HELPER_QUERY}")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": "invalid_filters",
+        "fields": ["focus_year_from", "focus_year_to"],
+    }
+    assert "2015..2025" not in response.text
+    assert "2020..2020" not in response.text
+    assert "2015" not in response.text and "2025" not in response.text

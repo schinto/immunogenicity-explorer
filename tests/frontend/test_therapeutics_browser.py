@@ -5626,3 +5626,254 @@ def test_same_dataset_version_keeps_native_focus_marks(
     )
     assert page.evaluate("() => history.length") == history
     page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 274 finding 1):
+# real Clear and reapply while the initial request and a Retry request are
+# actually pending, and after a Retry fails. The cases above are read-only
+# controls and are not modified.
+# ---------------------------------------------------------------------------
+
+_FILTERED_FOCUS_FILTERS = (
+    "product=PR_0003&route=Subcutaneous&year_from=2020&year_to=2020&comparison=originator-only"
+)
+_FILTERED_FOCUS_SUFFIX = f"&{_FILTERED_FOCUS_FILTERS}"
+_FILTERED_FOCUS_DETAIL = f"/therapeutics/pairmab?{_FILTERED_FOCUS_FILTERS}"
+_FILTERED_FOCUS_URL = f"{_FILTERED_FOCUS_DETAIL}&focus_kind=trial&focus_value=CT0100"
+
+
+def _assert_filtered_applied_state(page: Any) -> None:
+    """The nondefault scientific filters and E4 mode survive a native action."""
+    assert (
+        page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+        == _FILTERED_FOCUS_FILTERS
+    )
+    assert page.locator("#filter-product").input_value() == "PR_0003"
+    assert page.locator("#filter-route").input_value() == "Subcutaneous"
+    assert page.locator("#filter-year-from").input_value() == "2020"
+    assert page.locator("#filter-year-to").input_value() == "2020"
+    assert page.locator("#filter-comparison-originator-only").is_checked()
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+
+def _assert_filtered_native_focus(page: Any, live_server: str) -> int:
+    """Status, URL, hidden token and exact filtered membership of a focus page."""
+    assert page.url == f"{live_server}{_FILTERED_FOCUS_URL}"
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").first.get_attribute("value") == "trial"
+    assert (
+        page.locator("input[name='focus_applied_value']").first.get_attribute("value") == "CT0100"
+    )
+    _assert_filtered_applied_state(page)
+    matching = _assert_marks_match_server(
+        page, live_server, "trial", "CT0100", suffix=_FILTERED_FOCUS_SUFFIX
+    )
+    assert matching > 0
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    return matching
+
+
+def _assert_filtered_native_clear(page: Any, live_server: str) -> None:
+    """The native Clear page has no focus token or mark but keeps the filters."""
+    assert page.url == f"{live_server}{_FILTERED_FOCUS_DETAIL}"
+    assert "No focus selected." in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").count() == 0
+    assert page.locator("input[name='focus_applied_value']").count() == 0
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    _assert_filtered_applied_state(page)
+
+
+def _abort_held(held: list[Any]) -> None:
+    """Discard every still-held request, tolerating a navigation that ended it."""
+    while held:
+        with contextlib.suppress(Exception):
+            held.pop().abort()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_while_the_initial_data_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The action starts while the first /data request is genuinely pending."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        _assert_filtered_native_focus(page, live_server)
+        assert len(held) == 1
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        # A real Clear is a native GET while the initial request is still held.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert len(held) == 2
+        # Reapply is a real native POST while that document's request is held.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert len(held) == 3
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_while_a_user_retry_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Clear and reapply start while the user-triggered Retry request is held."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts = {"count": 0}
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        )
+        _assert_filtered_native_focus(page, live_server)
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        # Retry is pending: recovery is visible and the request has not failed.
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        assert page.locator("#therapeutic-recovery").is_visible()
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert len(held) == 1
+
+        # A real Clear starts in that pending state and navigates natively.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert len(held) == 2
+
+        # Reapply starts while the new document's initial request is held.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        assert len(held) == 3
+
+        # A successful enhanced load after the native reapply adds no history.
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _wait_enhanced(page)
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_after_a_user_retry_has_failed(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A failed Retry returns to recovery; Clear and reapply remain native."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts = {"count": 0}
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        )
+        _assert_filtered_native_focus(page, live_server)
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert len(held) == 1
+        with contextlib.suppress(Exception):
+            held.pop().abort()
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+            " && document.getElementById('therapeutic-retry')"
+            "?.getAttribute('aria-disabled') === null"
+        )
+        assert page.evaluate("() => history.length") == history
+        _assert_filtered_native_focus(page, live_server)
+
+        # The failure state is the starting state of the real Clear.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
