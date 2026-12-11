@@ -481,22 +481,35 @@ function requiredObservation(byRef: Map<number, Observation>, ref: number): Obse
 
 //: Painted, pointer-transparent ordinals over the E3 bars. HTML labels avoid
 //: the SVG-text intrinsic-clipping signal of the shared layout gate and make the
-//: bar-to-control association visible without a hover.
+//: bar-to-control association visible without a hover. Labels are packed into
+//: extra rows when the bars are too dense for one, so a 40-cohort chart at phone
+//: width never paints two ordinals on top of each other.
 function addBarOrdinals(host: HTMLElement, chart: ECharts, count: number): void {
   for (const stale of host.querySelectorAll(".chart-bar-ordinal")) stale.remove();
   if (count === 0) return;
   const width = chart.getWidth();
   const height = chart.getHeight();
+  const rowRightEdges: number[] = [];
   for (let index = 0; index < count; index += 1) {
+    const text = String(index + 1);
+    const labelWidth = text.length * 6 + 2;
+    const centre = ((index + 0.5) * width) / count;
+    const maxLeft = Math.max(0.5, width - labelWidth - 0.5);
+    const left = Math.min(Math.max(0.5, centre - labelWidth / 2), maxLeft);
+    let row = rowRightEdges.findIndex((right) => right + 2 <= left);
+    if (row === -1) {
+      row = rowRightEdges.length;
+      rowRightEdges.push(0);
+    }
+    rowRightEdges[row] = left + labelWidth;
     const ordinal = document.createElement("span");
     ordinal.className = "chart-bar-ordinal";
     ordinal.setAttribute("aria-hidden", "true");
-    ordinal.textContent = String(index + 1);
+    ordinal.textContent = text;
     ordinal.style.cssText = [
       "position:absolute",
-      `left:${((index + 0.5) * width) / count}px`,
-      `top:${height - 16}px`,
-      "transform:translateX(-50%)",
+      `left:${left}px`,
+      `top:${height - 16 - row * 12}px`,
       "font-size:10px",
       "line-height:1",
       `color:${chartTextColor()}`,
@@ -520,6 +533,70 @@ function describeBars(
     )
     .join("; ");
   host.setAttribute("aria-label", `${base}. Bars left to right: ${key}`);
+}
+
+type E5SeriesEntry = {
+  category: { key: string; label: string; observations: number[]; cohorts: number };
+  observed: Observation[];
+  values: number[][];
+};
+
+//: Painted point ordinals over the E5 scatter marks. The same ordinal labels the
+//: persistent detail control, so a reader can pair a dot with its cohort detail
+//: without hovering; the full mapping is also in the chart's accessible name.
+function addPointLabels(
+  host: HTMLElement,
+  chart: ECharts,
+  series: E5SeriesEntry[],
+): void {
+  for (const stale of host.querySelectorAll(".chart-point-label")) stale.remove();
+  const width = chart.getWidth();
+  const height = chart.getHeight();
+  let ordinal = 0;
+  series.forEach((entry, seriesIndex) => {
+    entry.values.forEach((value) => {
+      ordinal += 1;
+      const pixel = chart.convertToPixel({ seriesIndex }, value) as number[] | undefined;
+      if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
+      const label = document.createElement("span");
+      label.className = "chart-point-label";
+      label.dataset.point = String(ordinal);
+      label.setAttribute("aria-hidden", "true");
+      label.textContent = String(ordinal);
+      const left = Math.min(Math.max(1, pixel[0] - 5), Math.max(1, width - 13));
+      const top = Math.min(Math.max(1, pixel[1] - 16), Math.max(1, height - 12));
+      label.style.cssText = [
+        "position:absolute",
+        `left:${left}px`,
+        `top:${top}px`,
+        "font-size:10px",
+        "line-height:1",
+        `color:${chartTextColor()}`,
+        "pointer-events:none",
+      ].join(";");
+      host.append(label);
+    });
+  });
+}
+
+function describePoints(
+  data: TherapeuticData,
+  host: HTMLElement,
+  series: E5SeriesEntry[],
+): void {
+  const base = host.dataset.baseAriaLabel ?? host.getAttribute("aria-label") ?? "";
+  host.dataset.baseAriaLabel = base;
+  const parts: string[] = [];
+  let ordinal = 0;
+  for (const entry of series) {
+    for (const observation of entry.observed) {
+      ordinal += 1;
+      parts.push(
+        `Point ${ordinal}: ${cohortIdentity(data, observation)} in ${entry.category.label}`,
+      );
+    }
+  }
+  host.setAttribute("aria-label", `${base}. Points by marker: ${parts.join("; ")}`);
 }
 
 function renderCharts(data: TherapeuticData): void {
@@ -618,6 +695,8 @@ function renderCharts(data: TherapeuticData): void {
         refs: observed.map((observation) => observation.source_index),
       })),
     );
+    addPointLabels(e5, chart, seriesData);
+    describePoints(data, e5, seriesData);
     chart.on("click", (params: { seriesName?: string }) => {
       const category = categories.find((item) => item.label === params.seriesName);
       if (category) applyFocus("indication", category.key);
@@ -671,7 +750,11 @@ function detailPairs(
   full = true,
 ): [string, string][] {
   const trial = observation.trial_id ?? trialByRef(data).get(observation.source_index) ?? "Not reported";
-  const arm = observation.arm_description ?? observation.cohort_key?.[1] ?? "Not reported";
+  // The source arm ID and the arm description are distinct table values: the
+  // cohort column shows the id while the details list the description. Keeping
+  // both means a reader can match the table even when they differ.
+  const arm = observation.cohort_key?.[1] ?? "Not reported";
+  const armDescription = observation.arm_description ?? "Not reported";
   const target = observation.cohort_key?.[2] ?? "Not reported";
   const bounds = observation.wilson95_pct;
   const nab = observation.nab;
@@ -692,6 +775,7 @@ function detailPairs(
     ["Trial", trial],
     ["Trial start date", textOrNotReported(observation.trial_start_date)],
     ["Arm", arm],
+    ["Arm description", armDescription],
     ["ADA target", target],
     [
       "Partition",
@@ -796,10 +880,22 @@ function previewTooltip(
   formatter: (params: unknown) => string,
 ): Record<string, unknown> {
   const dark = prefersDarkScheme();
+  // A tooltip is enterable only for a fine pointer. On a touch screen the
+  // pointer cannot rest on the surface, and letting it swallow taps would put
+  // the persistent detail controls underneath it out of reach.
+  const finePointer =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches;
   return {
     renderMode: "html",
     confine: false,
     trigger: "item",
+    // A preview can carry more clinical context than the window is tall. The
+    // pointer may enter the tooltip so it can scroll its own overflow, and the
+    // tooltip is capped to the viewport with an internal scroll range instead of
+    // being clipped at the bottom edge.
+    enterable: finePointer,
+    transitionDuration: 0,
     className: "chart-preview-tooltip",
     backgroundColor: dark ? "#1b2a3a" : "#ffffff",
     borderColor: dark ? "#5d7c95" : "#c9d4de",
@@ -807,7 +903,11 @@ function previewTooltip(
     padding: 8,
     textStyle: { color: dark ? "#edf5fc" : "#17283a", fontSize: 12 },
     extraCssText:
-      "position:fixed;white-space:normal;word-break:break-word;max-width:min(520px,calc(100vw - 16px));line-height:1.3;",
+      "position:fixed;box-sizing:border-box;white-space:normal;word-break:break-word;max-width:min(520px,calc(100vw - 16px));max-height:calc(100vh - 16px);" +
+      (finePointer
+        ? "overflow-y:auto;overscroll-behavior:contain;pointer-events:auto;"
+        : "") +
+      "line-height:1.3;",
     // A fixed tooltip is clamped to the viewport, so every line stays painted
     // even when the chart itself sits at the edge of the screen.
     position: (
@@ -927,6 +1027,21 @@ function renderChartSelectors(data: TherapeuticData): void {
   };
   const byRef = observationByRef(data);
   const represented = new Set(data.observations.map((observation) => observation.source_index));
+  // The point ordinal of every plotted E5 mark, in the same series/data order the
+  // chart paints. The category detail controls use it so a visible dot and its
+  // keyboard/touch control share one name without hovering.
+  const pointOrdinals = new Map<number, number[]>();
+  let pointOrdinal = 0;
+  for (const category of data.panels.e5?.categories ?? []) {
+    for (const ref of category.observations) {
+      const observation = byRef.get(ref);
+      if (!observation || observation.n === null || observation.rate_pct === null) continue;
+      pointOrdinal += 1;
+      const ordinals = pointOrdinals.get(ref) ?? [];
+      ordinals.push(pointOrdinal);
+      pointOrdinals.set(ref, ordinals);
+    }
+  }
   for (const category of data.panels.e5?.categories ?? []) {
     const item = document.createElement("li");
     add("indication", category.key, `Focus indication ${category.label}`, item);
@@ -935,11 +1050,12 @@ function renderChartSelectors(data: TherapeuticData): void {
     for (const ref of category.observations) {
       const observation = byRef.get(ref);
       if (observation) {
-        addDetails(
-          item,
-          observation,
-          `Details cohort ${observation.source_index}: ${cohortIdentity(data, observation)} in ${category.label}`,
-        );
+        const point = pointOrdinals.get(ref)?.shift();
+        const label =
+          point === undefined
+            ? `Details cohort ${observation.source_index}: ${cohortIdentity(data, observation)} in ${category.label}`
+            : `Details point ${point}: cohort ${observation.source_index}: ${cohortIdentity(data, observation)} in ${category.label}`;
+        addDetails(item, observation, label);
       }
     }
     if (item.childElementCount) list.append(item);

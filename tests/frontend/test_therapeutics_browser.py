@@ -8381,8 +8381,11 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
             "Indication": "Cancer and neoplasms",
             "Indication description": "Solid tumour cohort",
             "Route": "Subcutaneous",
+            "Source discrepancy": "Not flagged",
             "Trial": "CT7001",
-            "Arm": R3_TOKENS_ARM,
+            "Trial start date": "2024-01-15",
+            "Arm": "A1",
+            "Arm description": R3_TOKENS_ARM,
             "ADA target": "Anti-Testmab Antibodies",
             "Partition": "Therapeutic exposed",
             "Selected timepoint": R3_TOKENS_TIMEPOINT,
@@ -8419,8 +8422,11 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
             "Trade name": R3_TOKENS_TRADE,
             "Indication": "Cancer and neoplasms",
             "Route": "Subcutaneous",
+            "Source discrepancy": "Not flagged",
             "Trial": "CT7002",
+            "Trial start date": "2010-05-01",
             "Arm": "A2",
+            "Arm description": "A2",
             "Partition": "Therapeutic exposed",
             "Selected timepoint": "Week 24",
             "Patient population": R3_TOKENS_POPULATION,
@@ -8502,5 +8508,999 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
         assert page.locator("#stub-destination").inner_text() == "STUB SOURCE"
         assert requests == [R3_SOURCE_HREF_1], requests
         assert loopback_guard.blocked == [], loopback_guard.blocked
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 290). The oracle is this module's own raw source
+# input projected by the real producer; never the payload or the rendered node
+# under test.
+# ---------------------------------------------------------------------------
+
+LONG_PROSE_INDICATION = (
+    "Adults with histologically confirmed advanced or metastatic solid tumours who had "
+    "progressed during or after at least one prior systemic therapy and were enrolled in "
+    "the open-label extension phase of the programme at participating sites"
+)
+LONG_PROSE_POPULATION = (
+    "Adults aged 18 years or older with measurable disease per RECIST version 1.1 and an "
+    "Eastern Cooperative Oncology Group performance status of zero or one who had received "
+    "no more than two prior lines of therapy for advanced disease"
+)
+LONG_PROSE_DOSE = (
+    "A fixed dose of 400 mg administered as an intravenous infusion over approximately 60 "
+    "minutes on day one of every treatment cycle, with premedication according to local "
+    "institutional practice and no dose reduction permitted below 200 mg"
+)
+LONG_PROSE_SCHEDULE = (
+    "Every three weeks for the first four cycles followed by every four weeks until "
+    "documented disease progression, unacceptable toxicity, withdrawal of consent or the "
+    "end of the study, whichever occurred first"
+)
+LONG_PROSE_COMEDICATION = (
+    "Concomitant corticosteroids up to 10 mg prednisone equivalent per day, methotrexate, "
+    "and supportive care including antiemetics and granulocyte colony stimulating factor "
+    "were permitted and recorded in the case report form"
+)
+LONG_PROSE_ASSAY = (
+    "A validated electrochemiluminescent bridging immunoassay was used to screen and confirm "
+    "anti-drug antibodies, with acid dissociation for drug tolerance and a tiered confirmatory "
+    "and titre strategy at a central laboratory"
+)
+LONG_PROSE_SENSITIVITY = (
+    "The assay sensitivity was 1.2 ng/mL in the presence of 500 ng/mL of drug and the "
+    "drug tolerance was confirmed at 100 micrograms per millilitre across three independent "
+    "validation runs at the central laboratory"
+)
+LONG_PROSE_DETECTION = (
+    "Yes, neutralising antibodies were detected in the confirmatory assay and reported "
+    "against the validated cut point for the tiered neutralisation method used at the "
+    "central laboratory throughout the study"
+)
+LONG_PROSE_PK = (
+    "Antibodies were associated with an increased clearance of the therapeutic protein and a "
+    "reduction in the observed trough concentration relative to antibody negative participants "
+    "during the maintenance phase of treatment"
+)
+LONG_PROSE_EFFICACY = (
+    "No consistent effect on progression free survival or overall response rate was observed "
+    "among antibody positive participants when compared with antibody negative participants in "
+    "the same treatment arm"
+)
+LONG_PROSE_EXTRA = {
+    "Disease Indication Description": LONG_PROSE_INDICATION,
+    "Patient Population": LONG_PROSE_POPULATION,
+    "Dosing Description": LONG_PROSE_DOSE,
+    "Therapeutic Dosing Schedule Description": LONG_PROSE_SCHEDULE,
+    "Co-administered drugs": LONG_PROSE_COMEDICATION,
+    "ADA detection assay used": LONG_PROSE_ASSAY,
+    "ADA assay sensitivity or calculation": LONG_PROSE_SENSITIVITY,
+    "nADAs detected": LONG_PROSE_DETECTION,
+    "ADA interpreted to impact PK": LONG_PROSE_PK,
+    "ADA interpreted to impact Efficacy": LONG_PROSE_EFFICACY,
+    "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+    "Number of patients analyzed for nADA": "40",
+    "Number of patients with nADAs": "6",
+    "Frequency nADA+ patients reported": "15.0",
+    "Number of patients analyzed for ADA titers": "12",
+    "Average ADA titers": "<10",
+    "Number of patients analyzed for nADAs titers": "8",
+    "Average nADA's titers": "20",
+}
+
+
+def chart_long_prose_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Two ordinary cohorts whose full clinical context is taller than a phone."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Prosemba",
+            "PR_L1",
+            trial="CT7401",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2021-03-01",
+            extra={
+                **LONG_PROSE_EXTRA,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000901",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Prosemba",
+            "PR_L1",
+            trial="CT7402",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2019-06-01",
+            extra={
+                **LONG_PROSE_EXTRA,
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000902",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_L1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_long_prose_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the long clinical prose rows through the real routes."""
+    return chart_long_prose_source(tmp_path, monkeypatch)
+
+
+def chart_arm_split_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One cohort with a distinct arm id/description and one without a description."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Armsplitta",
+            "PR_M1",
+            trial="CT7301",
+            arm="A1",
+            x=10,
+            n=50,
+            start="2021-01-01",
+            extra={
+                "Trial Arm Description": "Cohort one (biologic-naive arm)",
+                "Trial Arm Timepoint Description": "Day 28",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000731",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Armsplitta",
+            "PR_M1",
+            trial="CT7302",
+            arm="A2",
+            x=5,
+            n=40,
+            start="2020-01-01",
+            extra={
+                "Disease Indication Category": "Infections and infestations",
+                "Trial Arm Timepoint Description": "Week 12",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000732",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_M1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_arm_split_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the arm id/description rows through the real routes."""
+    return chart_arm_split_source(tmp_path, monkeypatch)
+
+
+DENSE_COHORTS = 40
+
+
+def _dense_counts(index: int) -> tuple[int, int]:
+    return (index % 10) + 1, 50 + index
+
+
+def chart_dense_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Forty exposed cohorts in one indication, ordered by trial start date."""
+    clinical = []
+    for index in range(1, DENSE_COHORTS + 1):
+        x, n = _dense_counts(index)
+        clinical.append(
+            _raw_clinical_row(
+                index,
+                "Densemba",
+                "PR_D1",
+                trial=f"CT8{index:03d}",
+                arm="A1",
+                x=x,
+                n=n,
+                start=f"{1999 + index}-01-01",
+                extra={
+                    "Trial Arm Timepoint Description": "Day 28",
+                    "Trial External Source": "Clinicaltrials.gov",
+                    "External Source Identifier": f"NCT9{index:07d}",
+                },
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_D1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_dense_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the forty-cohort dense source rows through the real routes."""
+    return chart_dense_source(tmp_path, monkeypatch)
+
+
+def chart_composite_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One fully reported and one mostly missing composite contributor."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Composita",
+            "PR_C1",
+            trial="CT7201",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2021-02-03",
+            extra={
+                "Trial Arm Description": "Cohort one (biologic-naive arm)",
+                "Trial Arm Timepoint Description": "Day 28 (± 2 days)",
+                "Disease Indication Description": "Solid tumour cohort",
+                "Patient Population": "Adults with solid tumours",
+                "Dosing Description": "40 mg weekly",
+                "Therapeutic Dosing Schedule Description": "Every 2 weeks",
+                "Co-administered drugs": "Methotrexate",
+                "ADA detection assay used": "ELISA screen",
+                "ADA assay sensitivity or calculation": "0.5 ng/mL",
+                "Frequency of ADA+ patients": "15.0",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": "Yes",
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "Number of patients analyzed for nADAs titers": "8",
+                "Average nADA's titers": "20",
+                "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+                "ADA interpreted to impact PK": "Yes",
+                "ADA interpreted to impact Efficacy": "No",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000601",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Composita",
+            "PR_C1",
+            trial="CT7202",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2019-05-06",
+            extra={
+                "Trial Arm Timepoint Description": "Week 24",
+                "Frequency of ADA+ patients": "4.0",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000602",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Composita",
+            "PR_C1",
+            trial="CT7203",
+            arm="A3",
+            x=2,
+            n=20,
+            start="2022-07-08",
+            extra={
+                "Disease Indication Category": "Infections and infestations",
+                "Trial Arm Timepoint Description": "Week 8",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000603",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_C1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_composite_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the composite contributor rows through the real routes."""
+    return chart_composite_source(tmp_path, monkeypatch)
+
+
+def _profile_page_at(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    scheme: str,
+    viewport: dict[str, int],
+) -> Any:
+    """Open one named engine at an exact CSS viewport for the chart scenarios."""
+    engine = request.getfixturevalue("webkit_browser") if profile == "iphone-webkit" else browser
+    return page_for(engine, open_page, scheme, viewport=viewport)
+
+
+def _preview_geometry(page: Any, selector: str) -> dict[str, Any]:
+    """Measure the painted preview surface and its scroll range."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const content = chart ? chart.querySelector('.chart-preview') : null;
+            // The scroll range lives on the ECharts tooltip container that holds
+            // the preview block, not on the content block itself.
+            const tooltip = content ? content.parentElement : null;
+            if (!tooltip) return { error: 'no .chart-preview',
+                viewport: { w: innerWidth, h: innerHeight } };
+            const rect = tooltip.getBoundingClientRect();
+            return {
+                viewport: { w: innerWidth, h: innerHeight },
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                width: rect.width, height: rect.height,
+                clientHeight: tooltip.clientHeight,
+                scrollHeight: tooltip.scrollHeight,
+                scrollTop: tooltip.scrollTop,
+                display: getComputedStyle(tooltip).display,
+                visibility: getComputedStyle(tooltip).visibility,
+                opacity: getComputedStyle(tooltip).opacity,
+            };
+        }""",
+        selector,
+    )
+
+
+def _preview_line_rect(page: Any, selector: str, label: str) -> dict[str, Any] | None:
+    """The painted rectangle and text of one labeled preview line."""
+    return page.evaluate(
+        """([selector, label]) => {
+            const tooltip = document.querySelector(selector + ' .chart-preview');
+            if (!tooltip) return null;
+            const line = [...tooltip.querySelectorAll('[data-preview-label]')]
+                .find((node) => node.getAttribute('data-preview-label') === label);
+            if (!line) return null;
+            const rect = line.getBoundingClientRect();
+            return {
+                text: line.textContent || '',
+                visible: !!(rect.width && rect.height),
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+            };
+        }""",
+        [selector, label],
+    )
+
+
+def _scroll_preview_until_painted(page: Any, selector: str, label: str) -> dict[str, Any]:
+    """Enter the painted preview and wheel until `label` lies inside the viewport."""
+    geometry = _preview_geometry(page, selector)
+    assert "error" not in geometry, geometry
+    # Enter the tooltip the way a reader would: move the pointer onto it. ECharts
+    # `enterable` keeps it open while the pointer is over its own surface.
+    page.mouse.move(geometry["left"] + min(24, geometry["width"] / 2), geometry["top"] + 12)
+    for _ in range(40):
+        line = _preview_line_rect(page, selector, label)
+        assert line is not None, f"{selector}: no preview line {label!r}"
+        viewport = _preview_geometry(page, selector)["viewport"]
+        if line["visible"] and line["top"] >= 0 and line["bottom"] <= viewport["h"]:
+            return line
+        page.mouse.wheel(0, 200)
+    raise AssertionError(f"{selector}: wheel never painted {label!r} inside the viewport")
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_over_height_preview_is_reachable_from_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_long_prose_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(a): ordinary long prose at 390x844 keeps its lower facts reachable."""
+    page = _profile_page_at(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        {"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/prosemba", wait_until="load")
+        _wait_enhanced(page)
+        height = page.evaluate("() => innerHeight")
+        assert height == 844
+
+        for selector, index in (("#chart-e3", 1), ("#chart-e5", 1)):
+            page.goto(f"{live_server}/therapeutics/prosemba", wait_until="load")
+            _wait_enhanced(page)
+            marks = _tag_chart_marks(page, selector)
+            assert marks == 2, (selector, marks)
+            _hover_chart_mark(page, selector, index, "12 / 90")
+            geometry = _preview_geometry(page, selector)
+            assert "error" not in geometry, geometry
+            # The preview is taller than its own capped surface, which is the
+            # counterexample: without a scroll range the lower facts would be
+            # painted past the bottom of the window and be unreadable.
+            assert geometry["scrollHeight"] > geometry["clientHeight"] + 4, geometry
+            assert geometry["bottom"] <= geometry["viewport"]["h"] + 0.5, geometry
+
+            pk = _scroll_preview_until_painted(page, selector, "PK impact classification")
+            assert "Inconclusive" in pk["text"], pk
+            source = _scroll_preview_until_painted(page, selector, "Source link")
+            assert "https://clinicaltrials.gov/study/NCT00000901" in source["text"], source
+            # Scrolling the preview left the surface itself asserted in place.
+            assert _preview_geometry(page, selector)["display"] != "none"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_over_height_committed_preview_scrolls_on_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(a): the committed token fixture at 390x600 stays reachable."""
+    page = _profile_page_at(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        {"width": 390, "height": 600},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.evaluate("() => innerHeight") == 600
+
+        for selector, index, href in (
+            ("#chart-e3", 2, R3_SOURCE_HREF_1),
+            ("#chart-e5", 1, R3_SOURCE_HREF_1),
+        ):
+            page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, selector) == 3
+            _hover_chart_mark(page, selector, index, "12 / 90")
+            geometry = _preview_geometry(page, selector)
+            assert "error" not in geometry, geometry
+            assert geometry["scrollHeight"] > geometry["clientHeight"] + 4, geometry
+            assert geometry["bottom"] <= geometry["viewport"]["h"] + 0.5, geometry
+            pk = _scroll_preview_until_painted(page, selector, "PK impact source text")
+            assert R3_TOKENS_PK in pk["text"], pk
+            source = _scroll_preview_until_painted(page, selector, "Source link")
+            assert href in source["text"], source
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_preview_and_detail_keep_the_source_arm_id_and_description(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_arm_split_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(b): the arm ID and the distinct arm description stay separate."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/armsplitta", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == 2
+        # The accessible table keeps the same two values.
+        table = page.locator("#panel-e2").inner_text()
+        assert "CT7301 / A1 /" in table, table
+        # The native source-context list keeps the description beside that id.
+        assert "Cohort one (biologic-naive arm)" in (page.locator("#panel-e2").text_content() or "")
+
+        expected = {
+            0: ("A2", "Not reported"),
+            1: ("A1", "Cohort one (biologic-naive arm)"),
+        }
+        for index, (arm, description) in expected.items():
+            page.goto(f"{live_server}/therapeutics/armsplitta", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, "#chart-e3") == 2
+            _hover_chart_mark(page, "#chart-e3", index, arm)
+            preview = page.locator("#chart-e3 .chart-preview").inner_text()
+            assert f"Arm: {arm}" in preview, (index, preview)
+            assert f"Arm description: {description}" in preview, (index, preview)
+            # Reading the id must not be satisfied by the description alone.
+            if description != "Not reported":
+                assert f"Arm: {description}" not in preview, preview
+
+        for index, (arm, description) in expected.items():
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {index + 1}",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            pairs = page.evaluate(
+                """() => {
+                    const list = document.querySelector('#chart-detail-body');
+                    const terms = [...list.querySelectorAll('dt')].map((n) => n.textContent || '');
+                    const values = [...list.querySelectorAll('dd')].map((n) => n.textContent || '');
+                    return Object.fromEntries(terms.map((term, index) => [term, values[index]]));
+                }"""
+            )
+            assert pairs.get("Arm") == arm, (index, pairs)
+            assert pairs.get("Arm description") == description, (index, pairs)
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _point_label_geometry(page: Any, selector: str) -> list[dict[str, Any]]:
+    """Every painted point label with its center and owning chart rectangle."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-point-label')].map((node) => {
+                const box = node.getBoundingClientRect();
+                return {
+                    text: node.textContent || '',
+                    centerX: box.x + box.width / 2,
+                    centerY: box.y + box.height / 2,
+                    width: box.width, height: box.height,
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    insideChart: box.left >= chartBox.left - 0.5
+                        && box.right <= chartBox.right + 0.5
+                        && box.top >= chartBox.top - 0.5
+                        && box.bottom <= chartBox.bottom + 0.5,
+                    insideViewport: box.left >= 0 && box.right <= innerWidth
+                        && box.top >= 0 && box.bottom <= innerHeight,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                };
+            });
+        }""",
+        selector,
+    )
+
+
+def _marker_centers(page: Any, selector: str) -> list[tuple[float, float, float, float]]:
+    """The plotted SVG marks with their center and size."""
+    return page.evaluate(
+        """(selector) => [...document.querySelectorAll(selector + ' svg path')]
+            .map((element) => element.getBoundingClientRect())
+            .filter((box) => box.width > 2 && box.height > 2
+                && box.width < 800 && box.height < 120)
+            .map((box) => [box.x + box.width / 2, box.y + box.height / 2,
+                box.width, box.height])""",
+        selector,
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_every_e5_mark_maps_to_a_named_detail_without_hover(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(c): the sparse E5 scatter marks are visibly and accessibly named."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == 3
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        labels = _point_label_geometry(page, "#chart-e5")
+        assert [item["text"] for item in labels] == ["1", "2", "3"], labels
+        for item in labels:
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
+
+        # Every painted mark has a visible ordinal at its own coordinates.
+        markers = _marker_centers(page, "#chart-e5")
+        assert len(markers) == 3, markers
+        for item in labels:
+            distances = [
+                ((item["centerX"] - x) ** 2 + (item["centerY"] - y) ** 2) ** 0.5
+                for x, y, _, _ in markers
+            ]
+            assert min(distances) <= 22, (item, markers)
+
+        expected = {
+            # E5 keeps the producer's chronological cohort order inside each
+            # indication category, not source-reference order.
+            1: ("CT7002", "4 / 50", 2),
+            2: ("CT7001", "12 / 90", 1),
+            3: ("CT7003", "7 / 100", 3),
+        }
+        aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+        controls = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => ({text: button.textContent || '',
+                    ref: button.getAttribute('data-chart-details')}))
+                .filter((item) => item.text.startsWith('Details point '))"""
+        )
+        assert len(controls) == 3, controls
+        for point, (trial, counts, ref) in expected.items():
+            assert f"Point {point}:" in aria, aria
+            assert trial in aria and counts in aria, aria
+            matches = [
+                item for item in controls if item["text"].startswith(f"Details point {point}:")
+            ]
+            assert len(matches) == 1, (point, controls)
+            assert matches[0]["text"].find(trial) >= 0 and counts in matches[0]["text"], matches
+            assert int(matches[0]["ref"]) == ref, matches
+
+        # The hovered mark, its painted ordinal and its control must agree.
+        mark_index = _hover_chart_mark_with(page, "#chart-e5", 3, "CT7002")
+        preview = page.locator("#chart-e5 .chart-preview").inner_text()
+        assert "12 / 90" not in preview and "4 / 50" in preview, preview
+        center = page.evaluate(
+            """(index) => {
+                const box = document.querySelector(
+                    '#chart-e5 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                return [box.x + box.width / 2, box.y + box.height / 2];
+            }""",
+            mark_index,
+        )
+        label = min(
+            labels,
+            key=lambda item: (
+                (item["centerX"] - center[0]) ** 2 + (item["centerY"] - center[1]) ** 2
+            ),
+        )
+        assert label["text"] == "1", (mark_index, center, label, markers)
+
+        button = page.locator(
+            "#chart-selectors button[data-chart-details]",
+            has_text="Details point 1:",
+        ).first
+        box = button.bounding_box()
+        assert box is not None and box["width"] >= 44 and box["height"] >= 44
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_visible()
+        body = page.locator("#chart-detail-body").inner_text()
+        assert "CT7002" in body and "4 / 50" in body, body
+        closer = page.locator("#chart-detail-close")
+        if touch:
+            closer.tap()
+        else:
+            closer.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_dense_e3_ordinals_and_controls_stay_unambiguous(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_dense_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(c): forty bars at 390x844 keep distinct ordinals and controls."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/densemba", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == DENSE_COHORTS
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+
+        ordinals = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                .map((node) => node.textContent)"""
+        )
+        assert ordinals == [str(index) for index in range(1, DENSE_COHORTS + 1)], ordinals
+        geometry = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#chart-e3').getBoundingClientRect();
+                return [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                    .map((node) => {
+                        const box = node.getBoundingClientRect();
+                        return {
+                            text: node.textContent,
+                            left: box.left, right: box.right, top: box.top, bottom: box.bottom,
+                            width: box.width, height: box.height,
+                            insideChart: box.left >= chart.left - 0.5
+                                && box.right <= chart.right + 0.5
+                                && box.top >= chart.top - 0.5
+                                && box.bottom <= chart.bottom + 0.5,
+                            insideViewport: box.left >= 0 && box.right <= innerWidth
+                                && box.top >= 0 && box.bottom <= innerHeight,
+                            display: getComputedStyle(node).display,
+                            visibility: getComputedStyle(node).visibility,
+                        };
+                    });
+            }"""
+        )
+        for index, item in enumerate(geometry):
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
+            # The ordinal sits over its own bar, in the visual bar order.
+            bar = page.evaluate(
+                """(index) => {
+                    const box = document.querySelector(
+                        '#chart-e3 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                    return { left: box.left, right: box.right };
+                }""",
+                index,
+            )
+            centre = (item["left"] + item["right"]) / 2
+            assert bar["left"] - 6 <= centre <= bar["right"] + 6, (index, item, bar)
+            for other in geometry[index + 1 :]:
+                overlaps = (
+                    item["left"] < other["right"] - 0.5
+                    and other["left"] < item["right"] - 0.5
+                    and item["top"] < other["bottom"] - 0.5
+                    and other["top"] < item["bottom"] - 0.5
+                )
+                assert not overlaps, (item, other)
+
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == DENSE_COHORTS, labels
+        for index in range(DENSE_COHORTS):
+            x, n = _dense_counts(index + 1)
+            assert labels[index].startswith(f"Details bar {index + 1}"), labels[index]
+            assert f"CT8{index + 1:03d}" in labels[index], labels[index]
+            assert f"{x} / {n}" in labels[index], labels[index]
+
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {bar}:",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.locator("#chart-detail-body").inner_text()
+            assert f"CT8{bar:03d}" in body and f"{x} / {n}" in body, (bar, body)
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _composite_expected() -> dict[int, dict[str, str]]:
+    """The exact contributor facts this module wrote into the raw source rows."""
+    return {
+        1: {
+            "Product ID": "PR_C1",
+            "Trade name": "Composita brand",
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Solid tumour cohort",
+            "Route": "Subcutaneous",
+            "Source discrepancy": "Source 15.00%; difference 1.67 pp",
+            "Trial": "CT7201",
+            "Trial start date": "2021-02-03",
+            "Arm": "A1",
+            "Arm description": "Cohort one (biologic-naive arm)",
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Patient population": "Adults with solid tumours",
+            "Dose": "40 mg weekly",
+            "Schedule": "Every 2 weeks",
+            "Co-administered drugs": "Methotrexate",
+            "ADA assay used": "ELISA screen",
+            "Assay sensitivity or calculation": "0.5 ng/mL",
+            "Selected timepoint": "Day 28 (± 2 days)",
+            "ADA x / n": "12 / 90",
+            "ADA frequency at a timepoint": "13.33%",
+            "Wilson 95%": _wilson_text(12, 90),
+            "Assay reporting": "reported",
+            "NAb reporting": "reported",
+            "NAb x / n": "6 / 40",
+            "NAb source percentage": "15.00%",
+            "NAb detection": "Yes",
+            "ADA titer reporting": "reported",
+            "ADA titer denominator": "12",
+            "ADA titer average": "<10",
+            "NAb titer reporting": "reported",
+            "NAb titer denominator": "8",
+            "NAb titer average": "20",
+            "Hypersensitivity reporting": "reported",
+            "Hypersensitivity source percentage": "3.00%",
+            "PK impact classification": "Documented",
+            "PK impact source text": "Yes",
+            "Efficacy impact classification": "Investigated without effect",
+            "Efficacy impact source text": "No",
+            "Source": "Clinicaltrials.gov",
+            "Source identifier": "NCT00000601",
+        },
+        2: {
+            "Product ID": "PR_C1",
+            "Trade name": "Composita brand",
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Not reported",
+            "Route": "Subcutaneous",
+            "Source discrepancy": "Source 4.00%; difference 4.00 pp",
+            "Trial": "CT7202",
+            "Trial start date": "2019-05-06",
+            "Arm": "A2",
+            "Arm description": "Not reported",
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Patient population": "Not reported",
+            "Dose": "Not reported",
+            "Schedule": "Not reported",
+            "Co-administered drugs": "Not reported",
+            "ADA assay used": "Not reported",
+            "Assay sensitivity or calculation": "Not reported",
+            "Selected timepoint": "Week 24",
+            "ADA x / n": "4 / 50",
+            "ADA frequency at a timepoint": "8.00%",
+            "Wilson 95%": _wilson_text(4, 50),
+            "Assay reporting": "not_reported",
+            "NAb reporting": "not_reported",
+            "NAb x / n": "unavailable / unavailable",
+            "NAb source percentage": "unavailable",
+            "NAb detection": "Not reported",
+            "ADA titer reporting": "not_reported",
+            "ADA titer denominator": "unavailable",
+            "ADA titer average": "Not reported",
+            "NAb titer reporting": "not_reported",
+            "NAb titer denominator": "unavailable",
+            "NAb titer average": "Not reported",
+            "Hypersensitivity reporting": "not_reported",
+            "Hypersensitivity source percentage": "unavailable",
+            "PK impact classification": "Not reported",
+            "PK impact source text": "Not reported",
+            "Efficacy impact classification": "Not reported",
+            "Efficacy impact source text": "Not reported",
+            "Source": "Clinicaltrials.gov",
+            "Source identifier": "NCT00000602",
+        },
+    }
+
+
+def _composite_pair_mismatches(actual: dict[str, str], expected: dict[str, str]) -> list[str]:
+    """Every field whose rendered value differs from the fixture-derived value."""
+    return [
+        f"{label}: rendered {actual.get(label)!r} != expected {value!r}"
+        for label, value in expected.items()
+        if actual.get(label) != value
+    ]
+
+
+def test_composite_assertion_detects_each_independent_omission() -> None:
+    """The field-by-field check fails for a missing or altered contributor value."""
+    for ref, expected in _composite_expected().items():
+        assert _composite_pair_mismatches(dict(expected), expected) == []
+        for label in expected:
+            omitted = dict(expected)
+            del omitted[label]
+            assert _composite_pair_mismatches(omitted, expected), (ref, label)
+            altered = dict(expected)
+            altered[label] = "not the source value"
+            assert _composite_pair_mismatches(altered, expected), (ref, label)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_each_composite_contributor_exposes_every_source_field(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_composite_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(d): both E5 contributors are checked field by field."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/composita", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == 3
+        expected = _composite_expected()
+
+        for ref, fields in ((2, expected[2]), (1, expected[1])):
+            page.goto(f"{live_server}/therapeutics/composita", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, "#chart-e5") == 3
+            _hover_chart_mark(page, "#chart-e5", 2 if ref == 1 else 1, fields["ADA x / n"])
+            preview = page.locator("#chart-e5").inner_text()
+            for label, value in fields.items():
+                assert f"{label}: {value}" in preview, (ref, label, value, preview)
+
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"cohort {ref}:",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.evaluate(
+                """() => {
+                    const list = document.querySelector('#chart-detail-body');
+                    const terms = [...list.querySelectorAll('dt')].map((n) => n.textContent || '');
+                    const values = [...list.querySelectorAll('dd')].map((n) => n.textContent || '');
+                    return Object.fromEntries(terms.map((term, index) => [term, values[index]]));
+                }"""
+            )
+            problems = _composite_pair_mismatches(body, fields)
+            assert problems == [], problems
+
+            source = page.locator("#chart-detail-source")
+            assert source.is_visible()
+            assert source.get_attribute("href") == (
+                "https://clinicaltrials.gov/study/NCT00000601"
+                if ref == 1
+                else "https://clinicaltrials.gov/study/NCT00000602"
+            )
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
     finally:
         page.close()
