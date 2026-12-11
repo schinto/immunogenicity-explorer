@@ -5102,6 +5102,38 @@ def test_native_clear_and_reapply_when_the_initial_enhanced_load_fails(
     assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
     assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
 
+    # The exact selected marks must match the server's independent membership,
+    # not just the status label.
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data"
+        "?comparison=originator-only&focus_kind=trial&focus_value=CT0100"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        for ref in entry["observations"]
+    }
+    assert expected
+    mismatches = page.evaluate(
+        """(selected) => {
+            const chosen = new Set(selected);
+            const wrong = [];
+            for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+                const refs = (mark.getAttribute('data-focus-refs') || '')
+                    .split(',').filter((part) => part !== '').map(Number);
+                if (!refs.length) continue;
+                const hits = refs.filter((ref) => chosen.has(ref)).length;
+                const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+                const got = mark.getAttribute('data-therapeutics-focus-match');
+                if (got !== want) wrong.push({ refs, want, got });
+            }
+            return wrong;
+        }""",
+        sorted(expected),
+    )
+    assert mismatches == []
+
     # Once a validated enhanced view owns the page, Clear is transient and adds
     # no history entry.
     page.unroute("**/therapeutics/pairmab/data*")
@@ -5151,10 +5183,11 @@ def test_general_inclusive_year_range_operates_in_enhanced_controls(
 ) -> None:
     """An arbitrary inclusive range focuses, shows zero matches and clears in place."""
     page = _ac8_page(request, playwright_session, browser, open_page, profile)
-    page.goto(f"{live_server}/therapeutics/yearrangemab", wait_until="load")
+    page.goto(f"{live_server}/therapeutics/yearrangemab?year_from=2000", wait_until="load")
     _wait_enhanced(page)
     url = page.url
     kpi = page.locator("#therapeutic-kpi").inner_text()
+    assert page.locator("#filter-year-from").input_value() == "2000"
 
     # The table-context control offers the same general range entry.
     page.fill("#focus-range-e2-from", "2025")
@@ -5196,6 +5229,7 @@ def test_general_inclusive_year_range_operates_in_enhanced_controls(
         "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
     )
     assert page.url == url
+    assert page.locator("#filter-year-from").input_value() == "2000"
 
 
 @pytest.mark.parametrize("profile", AC8_PROFILES)
