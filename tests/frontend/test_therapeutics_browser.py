@@ -2134,11 +2134,39 @@ def test_focus_marks_partial_membership_and_dims_nonmatches(
     partial_rows = page.locator('#e4-pairs tbody tr[data-therapeutics-focus-match="partial"]')
     assert partial_rows.count() == mixed_rows
 
-    # Nonmatching cohort rows are dimmed and still readable.
+    # Nonmatching cohort rows stay readable: the nonmatch cue never lowers the
+    # text colour, so the source text keeps its contrast on this painted surface.
     dimmed = page.locator('#panel-e2 .cohort-row[data-therapeutics-focus-match="none"]')
     assert dimmed.count() > 0
-    opacity = float(dimmed.first.evaluate("(el) => getComputedStyle(el).opacity"))
-    assert 0.4 <= opacity < 1
+    sample = dimmed.first.evaluate(
+        """(el) => {
+            const style = getComputedStyle(el);
+            let background = 'rgb(255, 255, 255)';
+            for (let node = el; node; node = node.parentElement) {
+                const candidate = getComputedStyle(node).backgroundColor;
+                if (candidate && candidate !== 'rgba(0, 0, 0, 0)' &&
+                    candidate !== 'transparent') {
+                    background = candidate;
+                    break;
+                }
+            }
+            return {color: style.color, opacity: style.opacity,
+                    decoration: style.textDecorationLine, background};
+        }"""
+    )
+    assert float(sample["opacity"]) == 1
+    assert "underline" in sample["decoration"]
+    foreground = _parse_rgb(sample["color"])
+    background = _parse_rgb(sample["background"])
+    alpha = foreground["a"]
+    if alpha < 1.0:
+        foreground = {
+            "r": foreground["r"] * alpha + background["r"] * (1 - alpha),
+            "g": foreground["g"] * alpha + background["g"] * (1 - alpha),
+            "b": foreground["b"] * alpha + background["b"] * (1 - alpha),
+            "a": 1.0,
+        }
+    assert contrast_ratio(foreground, background) >= 4.5
     assert dimmed.first.inner_text().strip()
 
     # The KPI line reports the same partial selection without changing a total.
@@ -2530,6 +2558,33 @@ def _data_payload(page: Any, live_server: str) -> dict[str, Any]:
     return response.json()
 
 
+def _emptied(payload: dict[str, Any]) -> dict[str, Any]:
+    """A genuinely empty, canonically consistent view of the same dataset."""
+    empty = json.loads(json.dumps(payload))
+    empty["state"] = "empty"
+    empty["observations"] = []
+    panels = empty["panels"]
+    for partition in ("exposed", "naive"):
+        panels["e3"][partition] = {"cohorts": 0, "observations": []}
+    panels["kpi"].update(
+        {
+            "trials": 0,
+            "exposed_cohorts": 0,
+            "patients_analyzed": 0,
+            "naive_cohorts": 0 if panels["e3"]["baseline_enabled"] else None,
+            "exposed": [],
+            "naive": [],
+        }
+    )
+    panels["e2"]["trials"] = []
+    panels["e4"] = None
+    panels["e5"] = None
+    panels["e6"] = None
+    panels["e7"] = {"cohorts": []}
+    empty["focus"] = {"entries": [], "selected": None}
+    return empty
+
+
 def test_enhanced_rejects_an_incomplete_nested_response(
     browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
 ) -> None:
@@ -2582,9 +2637,8 @@ def test_enhanced_latches_the_rendered_dataset_version_even_when_empty(
     rendered = page.locator("[data-therapeutics-detail]").get_attribute("data-dataset-version")
     assert rendered == paired_snapshot.dataset_version
 
-    payload = _data_payload(page, live_server)
+    payload = _emptied(_data_payload(page, live_server))
     payload["dataset_version"] = "9.9.9"
-    payload["state"] = "empty"
     page.unroute("**/therapeutics/pairmab/data*")
     page.route(
         "**/therapeutics/pairmab/data*",
@@ -2649,6 +2703,21 @@ def test_enhanced_superseded_response_never_replaces_a_newer_one(
             const first = JSON.parse(JSON.stringify(base));
             const second = JSON.parse(JSON.stringify(base));
             second.state = 'empty';
+            second.observations = [];
+            for (const partition of ['exposed', 'naive']) {
+                second.panels.e3[partition] = {cohorts: 0, observations: []};
+            }
+            second.panels.kpi = {
+                trials: 0, exposed_cohorts: 0, patients_analyzed: 0,
+                naive_cohorts: second.panels.e3.baseline_enabled ? 0 : null,
+                exposed: [], naive: [],
+            };
+            second.panels.e2.trials = [];
+            second.panels.e4 = null;
+            second.panels.e5 = null;
+            second.panels.e6 = null;
+            second.panels.e7 = {cohorts: []};
+            second.focus = {entries: [], selected: null};
             const module = await import('/assets/therapeutics/entry.js');
             let calls = 0;
             window.fetch = () => {
