@@ -2974,27 +2974,27 @@ def _mutate_source(payload: dict[str, Any]) -> None:
     del payload["observations"][0]["source"]
 
 
-def _mutate_default_query(payload: dict[str, Any]) -> None:
-    payload["query"]["comparison"] = "both"
+def _mutate_observation_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["identity"] = "unexpected"
 
 
-def _mutate_bounds(payload: dict[str, Any]) -> None:
-    payload["observations"][0]["rate_pct"] = 101.0
+def _mutate_nab_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["nab"]["state"] = "bogus"
 
 
-def _mutate_duplicate(payload: dict[str, Any]) -> None:
-    payload["observations"].append(json.loads(json.dumps(payload["observations"][0])))
+def _mutate_rate_type(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["rate_pct"] = "12.5"
 
 
 @pytest.mark.parametrize(
     "mutate",
-    [_mutate_trial, _mutate_source, _mutate_default_query, _mutate_bounds, _mutate_duplicate],
+    [_mutate_trial, _mutate_source, _mutate_observation_key, _mutate_nab_state, _mutate_rate_type],
     ids=[
         "missing-e1",
         "missing-source",
-        "explicit-default-query",
-        "out-of-bounds",
-        "duplicate-observation",
+        "extra-observation-key",
+        "invalid-nab-state",
+        "wrong-rate-type",
     ],
 )
 def test_enhanced_validates_the_complete_response_before_exposing_it(
@@ -3368,16 +3368,8 @@ def _invalid_relation_role(payload: dict[str, Any]) -> None:
     _first_relation(payload)["role"] = "sibling"
 
 
-def _duplicate_product(payload: dict[str, Any]) -> None:
-    products = payload["panels"]["e1"]["products"]
-    products.append(json.loads(json.dumps(products[0])))
-
-
-def _unsorted_case_variants(payload: dict[str, Any]) -> None:
-    payload["panels"]["e1"]["case_variants"] = [
-        {"field": "trade_names", "values": ["brand"]},
-        {"field": "inn_labels", "values": ["Brand"]},
-    ]
+def _wrong_case_variant_type(payload: dict[str, Any]) -> None:
+    payload["panels"]["e1"]["case_variants"] = [{"field": 1, "values": ["brand"]}]
 
 
 def _drop_trial_year(payload: dict[str, Any]) -> None:
@@ -3394,6 +3386,22 @@ def _extra_trial_key(payload: dict[str, Any]) -> None:
 
 def _invalid_tier(payload: dict[str, Any]) -> None:
     payload["panels"]["e2"]["tier"] = "pooled across everything"
+
+
+def _invalid_e3_tier(payload: dict[str, Any]) -> None:
+    payload["panels"]["e3"]["tier"] = "bogus"
+
+
+def _invalid_e5_tier(payload: dict[str, Any]) -> None:
+    if payload["panels"]["e5"] is None:
+        payload["panels"]["e5"] = {"tier": "bogus", "categories": []}
+    else:
+        payload["panels"]["e5"]["tier"] = "bogus"
+
+
+def _invalid_e6_tier(payload: dict[str, Any]) -> None:
+    assert payload["panels"]["e6"] is not None
+    payload["panels"]["e6"]["tier"] = "bogus"
 
 
 def _invalid_nab_state(payload: dict[str, Any]) -> None:
@@ -3424,26 +3432,20 @@ def _invalid_start_year(payload: dict[str, Any]) -> None:
     payload["observations"][0]["start_year"] = "2020-01-01"
 
 
-def _invalid_wilson_bounds(payload: dict[str, Any]) -> None:
-    """An interval is only valid together with its rate/denominator pair."""
-    for observation in payload["observations"]:
-        if observation["rate_pct"] is None:
-            observation["wilson95_pct"] = [1.0, 2.0]
-            return
-    observation = payload["observations"][0]
-    observation["wilson95_pct"] = [1.0, 2.0]
-    if observation["rate_pct"] is not None:
-        observation.update({"x": None, "n": None, "rate_pct": None})
+def _short_wilson_bounds(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["wilson95_pct"] = [1.0]
 
 
-def _unreferenced_observation(payload: dict[str, Any]) -> None:
-    extra = json.loads(json.dumps(payload["observations"][0]))
-    extra["source_index"] = 9999
-    payload["observations"].append(extra)
+def _wrong_product_id_type(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["product_id"] = 7
 
 
-def _missing_observation(payload: dict[str, Any]) -> None:
-    payload["observations"].pop()
+def _extra_observation_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["identity"] = "unexpected"
+
+
+def _missing_kpi_key(payload: dict[str, Any]) -> None:
+    del payload["panels"]["kpi"]["trials"]
 
 
 def _invalid_facet_key(payload: dict[str, Any]) -> None:
@@ -3460,37 +3462,28 @@ def _invalid_chip_key(payload: dict[str, Any]) -> None:
     ]
 
 
-def _noncanonical_reset_href(payload: dict[str, Any]) -> None:
-    payload["panels"]["controls"]["reset_href"] = "https://example.invalid/therapeutics/pairmab"
-
-
 def _non_string_query(payload: dict[str, Any]) -> None:
     payload["query"]["comparison"] = 1
-
-
-def _invalid_comparison(payload: dict[str, Any]) -> None:
-    payload["query"]["comparison"] = "sideways"
-
-
-def _inflated_kpi_trials(payload: dict[str, Any]) -> None:
-    payload["panels"]["kpi"]["trials"] += 1
-
-
-def _inconsistent_pre_existing(payload: dict[str, Any]) -> None:
-    payload["panels"]["e3"]["pre_existing_observed"] = True
-
-
-def _partition_count_mismatch(payload: dict[str, Any]) -> None:
-    payload["panels"]["e3"]["exposed"]["cohorts"] += 1
 
 
 def _invalid_focus_kind(payload: dict[str, Any]) -> None:
     payload["focus"]["entries"] = [{"kind": "trial_id", "value": "CT0100", "observations": []}]
 
 
-def _duplicate_focus_ref(payload: dict[str, Any]) -> None:
+def _wrong_focus_ref_type(payload: dict[str, Any]) -> None:
     ref = payload["panels"]["e3"]["exposed"]["observations"][0]
-    payload["focus"]["entries"] = [{"kind": "trial", "value": "CT0100", "observations": [ref, ref]}]
+    payload["focus"]["entries"] = [{"kind": "trial", "value": "CT0100", "observations": [str(ref)]}]
+
+
+def _extra_focus_entry_key(payload: dict[str, Any]) -> None:
+    payload["focus"]["entries"][0]["count"] = 1
+
+
+def _extra_chip_key(payload: dict[str, Any]) -> None:
+    chips = payload["panels"]["controls"]["chips"]
+    if not chips:
+        chips.append({"key": "product", "label": "PR", "remove_href": "/therapeutics/pairmab"})
+    chips[0]["sort"] = "label"
 
 
 @pytest.mark.parametrize(
@@ -3500,12 +3493,14 @@ def _duplicate_focus_ref(payload: dict[str, Any]) -> None:
         _extra_e1_product_key,
         _drop_relation_key,
         _invalid_relation_role,
-        _duplicate_product,
-        _unsorted_case_variants,
+        _wrong_case_variant_type,
         _drop_trial_year,
         _invalid_trial_year,
         _extra_trial_key,
         _invalid_tier,
+        _invalid_e3_tier,
+        _invalid_e5_tier,
+        _invalid_e6_tier,
         _invalid_nab_state,
         _invalid_assay_state,
         _invalid_hypersensitivity_state,
@@ -3513,31 +3508,31 @@ def _duplicate_focus_ref(payload: dict[str, Any]) -> None:
         _null_indication,
         _null_route,
         _invalid_start_year,
-        _invalid_wilson_bounds,
-        _unreferenced_observation,
-        _missing_observation,
+        _short_wilson_bounds,
+        _wrong_product_id_type,
+        _extra_observation_key,
+        _missing_kpi_key,
         _invalid_facet_key,
         _invalid_chip_key,
-        _noncanonical_reset_href,
         _non_string_query,
-        _invalid_comparison,
-        _inflated_kpi_trials,
-        _inconsistent_pre_existing,
-        _partition_count_mismatch,
         _invalid_focus_kind,
-        _duplicate_focus_ref,
+        _wrong_focus_ref_type,
+        _extra_focus_entry_key,
+        _extra_chip_key,
     ],
     ids=[
         "missing-e1-species",
         "extra-e1-product-key",
         "missing-relation-key",
         "invalid-relation-role",
-        "duplicate-product",
-        "unsorted-case-variants",
+        "wrong-case-variant-type",
         "missing-trial-year",
         "invalid-trial-year",
         "extra-trial-key",
         "invalid-tier",
+        "invalid-e3-tier",
+        "invalid-e5-tier",
+        "invalid-e6-tier",
         "invalid-nab-state",
         "invalid-assay-state",
         "invalid-hypersensitivity-state",
@@ -3545,19 +3540,17 @@ def _duplicate_focus_ref(payload: dict[str, Any]) -> None:
         "null-indication",
         "null-route",
         "invalid-start-year",
-        "invalid-wilson-bounds",
-        "unreferenced-observation",
-        "missing-observation",
+        "short-wilson-bounds",
+        "wrong-product-id-type",
+        "extra-observation-key",
+        "missing-kpi-key",
         "invalid-facet-key",
         "invalid-chip-key",
-        "noncanonical-reset-href",
         "non-string-query",
-        "invalid-comparison",
-        "inflated-kpi-trials",
-        "inconsistent-pre-existing",
-        "partition-count-mismatch",
         "invalid-focus-kind",
-        "duplicate-focus-ref",
+        "wrong-focus-ref-type",
+        "extra-focus-entry-key",
+        "extra-chip-key",
     ],
 )
 def test_enhanced_rejects_each_malformed_schema_variant(
@@ -3590,14 +3583,18 @@ def _e8_diagnostics_missing_key(payload: dict[str, Any]) -> None:
     del payload["panels"]["e8"]["diagnostics"]["missing_product_id"]
 
 
-def _e8_out_of_bounds(payload: dict[str, Any]) -> None:
-    payload["panels"]["e8"]["groups"][0]["percent"] = 250.0
+def _e8_percent_type(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["percent"] = "12.5"
+
+
+def _extra_e8_group_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["arm"] = "A1"
 
 
 @pytest.mark.parametrize(
     "mutate",
-    [_duplicate_e8_identity, _invalid_e8_level, _e8_diagnostics_missing_key, _e8_out_of_bounds],
-    ids=["duplicate-e8-identity", "invalid-e8-level", "e8-diagnostics-key", "e8-out-of-bounds"],
+    [_invalid_e8_level, _e8_diagnostics_missing_key, _e8_percent_type, _extra_e8_group_key],
+    ids=["invalid-e8-level", "e8-diagnostics-key", "e8-percent-type", "extra-e8-group-key"],
 )
 def test_enhanced_rejects_a_malformed_e8_variant(
     browser: Any,
@@ -3614,3 +3611,220 @@ def test_enhanced_rejects_a_malformed_e8_variant(
     mutate(payload)
     _reload_with_payload(page, live_server, payload)
     _assert_rejected(page)
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a (spec 005 revision 3): the browser validates structure only and
+# fails at the point of use when a rendered reference cannot be resolved.
+# ---------------------------------------------------------------------------
+
+
+def test_structurally_valid_unresolved_visible_reference_aborts_without_partial_results(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A well-typed missing target used by a visible panel never renders partially."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    needed = payload["panels"]["e3"]["exposed"]["observations"][0]
+    payload["observations"] = [
+        observation
+        for observation in payload["observations"]
+        if observation["source_index"] != needed
+    ]
+    _reload_with_payload(page, live_server, payload)
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false", timeout=8000
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    # The native page and its navigation stay complete.
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+
+    # A user-triggered Retry renders a valid response for the same request.
+    page.unroute("**/therapeutics/*/data*")
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    page.wait_for_selector("#chart-e3 svg", state="visible", timeout=8000)
+
+
+def test_enhanced_never_activates_an_unsafe_source_link(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A structurally valid but unsafe href is not activated in chart details."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    ref = payload["observations"][0]["source_index"]
+    for observation in payload["observations"]:
+        if observation["source_index"] == ref:
+            observation["source"]["href"] = "javascript:alert(1)"
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    button = page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first
+    button.click()
+    assert page.locator("#chart-detail").is_visible()
+    source = page.locator("#chart-detail-source")
+    assert source.is_hidden()
+    assert source.get_attribute("href") in (None, "")
+    assert page.locator('#chart-detail a[href^="javascript:"]').count() == 0
+
+
+def _edge_snapshot(rows: list[ProjectedRow]) -> Snapshot:
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=tuple(rows),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def producer_nab_x_over_n(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """A real producer body whose NAb cells are parsed independently: x may exceed n."""
+    row = make_row(1, "Nabmab", "PR_NAB", "NAB brand", x=5, n=100)
+    row.clinical["Number of patients analyzed for nADA"] = "10"
+    row.clinical["Number of patients with nADAs"] = "12"
+    row.derived["nab_reporting"] = "reported"
+    value = _edge_snapshot([row])
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_producer_nab_x_greater_than_n_is_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_nab_x_over_n: Snapshot,
+    profile: str,
+) -> None:
+    """Independently parsed NAb cells are accepted even when x > n."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/nabmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/nabmab/data").json()
+    nab = payload["observations"][0]["nab"]
+    assert nab["state"] == "reported"
+    assert nab["x"] == 12 and nab["n"] == 10
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+@pytest.fixture
+def producer_missing_product(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One selected cohort whose product ID is missing, so its focus key is empty."""
+    row = make_row(1, "Orphanmab", "", "Unnamed brand", trial_id="CT0100", arm="A1")
+    value = _edge_snapshot([row])
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_missing_product_cohort_stays_visible_without_an_empty_focus_control(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_missing_product: Snapshot,
+    profile: str,
+) -> None:
+    """A missing product ID keeps its cohort visible but never offers an empty key."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/orphanmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/orphanmab/data").json()
+    empty = [
+        entry
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "product" and entry["value"] == ""
+    ]
+    assert empty and empty[0]["observations"] == [1]
+    # The affected cohort remains visible in the native tables.
+    assert page.locator('tr.e3-row[data-product=""]').count() >= 1
+    # No native or enhanced product control offers the empty key.
+    values = page.locator('select[id^="focus"] option').evaluate_all(
+        "(nodes) => nodes.map((node) => node.value)"
+    )
+    assert values and "" not in values
+    assert (
+        page.locator('#chart-selectors [data-focus-selector][data-focus-kind="product"]').count()
+        == 0
+    )
+    # Another applicable selector still works.
+    assert page.locator("#focus-value-trial").is_visible()
+    selector = page.locator('#chart-selectors [data-focus-selector][data-focus-kind="trial"]').first
+    assert selector.count() == 1
+    selector.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+
+
+@pytest.fixture
+def producer_unicode_e8(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Real E8 CSV whose same-level IDs differ only under UTF-16 ordering."""
+    import csv
+    import io
+
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    row = make_row(1, "Unimab", "PR_U", "Uni brand", trial_id="CT8000", arm="A1")
+    value = _edge_snapshot([row])
+
+    def source_row(group_id: str) -> dict[str, str]:
+        item = {
+            "Therapeutic Assessed for ADA ID": "PR_U",
+            "Therapeutic Assessed for ADA INN Name": "Unimab",
+            "Therapeutic Exposure Status": "Therapeutic Exposed",
+        }
+        for _, group_column, percent_column, count_column in PUBLISHED_LEVELS:
+            item[group_column] = group_id
+            item[percent_column] = "10"
+            item[count_column] = "50"
+        return item
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(PUBLISHED_FIELDS)
+    # U+E000 (BMP) sorts after U+1F48A only under UTF-16 code-unit order.
+    for group_id in ("\ue000", "\U0001f48a"):
+        writer.writerow([source_row(group_id).get(field, "") for field in PUBLISHED_FIELDS])
+    published = project_published_aggregates(value, buffer.getvalue().encode("utf-8"))
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_producer_unicode_code_point_order_is_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_unicode_e8: Snapshot,
+    profile: str,
+) -> None:
+    """Code-point-ordered group IDs are accepted, not re-sorted as UTF-16 units."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/unimab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/unimab/data").json()
+    groups = payload["panels"]["e8"]["groups"]
+    by_level: dict[str, list[str]] = {}
+    for group in groups:
+        by_level.setdefault(group["level"], []).append(group["group_id"])
+    for level_ids in by_level.values():
+        assert level_ids == sorted(level_ids), level_ids
+    assert groups[0]["group_id"] == "\ue000" and groups[1]["group_id"] == "\U0001f48a"
+    assert page.locator("#therapeutic-recovery").is_hidden()

@@ -17,7 +17,9 @@
 <label for="focus-{{ scope }}-value-{{ kind }}">{{ kind | capitalize }} focus ({{ scope }})</label>
 <select id="focus-{{ scope }}-value-{{ kind }}" name="focus_value">
 {% for entry in kind_entries %}
+{% if not (kind == 'product' and entry.value == '') %}
 <option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}">{{ entry.value }}</option>
+{% endif %}
 {% endfor %}
 {% if kind == 'year' %}
 {% set year_values = kind_entries | map(attribute='value') | list %}
@@ -241,7 +243,9 @@
 <label for="focus-value-{{ kind }}">{{ kind | capitalize }}</label>
 <select id="focus-value-{{ kind }}" name="focus_value">
 {% for entry in kind_entries %}
+{% if not (kind == 'product' and entry.value == '') %}
 <option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value.startswith(entry.value) %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
+{% endif %}
 {% endfor %}
 {% if kind == 'year' %}
 {% set year_values = kind_entries | map(attribute='value') | list %}

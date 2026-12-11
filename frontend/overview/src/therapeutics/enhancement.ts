@@ -403,12 +403,44 @@ function focusCharts(selection: Set<number> | null): void {
   }
 }
 
+function requiredObservation(byRef: Map<number, Observation>, ref: number): Observation {
+  const observation = byRef.get(ref);
+  if (!observation) {
+    // Resolved at its use in a rendered panel, not by an upfront scan: a
+    // structurally valid body that cannot render one of its own marks aborts
+    // this update instead of exposing a partial enhanced result.
+    throw new Error("invalid response: unresolved reference");
+  }
+  return observation;
+}
+
 function renderCharts(data: TherapeuticData): void {
   const byRef = observationByRef(data);
   const e3 = element("chart-e3");
-  if (e3 && data.panels.e3.exposed.observations.length) {
-    const refs = data.panels.e3.exposed.observations;
-    const rows = refs.map((ref) => byRef.get(ref)).filter((item): item is Observation => !!item);
+  const e5 = element("chart-e5");
+  // Resolve every reference the visible panels actually render before any
+  // DOM or chart is touched, so a failure cannot leave a partial update.
+  const e3Rows =
+    e3 && data.panels.e3.exposed.observations.length
+      ? data.panels.e3.exposed.observations.map((ref) => requiredObservation(byRef, ref))
+      : null;
+  const e5Categories = e5 ? data.panels.e5?.categories ?? null : null;
+  const e5Series = e5Categories
+    ? e5Categories.map((category) => {
+        const observed = category.observations
+          .map((ref) => requiredObservation(byRef, ref))
+          .filter((item) => item.n !== null && item.rate_pct !== null);
+        return {
+          category,
+          observed,
+          values: observed.map(
+            (observation) => [observation.n as number, observation.rate_pct as number],
+          ),
+        };
+      })
+    : null;
+  if (e3 && e3Rows) {
+    const rows = e3Rows;
     const chart = init(e3, null, { renderer: "svg" }) as ECharts;
     chart.setOption({
       animation: false,
@@ -446,25 +478,10 @@ function renderCharts(data: TherapeuticData): void {
     });
     charts.push(chart);
   }
-  const e5 = element("chart-e5");
-  if (e5 && data.panels.e5) {
-    const categories = data.panels.e5.categories;
+  if (e5 && e5Series) {
+    const categories = e5Categories ?? [];
     const chart = init(e5, null, { renderer: "svg" }) as ECharts;
-    const seriesData = categories.map((category) => {
-      const observed = category.observations
-        .map((ref) => byRef.get(ref))
-        .filter(
-          (item): item is Observation =>
-            !!item && item.n !== null && item.rate_pct !== null,
-        );
-      return {
-        category,
-        observed,
-        values: observed.map(
-          (observation) => [observation.n as number, observation.rate_pct as number],
-        ),
-      };
-    });
+    const seriesData = e5Series;
     chart.setOption({
       animation: false,
       tooltip: { renderMode: "richText", confine: true, trigger: "item" },
@@ -560,8 +577,13 @@ function showChartDetail(data: TherapeuticData, observation: Observation): void 
   }
   if (source) {
     const href = observation.source?.href ?? null;
-    source.hidden = href === null;
-    if (href !== null) source.setAttribute("href", href);
+    // Sink-level safety only: never activate an unsafe scheme or an
+    // off-origin destination. Whether a safe link is the canonical producer
+    // target is not a browser concern.
+    const safe = href !== null && (/^https:\/\//.test(href) || href.startsWith("/"));
+    source.hidden = !safe;
+    if (safe && href !== null) source.setAttribute("href", href);
+    else source.removeAttribute("href");
   }
   region.hidden = false;
   element<HTMLButtonElement>("chart-detail-close")?.focus();
@@ -624,6 +646,9 @@ function renderChartSelectors(data: TherapeuticData): void {
   for (const entry of data.focus.entries) {
     if (!entry.observations.some((ref) => represented.has(ref))) continue;
     if (entry.kind === "indication") continue;
+    // A missing product ID is a real, visible cohort, but an empty focus key is
+    // not an actionable control: never offer it beside the charts.
+    if (entry.kind === "product" && entry.value === "") continue;
     const item = document.createElement("li");
     if (entry.kind === "year") {
       if (!representedYears.includes(entry.value)) representedYears.push(entry.value);
@@ -687,10 +712,6 @@ function isNullableString(value: unknown): boolean {
   return value === null || typeof value === "string";
 }
 
-function refsClosed(refs: number[], known: Set<number>): boolean {
-  return refs.every((ref) => known.has(ref));
-}
-
 //: The exact frozen wire keys of one Observation (view_version 1).
 const OBSERVATION_KEYS = [
   "source_index",
@@ -752,12 +773,9 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   return actual.length === keys.length && keys.every((key) => key in value);
 }
 
+//: `N` on the frozen wire: a nonnegative integer.
 function isNonNegativeInteger(value: unknown): boolean {
   return Number.isInteger(value) && (value as number) >= 0;
-}
-
-function inPct(value: unknown): boolean {
-  return isFiniteNumber(value) && value >= 0 && value <= 100;
 }
 
 /** A frozen `YearKey`: four ASCII digits or the shared `~missing` sentinel. */
@@ -765,31 +783,25 @@ function validYearKey(value: unknown): boolean {
   return typeof value === "string" && (value === "~missing" || /^\d{4}$/.test(value));
 }
 
-/** A canonical same-origin detail link: a root-relative path, never an origin. */
-function validDetailHref(value: unknown): boolean {
-  return (
-    typeof value === "string" &&
-    value.startsWith("/therapeutics/") &&
-    !value.includes("://") &&
-    !value.includes("\\")
-  );
+/** A `Refs` array: integers of the declared `Ref` representation. */
+function isRefArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every(isNonNegativeInteger);
 }
 
-/** Strictly ascending, duplicate-free references. */
-function ascendingRefs(refs: number[]): boolean {
-  return refs.every((ref, index) => index === 0 || ref > refs[index - 1]);
-}
-
+/**
+ * Browser response boundary (spec 005 revision 3): structure, required keys,
+ * declared wire types, nullability and enums only. Values, ranges, ordering,
+ * duplicates, counts, membership, canonical query/links and cross-field
+ * relationships are producer obligations and are not re-derived here.
+ */
 function validSource(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ["type", "identifier", "href"])) return false;
-  if (!isNullableString(value.type) || !isNullableString(value.identifier)) return false;
-  if (!isNullableString(value.href)) return false;
-  return value.href === null || String(value.href).startsWith("https://");
+  return isNullableString(value.type) && isNullableString(value.identifier) && isNullableString(value.href);
 }
 
 function validTiter(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ["state", "n", "average_text"])) return false;
-  if (!["reported", "not_tested", "not_reported"].includes(String(value.state))) return false;
+  if (!REPORTING_STATES.includes(value.state as (typeof REPORTING_STATES)[number])) return false;
   if (value.n !== null && !isNonNegativeInteger(value.n)) return false;
   return isNullableString(value.average_text);
 }
@@ -818,19 +830,9 @@ function validObservation(value: unknown): boolean {
   for (const key of ["x", "n"]) {
     if (value[key] !== null && !isNonNegativeInteger(value[key])) return false;
   }
-  if (isNonNegativeInteger(value.x) && isNonNegativeInteger(value.n)) {
-    if ((value.x as number) > (value.n as number)) return false;
+  for (const key of ["rate_pct", "source_rate_pct", "discrepancy_pp"]) {
+    if (value[key] !== null && !isFiniteNumber(value[key])) return false;
   }
-  if (value.rate_pct !== null) {
-    if (!inPct(value.rate_pct)) return false;
-    if (!isNonNegativeInteger(value.x) || !isNonNegativeInteger(value.n)) return false;
-    if ((value.n as number) > 0) {
-      const expected = (100 * (value.x as number)) / (value.n as number);
-      if (Math.abs(expected - (value.rate_pct as number)) > 0.05) return false;
-    }
-  }
-  if (value.source_rate_pct !== null && !inPct(value.source_rate_pct)) return false;
-  if (value.discrepancy_pp !== null && !isFiniteNumber(value.discrepancy_pp)) return false;
   if (value.horizon_days !== null && !isNonNegativeInteger(value.horizon_days)) return false;
   if (value.small !== null && typeof value.small !== "boolean") return false;
   if (!validSource(value.source)) return false;
@@ -847,10 +849,7 @@ function validObservation(value: unknown): boolean {
   for (const key of ["x", "n"]) {
     if (value.nab[key] !== null && !isNonNegativeInteger(value.nab[key])) return false;
   }
-  if (isNonNegativeInteger(value.nab.x) && isNonNegativeInteger(value.nab.n)) {
-    if ((value.nab.x as number) > (value.nab.n as number)) return false;
-  }
-  if (value.nab.source_pct !== null && !inPct(value.nab.source_pct)) return false;
+  if (value.nab.source_pct !== null && !isFiniteNumber(value.nab.source_pct)) return false;
   if (!isNullableString(value.nab.detection_text)) return false;
   if (!validTiter(value.ada_titer) || !validTiter(value.nab_titer)) return false;
   if (!isRecord(value.hypersensitivity) || !hasExactKeys(value.hypersensitivity, ["state", "source_pct"])) {
@@ -861,31 +860,16 @@ function validObservation(value: unknown): boolean {
   ) {
     return false;
   }
-  if (value.hypersensitivity.source_pct !== null && !inPct(value.hypersensitivity.source_pct)) {
+  if (value.hypersensitivity.source_pct !== null && !isFiniteNumber(value.hypersensitivity.source_pct)) {
     return false;
   }
   if (!validImpact(value.pk_impact) || !validImpact(value.efficacy_impact)) return false;
   if (value.wilson95_pct !== null) {
     const bounds = value.wilson95_pct;
+    // A fixed two-number tuple; its domain is a producer obligation.
     if (!Array.isArray(bounds) || bounds.length !== 2) return false;
-    // An interval exists only with a valid rate/denominator pair.
-    if (!isNonNegativeInteger(value.x) || !isNonNegativeInteger(value.n)) return false;
-    if (value.rate_pct === null) return false;
-    if (!inPct(bounds[0]) || !inPct(bounds[1])) return false;
-    if ((bounds[0] as number) > (bounds[1] as number)) return false;
-    if (value.rate_pct !== null) {
-      const rate = value.rate_pct as number;
-      if (rate < (bounds[0] as number) - 0.05 || rate > (bounds[1] as number) + 0.05) return false;
-    }
+    if (!bounds.every(isFiniteNumber)) return false;
   }
-  return true;
-}
-
-function sameRefSet(left: number[], right: number[]): boolean {
-  const a = new Set(left);
-  const b = new Set(right);
-  if (a.size !== b.size) return false;
-  for (const ref of a) if (!b.has(ref)) return false;
   return true;
 }
 
@@ -893,51 +877,34 @@ function validE1(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ["inn", "inn_labels", "products", "case_variants"])) {
     return false;
   }
-  if (typeof value.inn !== "string" || value.inn === "") return false;
+  if (typeof value.inn !== "string") return false;
   if (!Array.isArray(value.inn_labels) || !value.inn_labels.every((label) => typeof label === "string")) {
     return false;
   }
   if (!Array.isArray(value.products)) return false;
-  const ids = new Set<string>();
   for (const product of value.products) {
-    if (!isRecord(product) || typeof product.product_id !== "string" || product.product_id === "") {
-      return false;
-    }
-    // The product carries exactly the frozen E1 field set.
-    if (!hasExactKeys(product, PRODUCT_KEYS)) return false;
+    if (!isRecord(product) || !hasExactKeys(product, PRODUCT_KEYS)) return false;
+    if (typeof product.product_id !== "string") return false;
     for (const key of PRODUCT_KEYS) {
       if (key === "product_id" || key === "trade_names" || key === "related") continue;
       if (!isNullableString(product[key])) return false;
     }
-    if (ids.has(product.product_id)) return false;
-    ids.add(product.product_id);
     if (!Array.isArray(product.trade_names)) return false;
     if (!product.trade_names.every((name) => typeof name === "string")) return false;
     if (!Array.isArray(product.related)) return false;
-    const relatedIds = new Set<string>();
     for (const relation of product.related) {
       if (!isRecord(relation) || !hasExactKeys(relation, RELATION_KEYS)) return false;
-      if (typeof relation.product_id !== "string" || relation.product_id === "") return false;
+      if (typeof relation.product_id !== "string") return false;
       if (!RELATION_ROLES.includes(relation.role as (typeof RELATION_ROLES)[number])) return false;
-      if (relation.href !== null && !validDetailHref(relation.href)) return false;
-      if (relatedIds.has(relation.product_id)) return false;
-      relatedIds.add(relation.product_id);
+      if (!isNullableString(relation.href)) return false;
     }
   }
   if (!Array.isArray(value.case_variants)) return false;
-  let previous = "";
   for (const variant of value.case_variants) {
     if (!isRecord(variant) || !hasExactKeys(variant, ["field", "values"])) return false;
     if (typeof variant.field !== "string") return false;
-    // The frozen wire orders case variants by field key.
-    if (variant.field < previous) return false;
-    previous = variant.field;
     if (!Array.isArray(variant.values)) return false;
     if (!variant.values.every((item) => typeof item === "string")) return false;
-    // Values are exact ascending order without duplicates.
-    for (let index = 1; index < variant.values.length; index += 1) {
-      if (!(variant.values[index] > variant.values[index - 1])) return false;
-    }
   }
   return true;
 }
@@ -951,43 +918,15 @@ function validE8(value: unknown): boolean {
     }
     if (!Object.values(value.diagnostics).every(isNonNegativeInteger)) return false;
   }
-  if (value.state === "unavailable" && (value.diagnostics !== null || (value.groups as unknown[]).length)) {
-    return false;
-  }
-  if (value.state === "ready" && value.diagnostics === null) return false;
   if (!Array.isArray(value.groups)) return false;
-  // A group identity is exactly `(level, group_id, exposure)`; the same ID at
-  // another level or another exposure is a different, valid identity.
-  const seen = new Set<string>();
-  let previous: [number, number, string] | null = null;
   for (const group of value.groups) {
     if (!isRecord(group)) return false;
     if (!hasExactKeys(group, ["level", "group_id", "exposure", "percent", "n"])) return false;
     if (!E8_LEVELS.includes(group.level as (typeof E8_LEVELS)[number])) return false;
-    if (typeof group.group_id !== "string" || group.group_id === "") return false;
+    if (typeof group.group_id !== "string") return false;
     if (group.exposure !== "exposed" && group.exposure !== "naive") return false;
-    if (group.percent !== null && !inPct(group.percent)) return false;
+    if (group.percent !== null && !isFiniteNumber(group.percent)) return false;
     if (group.n !== null && !isNonNegativeInteger(group.n)) return false;
-    const identity = `${group.level}\u0000${group.group_id}\u0000${group.exposure}`;
-    if (seen.has(identity)) return false;
-    seen.add(identity);
-    // The frozen order is level, then exposed before naive, then exact ID.
-    const order: [number, number, string] = [
-      E8_LEVELS.indexOf(group.level as (typeof E8_LEVELS)[number]),
-      group.exposure === "exposed" ? 0 : 1,
-      group.group_id,
-    ];
-    if (previous !== null) {
-      const [level, exposure, id] = previous;
-      if (
-        order[0] < level ||
-        (order[0] === level && order[1] < exposure) ||
-        (order[0] === level && order[1] === exposure && order[2] < id)
-      ) {
-        return false;
-      }
-    }
-    previous = order;
   }
   return true;
 }
@@ -997,40 +936,27 @@ function validControls(value: unknown): boolean {
     return false;
   }
   if (typeof value.exploratory !== "boolean") return false;
-  if (!validDetailHref(value.reset_href)) return false;
+  if (typeof value.reset_href !== "string") return false;
   if (!Array.isArray(value.facets)) return false;
-  // The frozen facet list is exactly the product, indication and route facets.
-  if (value.facets.length !== FACET_KEYS.length) return false;
-  for (let index = 0; index < value.facets.length; index += 1) {
-    const facet = value.facets[index];
+  for (const facet of value.facets) {
     if (!isRecord(facet) || !hasExactKeys(facet, ["key", "options"])) return false;
-    if (facet.key !== FACET_KEYS[index]) return false;
-    if (!Array.isArray(facet.options) || facet.options.length === 0) return false;
-    const seen = new Set<string>();
+    if (!FACET_KEYS.includes(facet.key as (typeof FACET_KEYS)[number])) return false;
+    if (!Array.isArray(facet.options)) return false;
     for (const option of facet.options) {
       if (!isRecord(option) || !hasExactKeys(option, ["value", "label"])) return false;
-      if (typeof option.value !== "string" || option.value === "") return false;
-      if (typeof option.label !== "string" || option.label === "") return false;
-      if (seen.has(option.value)) return false;
-      seen.add(option.value);
+      if (typeof option.value !== "string" || typeof option.label !== "string") return false;
     }
   }
   if (!Array.isArray(value.chips)) return false;
-  let previous = -1;
   for (const chip of value.chips) {
     if (!isRecord(chip) || !hasExactKeys(chip, ["key", "label", "remove_href"])) return false;
     if (!CHIP_KEYS.includes(chip.key as (typeof CHIP_KEYS)[number])) return false;
-    if (typeof chip.label !== "string" || chip.label === "") return false;
-    if (!validDetailHref(chip.remove_href)) return false;
-    // Chips follow the canonical parameter order and never repeat a key.
-    const order = CHIP_KEYS.indexOf(chip.key as (typeof CHIP_KEYS)[number]);
-    if (order <= previous) return false;
-    previous = order;
+    if (typeof chip.label !== "string" || typeof chip.remove_href !== "string") return false;
   }
   return true;
 }
 
-function validPanels(panels: unknown, known: Set<number>, observations: Observation[]): boolean {
+function validPanels(panels: unknown): boolean {
   if (!isRecord(panels)) return false;
   if (!hasExactKeys(panels, ["kpi", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "controls"])) {
     return false;
@@ -1055,53 +981,25 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
     if (!isNonNegativeInteger(kpi[key])) return false;
   }
   if (kpi.naive_cohorts !== null && !isNonNegativeInteger(kpi.naive_cohorts)) return false;
-  if (!isNumberArray(kpi.exposed) || !isNumberArray(kpi.naive)) return false;
-  if (!refsClosed(kpi.exposed, known) || !refsClosed(kpi.naive, known)) return false;
-  if (kpi.exposed.length !== kpi.exposed_cohorts) return false;
-  if (kpi.naive.length !== (kpi.naive_cohorts ?? 0)) return false;
-  if (!ascendingRefs(kpi.exposed) || !ascendingRefs(kpi.naive)) return false;
-  const byRef = new Map(observations.map((observation) => [observation.source_index, observation]));
+  if (!isRefArray(kpi.exposed) || !isRefArray(kpi.naive)) return false;
 
   const e2 = panels.e2;
   if (!isRecord(e2) || !hasExactKeys(e2, ["tier", "trials"]) || !Array.isArray(e2.trials)) return false;
   if (!TIERS.includes(e2.tier as (typeof TIERS)[number])) return false;
-  const selected = new Set<number>();
-  const trialOrder: [number, string, string][] = [];
   for (const trial of e2.trials) {
     if (
       !isRecord(trial) ||
       !hasExactKeys(trial, ["trial_id", "year", "cohorts"]) ||
       typeof trial.trial_id !== "string" ||
-      trial.trial_id === "" ||
       !validYearKey(trial.year) ||
       !Array.isArray(trial.cohorts)
     ) {
       return false;
     }
-    // Trials are ordered by year (unknown last) and then by exact trial ID.
-    const year = trial.year as string;
-    trialOrder.push([year === "~missing" ? 1 : 0, year, trial.trial_id]);
     for (const cohort of trial.cohorts) {
       if (!isRecord(cohort) || !hasExactKeys(cohort, ["selected", "timepoints"])) return false;
-      if (!isFiniteNumber(cohort.selected) || !isNonNegativeInteger(cohort.selected)) return false;
-      if (!isNumberArray(cohort.timepoints) || !ascendingRefs(cohort.timepoints)) return false;
-      if (!known.has(cohort.selected) || !refsClosed(cohort.timepoints, known)) return false;
-      if (selected.has(cohort.selected)) return false;
-      selected.add(cohort.selected);
-      if (!cohort.timepoints.includes(cohort.selected)) return false;
-      // The selected cohort belongs to the trial that lists it.
-      const parent = byRef.get(cohort.selected)?.cohort_key;
-      if (!Array.isArray(parent) || parent[0] !== trial.trial_id) return false;
-    }
-  }
-  for (let index = 1; index < trialOrder.length; index += 1) {
-    const [previousMissing, previousYear, previousId] = trialOrder[index - 1];
-    const [missing, year, id] = trialOrder[index];
-    if (missing < previousMissing) return false;
-    if (missing === previousMissing) {
-      if (missing === 0 && year < previousYear) return false;
-      if (year === previousYear && id < previousId) return false;
-      if (missing === 1 && id < previousId) return false;
+      if (!isNonNegativeInteger(cohort.selected)) return false;
+      if (!isRefArray(cohort.timepoints)) return false;
     }
   }
 
@@ -1115,39 +1013,11 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
   if (typeof e3.baseline_enabled !== "boolean" || typeof e3.pre_existing_observed !== "boolean") {
     return false;
   }
+  if (!TIERS.includes(e3.tier as (typeof TIERS)[number])) return false;
   for (const partition of [e3.exposed, e3.naive]) {
     if (!isRecord(partition) || !hasExactKeys(partition, ["cohorts", "observations"])) return false;
-    if (!isNonNegativeInteger(partition.cohorts) || !isNumberArray(partition.observations)) return false;
-    if (!refsClosed(partition.observations, known)) return false;
-    if (partition.observations.length !== partition.cohorts) return false;
+    if (!isNonNegativeInteger(partition.cohorts) || !isRefArray(partition.observations)) return false;
   }
-  const exposed = (e3.exposed as Record<string, unknown>).observations as number[];
-  const naive = (e3.naive as Record<string, unknown>).observations as number[];
-  if (!sameRefSet(exposed, kpi.exposed) || !sameRefSet(naive, kpi.naive)) return false;
-  if (new Set([...exposed, ...naive]).size !== exposed.length + naive.length) return false;
-  if (!e3.baseline_enabled && (naive.length !== 0 || kpi.naive_cohorts !== null)) return false;
-  // Every partition reference carries its own partition, and the E2 selection
-  // is exactly the union of the visible partitions.
-  if (!exposed.every((ref) => byRef.get(ref)?.exposure === "exposed")) return false;
-  if (!naive.every((ref) => byRef.get(ref)?.exposure === "naive")) return false;
-  if (
-    !sameRefSet([...selected], [...exposed, ...naive]) ||
-    selected.size !== exposed.length + naive.length
-  ) {
-    return false;
-  }
-  // The pre-existing flag is true exactly when a visible naive cohort has a
-  // positive ADA count.
-  const preExisting = naive.some((ref) => {
-    const x = byRef.get(ref)?.x;
-    return typeof x === "number" && x > 0;
-  });
-  if (e3.pre_existing_observed !== preExisting) return false;
-  // The KPI totals are exactly the selected exposed cohort denominators.
-  const patients = exposed.reduce((total, ref) => total + (byRef.get(ref)?.n ?? 0), 0);
-  if (patients !== kpi.patients_analyzed) return false;
-  const trials = new Set(exposed.map((ref) => byRef.get(ref)?.cohort_key?.[0] ?? String(ref)));
-  if (Number(kpi.trials) !== trials.size) return false;
 
   const e4 = panels.e4;
   if (e4 !== null) {
@@ -1160,11 +1030,8 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
     if (!COMPARISON_MODES.includes(String(e4.mode))) return false;
     if (!TIERS.includes(e4.head_to_head_tier as (typeof TIERS)[number])) return false;
     if (!TIERS.includes(e4.originator_only_tier as (typeof TIERS)[number])) return false;
-    if (!isNumberArray(e4.originator_only) || !refsClosed(e4.originator_only, known)) return false;
+    if (!isRefArray(e4.originator_only)) return false;
     if (!Array.isArray(e4.head_to_head)) return false;
-    // A mode hides its own subsection with an empty array.
-    if (e4.mode === "head-to-head" && e4.originator_only.length !== 0) return false;
-    if (e4.mode === "originator-only" && e4.head_to_head.length !== 0) return false;
     for (const pair of e4.head_to_head) {
       if (
         !isRecord(pair) ||
@@ -1183,23 +1050,9 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
       }
       if (typeof pair.trial_id !== "string" || typeof pair.ada_target !== "string") return false;
       if (!isNonNegativeInteger(pair.biosimilar) || !isNonNegativeInteger(pair.reference)) return false;
-      if (pair.biosimilar === pair.reference) return false;
-      if (!known.has(pair.biosimilar as number) || !known.has(pair.reference as number)) return false;
       if (!isFiniteNumber(pair.difference_pp)) return false;
       if (!validYearKey(pair.year)) return false;
-      if (typeof pair.biosimilar_id !== "string" || pair.biosimilar_id === "") return false;
-      if (typeof pair.reference_id !== "string" || pair.reference_id === "") return false;
-      if (pair.biosimilar_id === pair.reference_id) return false;
-      // The pair's own references name the two products it compares.
-      if (byRef.get(pair.biosimilar as number)?.product_id !== pair.biosimilar_id) return false;
-      if (byRef.get(pair.reference as number)?.product_id !== pair.reference_id) return false;
-      const bio = byRef.get(pair.biosimilar as number)?.rate_pct;
-      const ref = byRef.get(pair.reference as number)?.rate_pct;
-      // The difference is exactly biosimilar minus reference whenever both
-      // plotted rates exist; a missing rate is never treated as zero.
-      if (typeof bio === "number" && typeof ref === "number") {
-        if (Math.abs(bio - ref - (pair.difference_pp as number)) > 0.05) return false;
-      }
+      if (typeof pair.biosimilar_id !== "string" || typeof pair.reference_id !== "string") return false;
     }
   }
 
@@ -1208,25 +1061,14 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
     if (!isRecord(e5) || !hasExactKeys(e5, ["tier", "categories"]) || !Array.isArray(e5.categories)) {
       return false;
     }
-    const keys = new Set<string>();
+    if (!TIERS.includes(e5.tier as (typeof TIERS)[number])) return false;
     for (const category of e5.categories) {
       if (!isRecord(category) || !hasExactKeys(category, ["key", "label", "observations", "cohorts"])) {
         return false;
       }
       if (typeof category.key !== "string" || typeof category.label !== "string") return false;
-      if (keys.has(category.key)) return false;
-      keys.add(category.key);
-      if (!isNumberArray(category.observations) || !refsClosed(category.observations, known)) {
-        return false;
-      }
-      if (category.observations.length !== category.cohorts) return false;
-      if (!category.observations.length) return false;
-      // A category is an exposed partition grouping only.
-      if (!category.observations.every((ref) => byRef.get(ref)?.exposure === "exposed")) return false;
-      // Its key names exactly the indication its cohorts carry.
-      if (!category.observations.every((ref) => byRef.get(ref)?.indication === category.key)) {
-        return false;
-      }
+      if (!isRefArray(category.observations)) return false;
+      if (!isNonNegativeInteger(category.cohorts)) return false;
     }
   }
 
@@ -1240,6 +1082,7 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
     ) {
       return false;
     }
+    if (!TIERS.includes(e6.tier as (typeof TIERS)[number])) return false;
     for (const contrast of e6.contrasts) {
       if (
         !isRecord(contrast) ||
@@ -1257,145 +1100,38 @@ function validPanels(panels: unknown, known: Set<number>, observations: Observat
       ) {
         return false;
       }
-      if (!isNumberArray(contrast.sc) || !isNumberArray(contrast.iv)) return false;
-      if (!contrast.sc.length || !contrast.iv.length) return false;
-      if (!refsClosed([...contrast.sc, ...contrast.iv], known)) return false;
-      // Each reference belongs to the contrasted trial, and the two routes stay
-      // distinct and disjoint.
-      if (!contrast.sc.every((ref) => byRef.get(ref)?.cohort_key?.[0] === contrast.trial_id)) {
+      if (typeof contrast.trial_id !== "string" || typeof contrast.inn !== "string") return false;
+      if (typeof contrast.ada_target !== "string") return false;
+      if (!isRefArray(contrast.sc) || !isRefArray(contrast.iv)) return false;
+      if (!isFiniteNumber(contrast.sc_median_pct) || !isFiniteNumber(contrast.iv_median_pct)) {
         return false;
       }
-      if (!contrast.iv.every((ref) => byRef.get(ref)?.cohort_key?.[0] === contrast.trial_id)) {
-        return false;
-      }
-      if (new Set([...contrast.sc, ...contrast.iv]).size !== contrast.sc.length + contrast.iv.length) {
-        return false;
-      }
-      if (typeof contrast.inn !== "string" || contrast.inn !== (panels.e1 as { inn: string }).inn) {
-        return false;
-      }
-      if (typeof contrast.ada_target !== "string" || contrast.trial_id === "") return false;
+      if (!isFiniteNumber(contrast.difference_pp)) return false;
       if (typeof contrast.all_arms_small !== "boolean") return false;
-      if (!inPct(contrast.sc_median_pct) || !inPct(contrast.iv_median_pct)) return false;
-      if (
-        Math.abs(
-          Number(contrast.sc_median_pct) -
-            Number(contrast.iv_median_pct) -
-            Number(contrast.difference_pp),
-        ) > 0.05
-      ) {
-        return false;
-      }
     }
   }
 
   const e7 = panels.e7;
-  if (!isRecord(e7) || !hasExactKeys(e7, ["cohorts"]) || !isNumberArray(e7.cohorts)) return false;
-  if (!refsClosed(e7.cohorts, known)) return false;
-  if (!sameRefSet(e7.cohorts, [...exposed, ...naive])) return false;
-  if (e7.cohorts.length !== exposed.length + naive.length) return false;
-
-  // The observations array is exactly the union of the panel references: no
-  // referenced row is missing and no unreferenced row is smuggled in.
-  const referenced = new Set<number>();
-  for (const ref of kpi.exposed) referenced.add(ref);
-  for (const ref of kpi.naive) referenced.add(ref);
-  if (e2.trials) {
-    for (const trial of e2.trials) {
-      for (const cohort of trial.cohorts) {
-        referenced.add(cohort.selected);
-        for (const ref of cohort.timepoints) referenced.add(ref);
-      }
-    }
-  }
-  for (const ref of exposed) referenced.add(ref);
-  for (const ref of naive) referenced.add(ref);
-  if (e4 !== null) {
-    for (const pair of e4.head_to_head as Record<string, unknown>[]) {
-      referenced.add(pair.biosimilar as number);
-      referenced.add(pair.reference as number);
-    }
-    for (const ref of e4.originator_only as number[]) referenced.add(ref);
-  }
-  if (e5 !== null) {
-    for (const category of e5.categories as Record<string, unknown>[]) {
-      for (const ref of category.observations as number[]) referenced.add(ref);
-    }
-  }
-  if (e6 !== null) {
-    for (const contrast of e6.contrasts as Record<string, unknown>[]) {
-      for (const ref of contrast.sc as number[]) referenced.add(ref);
-      for (const ref of contrast.iv as number[]) referenced.add(ref);
-    }
-  }
-  for (const ref of e7.cohorts) referenced.add(ref);
-  if (referenced.size !== observations.length) return false;
-  for (const observation of observations) {
-    if (!referenced.has(observation.source_index)) return false;
-  }
+  if (!isRecord(e7) || !hasExactKeys(e7, ["cohorts"]) || !isRefArray(e7.cohorts)) return false;
   return true;
 }
 
-function validFocus(focus: unknown, known: Set<number>, selectedRows: Set<number>): boolean {
+function validFocus(focus: unknown): boolean {
   if (!isRecord(focus) || !hasExactKeys(focus, ["entries", "selected"])) return false;
   if (!Array.isArray(focus.entries)) return false;
-  const seen = new Set<string>();
-  let previous: [number, string] | null = null;
   for (const entry of focus.entries) {
     if (!isRecord(entry) || !hasExactKeys(entry, ["kind", "value", "observations"])) return false;
     if (!FOCUS_KINDS.includes(String(entry.kind))) return false;
-    if (typeof entry.value !== "string" || entry.value === "") return false;
-    if (!isNumberArray(entry.observations) || !refsClosed(entry.observations, known)) return false;
-    // Focus references are distinct ascending selected rows.
-    if (!ascendingRefs(entry.observations)) return false;
-    if (!entry.observations.every((ref) => selectedRows.has(ref))) return false;
-    if (entry.kind === "year" && !validYearKey(entry.value)) return false;
-    if (entry.kind === "year" && entry.value === "~missing") return false;
-    const identity = `${entry.kind}\u0000${entry.value}`;
-    if (seen.has(identity)) return false;
-    seen.add(identity);
-    // Entries are ordered by kind and then by exact value.
-    const order: [number, string] = [FOCUS_KINDS.indexOf(String(entry.kind)), entry.value];
-    if (previous !== null) {
-      const [kind, value] = previous;
-      if (order[0] < kind || (order[0] === kind && order[1] < value)) return false;
-    }
-    previous = order;
+    if (typeof entry.value !== "string") return false;
+    if (!isRefArray(entry.observations)) return false;
   }
   const selection = focus.selected;
   if (selection !== null) {
     if (!isRecord(selection) || !hasExactKeys(selection, ["kind", "value"])) return false;
     if (!FOCUS_KINDS.includes(String(selection.kind))) return false;
-    if (typeof selection.value !== "string" || selection.value === "") return false;
-    if (selection.kind === "year") {
-      // A year selection is one represented year or one inclusive range.
-      if (!/^\d{4}$|^\d{4}\.\.\d{4}$/.test(selection.value)) return false;
-    } else if (!seen.has(`${selection.kind}\u0000${selection.value}`)) {
-      // The selected pair echoes one of the validated entries.
-      return false;
-    }
+    if (typeof selection.value !== "string") return false;
   }
   return true;
-}
-
-function validQuery(query: unknown): boolean {
-  if (!isRecord(query)) return false;
-  const pairs: [string, string][] = [];
-  for (const [key, value] of Object.entries(query)) {
-    if (!(FILTER_PARAMS as readonly string[]).includes(key)) return false;
-    // Every query value is a string on the frozen wire.
-    if (typeof value !== "string" || value === "") return false;
-    if (key === "comparison") {
-      if (!COMPARISON_MODES.includes(value)) return false;
-      // `comparison=both` is the default and is omitted by the canonical form;
-      // an explicit default is not the canonical state and is rejected.
-      if (value === "both") return false;
-    }
-    pairs.push([key, value]);
-  }
-  // The payload must describe exactly the canonical state of this page, in the
-  // same order and with the same canonical omissions.
-  return canonicalForm(pairs) === canonicalForm(new URLSearchParams(window.location.search));
 }
 
 function validPayload(data: TherapeuticData, slug: string): boolean {
@@ -1406,33 +1142,14 @@ function validPayload(data: TherapeuticData, slug: string): boolean {
   if (data.view_version !== 1) return false;
   if (data.slug !== slug) return false;
   if (data.state !== "ready" && data.state !== "empty") return false;
-  if (typeof data.dataset_version !== "string" || data.dataset_version === "") return false;
-  if (!Array.isArray(data.observations) || !data.observations.every(validObservation)) return false;
-  const observations = data.observations as Observation[];
-  const known = new Set<number>();
-  let previous = -1;
-  for (const observation of observations) {
-    // References are unique and ordered by source row.
-    if (known.has(observation.source_index) || observation.source_index <= previous) return false;
-    previous = observation.source_index;
-    known.add(observation.source_index);
+  if (typeof data.dataset_version !== "string") return false;
+  if (!isRecord(data.query)) return false;
+  for (const value of Object.values(data.query)) {
+    if (typeof value !== "string") return false;
   }
-  if (!validQuery(data.query)) return false;
-  if (!validPanels(data.panels, known, observations)) return false;
-  const panels = data.panels as unknown as {
-    e3: {
-      exposed: { observations: number[] };
-      naive: { observations: number[] };
-    };
-  };
-  const selectedRows = new Set<number>([...panels.e3.exposed.observations, ...panels.e3.naive.observations]);
-  if (!validFocus(data.focus, known, selectedRows)) return false;
-  // The state is genuinely empty exactly when the view selects no cohort in a
-  // visible partition and carries no observation at all; it is ready when it
-  // selects at least one, whichever partition that cohort belongs to.
-  const selected = selectedRows.size;
-  if (data.state === "empty" && (selected !== 0 || observations.length !== 0)) return false;
-  if (data.state === "ready" && selected === 0) return false;
+  if (!Array.isArray(data.observations) || !data.observations.every(validObservation)) return false;
+  if (!validPanels(data.panels)) return false;
+  if (!validFocus(data.focus)) return false;
   return true;
 }
 
@@ -1450,6 +1167,17 @@ function pageDatasetVersion(): string | null {
 function hideCharts(): void {
   const section = element("therapeutic-charts");
   if (section) section.hidden = true;
+}
+
+/** Drop any partially built chart instances so a retry starts clean. */
+function disposeCharts(): void {
+  for (const chart of charts.splice(0, charts.length)) {
+    try {
+      chart.dispose();
+    } catch {
+      // A chart already disposed by its container is already gone.
+    }
+  }
 }
 
 async function load(): Promise<void> {
@@ -1501,11 +1229,21 @@ async function load(): Promise<void> {
       announce("The dataset version changed; reload the page before using these charts.");
       return;
     }
-    current = data;
-    hideRecovery();
+    // Render into a fresh enhanced state before exposing it: a structurally
+    // valid body that cannot resolve a reference it actually renders aborts
+    // here, so the update shows recovery instead of a partial result. The
+    // container must be laid out first or every chart measures zero.
+    current = null;
     const section = element("therapeutic-charts");
     if (section) section.hidden = false;
-    renderCharts(data);
+    try {
+      renderCharts(data);
+    } catch (error) {
+      hideCharts();
+      throw error;
+    }
+    current = data;
+    hideRecovery();
     const selected = data.focus.selected;
     if (selected) applyFocus(selected.kind, selected.value);
     announce(
@@ -1521,7 +1259,10 @@ async function load(): Promise<void> {
         ? error.message
         : String(error);
     showRecovery(`The enhanced view could not load its data (${message}).`);
-    // No stale enhanced result may survive a failed load or retry.
+    // No stale or partial enhanced result may survive a failed load or retry.
+    // The server-rendered native focus marks are not ours to clear.
+    current = null;
+    disposeCharts();
     hideCharts();
     announce("The enhanced charts are unavailable; the native page above is complete.");
   } finally {

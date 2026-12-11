@@ -5576,3 +5576,112 @@ def test_chart_detail_region_is_enhanced_only_and_starts_closed() -> None:
     assert re.search(r'<div id="chart-detail"[^>]*hidden', html)
     # The native tables remain the complete fallback in the same document.
     assert 'id="panel-e4"' in html and 'id="e7-cohorts"' in html
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a: semantics that moved out of browser recovery stay producer
+# obligations; these cases assert the real HTTP projection independently.
+# ---------------------------------------------------------------------------
+
+
+def test_producer_e6_route_membership_and_matched_trials_are_exact() -> None:
+    """E6 SC/IV references and the matched-trial count match an independent recount."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/pairmab/data").json()
+    observations = {item["source_index"]: item for item in payload["observations"]}
+    e6 = payload["panels"]["e6"]
+    assert e6 is not None
+    expected = independent_route_contrasts(list(snapshot.rows), list(snapshot.rows))
+    assert [contrast["trial_id"] for contrast in e6["contrasts"]] == [
+        contrast["trial_id"] for contrast in expected
+    ]
+    # The count is the distinct trials that actually contribute a contrast, not
+    # every trial in the view.
+    assert e6["matched_trials"] == len({contrast["trial_id"] for contrast in expected})
+    for got, want in zip(e6["contrasts"], expected, strict=True):
+        assert got["sc"] == want["sc"]
+        assert got["iv"] == want["iv"]
+        assert not set(got["sc"]) & set(got["iv"])
+        for ref in got["sc"]:
+            assert observations[ref]["route"] == "Subcutaneous"
+        for ref in got["iv"]:
+            assert observations[ref]["route"] == "Intravenous"
+
+
+def test_producer_reset_and_chip_hrefs_stay_on_this_detail_page(
+    catalogue_client: TestClient,
+) -> None:
+    """The producer's Reset and chip destinations are this detail's canonical paths."""
+    response = catalogue_client.get("/therapeutics/adalimumab/data?product=PR_0003")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    controls = payload["panels"]["controls"]
+    assert controls["reset_href"] == "/therapeutics/adalimumab"
+    assert controls["chips"]
+    for chip in controls["chips"]:
+        assert chip["remove_href"].startswith("/therapeutics/adalimumab")
+        assert "example" not in chip["remove_href"]
+    # A noncanonical safe destination is never emitted for another detail page.
+    assert "/therapeutics/beta" not in controls["reset_href"]
+
+
+def test_producer_e2_timepoints_stay_inside_their_own_cohort() -> None:
+    """Every E2 timepoint ref resolves to the same cohort as its selected row."""
+    snapshot = pair_snapshot()
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/pairmab/data").json()
+    observations = {item["source_index"]: item for item in payload["observations"]}
+    assert payload["panels"]["e2"]["trials"]
+    for trial in payload["panels"]["e2"]["trials"]:
+        for cohort in trial["cohorts"]:
+            selected = observations[cohort["selected"]]
+            key = tuple(selected["cohort_key"])
+            assert cohort["selected"] in cohort["timepoints"]
+            for ref in cohort["timepoints"]:
+                assert tuple(observations[ref]["cohort_key"]) == key
+
+
+def test_producer_focus_references_match_exactly_their_selected_rows() -> None:
+    """Focus memberships are recomputed from the payload, including an empty product key."""
+    rows = [
+        validated_row(
+            1, "Focusmab", "", trial_id="CT9001", arm="A1", target="Anti-Focusmab Antibodies"
+        ),
+        validated_row(
+            2, "Focusmab", "", trial_id="CT9002", arm="A2", target="Anti-Focusmab Antibodies"
+        ),
+        validated_row(3, "Focusmab", "PR_F", trade_name="FOCUS", trial_id="CT9001", arm="A3"),
+    ]
+    snapshot = make_snapshot(select_timepoints(rows))
+    with served(snapshot) as controlled:
+        payload = controlled.get("/therapeutics/focusmab/data").json()
+    observations = {item["source_index"]: item for item in payload["observations"]}
+    selected = {ref for ref in payload["panels"]["e7"]["cohorts"]}
+    assert selected
+    trial_of = {}
+    for trial in payload["panels"]["e2"]["trials"]:
+        for cohort in trial["cohorts"]:
+            trial_of[cohort["selected"]] = trial["trial_id"]
+    for entry in payload["focus"]["entries"]:
+        kind, value = entry["kind"], entry["value"]
+        if kind == "trial":
+            expected = sorted(ref for ref in selected if trial_of[ref] == value)
+        elif kind == "product":
+            expected = sorted(
+                ref for ref in selected if (observations[ref]["product_id"] or "") == value
+            )
+        elif kind == "indication":
+            expected = sorted(ref for ref in selected if observations[ref]["indication"] == value)
+        elif kind == "route":
+            expected = sorted(ref for ref in selected if observations[ref]["route"] == value)
+        else:
+            expected = sorted(ref for ref in selected if observations[ref]["start_year"] == value)
+        assert entry["observations"] == expected, (kind, value)
+    empty = [
+        entry
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "product" and entry["value"] == ""
+    ]
+    assert len(empty) == 1
+    assert empty[0]["observations"] == [1, 2]
