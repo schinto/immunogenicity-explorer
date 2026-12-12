@@ -11,6 +11,7 @@ import contextlib
 import gzip
 import hashlib
 import json
+import math
 import re
 import time
 from collections.abc import Iterator
@@ -10821,5 +10822,559 @@ def test_e5_comment_297_sensitivity_controls(
         _wait_enhanced(page)
         page.locator("#chart-e5").scroll_into_view_if_needed()
         _assert_e5_variant_association(page, counts)
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 299): dense E5 clusters and the independent
+# x-coordinate oracle.
+#
+# Four ordinary cohorts whose analysed counts are equal and whose ADA rates are
+# one percentage point apart paint four symbols in one tight column. The
+# reported baseline painted overlapping ordinals (2/3/4 on one rectangle) and
+# omitted one leader, so a reader could not pair the observations with their
+# named detail controls. These regressions use the real producer, derive the
+# expected x from the raw analysed count and the rendered numeric value axis,
+# derive the expected y from the raw rate and the painted 0-100% span, and tie
+# every painted ordinal through its rendered leader to its own plotted mark and
+# to the result of activating its own persistent control.
+# ---------------------------------------------------------------------------
+
+COMMENT_299_VARIANTS: tuple[tuple[str, tuple[tuple[int, int], ...], bool], ...] = (
+    ("dense-10-11-12-13", ((10, 100), (11, 100), (12, 100), (13, 100)), False),
+    ("dense-0-1-2-3", ((0, 100), (1, 100), (2, 100), (3, 100)), False),
+    ("dense-10-10-11-12", ((10, 100), (10, 100), (11, 100), (12, 100)), False),
+    ("control-all-10", ((10, 100), (10, 100), (10, 100), (10, 100)), True),
+    ("control-10-12-14-16", ((10, 100), (12, 100), (14, 100), (16, 100)), True),
+)
+
+#: Mixed analysed counts: every observation sits on its own interior axis
+#: anchor, so the expected x of each mark is determined by its raw count and the
+#: rendered numeric domain, never by the rightmost tick alone.
+COMMENT_299_MIXED_COUNTS: tuple[tuple[int, int], ...] = (
+    (5, 25),
+    (20, 50),
+    (45, 75),
+    (80, 100),
+)
+
+#: One painted symbol radius, in CSS px, from the enhancement's paint geometry.
+COMMENT_299_MARK_SIZE = 10.0
+
+
+def _e5_comment_299_geometry(page: Any) -> dict[str, Any]:
+    """Painted E5 symbols, split lines and leaders in chart-local CSS px."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const rel = (box) => ({
+                left: box.left - hb.left,
+                top: box.top - hb.top,
+                right: box.right - hb.left,
+                bottom: box.bottom - hb.top,
+            });
+            const paths = [...host.querySelectorAll('svg path')].map((node) => ({
+                rect: node.getBoundingClientRect(),
+                transform: node.getAttribute('transform') || '',
+            }));
+            const markers = [];
+            const vertical = [];
+            const horizontal = [];
+            for (const path of paths) {
+                const box = path.rect;
+                if (box.width > 2 && box.height > 2 && box.width < 40 && box.height < 40) {
+                    markers.push({
+                        ...rel(box),
+                        centerX: box.left + box.width / 2 - hb.left,
+                        centerY: box.top + box.height / 2 - hb.top,
+                    });
+                } else if (box.width <= 1.5 && box.height > 40) {
+                    vertical.push(box.left + box.width / 2 - hb.left);
+                } else if (box.height <= 1 && box.width > 40) {
+                    horizontal.push(box.top + box.height / 2 - hb.top);
+                }
+            }
+            const labels = [...host.querySelectorAll('.chart-point-label')].map((node) => {
+                const style = getComputedStyle(node);
+                return {
+                    text: node.textContent || '',
+                    ...rel(node.getBoundingClientRect()),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
+                const style = getComputedStyle(node);
+                const matrix = style.transform === 'none'
+                    ? new DOMMatrix()
+                    : new DOMMatrix(style.transform);
+                const left = parseFloat(style.left);
+                const top = parseFloat(style.top);
+                const width = parseFloat(style.width);
+                return {
+                    point: node.dataset.point || '',
+                    startX: left,
+                    startY: top,
+                    endX: left + matrix.a * width,
+                    endY: top + matrix.b * width,
+                    width,
+                    opacity: Number(style.opacity),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            return {
+                width: hb.width, height: hb.height,
+                markers, vertical, horizontal, labels, leaders,
+            };
+        }"""
+    )
+
+
+def _e5_comment_299_expected(
+    geometry: dict[str, Any], counts: tuple[tuple[int, int], ...]
+) -> list[tuple[float, float]]:
+    """Expected (x, y) of every raw row from the painted numeric axes.
+
+    The value axis paints evenly spaced numeric split lines with a hidden
+    numeric label, so the numeric domain is reconstructed from the raw analysed
+    counts and the standard nice-interval rule the engine uses: the painted
+    interval count `k` and the largest raw count determine the single interval
+    whose k-fold extent is the smallest nice value that contains the data. The
+    mapping is then linear from the leftmost (zero) split line to the axis
+    maximum. Nothing below reads a payload, a data attribute or any marker
+    position, so an autoscaled but wrongly plotted count, or a wrongly painted
+    axis scale, cannot satisfy it.
+    """
+    ticks = sorted({round(value, 2) for value in geometry["vertical"]})
+    assert len(ticks) >= 3, ticks
+    gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
+    assert max(gaps) - min(gaps) <= 1.0, gaps
+    intervals = len(ticks) - 1
+    largest = max(count for _, count in counts)
+    candidates = []
+    for decade in range(4):
+        for mantissa in (1, 2, 5):
+            interval = mantissa * 10**decade
+            extent = intervals * interval
+            if extent >= largest and extent == math.ceil(largest / interval) * interval:
+                candidates.append(interval)
+    assert candidates, (largest, intervals)
+    interval = min(candidates)
+    extent = intervals * interval
+    left, right = ticks[0], ticks[-1]
+    lines = sorted({round(value, 2) for value in geometry["horizontal"]})
+    assert len(lines) >= 3, lines
+    bottom, top = lines[-1], lines[0]
+    assert abs(bottom - top) > 40, lines
+    return [
+        (
+            left + (count / extent) * (right - left),
+            bottom - (positive / count) * (bottom - top),
+        )
+        for positive, count in counts
+    ]
+
+
+def _point_box_overlaps(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """True when two painted rectangles share any area at all."""
+    return (
+        first["left"] < second["right"]
+        and second["left"] < first["right"]
+        and first["top"] < second["bottom"]
+        and second["top"] < first["bottom"]
+    )
+
+
+def _e5_comment_299_matched_markers(
+    expected: list[tuple[float, float]], markers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Pair each raw row's expected position with one painted symbol.
+
+    Painter order is an implementation detail, so the association is made by
+    matching the independently derived scientific position with the painted
+    rectangle. Every expected position needs its own symbol and no symbol may be
+    left over, so a wrong count or a wrong axis scale leaves a row unmatched.
+    """
+    remaining = list(markers)
+    matched = []
+    for expected_x, expected_y in expected:
+        index = next(
+            (
+                offset
+                for offset, marker in enumerate(remaining)
+                if abs(marker["centerX"] - expected_x) <= 1.2
+                and abs(marker["centerY"] - expected_y) <= 1.2
+            ),
+            None,
+        )
+        assert index is not None, (expected_x, expected_y, remaining)
+        matched.append(remaining.pop(index))
+    assert not remaining, remaining
+    return matched
+
+
+def _assert_e5_comment_299_cluster(
+    page: Any,
+    counts: tuple[tuple[int, int], ...],
+    *,
+    non_overlapping_ink: bool,
+) -> dict[str, Any]:
+    """Every dense mark has a complete, readable, unambiguous association."""
+    geometry = _e5_comment_299_geometry(page)
+    expected = _e5_comment_299_expected(geometry, counts)
+    markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
+    assert len(markers) == len(counts), markers
+
+    # Independent scientific identity: raw count -> painted x, raw rate ->
+    # painted y, through the rendered numeric axes only.
+    for index, (expected_x, expected_y) in enumerate(expected):
+        marker = markers[index]
+        assert abs(marker["centerX"] - expected_x) <= 1.2, (index, marker, expected_x)
+        assert abs(marker["centerY"] - expected_y) <= 1.2, (index, marker, expected_y)
+
+    labels = geometry["labels"]
+    assert [label["text"] for label in labels] == [
+        str(ordinal) for ordinal in range(1, len(counts) + 1)
+    ], labels
+    for label in labels:
+        assert label["display"] != "none" and label["visibility"] != "hidden", label
+        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
+        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
+    for first_index, first in enumerate(labels):
+        for second in labels[first_index + 1 :]:
+            assert not _point_box_overlaps(first, second), (first, second)
+    # No ordinal may hide the ink of a symbol it does not name.
+    for label in labels:
+        for marker in markers:
+            assert not _point_box_overlaps(label, marker), (label, marker)
+
+    leaders = geometry["leaders"]
+    assert sorted(leader["point"] for leader in leaders) == [
+        str(ordinal) for ordinal in range(1, len(counts) + 1)
+    ], leaders
+    endpoints: dict[int, tuple[float, float]] = {}
+    for ordinal, leader in enumerate(sorted(leaders, key=lambda item: int(item["point"])), start=1):
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        assert leader["width"] >= 2.0, leader
+        label = labels[ordinal - 1]
+        start = (leader["startX"], leader["startY"])
+        endpoint = (leader["endX"], leader["endY"])
+        offset_x = max(label["left"] - start[0], 0, start[0] - label["right"])
+        offset_y = max(label["top"] - start[1], 0, start[1] - label["bottom"])
+        assert math.hypot(offset_x, offset_y) <= 2.0, (ordinal, leader, label)
+        own_marker = markers[ordinal - 1]
+        gap_x = max(own_marker["left"] - endpoint[0], 0, endpoint[0] - own_marker["right"])
+        gap_y = max(own_marker["top"] - endpoint[1], 0, endpoint[1] - own_marker["bottom"])
+        assert math.hypot(gap_x, gap_y) <= 1.0, (ordinal, endpoint, own_marker)
+        own_centre = (own_marker["centerX"], own_marker["centerY"])
+        assert _distance(endpoint, own_centre) <= COMMENT_299_MARK_SIZE / 2 + 1.0, (
+            ordinal,
+            endpoint,
+            own_centre,
+        )
+        endpoints[ordinal] = endpoint
+        for other_index, other in enumerate(markers, start=1):
+            if other_index == ordinal:
+                continue
+            other_centre = (other["centerX"], other["centerY"])
+            if _distance(own_centre, other_centre) < 0.5:
+                # Exact coincidences share one painted symbol.
+                continue
+            # The endpoint belongs to its own symbol: it sits nearer that
+            # centre than any other plotted observation's centre.
+            assert _distance(endpoint, own_centre) <= _distance(endpoint, other_centre), (
+                ordinal,
+                endpoint,
+                own_centre,
+                other_centre,
+            )
+            crosses = _segment_crosses_rect(start, endpoint, other)
+            shared_ink = (
+                abs(own_centre[0] - other_centre[0]) < COMMENT_299_MARK_SIZE
+                and abs(own_centre[1] - other_centre[1]) < COMMENT_299_MARK_SIZE
+            )
+            # Overlapping-but-distinguishable symbols (and every clearly
+            # separate symbol) must stay clear of a leader. Only genuinely
+            # overlapping ink may sit under the last stretch, and only when the
+            # matrix opts into that allowance for a dense cluster.
+            if shared_ink and not non_overlapping_ink:
+                continue
+            assert not crosses, (ordinal, other, leader)
+        for other_label in labels:
+            if other_label is label:
+                continue
+            assert not _segment_crosses_rect(start, endpoint, other_label), (
+                ordinal,
+                leader,
+                other_label,
+            )
+
+    for ordinal, endpoint in endpoints.items():
+        for other_ordinal, other_endpoint in endpoints.items():
+            if other_ordinal <= ordinal:
+                continue
+            if (
+                _distance(
+                    (markers[ordinal - 1]["centerX"], markers[ordinal - 1]["centerY"]),
+                    (markers[other_ordinal - 1]["centerX"], markers[other_ordinal - 1]["centerY"]),
+                )
+                < 0.5
+            ):
+                continue
+            assert _distance(endpoint, other_endpoint) >= 1.5, (ordinal, endpoint, other_endpoint)
+
+    # The painted endpoints keep the plotted order of the observations, so the
+    # vertical order itself names which of the overlapping dots a leader meets.
+    # Exactly coincident rows share one coordinate and cannot be ordered.
+    counts_by_y: dict[float, int] = {}
+    for _, expected_y in expected:
+        counts_by_y[round(expected_y, 2)] = counts_by_y.get(round(expected_y, 2), 0) + 1
+    distinguishable = [
+        index
+        for index, (_, expected_y) in enumerate(expected)
+        if counts_by_y[round(expected_y, 2)] == 1
+    ]
+    if len(distinguishable) > 1:
+        ordered = sorted(distinguishable, key=lambda index: expected[index][1], reverse=True)
+        painted = sorted(distinguishable, key=lambda index: endpoints[index + 1][1], reverse=True)
+        assert ordered == painted, (expected, endpoints)
+    return geometry
+
+
+def _e5_comment_299_x_positions(page: Any, counts: tuple[tuple[int, int], ...]) -> list[float]:
+    """The independent x-coordinate assertion: raw count -> painted position."""
+    geometry = _e5_comment_299_geometry(page)
+    expected = _e5_comment_299_expected(geometry, counts)
+    markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
+    for index, (expected_x, _) in enumerate(expected):
+        marker = markers[index]
+        assert abs(marker["centerX"] - expected_x) <= 1.2, (index, marker, expected_x)
+    return [marker["centerX"] for marker in markers]
+
+
+@pytest.mark.parametrize(("variant", "counts", "non_overlapping_ink"), COMMENT_299_VARIANTS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_dense_cluster_ordinals_and_leaders_stay_unambiguous(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    non_overlapping_ink: bool,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 299(1): dense clusters keep one readable association per mark."""
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+        _assert_e5_variant_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must repaint the whole mapping.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), f"comment 299 {variant} reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_dense_cluster_control_keeps_its_passing_geometry(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(1): the two controls that already fitted keep every leader."""
+    for counts in (
+        ((10, 100), (10, 100), (10, 100), (10, 100)),
+        ((10, 100), (12, 100), (14, 100), (16, 100)),
+        ((5, 50), (5, 50), (5, 50), (6, 50)),
+    ):
+        e5_variant_source(counts)
+        page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+        try:
+            page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+            _wait_enhanced(page)
+            page.locator("#chart-e5").scroll_into_view_if_needed()
+            geometry = _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
+            assert len(geometry["leaders"]) == len(counts)
+        finally:
+            page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_mixed_counts_paint_their_independent_x_positions(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 299(2): mixed raw counts pin the x axis at interior anchors."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        positions = _e5_comment_299_x_positions(page, counts)
+        # The distinct counts must be distinguishable: a wrong plotted count
+        # cannot coincide with the neighbours it would autoscale against.
+        assert positions == sorted(positions), positions
+        gaps = [second - first for first, second in zip(positions, positions[1:], strict=False)]
+        assert min(gaps) > 20, positions
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_a_wrong_plotted_count(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(2): an autoscaled but wrongly plotted count is detected."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+
+        # Move only the leftmost symbol one axis interval to the right. The axis
+        # and the other observations keep their positions, so the plot now
+        # claims the smallest cohort reported the next cohort's count. A test
+        # that only compared the marks with each other would still pass.
+        page.evaluate(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                const hb = host.getBoundingClientRect();
+                const symbols = [...host.querySelectorAll('svg path')].filter((path) => {
+                    const box = path.getBoundingClientRect();
+                    return box.width > 2 && box.height > 2 && box.width < 40 && box.height < 40;
+                });
+                const lines = [...new Set([...host.querySelectorAll('svg path')]
+                    .map((path) => path.getBoundingClientRect())
+                    .filter((box) => box.width <= 1.5 && box.height > 40)
+                    .map((box) => box.left))].sort((first, second) => first - second);
+                const interval = lines[1] - lines[0];
+                const target = symbols[0];
+                const attr = target.getAttribute('transform') || '';
+                const match = attr.match(/matrix\\(([^)]+)\\)/);
+                const values = match[1].split(',').map(Number);
+                values[4] += interval;
+                target.setAttribute('transform', `matrix(${values.join(',')})`);
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_an_incorrect_axis_scale(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(2): a wrongly painted x scale is detected, not presumed."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+
+        # Shift every painted x split line by 20 CSS px while the symbols stay
+        # put: the rendered numeric scale no longer agrees with the marks, so a
+        # correct oracle must reject it even though the marks did not move.
+        page.evaluate(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                for (const path of host.querySelectorAll('svg path')) {
+                    const box = path.getBoundingClientRect();
+                    if (!(box.width <= 1.5 && box.height > 40)) continue;
+                    const attr = path.getAttribute('transform') || '';
+                    const match = attr.match(/matrix\\(([^)]+)\\)/);
+                    if (match) {
+                        const values = match[1].split(',').map(Number);
+                        values[4] -= 20;
+                        path.setAttribute('transform', `matrix(${values.join(',')})`);
+                        continue;
+                    }
+                    const shift = `translate(-20 0)`;
+                    const current = path.getAttribute('transform');
+                    path.setAttribute('transform', current ? `${current} ${shift}` : shift);
+                }
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
     finally:
         page.close()

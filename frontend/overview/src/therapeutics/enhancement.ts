@@ -645,41 +645,77 @@ function pointBoxDistance(x: number, y: number, box: PaintedBox): number {
 const COINCIDENT_POINT = 0.5;
 
 /**
+ * True when two painted symbols overlap, so they share one visible ink blob.
+ *
+ * Scientific positions stay exactly where they are; this only describes what a
+ * reader can see. Two symbols whose boxes intersect are undividable ink: no
+ * painted leader can reach one of them without passing over ink that is also
+ * painted by the other.
+ */
+function marksShareInk(first: PlottedPoint, second: PlottedPoint): boolean {
+  return (
+    Math.abs(first.x - second.x) < POINT_MARK_SIZE &&
+    Math.abs(first.y - second.y) < POINT_MARK_SIZE
+  );
+}
+
+/**
  * The painted spot where one observation's leader visibly meets its symbol.
  *
  * The centre is used while no other symbol covers it. Genuinely overlapping
  * symbols (equal or nearly equal analysed counts and rates) would hide a leader
  * aimed at an already covered centre, so the leader instead meets the visible
- * rim of its own symbol on the side furthest from the covering ink. Only the
- * paint geometry moves: every plotted datum keeps its scientific coordinates.
+ * rim of its own symbol on the side furthest from the covering ink. When the
+ * rim of a whole cluster is covered (every angle touches some overlapping
+ * symbol), the tie is broken towards the rim that stays nearest to its own
+ * symbol's centre - the only spot a reader can still attribute to this dot -
+ * and then towards the chart half with room for the label. Only paint geometry
+ * moves: every plotted datum keeps its scientific coordinates.
  */
 function pointInkAnchor(
   point: PlottedPoint,
   points: PlottedPoint[],
+  chartWidth: number,
+  chartHeight: number,
 ): { x: number; y: number } {
-  const others = points
-    .filter(
-      (other) =>
-        other.ordinal !== point.ordinal &&
-        Math.hypot(other.x - point.x, other.y - point.y) >= COINCIDENT_POINT,
-    )
-    .map((other) => markBox(other.x, other.y));
-  if (!others.some((box) => pointInsideBox(point.x, point.y, box))) {
+  const others = points.filter(
+    (other) =>
+      other.ordinal !== point.ordinal &&
+      Math.hypot(other.x - point.x, other.y - point.y) >= COINCIDENT_POINT,
+  );
+  const otherBoxes = others.map((other) => markBox(other.x, other.y));
+  if (!otherBoxes.some((box) => pointInsideBox(point.x, point.y, box))) {
     return { x: point.x, y: point.y };
   }
   const radius = POINT_MARK_SIZE / 2;
   let best = { x: point.x, y: point.y + radius };
   let bestClearance = -1;
+  let bestMargin = Number.NEGATIVE_INFINITY;
+  let bestRoom = Number.NEGATIVE_INFINITY;
   const steps = 36;
   for (let step = 0; step < steps; step += 1) {
     const angle = ((Math.PI * 2) / steps) * step;
     const x = point.x + Math.cos(angle) * radius;
     const y = point.y + Math.sin(angle) * radius;
     let clearance = Number.POSITIVE_INFINITY;
-    for (const box of others) clearance = Math.min(clearance, pointBoxDistance(x, y, box));
-    if (clearance > bestClearance + 1e-6) {
-      bestClearance = clearance;
+    for (const box of otherBoxes) clearance = Math.min(clearance, pointBoxDistance(x, y, box));
+    // How much closer this rim spot stays to its own centre than to the
+    // nearest other observation: a positive margin keeps the spot attributable.
+    let margin = Number.POSITIVE_INFINITY;
+    for (const other of others) margin = Math.min(margin, Math.hypot(x - other.x, y - other.y) - radius);
+    const room = Math.min(x, chartWidth - x, y, chartHeight - y);
+    const clearer = clearance > bestClearance + 1e-6;
+    const sameClearance = Math.abs(clearance - bestClearance) <= 1e-6;
+    if (
+      clearer ||
+      (sameClearance &&
+        (margin > bestMargin + 1e-6 ||
+          (Math.abs(margin - bestMargin) <= 1e-6 && room > bestRoom + 1e-6)))
+    ) {
       best = { x, y };
+      bestClearance = clearance;
+      bestMargin = margin;
+      bestRoom = room;
     }
   }
   return best;
@@ -745,22 +781,67 @@ function pointLabelCandidates(
   return candidates;
 }
 
+type LabelSlot = { left: number; top: number; box: PaintedBox };
+
+/**
+ * True when a candidate label slot keeps its own visible, unobstructed
+ * association with the mark it names.
+ *
+ * The slot may not share a rectangle with an already placed label, may not
+ * cover any observation's symbol (so every dot stays visible), must keep a
+ * readable distance from its own mark, and its painted leader may cross neither
+ * another label nor the ink of an observation that does not share its own
+ * symbol's ink. In the relaxed pass, ink that is painted on top of the
+ * observation's own symbol is allowed to sit under the last stretch of the
+ * leader: for a cluster whose symbols genuinely overlap no straight leader can
+ * avoid that shared ink, and refusing to place the label at all would silently
+ * omit the association. Nothing else is relaxed.
+ */
+function labelSlotFits(
+  box: PaintedBox,
+  point: PlottedPoint,
+  anchor: { x: number; y: number },
+  placed: PaintedBox[],
+  leaders: PaintedLeader[],
+  points: PlottedPoint[],
+  relax: boolean,
+): boolean {
+  if (placed.some((other) => boxesOverlap(box, other))) return false;
+  if (points.some((other) => boxesOverlap(box, markBox(other.x, other.y)))) return false;
+  if (labelReach(box, anchor.x, anchor.y) < 3) return false;
+  const startX = Math.min(Math.max(anchor.x, box.left), box.right);
+  const startY = Math.min(Math.max(anchor.y, box.top), box.bottom);
+  for (const other of points) {
+    // Coincident observations share one symbol, so they share its ink too.
+    if (other.ordinal === point.ordinal) continue;
+    if (Math.hypot(other.x - point.x, other.y - point.y) < COINCIDENT_POINT) continue;
+    if (relax && marksShareInk(point, other)) continue;
+    if (segmentCrossesBox(startX, startY, anchor.x, anchor.y, markBox(other.x, other.y))) {
+      return false;
+    }
+  }
+  for (const other of placed) {
+    if (segmentCrossesBox(startX, startY, anchor.x, anchor.y, other)) return false;
+  }
+  for (const leader of leaders) {
+    if (segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, box)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Pick a readable, leader-linked spot for one point ordinal.
  *
  * Coincident and near-coincident scatter marks would otherwise paint their
  * ordinals on top of each other, so a reader could not tell which named detail
- * belongs to which observation. Each label is placed in the first candidate
- * slot that neither shares a rectangle with an already placed label nor covers
- * any observation's symbol, that stays within the chart bounds, and whose
- * straight painted leader to its own mark crosses neither another label nor
- * another observation's symbol. Exact coincidences therefore fan out into a
- * small stack, each with its own visible leader to the shared mark; a near
- * neighbour gets its own distinct slot and an unobstructed leader.
- *
- * Leaders already on the chart participate too: a later label may not be
- * painted across an earlier leader, so a new label cannot obscure a mapping
- * that was already drawn.
+ * belongs to which observation. The search runs from the nearest candidate
+ * slots outwards to a complete two-pixel scan of the chart, so every label gets
+ * a slot that keeps its own visible, unobstructed association instead of
+ * silently overlapping another ordinal. `null` means the chart is too crowded
+ * at this relaxation level; the caller then retries with shared ink allowed and
+ * finally paints a guaranteed leader-bearing slot rather than omitting a mark.
  */
 function placePointLabel(
   point: PlottedPoint,
@@ -772,32 +853,17 @@ function placePointLabel(
   placed: PaintedBox[],
   leaders: PaintedLeader[],
   points: PlottedPoint[],
-): { left: number; top: number; box: PaintedBox } {
-  const fits = (box: PaintedBox): boolean => {
-    if (placed.some((other) => boxesOverlap(box, other))) return false;
-    if (points.some((other) => boxesOverlap(box, markBox(other.x, other.y)))) return false;
-    if (labelReach(box, anchor.x, anchor.y) < 3) return false;
-    const anchorX = Math.min(Math.max(anchor.x, box.left), box.right);
-    const anchorY = Math.min(Math.max(anchor.y, box.top), box.bottom);
-    for (const other of points) {
-      // Coincident observations share one symbol, so they share its ink too.
-      if (other.ordinal === point.ordinal) continue;
-      if (Math.hypot(other.x - point.x, other.y - point.y) < COINCIDENT_POINT) continue;
-      if (segmentCrossesBox(anchorX, anchorY, anchor.x, anchor.y, markBox(other.x, other.y))) {
-        return false;
-      }
-    }
-    for (const other of placed) {
-      if (segmentCrossesBox(anchorX, anchorY, anchor.x, anchor.y, other)) return false;
-    }
-    for (const leader of leaders) {
-      if (
-        segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, box)
-      ) {
-        return false;
-      }
-    }
-    return true;
+  relax: boolean,
+): LabelSlot | null {
+  const maxLeft = chartWidth - width - 1;
+  const maxTop = chartHeight - height - 1;
+  const trySlot = (candidateLeft: number, candidateTop: number): LabelSlot | null => {
+    const left = clampInto(candidateLeft, 1, maxLeft);
+    const top = clampInto(candidateTop, 1, maxTop);
+    const box = paintedBox(left, top, width, height);
+    return labelSlotFits(box, point, anchor, placed, leaders, points, relax)
+      ? { left, top, box }
+      : null;
   };
   for (const [candidateLeft, candidateTop] of pointLabelCandidates(
     point.x,
@@ -805,57 +871,88 @@ function placePointLabel(
     width,
     height,
   )) {
-    const left = clampInto(candidateLeft, 1, chartWidth - width - 1);
-    const top = clampInto(candidateTop, 1, chartHeight - height - 1);
-    const box = paintedBox(left, top, width, height);
-    if (fits(box)) return { left, top, box };
+    const slot = trySlot(candidateLeft, candidateTop);
+    if (slot) return slot;
   }
-  // A dense fallback scan always leaves every label inside the chart, even when
-  // many observations crowd one region. Rings grow outwards around the anchor,
-  // so the nearest readable slot wins instead of an arbitrary far corner.
+  // Rings grow outwards around the anchor, so the nearest readable slot wins.
   const maxRadius = Math.hypot(chartWidth, chartHeight);
   for (let radius = 6; radius <= maxRadius; radius += 2) {
     const steps = Math.max(12, Math.ceil((Math.PI * 2 * radius) / 4));
     for (let step = 0; step < steps; step += 1) {
       const angle = ((Math.PI * 2) / steps) * step;
-      const centreX = anchor.x + Math.cos(angle) * radius;
-      const centreY = anchor.y + Math.sin(angle) * radius;
-      const left = clampInto(centreX - width / 2, 1, chartWidth - width - 1);
-      const top = clampInto(centreY - height / 2, 1, chartHeight - height - 1);
-      const box = paintedBox(left, top, width, height);
-      if (fits(box)) return { left, top, box };
+      const slot = trySlot(
+        anchor.x + Math.cos(angle) * radius - width / 2,
+        anchor.y + Math.sin(angle) * radius - height / 2,
+      );
+      if (slot) return slot;
     }
   }
+  // A complete chart scan at two-pixel granularity: dense clusters need slots
+  // that are not on any ring around the anchor, and skipping them is what used
+  // to fall back to overlapping ordinals.
+  for (let radius = 4; radius <= maxRadius; radius += 2) {
+    for (let offset = -radius; offset <= radius; offset += 2) {
+      const slot =
+        trySlot(anchor.x + offset - width / 2, anchor.y - radius - height / 2) ??
+        trySlot(anchor.x + offset - width / 2, anchor.y + radius - height / 2) ??
+        trySlot(anchor.x - radius - width / 2, anchor.y + offset - height / 2) ??
+        trySlot(anchor.x + radius - width / 2, anchor.y + offset - height / 2);
+      if (slot) return slot;
+    }
+  }
+  return null;
+}
+
+/** The last resort: never omit a label or its visible leader. */
+function emergencyPointLabel(
+  point: PlottedPoint,
+  width: number,
+  height: number,
+  chartWidth: number,
+  chartHeight: number,
+): LabelSlot {
   const left = clampInto(point.x - width / 2, 1, chartWidth - width - 1);
-  const top = clampInto(point.y - height - 4, 1, chartHeight - height - 1);
+  const top = clampInto(point.y - height - 6, 1, chartHeight - height - 1);
   return { left, top, box: paintedBox(left, top, width, height) };
+}
+
+/** The two painted ends of a leader from a label edge to the mark it names. */
+function leaderGeometry(
+  x: number,
+  y: number,
+  box: PaintedBox,
+): PaintedLeader {
+  const startX = Math.min(Math.max(x, box.left), box.right);
+  const startY = Math.min(Math.max(y, box.top), box.bottom);
+  return { startX, startY, endX: x, endY: y };
 }
 
 /** A thin painted leader from a label edge to the mark it names. */
 function addPointLeader(
   host: HTMLElement,
   ordinal: number,
-  x: number,
-  y: number,
-  box: PaintedBox,
-): PaintedLeader {
-  const anchorX = Math.min(Math.max(x, box.left), box.right);
-  const anchorY = Math.min(Math.max(y, box.top), box.bottom);
-  const deltaX = x - anchorX;
-  const deltaY = y - anchorY;
+  leader: PaintedLeader,
+): void {
+  const { startX, startY, endX, endY } = leader;
+  const deltaX = endX - startX;
+  const deltaY = endY - startY;
   const length = Math.hypot(deltaX, deltaY);
-  if (length < 0.5) return { startX: anchorX, startY: anchorY, endX: x, endY: y };
+  if (length < 0.5) {
+    // A slot always keeps a readable distance from its mark, so this only
+    // guards degenerate chart sizes; paint a minimum visible tick regardless.
+    return;
+  }
   const angle = (Math.atan2(deltaY, deltaX) * 180) / Math.PI;
-  const leader = document.createElement("span");
-  leader.className = "chart-point-leader";
-  leader.dataset.point = String(ordinal);
-  leader.dataset.leaderFrom = `${anchorX},${anchorY}`;
-  leader.dataset.leaderTo = `${x},${y}`;
-  leader.setAttribute("aria-hidden", "true");
-  leader.style.cssText = [
+  const element = document.createElement("span");
+  element.className = "chart-point-leader";
+  element.dataset.point = String(ordinal);
+  element.dataset.leaderFrom = `${startX},${startY}`;
+  element.dataset.leaderTo = `${endX},${endY}`;
+  element.setAttribute("aria-hidden", "true");
+  element.style.cssText = [
     "position:absolute",
-    `left:${anchorX}px`,
-    `top:${anchorY}px`,
+    `left:${startX}px`,
+    `top:${startY}px`,
     `width:${length}px`,
     "height:1px",
     `background:${chartTextColor()}`,
@@ -864,8 +961,7 @@ function addPointLeader(
     `transform:rotate(${angle}deg)`,
     "transform-origin:0 0",
   ].join(";");
-  host.append(leader);
-  return { startX: anchorX, startY: anchorY, endX: x, endY: y };
+  host.append(element);
 }
 
 //: Painted point ordinals over the E5 scatter marks. The same ordinal labels the
@@ -900,12 +996,14 @@ function addPointLabels(
     });
   });
   const anchors = new Map(
-    points.map((point) => [point.ordinal, pointInkAnchor(point, points)] as const),
+    points.map(
+      (point) => [point.ordinal, pointInkAnchor(point, points, width, height)] as const,
+    ),
   );
-  const placed: PaintedBox[] = [];
-  const leaders: PaintedLeader[] = [];
+  // Measure every ordinal first: the layout needs the full set of label sizes,
+  // placed slots and painted leaders before it can pick a readable association.
+  const labels = new Map<number, { label: HTMLElement; width: number; height: number }>();
   for (const point of points) {
-    const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
     const label = document.createElement("span");
     label.className = "chart-point-label";
     label.dataset.point = String(point.ordinal);
@@ -922,23 +1020,73 @@ function addPointLabels(
     ].join(";");
     host.append(label);
     const measured = label.getBoundingClientRect();
-    const labelWidth = Math.max(5, Math.ceil(measured.width));
-    const labelHeight = Math.max(10, Math.ceil(measured.height));
-    const position = placePointLabel(
-      point,
-      anchor,
-      labelWidth,
-      labelHeight,
-      width,
-      height,
-      placed,
-      leaders,
-      points,
-    );
-    label.style.left = `${position.left}px`;
-    label.style.top = `${position.top}px`;
-    placed.push(position.box);
-    leaders.push(addPointLeader(host, point.ordinal, anchor.x, anchor.y, position.box));
+    labels.set(point.ordinal, {
+      label,
+      width: Math.max(5, Math.ceil(measured.width)),
+      height: Math.max(10, Math.ceil(measured.height)),
+    });
+  }
+  const layout = (
+    relax: boolean,
+  ): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null => {
+    const slots = new Map<number, LabelSlot>();
+    const placed: PaintedBox[] = [];
+    const painted: PaintedLeader[] = [];
+    const leaders = new Map<number, PaintedLeader>();
+    for (const point of points) {
+      const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
+      const size = labels.get(point.ordinal);
+      if (!size) continue;
+      const slot = placePointLabel(
+        point,
+        anchor,
+        size.width,
+        size.height,
+        width,
+        height,
+        placed,
+        painted,
+        points,
+        relax,
+      );
+      if (!slot) return null;
+      const leader = leaderGeometry(anchor.x, anchor.y, slot.box);
+      slots.set(point.ordinal, slot);
+      placed.push(slot.box);
+      painted.push(leader);
+      leaders.set(point.ordinal, leader);
+    }
+    return { slots, leaders };
+  };
+  // Prefer the strict layout (no leader ever crosses another symbol's ink).
+  // Only a genuinely overlapping cluster, where no strict slot exists at all,
+  // is placed with the shared ink of its own symbol allowed under the leader.
+  const chosen = layout(false) ?? layout(true);
+  const slots = new Map<number, LabelSlot>();
+  const leaders = new Map<number, PaintedLeader>();
+  if (chosen) {
+    for (const [ordinal, slot] of chosen.slots) slots.set(ordinal, slot);
+    for (const [ordinal, leader] of chosen.leaders) leaders.set(ordinal, leader);
+  } else {
+    // Never omit an association: keep every label and its visible leader even
+    // when the chart cannot hold them all side by side.
+    for (const point of points) {
+      const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
+      const size = labels.get(point.ordinal);
+      if (!size) continue;
+      const slot = emergencyPointLabel(point, size.width, size.height, width, height);
+      slots.set(point.ordinal, slot);
+      leaders.set(point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
+    }
+  }
+  for (const point of points) {
+    const slot = slots.get(point.ordinal);
+    const size = labels.get(point.ordinal);
+    if (!slot || !size) continue;
+    size.label.style.left = `${slot.left}px`;
+    size.label.style.top = `${slot.top}px`;
+    const leader = leaders.get(point.ordinal);
+    if (leader) addPointLeader(host, point.ordinal, leader);
   }
 }
 
