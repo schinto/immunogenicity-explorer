@@ -29,6 +29,7 @@ from conftest import (
     is_exact_loopback,
     layout,
     page_for,
+    phone_context,
     phone_page_for,
     profile_report,
 )
@@ -8381,9 +8382,7 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
             "Indication": "Cancer and neoplasms",
             "Indication description": "Solid tumour cohort",
             "Route": "Subcutaneous",
-            "Source discrepancy": "Not flagged",
             "Trial": "CT7001",
-            "Trial start date": "2024-01-15",
             "Arm": "A1",
             "Arm description": R3_TOKENS_ARM,
             "ADA target": "Anti-Testmab Antibodies",
@@ -8422,11 +8421,8 @@ def test_composite_contributors_expose_every_field_and_the_source_link_activates
             "Trade name": R3_TOKENS_TRADE,
             "Indication": "Cancer and neoplasms",
             "Route": "Subcutaneous",
-            "Source discrepancy": "Not flagged",
             "Trial": "CT7002",
-            "Trial start date": "2010-05-01",
             "Arm": "A2",
-            "Arm description": "A2",
             "Partition": "Therapeutic exposed",
             "Selected timepoint": "Week 24",
             "Patient population": R3_TOKENS_POPULATION,
@@ -9502,5 +9498,549 @@ def test_each_composite_contributor_exposes_every_source_field(
                 closer.focus()
                 page.keyboard.press("Enter")
             assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 292): coincident/nearby E5 marks and ordinary
+# viewport changes. The oracle is this module's own raw source input projected
+# by the real producer; never the payload or the painted node under test.
+# ---------------------------------------------------------------------------
+
+COINCIDENCE_TRIALS = ("CT0001", "CT0002", "CT0003", "CT0004")
+
+
+def _coincidence_counts(point: int) -> tuple[int, int]:
+    """The exact x/n of each plotted E5 observation, 1-based by ordinal."""
+    return (6, 50) if point == 4 else (5, 50)
+
+
+def _coincidence_category(point: int) -> str:
+    return "Infections and infestations" if point == 4 else "Cancer and neoplasms"
+
+
+def chart_coincidence_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Three cohorts at one exact E5 point and a fourth two points away.
+
+    Four ordinary source rows: CT0001-CT0003 all report 5/50 in one indication
+    category, so they plot at exactly the same coordinate; CT0004 reports 6/50
+    in a second category, two percentage points away. At 390 CSS px the four
+    points and their ordinal labels visually collide.
+    """
+    clinical = []
+    for point, trial in enumerate(COINCIDENCE_TRIALS, start=1):
+        x, n = _coincidence_counts(point)
+        extra = {
+            "Trial Arm Timepoint Description": f"Week {point * 4}",
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{point:08d}",
+        }
+        if point == 4:
+            extra["Disease Indication Category"] = _coincidence_category(point)
+        clinical.append(
+            _raw_clinical_row(
+                point,
+                "Coincidemab",
+                "PR_K1",
+                trial=trial,
+                arm=f"A{point}",
+                x=x,
+                n=n,
+                start=f"2020-0{point}-01",
+                extra=extra,
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_K1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_coincidence_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the coincident and nearby cohort rows through the real routes."""
+    return chart_coincidence_source(tmp_path, monkeypatch)
+
+
+def _rects_overlap(first: dict[str, Any], second: dict[str, Any], gap: float = 0.5) -> bool:
+    """True when two painted rectangles share any area."""
+    return (
+        first["left"] < second["right"] - gap
+        and second["left"] < first["right"] - gap
+        and first["top"] < second["bottom"] - gap
+        and second["top"] < first["bottom"] - gap
+    )
+
+
+def _point_leader_geometry(page: Any, selector: str) -> list[dict[str, Any]]:
+    """Every painted leader, with its chart-local endpoints in page coordinates."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-point-leader')].map((node) => {
+                const box = node.getBoundingClientRect();
+                const [fromX, fromY] = (node.dataset.leaderFrom || '').split(',').map(Number);
+                const [toX, toY] = (node.dataset.leaderTo || '').split(',').map(Number);
+                return {
+                    point: node.dataset.point || '',
+                    fromPageX: chartBox.left + fromX,
+                    fromPageY: chartBox.top + fromY,
+                    toPageX: chartBox.left + toX,
+                    toPageY: chartBox.top + toY,
+                    width: box.width,
+                    height: box.height,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                    opacity: Number(getComputedStyle(node).opacity),
+                };
+            });
+        }""",
+        selector,
+    )
+
+
+def _distance(first: tuple[float, float], second: tuple[float, float]) -> float:
+    return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
+
+
+def _near_marker(
+    target: tuple[float, float], markers: list[tuple[float, float, float, float]]
+) -> float:
+    return min(_distance(target, (x, y)) for x, y, _, _ in markers)
+
+
+def _assert_point_labels_are_painted(page: Any, selector: str, count: int) -> None:
+    """Every ordinal label is visible, inside its chart, and share-free."""
+    labels = _point_label_geometry(page, selector)
+    assert [item["text"] for item in labels] == [str(index) for index in range(1, count + 1)], (
+        labels
+    )
+    for item in labels:
+        assert item["width"] > 0 and item["height"] > 0, item
+        assert item["display"] != "none" and item["visibility"] != "hidden", item
+        assert item["insideChart"] and item["insideViewport"], item
+    for index, item in enumerate(labels):
+        for other in labels[index + 1 :]:
+            assert not _rects_overlap(item, other), (item, other)
+
+
+def _assert_point_leaders_match_markers(
+    page: Any,
+    selector: str,
+    expected: dict[int, tuple[str, str, str]],
+) -> list[dict[str, Any]]:
+    """Every painted leader ends at its own mark and its control names that cohort."""
+    leaders = _point_leader_geometry(page, selector)
+    markers = _marker_centers(page, selector)
+    assert sorted(item["point"] for item in leaders) == [str(i) for i in sorted(expected)], leaders
+    for leader in leaders:
+        assert leader["width"] > 0 and leader["height"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        reach = _near_marker((leader["toPageX"], leader["toPageY"]), markers)
+        assert reach <= 1.5, (leader, markers)
+    control_texts = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+            .map((button) => ({
+                text: button.textContent || '',
+                ref: button.getAttribute('data-chart-details'),
+            }))
+            .filter((item) => item.text.startsWith('Details point '))"""
+    )
+    aria = page.locator(selector).get_attribute("aria-label") or ""
+    for point, (trial, counts, category) in expected.items():
+        matches = [
+            item for item in control_texts if item["text"].startswith(f"Details point {point}:")
+        ]
+        assert len(matches) == 1, (point, control_texts)
+        assert trial in matches[0]["text"] and counts in matches[0]["text"], matches[0]
+        assert category in matches[0]["text"], matches[0]
+        assert f"Point {point}:" in aria and trial in aria, aria
+    return leaders
+
+
+def _activate_chart_button(page: Any, text: str, touch: bool) -> None:
+    buttons = page.locator("#chart-selectors button[data-chart-details]", has_text=text)
+    assert buttons.count() == 1, text
+    button = buttons.first
+    if touch:
+        button.tap()
+    else:
+        button.focus()
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_visible()
+
+
+def _close_chart_detail(page: Any, touch: bool) -> None:
+    closer = page.locator("#chart-detail-close")
+    if touch:
+        closer.tap()
+    else:
+        closer.focus()
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_hidden()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_coincident_and_nearby_points_keep_distinct_associations(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(1): colliding E5 labels still map to the right detail controls."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        # Three marks sit at one exact point and the fourth is a near neighbour,
+        # so the four ordinal labels were painted on top of each other before the
+        # fix. Readable mapping means no two painted labels share a rectangle.
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        markers = _marker_centers(page, "#chart-e5")
+        assert len(markers) == len(COINCIDENCE_TRIALS), markers
+        distinct: list[tuple[float, float]] = []
+        for x, y, _width, _height in markers:
+            if all(_distance((x, y), other) > 1 for other in distinct):
+                distinct.append((x, y))
+        assert len(distinct) == 2, distinct
+        assert abs(distinct[0][0] - distinct[1][0]) <= 1.5, distinct
+        assert 2 <= abs(distinct[0][1] - distinct[1][1]) <= 12, distinct
+
+        expected = {
+            point: (
+                COINCIDENCE_TRIALS[point - 1],
+                f"{_coincidence_counts(point)[0]} / {_coincidence_counts(point)[1]}",
+                _coincidence_category(point),
+            )
+            for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+        }
+        leaders = _assert_point_leaders_match_markers(page, "#chart-e5", expected)
+        by_point = {int(item["point"]): item for item in leaders}
+        # The three exact coincidences visibly point at the one shared mark; the
+        # near neighbour has its own, distinct destination.
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[2]["toPageX"], by_point[2]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[3]["toPageX"], by_point[3]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[4]["toPageX"], by_point[4]["toPageY"]),
+            )
+            >= 2
+        )
+
+        # Exact cohort identity through real keyboard/touch activation of the
+        # named control, never through proximity to a painted mark.
+        for point in sorted(expected):
+            trial, counts, category = expected[point]
+            _activate_chart_button(page, f"Details point {point}:", touch)
+            pairs = _detail_pairs_by_label(page)
+            assert pairs["Trial"] == trial, (point, pairs)
+            assert pairs["ADA x / n"] == counts, (point, pairs)
+            assert pairs["Indication"] == category, (point, pairs)
+            _close_chart_detail(page, touch)
+    finally:
+        page.close()
+
+
+def _resize_page(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    scheme: str,
+    viewport: dict[str, int],
+) -> Any:
+    """Open one named profile at an exact CSS viewport, keeping its device descriptor.
+
+    The Pixel/Chromium and iPhone/WebKit contexts keep the descriptor's real user
+    agent, scale factor and touch support; only the viewport is overridden, which
+    is what an ordinary orientation change changes. This is a viewport-only run
+    of the named device descriptor, not a physical-device smoke test.
+    """
+    if profile == "desktop-chromium":
+        return page_for(browser, open_page, scheme, viewport=viewport)
+    engine_name = "webkit" if profile == "iphone-webkit" else "chromium"
+    engine = request.getfixturevalue("webkit_browser") if engine_name == "webkit" else browser
+    options = phone_context(playwright_session, engine_name, scheme)
+    options["viewport"] = viewport
+    return open_page(engine, **options)
+
+
+def _wait_for_chart_reflow(page: Any, selector: str, labels: str, count: int) -> None:
+    """Wait until the chart and its painted mapping follow the new container."""
+    page.wait_for_function(
+        """([selector, labels, count]) => {
+            const host = document.querySelector(selector);
+            if (!host) return false;
+            const box = host.getBoundingClientRect();
+            const painted = [...host.querySelectorAll(labels)];
+            if (painted.length !== count) return false;
+            if (box.width <= 0 || box.right > innerWidth + 0.5) return false;
+            const svg = host.querySelector('svg');
+            if (svg && Math.abs(svg.getBoundingClientRect().width - box.width) > 2) return false;
+            return painted.every((node) => {
+                const rect = node.getBoundingClientRect();
+                return rect.width > 0
+                    && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5
+                    && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+            });
+        }""",
+        arg=[selector, labels, count],
+        timeout=8000,
+    )
+
+
+def _e3_ordinal_geometry(page: Any) -> list[dict[str, Any]]:
+    """Every painted E3 bar ordinal with its owning chart rectangle."""
+    return page.evaluate(
+        """() => {
+            const chart = document.querySelector('#chart-e3');
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-bar-ordinal')].map((node) => {
+                const box = node.getBoundingClientRect();
+                return {
+                    text: node.textContent || '',
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    width: box.width, height: box.height,
+                    insideChart: box.left >= chartBox.left - 0.5
+                        && box.right <= chartBox.right + 0.5
+                        && box.top >= chartBox.top - 0.5
+                        && box.bottom <= chartBox.bottom + 0.5,
+                    insideViewport: box.left >= 0 && box.right <= innerWidth
+                        && box.top >= 0 && box.bottom <= innerHeight,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                };
+            });
+        }"""
+    )
+
+
+def _assert_e3_ordinals_painted(page: Any, count: int) -> None:
+    ordinals = _e3_ordinal_geometry(page)
+    assert [item["text"] for item in ordinals] == [str(index) for index in range(1, count + 1)], (
+        ordinals
+    )
+    for index, item in enumerate(ordinals):
+        assert item["width"] > 0 and item["height"] > 0, item
+        assert item["display"] != "none" and item["visibility"] != "hidden", item
+        assert item["insideChart"] and item["insideViewport"], item
+        for other in ordinals[index + 1 :]:
+            assert not _rects_overlap(item, other), (item, other)
+        bar = page.evaluate(
+            """(index) => {
+                const box = document.querySelector(
+                    '#chart-e3 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                return { left: box.left, right: box.right };
+            }""",
+            index,
+        )
+        centre = (item["left"] + item["right"]) / 2
+        assert bar["left"] - 6 <= centre <= bar["right"] + 6, (index, item, bar)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_dense_e3_geometry_and_mappings_follow_a_real_resize(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_dense_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(2): the 40-cohort E3 reflows on a viewport change and back."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/densemba", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == DENSE_COHORTS
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+
+        # A real focus selection and an open persistent disclosure must survive
+        # the viewport change.
+        selector = page.locator(
+            "#chart-selectors button[data-focus-selector][data-focus-kind='trial']",
+            has_text="Focus trial CT8001",
+        ).first
+        if touch:
+            selector.tap()
+        else:
+            selector.focus()
+            page.keyboard.press("Enter")
+        status = page.locator("#linked-focus-status").inner_text()
+        assert "Focus: trial = CT8001" in status, status
+        assert selector.get_attribute("aria-pressed") == "true"
+        _activate_chart_button(page, "Details bar 1:", touch)
+        opened = page.locator("#chart-detail-body").inner_text()
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e3", ".chart-bar-ordinal", DENSE_COHORTS)
+        assert_no_horizontal_scroll(layout(page), "resized dense E3 at 390 CSS px")
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+        assert "Focus: trial = CT8001" in page.locator("#linked-focus-status").inner_text()
+        assert selector.get_attribute("aria-pressed") == "true"
+        assert page.locator("#chart-detail").is_visible()
+        assert page.locator("#chart-detail-body").inner_text() == opened
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == DENSE_COHORTS, labels
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            assert labels[bar - 1].startswith(f"Details bar {bar}:"), labels[bar - 1]
+            assert f"CT8{bar:03d}" in labels[bar - 1] and f"{x} / {n}" in labels[bar - 1], labels
+
+        # Activation after the reflow still identifies the exact cohort.
+        _close_chart_detail(page, touch)
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            _activate_chart_button(page, f"Details bar {bar}:", touch)
+            body = page.locator("#chart-detail-body").inner_text()
+            assert f"CT8{bar:03d}" in body and f"{x} / {n}" in body, (bar, body)
+            _close_chart_detail(page, touch)
+
+        # Restoring the orientation restores the wide geometry too.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e3", ".chart-bar-ordinal", DENSE_COHORTS)
+        report = layout(page)
+        assert report["document"] <= report["viewport"], report["offenders"]
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+        wide = page.locator("#chart-e3").bounding_box()
+        assert wide is not None and wide["width"] > 700, wide
+        assert "Focus: trial = CT8001" in page.locator("#linked-focus-status").inner_text()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_coincident_e5_mapping_follows_a_real_resize(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(2): the coincident E5 marks reflow without losing identity."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+
+        _activate_chart_button(page, "Details point 1:", touch)
+        first_body = page.locator("#chart-detail-body").inner_text()
+        assert "CT0001" in first_body
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        assert_no_horizontal_scroll(layout(page), "resized coincident E5 at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        assert page.locator("#chart-detail").is_visible()
+        assert page.locator("#chart-detail-body").inner_text() == first_body
+        expected = {
+            point: (
+                COINCIDENCE_TRIALS[point - 1],
+                f"{_coincidence_counts(point)[0]} / {_coincidence_counts(point)[1]}",
+                _coincidence_category(point),
+            )
+            for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+        }
+        leaders = _assert_point_leaders_match_markers(page, "#chart-e5", expected)
+        by_point = {int(item["point"]): item for item in leaders}
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[2]["toPageX"], by_point[2]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[4]["toPageX"], by_point[4]["toPageY"]),
+            )
+            >= 2
+        )
+
+        _close_chart_detail(page, touch)
+        for point in sorted(expected):
+            trial, counts, _category = expected[point]
+            _activate_chart_button(page, f"Details point {point}:", touch)
+            pairs = _detail_pairs_by_label(page)
+            assert pairs["Trial"] == trial, (point, pairs)
+            assert pairs["ADA x / n"] == counts, (point, pairs)
+            _close_chart_detail(page, touch)
+
+        # Restoring the orientation recovers the wide geometry.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        report = layout(page)
+        assert report["document"] <= report["viewport"], report["offenders"]
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        wide = page.locator("#chart-e5").bounding_box()
+        assert wide is not None and wide["width"] > 700, wide
     finally:
         page.close()

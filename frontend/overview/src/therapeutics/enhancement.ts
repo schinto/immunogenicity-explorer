@@ -221,6 +221,41 @@ let loadSequence = 0;
 let staleVersion: string | null = null;
 type ChartSeries = { values: (number | number[] | null)[]; refs: number[] };
 const chartSources = new WeakMap<ECharts, ChartSeries[]>();
+//: The painted overlay of each live chart. A viewport change resizes the chart
+//: geometry and then re-runs these so every ordinal and leader is recomputed
+//: from the new pixel mapping instead of the stale one.
+const chartDecorations: (() => void)[] = [];
+let reflowFrame: number | null = null;
+
+function decorateCharts(): void {
+  for (const decorate of chartDecorations) decorate();
+}
+
+/** Resize both charts and rebuild their painted mappings on the next frame. */
+function scheduleChartReflow(): void {
+  if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+    return;
+  }
+  if (reflowFrame !== null) return;
+  reflowFrame = window.requestAnimationFrame(() => {
+    reflowFrame = null;
+    const section = element("therapeutic-charts");
+    if (!section || section.hidden) return;
+    for (const chart of charts) {
+      chart.resize();
+    }
+    decorateCharts();
+  });
+}
+
+function bindResize(): void {
+  window.addEventListener("resize", scheduleChartReflow);
+  window.addEventListener("orientationchange", scheduleChartReflow);
+  if (typeof ResizeObserver === "function") {
+    const section = element("therapeutic-charts");
+    if (section) new ResizeObserver(() => scheduleChartReflow()).observe(section);
+  }
+}
 
 //: Enhanced data requests give up after this many milliseconds (AC8).
 const LOAD_TIMEOUT_MS = 5_000;
@@ -483,12 +518,14 @@ function requiredObservation(byRef: Map<number, Observation>, ref: number): Obse
 //: the SVG-text intrinsic-clipping signal of the shared layout gate and make the
 //: bar-to-control association visible without a hover. Labels are packed into
 //: extra rows when the bars are too dense for one, so a 40-cohort chart at phone
-//: width never paints two ordinals on top of each other.
+//: width never paints two ordinals on top of each other. The layout is rebuilt
+//: from the live chart size after a viewport change.
 function addBarOrdinals(host: HTMLElement, chart: ECharts, count: number): void {
   for (const stale of host.querySelectorAll(".chart-bar-ordinal")) stale.remove();
   if (count === 0) return;
   const width = chart.getWidth();
   const height = chart.getHeight();
+  if (width <= 0 || height <= 0) return;
   const rowRightEdges: number[] = [];
   for (let index = 0; index < count; index += 1) {
     const text = String(index + 1);
@@ -541,17 +578,152 @@ type E5SeriesEntry = {
   values: number[][];
 };
 
+type PaintedBox = { left: number; top: number; right: number; bottom: number };
+
+function paintedBox(left: number, top: number, width: number, height: number): PaintedBox {
+  return { left, top, right: left + width, bottom: top + height };
+}
+
+function boxesOverlap(first: PaintedBox, second: PaintedBox): boolean {
+  return (
+    first.left < second.right + 0.5 &&
+    second.left < first.right + 0.5 &&
+    first.top < second.bottom + 0.5 &&
+    second.top < first.bottom + 0.5
+  );
+}
+
+/** The distance from one painted label edge to the mark it names. */
+function labelReach(box: PaintedBox, x: number, y: number): number {
+  const anchorX = Math.min(Math.max(x, box.left), box.right);
+  const anchorY = Math.min(Math.max(y, box.top), box.bottom);
+  return Math.hypot(x - anchorX, y - anchorY);
+}
+
+function clampInto(value: number, minimum: number, maximum: number): number {
+  return Math.min(Math.max(minimum, value), Math.max(minimum, maximum));
+}
+
+function pointLabelCandidates(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): [number, number][] {
+  const candidates: [number, number][] = [
+    [x + 5, y - height / 2],
+    [x - width - 5, y - height / 2],
+    [x - width / 2, y - height - 4],
+    [x - width / 2, y + 4],
+  ];
+  for (const radius of [12, 20, 28, 36, 48]) {
+    for (let step = 0; step < 8; step += 1) {
+      const angle = (Math.PI / 4) * step;
+      candidates.push([
+        x + Math.cos(angle) * radius - width / 2,
+        y + Math.sin(angle) * radius - height / 2,
+      ]);
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Pick a readable, leader-linked spot for one point ordinal.
+ *
+ * Coincident and near-coincident scatter marks would otherwise paint their
+ * ordinals on top of each other, so a reader could not tell which named detail
+ * belongs to which observation. Each label is placed in the first candidate
+ * slot that neither shares a rectangle with an already placed label nor sits on
+ * the mark itself, and within the chart bounds. Exact coincidences therefore
+ * fan out into a small stack, each with its own visible leader to the shared
+ * mark; a near neighbour gets its own distinct slot.
+ */
+function placePointLabel(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  chartWidth: number,
+  chartHeight: number,
+  placed: PaintedBox[],
+): { left: number; top: number; box: PaintedBox } {
+  const fits = (box: PaintedBox): boolean =>
+    !placed.some((other) => boxesOverlap(box, other)) && labelReach(box, x, y) >= 3;
+  for (const [candidateLeft, candidateTop] of pointLabelCandidates(x, y, width, height)) {
+    const left = clampInto(candidateLeft, 1, chartWidth - width - 1);
+    const top = clampInto(candidateTop, 1, chartHeight - height - 1);
+    const box = paintedBox(left, top, width, height);
+    if (fits(box)) return { left, top, box };
+  }
+  // A full fallback scan always leaves every label inside the chart, even when
+  // many observations crowd one region.
+  for (let top = 1; top + height <= chartHeight - 1; top += height + 2) {
+    for (let left = 1; left + width <= chartWidth - 1; left += width + 3) {
+      const box = paintedBox(left, top, width, height);
+      if (fits(box)) return { left, top, box };
+    }
+  }
+  const left = clampInto(x - width / 2, 1, chartWidth - width - 1);
+  const top = clampInto(y - height - 4, 1, chartHeight - height - 1);
+  return { left, top, box: paintedBox(left, top, width, height) };
+}
+
+/** A thin painted leader from a label edge to the mark it names. */
+function addPointLeader(
+  host: HTMLElement,
+  ordinal: number,
+  x: number,
+  y: number,
+  box: PaintedBox,
+): void {
+  const anchorX = Math.min(Math.max(x, box.left), box.right);
+  const anchorY = Math.min(Math.max(y, box.top), box.bottom);
+  const deltaX = x - anchorX;
+  const deltaY = y - anchorY;
+  const length = Math.hypot(deltaX, deltaY);
+  if (length < 0.5) return;
+  const angle = (Math.atan2(deltaY, deltaX) * 180) / Math.PI;
+  const leader = document.createElement("span");
+  leader.className = "chart-point-leader";
+  leader.dataset.point = String(ordinal);
+  leader.dataset.leaderFrom = `${anchorX},${anchorY}`;
+  leader.dataset.leaderTo = `${x},${y}`;
+  leader.setAttribute("aria-hidden", "true");
+  leader.style.cssText = [
+    "position:absolute",
+    `left:${anchorX}px`,
+    `top:${anchorY}px`,
+    `width:${length}px`,
+    "height:1px",
+    `background:${chartTextColor()}`,
+    "opacity:0.55",
+    "pointer-events:none",
+    `transform:rotate(${angle}deg)`,
+    "transform-origin:0 0",
+  ].join(";");
+  host.append(leader);
+}
+
 //: Painted point ordinals over the E5 scatter marks. The same ordinal labels the
 //: persistent detail control, so a reader can pair a dot with its cohort detail
 //: without hovering; the full mapping is also in the chart's accessible name.
+//: Coincident marks share a dot, so every ordinal is placed in its own readable
+//: slot with a visible leader to that dot, and near overlaps are separated the
+//: same way. The whole mapping is rebuilt against the live chart size after a
+//: viewport change.
 function addPointLabels(
   host: HTMLElement,
   chart: ECharts,
   series: E5SeriesEntry[],
 ): void {
-  for (const stale of host.querySelectorAll(".chart-point-label")) stale.remove();
+  for (const stale of host.querySelectorAll(".chart-point-label, .chart-point-leader")) {
+    stale.remove();
+  }
   const width = chart.getWidth();
   const height = chart.getHeight();
+  if (width <= 0 || height <= 0) return;
+  const placed: PaintedBox[] = [];
   let ordinal = 0;
   series.forEach((entry, seriesIndex) => {
     entry.values.forEach((value) => {
@@ -563,18 +735,32 @@ function addPointLabels(
       label.dataset.point = String(ordinal);
       label.setAttribute("aria-hidden", "true");
       label.textContent = String(ordinal);
-      const left = Math.min(Math.max(1, pixel[0] - 5), Math.max(1, width - 13));
-      const top = Math.min(Math.max(1, pixel[1] - 16), Math.max(1, height - 12));
       label.style.cssText = [
         "position:absolute",
-        `left:${left}px`,
-        `top:${top}px`,
         "font-size:10px",
         "line-height:1",
+        "padding:0 1px",
         `color:${chartTextColor()}`,
         "pointer-events:none",
+        "white-space:nowrap",
       ].join(";");
       host.append(label);
+      const measured = label.getBoundingClientRect();
+      const labelWidth = Math.max(5, Math.ceil(measured.width));
+      const labelHeight = Math.max(10, Math.ceil(measured.height));
+      const position = placePointLabel(
+        pixel[0],
+        pixel[1],
+        labelWidth,
+        labelHeight,
+        width,
+        height,
+        placed,
+      );
+      label.style.left = `${position.left}px`;
+      label.style.top = `${position.top}px`;
+      placed.push(position.box);
+      addPointLeader(host, ordinal, pixel[0], pixel[1], position.box);
     });
   });
 }
@@ -600,6 +786,7 @@ function describePoints(
 }
 
 function renderCharts(data: TherapeuticData): void {
+  chartDecorations.splice(0, chartDecorations.length);
   const byRef = observationByRef(data);
   const e3 = element("chart-e3");
   const e5 = element("chart-e5");
@@ -652,6 +839,10 @@ function renderCharts(data: TherapeuticData): void {
     });
     addBarOrdinals(e3, chart, rows.length);
     describeBars(data, e3, rows);
+    chartDecorations.push(() => {
+      addBarOrdinals(e3, chart, rows.length);
+      describeBars(data, e3, rows);
+    });
     chartSources.set(chart, [
       { values: rows.map((row) => row.rate_pct), refs: rows.map((row) => row.source_index) },
     ]);
@@ -697,6 +888,10 @@ function renderCharts(data: TherapeuticData): void {
     );
     addPointLabels(e5, chart, seriesData);
     describePoints(data, e5, seriesData);
+    chartDecorations.push(() => {
+      addPointLabels(e5, chart, seriesData);
+      describePoints(data, e5, seriesData);
+    });
     chart.on("click", (params: { seriesName?: string }) => {
       const category = categories.find((item) => item.label === params.seriesName);
       if (category) applyFocus("indication", category.key);
@@ -1613,6 +1808,7 @@ function hideCharts(): void {
 
 /** Drop any partially built chart instances so a retry starts clean. */
 function disposeCharts(): void {
+  chartDecorations.splice(0, chartDecorations.length);
   for (const chart of charts.splice(0, charts.length)) {
     try {
       chart.dispose();
@@ -1752,6 +1948,7 @@ export function start(): void {
   bindFocusForms();
   bindHistoryForms();
   bindRetry();
+  bindResize();
   void load();
 }
 
