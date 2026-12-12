@@ -613,6 +613,52 @@ function clampInto(value: number, minimum: number, maximum: number): number {
   return Math.min(Math.max(minimum, value), Math.max(minimum, maximum));
 }
 
+/** The painted extent of one scatter symbol, in chart coordinates. */
+const POINT_MARK_SIZE = 10;
+
+function markBox(x: number, y: number): PaintedBox {
+  const radius = POINT_MARK_SIZE / 2;
+  return paintedBox(x - radius, y - radius, POINT_MARK_SIZE, POINT_MARK_SIZE);
+}
+
+type PlottedPoint = { ordinal: number; x: number; y: number };
+
+/**
+ * True when the straight painted leader would cross a rectangle.
+ *
+ * A Liang-Barsky clip over the segment; touching an edge counts as crossing so
+ * a leader may not be hidden by the ink of another observation's symbol.
+ */
+function segmentCrossesBox(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  box: PaintedBox,
+): boolean {
+  const deltaX = bx - ax;
+  const deltaY = by - ay;
+  const p = [-deltaX, deltaX, -deltaY, deltaY];
+  const q = [ax - box.left, box.right - ax, ay - box.top, box.bottom - ay];
+  let enter = 0;
+  let leave = 1;
+  for (let edge = 0; edge < 4; edge += 1) {
+    if (p[edge] === 0) {
+      if (q[edge] < 0) return false;
+      continue;
+    }
+    const ratio = q[edge] / p[edge];
+    if (p[edge] < 0) {
+      if (ratio > leave) return false;
+      if (ratio > enter) enter = ratio;
+    } else {
+      if (ratio < enter) return false;
+      if (ratio < leave) leave = ratio;
+    }
+  }
+  return true;
+}
+
 function pointLabelCandidates(
   x: number,
   y: number,
@@ -620,14 +666,14 @@ function pointLabelCandidates(
   height: number,
 ): [number, number][] {
   const candidates: [number, number][] = [
-    [x + 5, y - height / 2],
-    [x - width - 5, y - height / 2],
-    [x - width / 2, y - height - 4],
-    [x - width / 2, y + 4],
+    [x + 6, y - height / 2],
+    [x - width - 6, y - height / 2],
+    [x - width / 2, y - height - 6],
+    [x - width / 2, y + 6],
   ];
-  for (const radius of [12, 20, 28, 36, 48]) {
-    for (let step = 0; step < 8; step += 1) {
-      const angle = (Math.PI / 4) * step;
+  for (const radius of [12, 20, 28, 36, 44, 52, 60]) {
+    for (let step = 0; step < 12; step += 1) {
+      const angle = (Math.PI / 6) * step;
       candidates.push([
         x + Math.cos(angle) * radius - width / 2,
         y + Math.sin(angle) * radius - height / 2,
@@ -643,23 +689,47 @@ function pointLabelCandidates(
  * Coincident and near-coincident scatter marks would otherwise paint their
  * ordinals on top of each other, so a reader could not tell which named detail
  * belongs to which observation. Each label is placed in the first candidate
- * slot that neither shares a rectangle with an already placed label nor sits on
- * the mark itself, and within the chart bounds. Exact coincidences therefore
- * fan out into a small stack, each with its own visible leader to the shared
- * mark; a near neighbour gets its own distinct slot.
+ * slot that neither shares a rectangle with an already placed label nor covers
+ * any observation's symbol, that stays within the chart bounds, and whose
+ * straight painted leader to its own mark crosses neither another label nor
+ * another observation's symbol. Exact coincidences therefore fan out into a
+ * small stack, each with its own visible leader to the shared mark; a near
+ * neighbour gets its own distinct slot and an unobstructed leader.
  */
 function placePointLabel(
-  x: number,
-  y: number,
+  point: PlottedPoint,
   width: number,
   height: number,
   chartWidth: number,
   chartHeight: number,
   placed: PaintedBox[],
+  points: PlottedPoint[],
 ): { left: number; top: number; box: PaintedBox } {
-  const fits = (box: PaintedBox): boolean =>
-    !placed.some((other) => boxesOverlap(box, other)) && labelReach(box, x, y) >= 3;
-  for (const [candidateLeft, candidateTop] of pointLabelCandidates(x, y, width, height)) {
+  const fits = (box: PaintedBox): boolean => {
+    if (placed.some((other) => boxesOverlap(box, other))) return false;
+    if (points.some((other) => boxesOverlap(box, markBox(other.x, other.y)))) return false;
+    if (labelReach(box, point.x, point.y) < 3) return false;
+    const anchorX = Math.min(Math.max(point.x, box.left), box.right);
+    const anchorY = Math.min(Math.max(point.y, box.top), box.bottom);
+    for (const other of points) {
+      // Coincident observations share one symbol, so they share its ink too.
+      if (other.ordinal === point.ordinal) continue;
+      if (Math.hypot(other.x - point.x, other.y - point.y) < 0.5) continue;
+      if (segmentCrossesBox(anchorX, anchorY, point.x, point.y, markBox(other.x, other.y))) {
+        return false;
+      }
+    }
+    for (const other of placed) {
+      if (segmentCrossesBox(anchorX, anchorY, point.x, point.y, other)) return false;
+    }
+    return true;
+  };
+  for (const [candidateLeft, candidateTop] of pointLabelCandidates(
+    point.x,
+    point.y,
+    width,
+    height,
+  )) {
     const left = clampInto(candidateLeft, 1, chartWidth - width - 1);
     const top = clampInto(candidateTop, 1, chartHeight - height - 1);
     const box = paintedBox(left, top, width, height);
@@ -673,8 +743,8 @@ function placePointLabel(
       if (fits(box)) return { left, top, box };
     }
   }
-  const left = clampInto(x - width / 2, 1, chartWidth - width - 1);
-  const top = clampInto(y - height - 4, 1, chartHeight - height - 1);
+  const left = clampInto(point.x - width / 2, 1, chartWidth - width - 1);
+  const top = clampInto(point.y - height - 4, 1, chartHeight - height - 1);
   return { left, top, box: paintedBox(left, top, width, height) };
 }
 
@@ -732,46 +802,53 @@ function addPointLabels(
   const width = chart.getWidth();
   const height = chart.getHeight();
   if (width <= 0 || height <= 0) return;
-  const placed: PaintedBox[] = [];
+  // Resolve every plotted pixel first: a label may not cover any symbol and its
+  // painted leader may not cross another symbol, so placement needs the whole
+  // observation set rather than only the ones already decorated.
+  const points: PlottedPoint[] = [];
   let ordinal = 0;
   series.forEach((entry, seriesIndex) => {
     entry.values.forEach((value) => {
       ordinal += 1;
       const pixel = chart.convertToPixel({ seriesIndex }, value) as number[] | undefined;
       if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
-      const label = document.createElement("span");
-      label.className = "chart-point-label";
-      label.dataset.point = String(ordinal);
-      label.setAttribute("aria-hidden", "true");
-      label.textContent = String(ordinal);
-      label.style.cssText = [
-        "position:absolute",
-        "font-size:10px",
-        "line-height:1",
-        "padding:0 1px",
-        `color:${chartTextColor()}`,
-        "pointer-events:none",
-        "white-space:nowrap",
-      ].join(";");
-      host.append(label);
-      const measured = label.getBoundingClientRect();
-      const labelWidth = Math.max(5, Math.ceil(measured.width));
-      const labelHeight = Math.max(10, Math.ceil(measured.height));
-      const position = placePointLabel(
-        pixel[0],
-        pixel[1],
-        labelWidth,
-        labelHeight,
-        width,
-        height,
-        placed,
-      );
-      label.style.left = `${position.left}px`;
-      label.style.top = `${position.top}px`;
-      placed.push(position.box);
-      addPointLeader(host, ordinal, pixel[0], pixel[1], position.box);
+      points.push({ ordinal, x: pixel[0], y: pixel[1] });
     });
   });
+  const placed: PaintedBox[] = [];
+  for (const point of points) {
+    const label = document.createElement("span");
+    label.className = "chart-point-label";
+    label.dataset.point = String(point.ordinal);
+    label.setAttribute("aria-hidden", "true");
+    label.textContent = String(point.ordinal);
+    label.style.cssText = [
+      "position:absolute",
+      "font-size:10px",
+      "line-height:1",
+      "padding:0 1px",
+      `color:${chartTextColor()}`,
+      "pointer-events:none",
+      "white-space:nowrap",
+    ].join(";");
+    host.append(label);
+    const measured = label.getBoundingClientRect();
+    const labelWidth = Math.max(5, Math.ceil(measured.width));
+    const labelHeight = Math.max(10, Math.ceil(measured.height));
+    const position = placePointLabel(
+      point,
+      labelWidth,
+      labelHeight,
+      width,
+      height,
+      placed,
+      points,
+    );
+    label.style.left = `${position.left}px`;
+    label.style.top = `${position.top}px`;
+    placed.push(position.box);
+    addPointLeader(host, point.ordinal, point.x, point.y, position.box);
+  }
 }
 
 function describePoints(
@@ -873,7 +950,11 @@ function renderCharts(data: TherapeuticData): void {
       animation: false,
       tooltip: previewTooltip(e5, () => ""),
       legend: { show: false },
-      grid: { left: 0, right: 0, top: 4, bottom: 4, containLabel: false },
+      // The plot box keeps one mark radius of paint room on every edge: a
+      // scatter mark at the axis maximum stays fully inside the clipped SVG
+      // instead of having half of its symbol cut off. This is paint geometry
+      // only; the value axes and every plotted datum keep their coordinates.
+      grid: { left: 8, right: 8, top: 8, bottom: 8, containLabel: false },
       xAxis: { type: "value", axisLabel: { show: false } },
       yAxis: { type: "value", max: 100, axisLabel: { show: false } },
       series: seriesData.map(({ category, observed, values }) => ({

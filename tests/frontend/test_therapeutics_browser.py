@@ -10045,3 +10045,422 @@ def test_coincident_e5_mapping_follows_a_real_resize(
         assert wide is not None and wide["width"] > 700, wide
     finally:
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 295): the painted E5 marks and their leaders are an
+# independent, fixture-derived oracle. Locations come from the source rows
+# projected by the real producer; painted geometry is measured from rendered
+# rectangles and computed CSS transforms, never from `data-leader-*`.
+# ---------------------------------------------------------------------------
+
+
+def _e5_paint_geometry(page: Any) -> dict[str, Any]:
+    """Measure painted E5 symbols, leaders and the axis plot span."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const svgBox = host.querySelector('svg').getBoundingClientRect();
+            const paths = [...host.querySelectorAll('svg path')];
+            const rects = paths.map((element) => element.getBoundingClientRect());
+            const markers = rects
+                .filter((box) => box.width > 2 && box.height > 2
+                    && box.width < 800 && box.height < 120)
+                .map((box) => ({
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    width: box.width, height: box.height,
+                    centerX: box.left + box.width / 2,
+                    centerY: box.top + box.height / 2,
+                }));
+            const gridLineY = rects
+                .filter((box) => box.width > 100 && box.height <= 1)
+                .map((box) => box.top + box.height / 2);
+            const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
+                const style = getComputedStyle(node);
+                const matrix = style.transform === 'none'
+                    ? new DOMMatrix()
+                    : new DOMMatrix(style.transform);
+                const left = parseFloat(style.left);
+                const top = parseFloat(style.top);
+                const width = parseFloat(style.width);
+                return {
+                    point: node.dataset.point || '',
+                    // The painted segment, reconstructed from the rendered style,
+                    // not from any implementation-authored destination attribute.
+                    startX: hb.left + left,
+                    startY: hb.top + top,
+                    endX: hb.left + left + matrix.a * width,
+                    endY: hb.top + top + matrix.b * width,
+                    width,
+                    opacity: Number(style.opacity),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            return {
+                chart: {
+                    left: hb.left, top: hb.top, right: hb.right, bottom: hb.bottom,
+                    width: hb.width, height: hb.height,
+                },
+                svg: {
+                    left: svgBox.left, top: svgBox.top, right: svgBox.right,
+                    bottom: svgBox.bottom, width: svgBox.width, height: svgBox.height,
+                },
+                markers,
+                leaders,
+                gridLineY,
+            };
+        }"""
+    )
+
+
+def _segment_crosses_rect(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    marker: dict[str, Any],
+) -> bool:
+    """True when the painted leader segment enters a painted marker rectangle."""
+    ax, ay = start
+    bx, by = end
+    delta_x = bx - ax
+    delta_y = by - ay
+    edges = (-delta_x, delta_x, -delta_y, delta_y)
+    offsets = (
+        ax - marker["left"],
+        marker["right"] - ax,
+        ay - marker["top"],
+        marker["bottom"] - ay,
+    )
+    enter = 0.0
+    leave = 1.0
+    for edge, offset in zip(edges, offsets, strict=True):
+        if edge == 0:
+            if offset < 0:
+                return False
+            continue
+        ratio = offset / edge
+        if edge < 0:
+            if ratio > leave:
+                return False
+            enter = max(enter, ratio)
+        else:
+            if ratio < enter:
+                return False
+            leave = min(leave, ratio)
+    return True
+
+
+def _assert_e5_fixture_identity(page: Any) -> None:
+    """Tie every painted E5 observation to its fixture-derived scientific point.
+
+    The oracle is the raw coincidence source: CT0001-CT0003 report 5/50 (10%)
+    and CT0004 reports 6/50 (12%), all with n = 50, so three observations share
+    one exact coordinate and the fourth is two percentage points above it on a
+    0-100 ADA axis. Nothing below reads a payload, a data attribute or the
+    surviving DOM structure to decide where a point should be.
+    """
+    geometry = _e5_paint_geometry(page)
+    markers = geometry["markers"]
+    assert len(markers) == len(COINCIDENCE_TRIALS), markers
+
+    # Every painted symbol is fully inside the clipped chart area: a mark cut by
+    # the edge would leave a half-circle that cannot be associated with a label.
+    chart = geometry["chart"]
+    for marker in markers:
+        assert marker["left"] >= chart["left"] - 0.5, (marker, chart)
+        assert marker["right"] <= chart["right"] + 0.5, (marker, chart)
+        assert marker["top"] >= chart["top"] - 0.5, (marker, chart)
+        assert marker["bottom"] <= chart["bottom"] + 0.5, (marker, chart)
+
+    # The value-axis plot span is painted by the horizontal grid lines; the
+    # bottom line is 0% and the top line 100% of the ADA axis.
+    grid = sorted(geometry["gridLineY"])
+    assert len(grid) >= 2, grid
+    plot_top, plot_bottom = grid[0], grid[-1]
+    plot_height = plot_bottom - plot_top
+    assert plot_height > 50, geometry["gridLineY"]
+
+    rates = [
+        100 * _coincidence_counts(point)[0] / _coincidence_counts(point)[1]
+        for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+    ]
+    expected_y = {rate: plot_bottom - (rate / 100) * plot_height for rate in set(rates)}
+    assert expected_y[12] < expected_y[10] - 2, expected_y
+
+    # The fixture's exact scientific locations are painted: one symbol per
+    # observation, three at 10% and one at 12%, all at the same n = 50 abscissa.
+    at_rate: dict[float, list[dict[str, Any]]] = {10.0: [], 12.0: []}
+    for marker in markers:
+        for rate in at_rate:
+            if abs(marker["centerY"] - expected_y[rate]) <= 1.5:
+                at_rate[rate].append(marker)
+    assert len(at_rate[10.0]) == 3, at_rate
+    assert len(at_rate[12.0]) == 1, at_rate
+    centres = [marker["centerX"] for marker in markers]
+    assert max(centres) - min(centres) <= 1.5, centres
+
+    # Each painted leader ends on its own cohort's scientific location and never
+    # crosses another observation's painted symbol.
+    leaders = {int(leader["point"]): leader for leader in geometry["leaders"]}
+    assert sorted(leaders) == list(range(1, len(COINCIDENCE_TRIALS) + 1)), geometry["leaders"]
+    for ordinal, rate in enumerate(rates, start=1):
+        leader = leaders[ordinal]
+        assert leader["width"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        assert abs(leader["endY"] - expected_y[rate]) <= 1.5, (leader, expected_y[rate])
+        assert abs(leader["endX"] - sum(centres) / len(centres)) <= 1.5, (leader, centres)
+        endpoint = (leader["endX"], leader["endY"])
+        for marker in markers:
+            if _distance(endpoint, (marker["centerX"], marker["centerY"])) <= 1.5:
+                continue
+            assert not _segment_crosses_rect(
+                (leader["startX"], leader["startY"]), endpoint, marker
+            ), (ordinal, leader, marker)
+
+
+def _assert_e5_control_identity(page: Any, touch: bool) -> None:
+    """A real keyboard/touch activation of each named control opens its cohort."""
+    for ordinal, trial in enumerate(COINCIDENCE_TRIALS, start=1):
+        x, n = _coincidence_counts(ordinal)
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == trial, (ordinal, pairs)
+        assert pairs["ADA x / n"] == f"{x} / {n}", (ordinal, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * x / n:.2f}%", (ordinal, pairs)
+        assert pairs["Indication"] == _coincidence_category(ordinal), (ordinal, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_painted_marks_and_leaders_match_the_fixture_identity(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 295(2): the painted E5 mapping is derived, exact and reflows."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_fixture_identity(page)
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_control_identity(page, touch)
+        # The same painted identity survives an ordinary orientation change and
+        # its restoration.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        assert_no_horizontal_scroll(layout(page), "reflowed coincidence E5 at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+        _assert_e5_control_identity(page, touch)
+    finally:
+        page.close()
+
+
+def test_e5_identity_guard_detects_a_swapped_destination(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+) -> None:
+    """Comment 295(2) sensitivity: a swapped 10%/12% destination is rejected."""
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_fixture_identity(page)
+
+        # Test-local mutation of the painted geometry only: point 1 (10%) now
+        # visually ends on the 12% symbol and point 4 (12%) on the 10% symbol.
+        swapped = page.evaluate(
+            """() => {
+                const leaders = [...document.querySelectorAll('#chart-e5 .chart-point-leader')];
+                const byPoint = Object.fromEntries(
+                    leaders.map((node) => [node.dataset.point, node]));
+                const read = (node) => ({
+                    left: node.style.left, top: node.style.top,
+                    width: node.style.width, transform: node.style.transform});
+                const write = (node, style) => {
+                    node.style.left = style.left; node.style.top = style.top;
+                    node.style.width = style.width; node.style.transform = style.transform;
+                };
+                const first = read(byPoint['1']);
+                const fourth = read(byPoint['4']);
+                write(byPoint['1'], fourth);
+                write(byPoint['4'], first);
+                return true;
+            }"""
+        )
+        assert swapped
+        with pytest.raises(AssertionError):
+            _assert_e5_fixture_identity(page)
+
+        # Restoring the painted destinations restores the exact mapping, so the
+        # rejection is caused by the swapped destination and nothing else.
+        page.evaluate(
+            """() => {
+                const leaders = [...document.querySelectorAll('#chart-e5 .chart-point-leader')];
+                const byPoint = Object.fromEntries(
+                    leaders.map((node) => [node.dataset.point, node]));
+                const read = (node) => ({
+                    left: node.style.left, top: node.style.top,
+                    width: node.style.width, transform: node.style.transform});
+                const write = (node, style) => {
+                    node.style.left = style.left; node.style.top = style.top;
+                    node.style.width = style.width; node.style.transform = style.transform;
+                };
+                const first = read(byPoint['1']);
+                const fourth = read(byPoint['4']);
+                write(byPoint['1'], fourth);
+                write(byPoint['4'], first);
+                return true;
+            }"""
+        )
+        _assert_e5_fixture_identity(page)
+
+        # Second test-local control: a leader that ends on its own cohort but
+        # crosses the other observation's painted symbol must be rejected even
+        # though its destination identity is correct.
+        geometry = _e5_paint_geometry(page)
+        chart = geometry["chart"]
+        low = max(geometry["markers"], key=lambda marker: marker["centerY"])
+        high = min(geometry["markers"], key=lambda marker: marker["centerY"])
+        start_y = high["centerY"] - 6
+        length = low["centerY"] - start_y
+        page.evaluate(
+            """([left, top, width]) => {
+                const node = [...document.querySelectorAll('#chart-e5 .chart-point-leader')]
+                    .find((leader) => leader.dataset.point === '3');
+                node.style.left = left + 'px';
+                node.style.top = top + 'px';
+                node.style.width = width + 'px';
+                node.style.transform = 'rotate(90deg)';
+            }""",
+            [low["centerX"] - chart["left"], start_y - chart["top"], length],
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_fixture_identity(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_resize_geometry_follows_the_rotated_host_before_any_collision_check(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 295(3): the resize path is reached directly and is baseline-sensitive.
+
+    Nothing here inspects label collisions or number positions before the
+    resize; the only pre-resize evidence is the chart's own painted width. On
+    the historical ``7009cb3`` build the SVG keeps its landscape width inside a
+    portrait host and this assertion fails on that stale geometry, not on an
+    earlier coincidence check.
+    """
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        wide = _e5_paint_geometry(page)
+        assert len(wide["markers"]) == len(COINCIDENCE_TRIALS), wide["markers"]
+        assert abs(wide["svg"]["width"] - wide["chart"]["width"]) <= 2, wide
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        try:
+            page.wait_for_function(
+                """() => {
+                    const host = document.querySelector('#chart-e5');
+                    const box = host.getBoundingClientRect();
+                    const svg = host.querySelector('svg').getBoundingClientRect();
+                    return box.width > 0 && box.width < 380
+                        && Math.abs(svg.width - box.width) <= 2
+                        && host.scrollWidth <= host.clientWidth + 1;
+                }""",
+                timeout=8000,
+            )
+        except Exception as error:  # noqa: BLE001 - report the measured stale width
+            stale = _e5_paint_geometry(page)
+            raise AssertionError(
+                "E5 chart geometry did not follow the resized host: "
+                f"host width {stale['chart']['width']}, painted SVG width "
+                f"{stale['svg']['width']}"
+            ) from error
+
+        narrow = _e5_paint_geometry(page)
+        assert_no_horizontal_scroll(layout(page), "resized coincidence E5 at 390 CSS px")
+        assert abs(narrow["svg"]["width"] - narrow["chart"]["width"]) <= 2, narrow
+        assert len(narrow["markers"]) == len(COINCIDENCE_TRIALS), narrow["markers"]
+        for marker in narrow["markers"]:
+            assert marker["left"] >= narrow["chart"]["left"] - 0.5, (marker, narrow["chart"])
+            assert marker["right"] <= narrow["chart"]["right"] + 0.5, (marker, narrow["chart"])
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+
+        # Restoration: the wide geometry comes back with the landscape host.
+        page.set_viewport_size({"width": 844, "height": 390})
+        page.wait_for_function(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                const box = host.getBoundingClientRect();
+                const svg = host.querySelector('svg').getBoundingClientRect();
+                return box.width > 700 && Math.abs(svg.width - box.width) <= 2;
+            }""",
+            timeout=8000,
+        )
+        restored = _e5_paint_geometry(page)
+        assert restored["svg"]["width"] > 700, restored
+        for marker in restored["markers"]:
+            assert marker["left"] >= restored["chart"]["left"] - 0.5, marker
+            assert marker["right"] <= restored["chart"]["right"] + 0.5, marker
+        _assert_e5_fixture_identity(page)
+    finally:
+        page.close()
