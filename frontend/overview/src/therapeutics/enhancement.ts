@@ -641,8 +641,27 @@ function pointBoxDistance(x: number, y: number, box: PaintedBox): number {
   return Math.hypot(deltaX, deltaY);
 }
 
-/** Two observations closer than this share one painted symbol. */
-const COINCIDENT_POINT = 0.5;
+/**
+ * Numerical roundoff for two plotted pixels that are the same painted point.
+ *
+ * Only genuinely coincident observations - the same analysed count and rate,
+ * mapped onto the same painted pixel - share one symbol and one leader anchor.
+ * Distinct observations that merely plot close together keep their own marks
+ * and their own anchors: painted proximity is never treated as equality, and
+ * the subpixel distance between two near rates is not collapsed.
+ */
+const COINCIDENT_POINT = 1e-6;
+
+//: Minimum painted distance between the anchors of two distinct observations.
+//: Near rates can plot a fraction of a pixel apart; their leaders still need
+//: meeting points a reader can tell apart, so an anchor that would land this
+//: close to one already painted is moved to another visible rim.
+const MIN_ANCHOR_SEPARATION = 1.5;
+
+/** True when two observations map onto the same painted pixel. */
+function samePlottedPoint(first: PlottedPoint, second: PlottedPoint): boolean {
+  return Math.hypot(first.x - second.x, first.y - second.y) < COINCIDENT_POINT;
+}
 
 /**
  * True when two painted symbols overlap, so they share one visible ink blob.
@@ -668,6 +687,12 @@ function marksShareInk(first: PlottedPoint, second: PlottedPoint): boolean {
  * different subpixel positions that would make the leaders graze each other.
  * The anchor is computed once per coincidence group from one representative, so
  * every member paints the identical endpoint; distinct groups keep their own.
+ *
+ * Distinct observations whose symbols overlap each get their own rim anchor.
+ * Their anchors are assigned one at a time and each later one is pushed as far
+ * as it can from the anchors already painted, so merely near observations keep
+ * distinct, attributable meeting points instead of collapsing onto the same
+ * subpixel spot.
  */
 function pointInkAnchors(
   points: PlottedPoint[],
@@ -683,8 +708,10 @@ function pointInkAnchors(
     if (group) group.push(point);
     else groups.push([point]);
   }
+  const assigned: { x: number; y: number }[] = [];
   for (const group of groups) {
-    const anchor = pointInkAnchor(group[0], points, chartWidth, chartHeight);
+    const anchor = pointInkAnchor(group[0], points, chartWidth, chartHeight, assigned);
+    assigned.push(anchor);
     for (const member of group) anchors.set(member.ordinal, anchor);
   }
   return anchors;
@@ -696,18 +723,24 @@ function pointInkAnchors(
  * The centre is used while no other symbol covers it. Genuinely overlapping
  * symbols (equal or nearly equal analysed counts and rates) would hide a leader
  * aimed at an already covered centre, so the leader instead meets the visible
- * rim of its own symbol on the side furthest from the covering ink. When the
- * rim of a whole cluster is covered (every angle touches some overlapping
- * symbol), the tie is broken towards the rim that stays nearest to its own
- * symbol's centre - the only spot a reader can still attribute to this dot -
- * and then towards the chart half with room for the label. Only paint geometry
- * moves: every plotted datum keeps its scientific coordinates.
+ * rim of its own symbol. Candidates are ranked by:
+ *
+ * 1. attribution - the spot stays at least as near its own centre as any other
+ *    observation's centre, so a reader can still pair it with this dot;
+ * 2. separation - the spot keeps the largest distance from the anchors already
+ *    painted for overlapping observations, so near points get distinct meeting
+ *    points rather than one shared pixel;
+ * 3. clearance, then margin, then room - the old visibility tie-breaks.
+ *
+ * Only paint geometry moves: every plotted datum keeps its scientific
+ * coordinates.
  */
 function pointInkAnchor(
   point: PlottedPoint,
   points: PlottedPoint[],
   chartWidth: number,
   chartHeight: number,
+  assigned: { x: number; y: number }[] = [],
 ): { x: number; y: number } {
   const others = points.filter(
     (other) =>
@@ -719,15 +752,28 @@ function pointInkAnchor(
     return { x: point.x, y: point.y };
   }
   const radius = POINT_MARK_SIZE / 2;
-  let best = { x: point.x, y: point.y + radius };
-  let bestClearance = -1;
-  let bestMargin = Number.NEGATIVE_INFINITY;
-  let bestRoom = Number.NEGATIVE_INFINITY;
+  type AnchorCandidate = {
+    x: number;
+    y: number;
+    attributed: boolean;
+    separation: number;
+    clearance: number;
+    margin: number;
+    room: number;
+  };
+  const candidates: AnchorCandidate[] = [];
   const steps = 36;
   for (let step = 0; step < steps; step += 1) {
     const angle = ((Math.PI * 2) / steps) * step;
     const x = point.x + Math.cos(angle) * radius;
     const y = point.y + Math.sin(angle) * radius;
+    const attributed = others.every(
+      (other) =>
+        Math.hypot(x - point.x, y - point.y) <=
+        Math.hypot(x - other.x, y - other.y) + 1e-9,
+    );
+    let separation = Number.POSITIVE_INFINITY;
+    for (const anchor of assigned) separation = Math.min(separation, Math.hypot(x - anchor.x, y - anchor.y));
     let clearance = Number.POSITIVE_INFINITY;
     for (const box of otherBoxes) clearance = Math.min(clearance, pointBoxDistance(x, y, box));
     // How much closer this rim spot stays to its own centre than to the
@@ -735,19 +781,49 @@ function pointInkAnchor(
     let margin = Number.POSITIVE_INFINITY;
     for (const other of others) margin = Math.min(margin, Math.hypot(x - other.x, y - other.y) - radius);
     const room = Math.min(x, chartWidth - x, y, chartHeight - y);
-    const clearer = clearance > bestClearance + 1e-6;
-    const sameClearance = Math.abs(clearance - bestClearance) <= 1e-6;
-    if (
-      clearer ||
-      (sameClearance &&
-        (margin > bestMargin + 1e-6 ||
-          (Math.abs(margin - bestMargin) <= 1e-6 && room > bestRoom + 1e-6)))
-    ) {
-      best = { x, y };
-      bestClearance = clearance;
-      bestMargin = margin;
-      bestRoom = room;
-    }
+    candidates.push({ x, y, attributed, separation, clearance, margin, room });
+  }
+  // The visible rim furthest from the covering ink is the natural meeting point.
+  // It is kept exactly as before whenever it does not collide with an anchor
+  // already painted for a merely near observation.
+  let natural = candidates[0];
+  for (const candidate of candidates) {
+    const better =
+      candidate.clearance > natural.clearance + 1e-6
+        ? true
+        : candidate.clearance < natural.clearance - 1e-6
+          ? false
+          : candidate.margin > natural.margin + 1e-6
+            ? true
+            : candidate.margin < natural.margin - 1e-6
+              ? false
+              : candidate.room > natural.room + 1e-6;
+    if (better) natural = candidate;
+  }
+  if (assigned.length === 0 || natural.separation >= MIN_ANCHOR_SEPARATION) return natural;
+  // A near observation's natural rim would land on (or graze) an anchor already
+  // painted for a distinct observation. Pick the attributable rim that keeps the
+  // largest distance from every anchor already assigned instead, so distinct
+  // subpixel-near points keep distinct meeting points.
+  let best = candidates[0];
+  for (const candidate of candidates) {
+    const better =
+      candidate.attributed !== best.attributed
+        ? candidate.attributed
+        : candidate.separation > best.separation + 1e-6
+          ? true
+          : candidate.separation < best.separation - 1e-6
+            ? false
+            : candidate.clearance > best.clearance + 1e-6
+              ? true
+              : candidate.clearance < best.clearance - 1e-6
+                ? false
+                : candidate.margin > best.margin + 1e-6
+                  ? true
+                  : candidate.margin < best.margin - 1e-6
+                    ? false
+                    : candidate.room > best.room + 1e-6;
+    if (better) best = candidate;
   }
   return best;
 }
@@ -946,6 +1022,17 @@ function labelSlotFits(
 }
 
 /**
+ * Upper bound on the candidate slots one placement attempt may probe.
+ *
+ * The complete chart scan is a last resort for dense clusters. On a wide chart
+ * it would otherwise probe hundreds of thousands of slots for every order and
+ * relaxation level, stalling the main thread on each reflow long enough that
+ * the next paint cannot run. The budget keeps one attempt bounded; a cluster
+ * that cannot be placed within it uses the validated dense fallback instead.
+ */
+const POINT_LABEL_SCAN_BUDGET = 2000;
+
+/**
  * Pick a readable, leader-linked spot for one point ordinal.
  *
  * Coincident and near-coincident scatter marks would otherwise paint their
@@ -968,10 +1055,13 @@ function placePointLabel(
   leaders: PaintedLeader[],
   points: PlottedPoint[],
   relax: boolean,
+  budget: { tries: number } = { tries: Number.POSITIVE_INFINITY },
 ): LabelSlot | null {
   const maxLeft = chartWidth - width - 1;
   const maxTop = chartHeight - height - 1;
   const trySlot = (candidateLeft: number, candidateTop: number): LabelSlot | null => {
+    if (budget.tries <= 0) return null;
+    budget.tries -= 1;
     const left = clampInto(candidateLeft, 1, maxLeft);
     const top = clampInto(candidateTop, 1, maxTop);
     const box = paintedBox(left, top, width, height);
@@ -1065,6 +1155,70 @@ function addPointLeader(
   host.append(element);
 }
 
+/**
+ * True when a complete dense-cluster arrangement paints every association
+ * distinctly and traceably.
+ *
+ * This is the acceptance test for the guaranteed fallback used when the greedy
+ * nearest-slot search cannot place every ordinal. It re-checks the whole
+ * arrangement at once instead of trusting that a column "should" be fine:
+ * every label inside the chart, no two labels sharing ink, no label over any
+ * symbol, every leader visibly attached to its own label, no leader running
+ * through an unrelated label or symbol, and no two leader interiors meeting
+ * away from a genuinely shared endpoint. Only the shared ink of one exact
+ * coincidence is exempt, because no straight leader can avoid ink its own
+ * symbol is painted under.
+ */
+function denseFallbackIsReadable(
+  slots: Map<number, LabelSlot>,
+  leaders: Map<number, PaintedLeader>,
+  points: PlottedPoint[],
+  width: number,
+  height: number,
+): boolean {
+  if (slots.size !== points.length || leaders.size !== points.length) return false;
+  const placed = [...slots.entries()];
+  for (const [, slot] of placed) {
+    if (slot.box.left < -0.5 || slot.box.top < -0.5) return false;
+    if (slot.box.right > width + 0.5 || slot.box.bottom > height + 0.5) return false;
+    for (const point of points) {
+      if (boxesOverlap(slot.box, markBox(point.x, point.y))) return false;
+    }
+  }
+  for (let index = 0; index < placed.length; index += 1) {
+    for (let other = index + 1; other < placed.length; other += 1) {
+      if (boxesOverlap(placed[index][1].box, placed[other][1].box)) return false;
+    }
+  }
+  const byOrdinal = new Map(points.map((point) => [point.ordinal, point]));
+  const painted = [...leaders.entries()];
+  for (const [ordinal, leader] of painted) {
+    const slot = slots.get(ordinal);
+    const point = byOrdinal.get(ordinal);
+    if (!slot || !point) return false;
+    if (labelReach(slot.box, leader.endX, leader.endY) < 3) return false;
+    for (const other of points) {
+      if (other.ordinal === ordinal) continue;
+      if (samePlottedPoint(other, point)) continue;
+      if (segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, markBox(other.x, other.y))) {
+        return false;
+      }
+    }
+    for (const [otherOrdinal, otherSlot] of slots) {
+      if (otherOrdinal === ordinal) continue;
+      if (segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, otherSlot.box)) {
+        return false;
+      }
+    }
+  }
+  for (let index = 0; index < painted.length; index += 1) {
+    for (let other = index + 1; other < painted.length; other += 1) {
+      if (leadersCross(painted[index][1], painted[other][1])) return false;
+    }
+  }
+  return true;
+}
+
 //: Painted point ordinals over the E5 scatter marks. The same ordinal labels the
 //: persistent detail control, so a reader can pair a dot with its cohort detail
 //: without hovering; the full mapping is also in the chart's accessible name.
@@ -1126,6 +1280,7 @@ function addPointLabels(
   const layout = (
     relax: boolean,
     order: PlottedPoint[],
+    budget: { tries: number },
   ): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null => {
     const slots = new Map<number, LabelSlot>();
     const placed: PaintedBox[] = [];
@@ -1146,6 +1301,7 @@ function addPointLabels(
         painted,
         points,
         relax,
+        budget,
       );
       if (!slot) return null;
       const leader = leaderGeometry(anchor.x, anchor.y, slot.box);
@@ -1172,13 +1328,22 @@ function addPointLabels(
   // Prefer the strict layout (no leader ever crosses another symbol's ink).
   // Only a genuinely overlapping cluster, where no strict slot exists at all,
   // is placed with the shared ink of its own symbol allowed under the leader.
+  //
+  // A genuine coincidence cluster far past a dozen observations has no
+  // nearest-slot solution: the complete chart scan would test a prohibitive
+  // number of slots and still dead-end, stalling the main thread on every
+  // reflow. Such a cluster goes straight to the validated dense fallback.
+  const crowdedCoincidence =
+    points.length > 10 && points.every((point) => marksShareInk(points[0], point));
   let chosen: { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null = null;
-  for (const relax of [false, true]) {
-    for (const order of orders) {
-      chosen = layout(relax, order);
+  if (!crowdedCoincidence) {
+    for (const relax of [false, true]) {
+      for (const order of orders) {
+        chosen = layout(relax, order, { tries: POINT_LABEL_SCAN_BUDGET });
+        if (chosen) break;
+      }
       if (chosen) break;
     }
-    if (chosen) break;
   }
   const slots = new Map<number, LabelSlot>();
   const leaders = new Map<number, PaintedLeader>();
@@ -1186,60 +1351,100 @@ function addPointLabels(
     for (const [ordinal, slot] of chosen.slots) slots.set(ordinal, slot);
     for (const [ordinal, leader] of chosen.leaders) leaders.set(ordinal, leader);
   } else {
-    // Never omit an association and never fall back to overlapping ordinals:
-    // stack every label in one readable column on the clearer side of the chart
-    // and fan a visible leader from each label to its own mark. Both sides are
-    // tried and the first column whose painted leaders stay strictly apart is
-    // kept, so a fallback can never reintroduce a crossing the strict layout
-    // refused.
+    // Never omit an association and never accept an ambiguous arrangement.
+    // Place every label on a readable perimeter of the clear side of the chart
+    // and fan a visible leader from each label to its own mark. A candidate is
+    // kept only when the complete painted result passes
+    // `denseFallbackIsReadable`, so the fallback cannot repaint overlapping
+    // ordinals, coincident leader segments or labels over a symbol.
     const ordered = [...points].sort(
       (first, second) => first.y - second.y || first.x - second.x || first.ordinal - second.ordinal,
     );
     const widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
-    const totalHeight = ordered.reduce(
-      (sum, point) => sum + (labels.get(point.ordinal)?.height ?? 10) + 2,
-      0,
-    );
     const markersLeft = points.filter((point) => point.x < width / 2).length;
     const markersRight = points.length - markersLeft;
     // Stack on the side away from most plotted symbols so the labels never cover
     // the marks they name and each leader leaves the column towards its own dot.
     const preferredLeft = markersRight >= markersLeft;
-    const columnLayout = (
-      stackOnLeft: boolean,
+    const build = (
+      entries: { point: PlottedPoint; left: number; top: number }[],
     ): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } => {
-      const columnSlots = new Map<number, LabelSlot>();
-      const columnLeaders = new Map<number, PaintedLeader>();
-      const stackLeft = stackOnLeft ? 1 : width - widest - 1;
-      let stackTop = clampInto((height - totalHeight) / 2, 1, height - 2);
-      for (const point of ordered) {
-        const size = labels.get(point.ordinal);
+      const candidateSlots = new Map<number, LabelSlot>();
+      const candidateLeaders = new Map<number, PaintedLeader>();
+      for (const entry of entries) {
+        const size = labels.get(entry.point.ordinal);
         if (!size) continue;
-        const left = clampInto(stackLeft, 1, width - size.width - 1);
-        const top = clampInto(stackTop, 1, height - size.height - 1);
+        const left = clampInto(entry.left, 1, Math.max(1, width - size.width - 1));
+        const top = clampInto(entry.top, 1, Math.max(1, height - size.height - 1));
         const slot = { left, top, box: paintedBox(left, top, size.width, size.height) };
-        columnSlots.set(point.ordinal, slot);
-        const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
-        columnLeaders.set(point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
-        stackTop += size.height + 2;
+        candidateSlots.set(entry.point.ordinal, slot);
+        const anchor = anchors.get(entry.point.ordinal) ?? { x: entry.point.x, y: entry.point.y };
+        candidateLeaders.set(entry.point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
       }
-      return { slots: columnSlots, leaders: columnLeaders };
+      return { slots: candidateSlots, leaders: candidateLeaders };
     };
-    let column = columnLayout(preferredLeft);
-    const paintedColumn = [...column.leaders.values()];
-    const columnCrosses = paintedColumn.some((first, index) =>
-      paintedColumn.slice(index + 1).some((second) => leadersCross(first, second)),
-    );
-    if (columnCrosses) {
-      const mirrored = columnLayout(!preferredLeft);
-      const mirroredLeaders = [...mirrored.leaders.values()];
-      const mirroredCrosses = mirroredLeaders.some((first, index) =>
-        mirroredLeaders.slice(index + 1).some((second) => leadersCross(first, second)),
-      );
-      if (!mirroredCrosses) column = mirrored;
+    // One vertical column at the chart edge: the readable arrangement while it
+    // fits the chart height. Rows keep the same breathing gap the placement
+    // rules require, so two ordinals are never painted flush.
+    const rowPitch = (point: PlottedPoint) => (labels.get(point.ordinal)?.height ?? 10) + 3;
+    const column = (stackOnLeft: boolean) => {
+      const x = stackOnLeft ? 1 : Math.max(1, width - widest - 1);
+      let top = 1;
+      const entries = ordered.map((point) => {
+        const entry = { point, left: x, top };
+        top += rowPitch(point);
+        return entry;
+      });
+      return build(entries);
+    };
+    // The edge column continues along the bottom edge when the column alone
+    // cannot hold every label. Every column leader starts to the clear side of
+    // its own box and stays above the bottom row, and every bottom-row leader
+    // starts past the column, so the two groups cannot cross each other.
+    const columnWithBottomRow = (stackOnLeft: boolean) => {
+      const x = stackOnLeft ? 1 : Math.max(1, width - widest - 1);
+      const entries: { point: PlottedPoint; left: number; top: number }[] = [];
+      const bottom = Math.max(1, height - 11);
+      let top = 1;
+      let index = 0;
+      for (; index < ordered.length; index += 1) {
+        const size = labels.get(ordered[index].ordinal);
+        if (!size) continue;
+        // Keep the bottom row clear of the column, and stop the column one row
+        // before the bottom edge so the two groups never share ink.
+        if (top + size.height > bottom - 3) break;
+        entries.push({ point: ordered[index], left: x, top });
+        top += rowPitch(ordered[index]);
+      }
+      let left = stackOnLeft ? widest + 4 : 1;
+      const limit = stackOnLeft ? width - 1 : width - widest - 3;
+      for (; index < ordered.length; index += 1) {
+        const size = labels.get(ordered[index].ordinal);
+        if (!size) continue;
+        if (left + size.width > limit) return null;
+        entries.push({ point: ordered[index], left, top: bottom });
+        left += size.width + 3;
+      }
+      return build(entries);
+    };
+    const candidates = [
+      column(preferredLeft),
+      column(!preferredLeft),
+      columnWithBottomRow(preferredLeft),
+      columnWithBottomRow(!preferredLeft),
+    ];
+    let fallback: { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null = null;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      if (!fallback) fallback = candidate;
+      if (denseFallbackIsReadable(candidate.slots, candidate.leaders, points, width, height)) {
+        fallback = candidate;
+        break;
+      }
     }
-    for (const [ordinal, slot] of column.slots) slots.set(ordinal, slot);
-    for (const [ordinal, leader] of column.leaders) leaders.set(ordinal, leader);
+    if (!fallback) return;
+    for (const [ordinal, slot] of fallback.slots) slots.set(ordinal, slot);
+    for (const [ordinal, leader] of fallback.leaders) leaders.set(ordinal, leader);
   }
   for (const point of points) {
     const slot = slots.get(point.ordinal);
