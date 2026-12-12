@@ -10464,3 +10464,362 @@ def test_e5_resize_geometry_follows_the_rotated_host_before_any_collision_check(
         _assert_e5_fixture_identity(page)
     finally:
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 297): genuinely overlapping E5 symbols and the
+# independent identity oracle behind every painted ordinal.
+#
+# The two observed counterexamples are reproduced from ordinary source rows and
+# projected by the real producer: three ordinals at one exact point with a
+# near neighbour one percentage point above, and an earlier leader that crossed
+# a later placed label. `5/50,5/50,5/50,6/50` is the already-correct geometry
+# control. Both expected axes below are derived from the raw fixture values and
+# the axes the engine actually painted, and every painted ordinal is tied
+# geometrically through its own rendered leader to the plotted location and to
+# the result of activating its named persistent control.
+# ---------------------------------------------------------------------------
+
+COMMENT_297_VARIANTS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    ("coincident-10-11", ((10, 100), (10, 100), (10, 100), (11, 100))),
+    ("crossing-0-5-10", ((0, 100), (0, 100), (5, 100), (10, 100))),
+    ("control-5-6", ((5, 50), (5, 50), (5, 50), (6, 50))),
+)
+
+
+def _e5_variant_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    counts: tuple[tuple[int, int], ...],
+) -> Snapshot:
+    """Serve the exact raw x/n inputs for one comment-297 geometry through the producer."""
+    clinical = []
+    for point, (x, n) in enumerate(counts, start=1):
+        extra = {
+            "Trial Arm Timepoint Description": f"Week {point * 4}",
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{point:08d}",
+        }
+        if point == 4:
+            extra["Disease Indication Category"] = _coincidence_category(point)
+        clinical.append(
+            _raw_clinical_row(
+                point,
+                "Coincidemab",
+                "PR_K1",
+                trial=COINCIDENCE_TRIALS[point - 1],
+                arm=f"A{point}",
+                x=x,
+                n=n,
+                start=f"2020-0{point}-01",
+                extra=extra,
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_K1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def e5_variant_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Build one served comment-297 source variant inside the test."""
+
+    def build(counts: tuple[tuple[int, int], ...]) -> Snapshot:
+        return _e5_variant_source(tmp_path, monkeypatch, counts)
+
+    return build
+
+
+def _e5_rendered_axes(page: Any) -> dict[str, Any]:
+    """The axis geometry the engine actually painted: x ticks and the chart box."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const rects = [...host.querySelectorAll('svg path')]
+                .map((element) => element.getBoundingClientRect());
+            const xTicks = [...new Set(rects
+                .filter((box) => box.width <= 1.5 && box.height >= 3 && box.height <= 7)
+                .map((box) => box.left + box.width / 2))].sort((a, b) => a - b);
+            return {
+                chart: {left: hb.left, top: hb.top, right: hb.right, bottom: hb.bottom},
+                xTicks,
+            };
+        }"""
+    )
+
+
+def _point_box_distance(point: tuple[float, float], box: dict[str, Any]) -> float:
+    """Distance from a point to a painted rectangle, zero while inside it."""
+    delta_x = max(box["left"] - point[0], 0.0, point[0] - box["right"])
+    delta_y = max(box["top"] - point[1], 0.0, point[1] - box["bottom"])
+    return (delta_x**2 + delta_y**2) ** 0.5
+
+
+def _assert_e5_variant_association(
+    page: Any, counts: tuple[tuple[int, int], ...]
+) -> dict[str, Any]:
+    """Derive both axes from the raw fixture and the painted axis, then tie labels.
+
+    The x oracle is the rendered value-axis maximum: every raw row reports the
+    same analysed count, so that common value is the axis maximum and its
+    painted symbol must sit on the rightmost x-axis tick. The y oracle is the
+    painted 0-100% plot span. Each painted ordinal is then linked to its leader
+    purely geometrically (nearest leader start to the label rectangle), and the
+    leader's painted endpoint must meet its own symbol, be nearer to its own
+    centre than to any other distinct symbol, and never cross another ordinal's
+    painted label.
+    """
+    geometry = _e5_paint_geometry(page)
+    axes = _e5_rendered_axes(page)
+    labels = _point_label_geometry(page, "#chart-e5")
+    markers = geometry["markers"]
+    chart = geometry["chart"]
+    ordinals = len(counts)
+    assert len(markers) == ordinals, markers
+
+    # x axis: the fixture has one common analysed count, so it is the axis
+    # maximum; the rendered rightmost tick is where that value must be painted.
+    analysed = {n for _, n in counts}
+    assert len(analysed) == 1, counts
+    ticks = axes["xTicks"]
+    assert len(ticks) >= 2, axes
+    gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
+    assert max(gaps) - min(gaps) <= 1.5, gaps
+    assert ticks[-1] - ticks[0] > 50, ticks
+    expected_x = ticks[-1]
+
+    # y axis: the painted 0% and 100% grid lines of the ADA axis.
+    grid = sorted({round(value, 2) for value in geometry["gridLineY"]})
+    assert len(grid) >= 2, grid
+    plot_top, plot_bottom = grid[0], grid[-1]
+    plot_height = plot_bottom - plot_top
+    assert plot_height > 50, grid
+    expected_y = {
+        rate: plot_bottom - (rate / 100) * plot_height for rate in {100 * x / n for x, n in counts}
+    }
+
+    for marker in markers:
+        assert marker["left"] >= chart["left"] - 0.5, (marker, chart)
+        assert marker["right"] <= chart["right"] + 0.5, (marker, chart)
+        assert marker["top"] >= chart["top"] - 0.5, (marker, chart)
+        assert marker["bottom"] <= chart["bottom"] + 0.5, (marker, chart)
+
+    # The painted symbols are the fixture's scientific coordinates, not merely
+    # mutually consistent pixel positions.
+    for rate, expected in expected_y.items():
+        painted = [
+            marker
+            for marker in markers
+            if abs(marker["centerY"] - expected) <= 1.5
+            and abs(marker["centerX"] - expected_x) <= 1.5
+        ]
+        assert len(painted) == sum(1 for x, n in counts if 100 * x / n == rate), (rate, markers)
+    for marker in markers:
+        assert any(abs(marker["centerY"] - expected) <= 1.5 for expected in expected_y.values()), (
+            marker
+        )
+
+    # Every ordinal is painted once, readably, and the labels never overlap.
+    _assert_point_labels_are_painted(page, "#chart-e5", ordinals)
+    by_text = {item["text"]: item for item in labels}
+    assert sorted(by_text) == [str(index) for index in range(1, ordinals + 1)], labels
+
+    leaders = geometry["leaders"]
+    assert len(leaders) == ordinals, leaders
+    linked: dict[int, dict[str, Any]] = {}
+    for ordinal in range(1, ordinals + 1):
+        label = by_text[str(ordinal)]
+        ranked = sorted(
+            (
+                (_point_box_distance((leader["startX"], leader["startY"]), label), leader)
+                for leader in leaders
+            ),
+            key=lambda item: item[0],
+        )
+        assert ranked[0][0] <= 2.0, (ordinal, label, ranked)
+        if len(ranked) > 1:
+            # The nearest leader start belongs to this label alone, so the
+            # painted connection is unambiguous on the rendered page.
+            assert ranked[1][0] >= ranked[0][0] + 1.0, (ordinal, label, ranked)
+        linked[ordinal] = ranked[0][1]
+    assert len({id(leader) for leader in linked.values()}) == ordinals, linked
+
+    distinct_centres: list[tuple[float, float]] = []
+    for marker in markers:
+        centre = (marker["centerX"], marker["centerY"])
+        if all(_distance(centre, other) > 1 for other in distinct_centres):
+            distinct_centres.append(centre)
+
+    for ordinal, (x, n) in enumerate(counts, start=1):
+        rate = 100 * x / n
+        own = [
+            marker
+            for marker in markers
+            if abs(marker["centerY"] - expected_y[rate]) <= 1.5
+            and abs(marker["centerX"] - expected_x) <= 1.5
+        ]
+        assert own, (ordinal, rate, markers)
+        marker = own[0]
+        leader = linked[ordinal]
+        assert leader["width"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        endpoint = (leader["endX"], leader["endY"])
+        assert _point_box_distance(endpoint, marker) <= 1.0, (ordinal, leader, marker)
+        own_distance = _distance(endpoint, (marker["centerX"], marker["centerY"]))
+        for centre in distinct_centres:
+            if _distance(centre, (marker["centerX"], marker["centerY"])) <= 1:
+                continue
+            assert own_distance <= _distance(endpoint, centre) - 1.0, (
+                ordinal,
+                endpoint,
+                centre,
+                marker,
+            )
+        for other in labels:
+            if other["text"] == str(ordinal):
+                continue
+            assert not _segment_crosses_rect(
+                (leader["startX"], leader["startY"]), endpoint, other
+            ), (ordinal, leader, other)
+    return geometry
+
+
+def _assert_e5_variant_controls(
+    page: Any, counts: tuple[tuple[int, int], ...], touch: bool
+) -> None:
+    """Real keyboard/touch activation of each named control opens its cohort."""
+    for ordinal, (x, n) in enumerate(counts, start=1):
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[ordinal - 1], (ordinal, pairs)
+        assert pairs["ADA x / n"] == f"{x} / {n}", (ordinal, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * x / n:.2f}%", (ordinal, pairs)
+        assert pairs["Indication"] == _coincidence_category(ordinal), (ordinal, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_297_VARIANTS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_297_ink_geometry_and_ordinal_association(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 297(2): both variants plus the control, at reflow, by real identity."""
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_variant_association(page, counts)
+        _assert_e5_variant_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must repaint an equally exact and
+        # readable mapping at both sizes.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), "comment 297 E5 reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_comment_297_sensitivity_controls(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 297(2) controls: a common horizontal shift and exchanged ordinals."""
+    counts = dict(COMMENT_297_VARIANTS)["coincident-10-11"]
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+
+        # Control 1: every symbol, label and leader shifts 20 CSS px left while
+        # the painted axis stays put. Only the rendered x geometry changes, so a
+        # passing x oracle that merely compares marks with each other would miss
+        # this; the fixture-derived axis anchor must reject it.
+        page.evaluate(
+            """() => {
+                for (const path of document.querySelectorAll('#chart-e5 svg path')) {
+                    const transform = path.getAttribute('transform');
+                    if (!transform) continue;
+                    const match = transform.match(/matrix\\(([^)]+)\\)/);
+                    if (!match) continue;
+                    const values = match[1].split(',').map(Number);
+                    if (values.length !== 6) continue;
+                    values[4] -= 20;
+                    path.setAttribute('transform', 'matrix(' + values.join(',') + ')');
+                }
+                for (const node of document.querySelectorAll(
+                    '#chart-e5 .chart-point-label, #chart-e5 .chart-point-leader'
+                )) {
+                    node.style.left = (parseFloat(node.style.left) - 20) + 'px';
+                }
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_variant_association(page, counts)
+
+        # Control 2: the painted ordinal positions of points 1 and 4 are
+        # exchanged while their leaders stay attached to their own symbols, so a
+        # label-to-leader identity check that trusts rendered text must reject it.
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+        page.evaluate(
+            """() => {
+                const labels = [...document.querySelectorAll('#chart-e5 .chart-point-label')];
+                const first = labels.find((node) => node.textContent === '1');
+                const fourth = labels.find((node) => node.textContent === '4');
+                first.textContent = '4';
+                fourth.textContent = '1';
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_variant_association(page, counts)
+
+        # Restoring the painted ordinals restores the exact mapping, so each
+        # rejection comes from the mutation and not from unrelated state.
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+    finally:
+        page.close()

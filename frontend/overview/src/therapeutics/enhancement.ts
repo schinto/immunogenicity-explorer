@@ -593,12 +593,15 @@ function paintedBox(left: number, top: number, width: number, height: number): P
   return { left, top, right: left + width, bottom: top + height };
 }
 
+/** Overlap with a small breathing gap, so two labels are never painted flush. */
+const PAINT_GAP = 2.5;
+
 function boxesOverlap(first: PaintedBox, second: PaintedBox): boolean {
   return (
-    first.left < second.right + 0.5 &&
-    second.left < first.right + 0.5 &&
-    first.top < second.bottom + 0.5 &&
-    second.top < first.bottom + 0.5
+    first.left < second.right + PAINT_GAP &&
+    second.left < first.right + PAINT_GAP &&
+    first.top < second.bottom + PAINT_GAP &&
+    second.top < first.bottom + PAINT_GAP
   );
 }
 
@@ -622,6 +625,65 @@ function markBox(x: number, y: number): PaintedBox {
 }
 
 type PlottedPoint = { ordinal: number; x: number; y: number };
+
+/** The two painted ends of one leader, in chart coordinates. */
+type PaintedLeader = { startX: number; startY: number; endX: number; endY: number };
+
+/** True when a point lies strictly inside a rectangle; its edges are visible. */
+function pointInsideBox(x: number, y: number, box: PaintedBox): boolean {
+  return x > box.left && x < box.right && y > box.top && y < box.bottom;
+}
+
+/** Distance from a point to a rectangle; zero while the point is inside. */
+function pointBoxDistance(x: number, y: number, box: PaintedBox): number {
+  const deltaX = Math.max(box.left - x, 0, x - box.right);
+  const deltaY = Math.max(box.top - y, 0, y - box.bottom);
+  return Math.hypot(deltaX, deltaY);
+}
+
+/** Two observations closer than this share one painted symbol. */
+const COINCIDENT_POINT = 0.5;
+
+/**
+ * The painted spot where one observation's leader visibly meets its symbol.
+ *
+ * The centre is used while no other symbol covers it. Genuinely overlapping
+ * symbols (equal or nearly equal analysed counts and rates) would hide a leader
+ * aimed at an already covered centre, so the leader instead meets the visible
+ * rim of its own symbol on the side furthest from the covering ink. Only the
+ * paint geometry moves: every plotted datum keeps its scientific coordinates.
+ */
+function pointInkAnchor(
+  point: PlottedPoint,
+  points: PlottedPoint[],
+): { x: number; y: number } {
+  const others = points
+    .filter(
+      (other) =>
+        other.ordinal !== point.ordinal &&
+        Math.hypot(other.x - point.x, other.y - point.y) >= COINCIDENT_POINT,
+    )
+    .map((other) => markBox(other.x, other.y));
+  if (!others.some((box) => pointInsideBox(point.x, point.y, box))) {
+    return { x: point.x, y: point.y };
+  }
+  const radius = POINT_MARK_SIZE / 2;
+  let best = { x: point.x, y: point.y + radius };
+  let bestClearance = -1;
+  const steps = 36;
+  for (let step = 0; step < steps; step += 1) {
+    const angle = ((Math.PI * 2) / steps) * step;
+    const x = point.x + Math.cos(angle) * radius;
+    const y = point.y + Math.sin(angle) * radius;
+    let clearance = Number.POSITIVE_INFINITY;
+    for (const box of others) clearance = Math.min(clearance, pointBoxDistance(x, y, box));
+    if (clearance > bestClearance + 1e-6) {
+      bestClearance = clearance;
+      best = { x, y };
+    }
+  }
+  return best;
+}
 
 /**
  * True when the straight painted leader would cross a rectangle.
@@ -695,32 +757,45 @@ function pointLabelCandidates(
  * another observation's symbol. Exact coincidences therefore fan out into a
  * small stack, each with its own visible leader to the shared mark; a near
  * neighbour gets its own distinct slot and an unobstructed leader.
+ *
+ * Leaders already on the chart participate too: a later label may not be
+ * painted across an earlier leader, so a new label cannot obscure a mapping
+ * that was already drawn.
  */
 function placePointLabel(
   point: PlottedPoint,
+  anchor: { x: number; y: number },
   width: number,
   height: number,
   chartWidth: number,
   chartHeight: number,
   placed: PaintedBox[],
+  leaders: PaintedLeader[],
   points: PlottedPoint[],
 ): { left: number; top: number; box: PaintedBox } {
   const fits = (box: PaintedBox): boolean => {
     if (placed.some((other) => boxesOverlap(box, other))) return false;
     if (points.some((other) => boxesOverlap(box, markBox(other.x, other.y)))) return false;
-    if (labelReach(box, point.x, point.y) < 3) return false;
-    const anchorX = Math.min(Math.max(point.x, box.left), box.right);
-    const anchorY = Math.min(Math.max(point.y, box.top), box.bottom);
+    if (labelReach(box, anchor.x, anchor.y) < 3) return false;
+    const anchorX = Math.min(Math.max(anchor.x, box.left), box.right);
+    const anchorY = Math.min(Math.max(anchor.y, box.top), box.bottom);
     for (const other of points) {
       // Coincident observations share one symbol, so they share its ink too.
       if (other.ordinal === point.ordinal) continue;
-      if (Math.hypot(other.x - point.x, other.y - point.y) < 0.5) continue;
-      if (segmentCrossesBox(anchorX, anchorY, point.x, point.y, markBox(other.x, other.y))) {
+      if (Math.hypot(other.x - point.x, other.y - point.y) < COINCIDENT_POINT) continue;
+      if (segmentCrossesBox(anchorX, anchorY, anchor.x, anchor.y, markBox(other.x, other.y))) {
         return false;
       }
     }
     for (const other of placed) {
-      if (segmentCrossesBox(anchorX, anchorY, point.x, point.y, other)) return false;
+      if (segmentCrossesBox(anchorX, anchorY, anchor.x, anchor.y, other)) return false;
+    }
+    for (const leader of leaders) {
+      if (
+        segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, box)
+      ) {
+        return false;
+      }
     }
     return true;
   };
@@ -735,10 +810,18 @@ function placePointLabel(
     const box = paintedBox(left, top, width, height);
     if (fits(box)) return { left, top, box };
   }
-  // A full fallback scan always leaves every label inside the chart, even when
-  // many observations crowd one region.
-  for (let top = 1; top + height <= chartHeight - 1; top += height + 2) {
-    for (let left = 1; left + width <= chartWidth - 1; left += width + 3) {
+  // A dense fallback scan always leaves every label inside the chart, even when
+  // many observations crowd one region. Rings grow outwards around the anchor,
+  // so the nearest readable slot wins instead of an arbitrary far corner.
+  const maxRadius = Math.hypot(chartWidth, chartHeight);
+  for (let radius = 6; radius <= maxRadius; radius += 2) {
+    const steps = Math.max(12, Math.ceil((Math.PI * 2 * radius) / 4));
+    for (let step = 0; step < steps; step += 1) {
+      const angle = ((Math.PI * 2) / steps) * step;
+      const centreX = anchor.x + Math.cos(angle) * radius;
+      const centreY = anchor.y + Math.sin(angle) * radius;
+      const left = clampInto(centreX - width / 2, 1, chartWidth - width - 1);
+      const top = clampInto(centreY - height / 2, 1, chartHeight - height - 1);
       const box = paintedBox(left, top, width, height);
       if (fits(box)) return { left, top, box };
     }
@@ -755,13 +838,13 @@ function addPointLeader(
   x: number,
   y: number,
   box: PaintedBox,
-): void {
+): PaintedLeader {
   const anchorX = Math.min(Math.max(x, box.left), box.right);
   const anchorY = Math.min(Math.max(y, box.top), box.bottom);
   const deltaX = x - anchorX;
   const deltaY = y - anchorY;
   const length = Math.hypot(deltaX, deltaY);
-  if (length < 0.5) return;
+  if (length < 0.5) return { startX: anchorX, startY: anchorY, endX: x, endY: y };
   const angle = (Math.atan2(deltaY, deltaX) * 180) / Math.PI;
   const leader = document.createElement("span");
   leader.className = "chart-point-leader";
@@ -782,6 +865,7 @@ function addPointLeader(
     "transform-origin:0 0",
   ].join(";");
   host.append(leader);
+  return { startX: anchorX, startY: anchorY, endX: x, endY: y };
 }
 
 //: Painted point ordinals over the E5 scatter marks. The same ordinal labels the
@@ -815,8 +899,13 @@ function addPointLabels(
       points.push({ ordinal, x: pixel[0], y: pixel[1] });
     });
   });
+  const anchors = new Map(
+    points.map((point) => [point.ordinal, pointInkAnchor(point, points)] as const),
+  );
   const placed: PaintedBox[] = [];
+  const leaders: PaintedLeader[] = [];
   for (const point of points) {
+    const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
     const label = document.createElement("span");
     label.className = "chart-point-label";
     label.dataset.point = String(point.ordinal);
@@ -837,17 +926,19 @@ function addPointLabels(
     const labelHeight = Math.max(10, Math.ceil(measured.height));
     const position = placePointLabel(
       point,
+      anchor,
       labelWidth,
       labelHeight,
       width,
       height,
       placed,
+      leaders,
       points,
     );
     label.style.left = `${position.left}px`;
     label.style.top = `${position.top}px`;
     placed.push(position.box);
-    addPointLeader(host, point.ordinal, point.x, point.y, position.box);
+    leaders.push(addPointLeader(host, point.ordinal, anchor.x, anchor.y, position.box));
   }
 }
 
