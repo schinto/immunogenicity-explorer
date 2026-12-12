@@ -11731,3 +11731,319 @@ def test_e5_x_oracle_rejects_an_incorrect_axis_scale(
         _e5_comment_299_x_positions(page, counts)
     finally:
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Comment 307: the painted leaders of distinct E5 associations must not cross
+# in their interiors. These checks read only the painted leader segments, so
+# they are independent of the leader-to-marker and leader-to-label checks.
+# ---------------------------------------------------------------------------
+
+#: Comment 307's named four-point case, served through the real producer.
+COMMENT_307_FOUR_POINT: tuple[tuple[int, int], ...] = (
+    (0, 100),
+    (1, 100),
+    (2, 100),
+    (3, 100),
+)
+
+#: Four coincident observations: their painted leaders genuinely share endpoints.
+COMMENT_307_SHARED_ENDPOINT_CONTROL: tuple[tuple[int, int], ...] = ((10, 100),) * 4
+
+#: An intersection closer than this fraction of either segment to an endpoint is
+#: a genuinely shared endpoint, not an interior crossing.
+COMMENT_307_INTERIOR_MARGIN = 0.02
+
+#: Painted endpoints closer than this many CSS px are the same painted point.
+COMMENT_307_ENDPOINT_TOLERANCE = 1.0
+
+
+def _e5_leader_interior_crossing(
+    first: dict[str, Any], second: dict[str, Any]
+) -> tuple[float, float] | None:
+    """The chart-local point where two painted leader interiors cross, or None.
+
+    A shared endpoint lies at a segment parameter of 0 or 1, so it is harmless
+    by construction: only an intersection strictly inside both painted segments
+    is ambiguous. Two collinear painted leaders that overlap over a positive
+    length are ambiguous as well and are reported at the middle of the run.
+    """
+    first_x, first_y = first["startX"], first["startY"]
+    first_dx, first_dy = first["endX"] - first_x, first["endY"] - first_y
+    second_x, second_y = second["startX"], second["startY"]
+    second_dx, second_dy = second["endX"] - second_x, second["endY"] - second_y
+    denominator = first_dx * second_dy - first_dy * second_dx
+    margin = COMMENT_307_INTERIOR_MARGIN
+    if abs(denominator) > 1e-9:
+        offset_x, offset_y = second_x - first_x, second_y - first_y
+        first_t = (offset_x * second_dy - offset_y * second_dx) / denominator
+        second_t = (offset_x * first_dy - offset_y * first_dx) / denominator
+        if margin < first_t < 1 - margin and margin < second_t < 1 - margin:
+            return (first_x + first_t * first_dx, first_y + first_t * first_dy)
+        return None
+    # Parallel leaders only intersect if they are collinear and overlap.
+    if abs((second_x - first_x) * first_dy - (second_y - first_y) * first_dx) > 1e-6:
+        return None
+    length_squared = first_dx * first_dx + first_dy * first_dy
+    if length_squared <= 1e-9:
+        return None
+    second_start = ((second_x - first_x) * first_dx + (second_y - first_y) * first_dy) / (
+        length_squared
+    )
+    second_end = (
+        (second_x + second_dx - first_x) * first_dx + (second_y + second_dy - first_y) * first_dy
+    ) / length_squared
+    low = max(min(second_start, second_end), margin)
+    high = min(max(second_start, second_end), 1 - margin)
+    if high - low <= margin:
+        return None
+    middle = (low + high) / 2
+    return (first_x + middle * first_dx, first_y + middle * first_dy)
+
+
+def _e5_shared_leader_endpoint_pairs(
+    geometry: dict[str, Any], tolerance: float = COMMENT_307_ENDPOINT_TOLERANCE
+) -> list[tuple[str, str]]:
+    """Pairs of painted leaders that genuinely meet at one shared endpoint."""
+    leaders = geometry["leaders"]
+    pairs: list[tuple[str, str]] = []
+    for index, first in enumerate(leaders):
+        first_ends = [(first["startX"], first["startY"]), (first["endX"], first["endY"])]
+        for second in leaders[index + 1 :]:
+            second_ends = [
+                (second["startX"], second["startY"]),
+                (second["endX"], second["endY"]),
+            ]
+            if any(
+                math.hypot(x - u, y - v) <= tolerance for x, y in first_ends for u, v in second_ends
+            ):
+                pairs.append((first["point"], second["point"]))
+    return pairs
+
+
+def _e5_leader_crossings(geometry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every interior crossing between painted leaders of distinct ordinals."""
+    leaders = geometry["leaders"]
+    assert sorted(leader["point"] for leader in leaders) == [
+        str(ordinal) for ordinal in range(1, len(leaders) + 1)
+    ], leaders
+    for leader in leaders:
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        assert leader["width"] >= 2.0, leader
+    crossings: list[dict[str, Any]] = []
+    for index, first in enumerate(leaders):
+        for second in leaders[index + 1 :]:
+            point = _e5_leader_interior_crossing(first, second)
+            if point is not None:
+                crossings.append(
+                    {"first": first["point"], "second": second["point"], "point": point}
+                )
+    return crossings
+
+
+def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
+    """The comment-307 assertion: distinct association interiors stay apart."""
+    crossings = _e5_leader_crossings(geometry)
+    assert not crossings, f"E5 leader interiors cross: {crossings}"
+
+
+def _inject_e5_leader_crossing(
+    page: Any, geometry: dict[str, Any], redirected: str, target: str
+) -> tuple[float, float]:
+    """Redirect one painted leader across another's middle, test-locally only.
+
+    The mutation changes only the painted leader element; the fixture, the
+    producer and the committed application stay untouched. It is used to prove
+    the crossing assertion rejects an interior crossing while the other leaders
+    keep their genuine shared endpoints.
+    """
+    crossed = next(item for item in geometry["leaders"] if item["point"] == target)
+    middle_x = (crossed["startX"] + crossed["endX"]) / 2
+    middle_y = (crossed["startY"] + crossed["endY"]) / 2
+    delta_x = crossed["endX"] - crossed["startX"]
+    delta_y = crossed["endY"] - crossed["startY"]
+    length = math.hypot(delta_x, delta_y)
+    assert length > 4, crossed
+    normal_x, normal_y = delta_y / length, -delta_x / length
+    half = 25.0
+    start = [middle_x - normal_x * half, middle_y - normal_y * half]
+    end = [middle_x + normal_x * half, middle_y + normal_y * half]
+    angle = math.atan2(end[1] - start[1], end[0] - start[0])
+    page.evaluate(
+        """([point, start, angle]) => {
+            const node = document.querySelector(
+                `#chart-e5 .chart-point-leader[data-point="${point}"]`
+            );
+            node.style.left = `${start[0]}px`;
+            node.style.top = `${start[1]}px`;
+            node.style.width = '50px';
+            node.style.transform = `rotate(${angle}rad)`;
+        }""",
+        [redirected, start, angle],
+    )
+    return (middle_x, middle_y)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_307_leader_interiors_do_not_cross(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 307: the four-point case paints separate, uncrossed leaders."""
+    counts = COMMENT_307_FOUR_POINT
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        # The clean plot is the passing control for the existing checks, and its
+        # painted leader interiors are separate for the new independent check.
+        geometry = _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=False)
+        assert len(geometry["leaders"]) == len(counts)
+        _assert_e5_leaders_do_not_cross(geometry)
+
+        # Ordinary reflow (wide, then back) must repaint uncrossed leaders.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_leaders_do_not_cross(_e5_comment_299_geometry(page))
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), "comment 307 four-point reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_leaders_do_not_cross(_e5_comment_299_geometry(page))
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_301_LARGER_CLUSTERS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_307_larger_clusters_keep_uncrossed_leader_interiors(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 307: representative larger clusters stay crossing-free too."""
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
+    )
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        geometry = _e5_comment_299_geometry(page)
+        assert len(geometry["leaders"]) == len(counts), geometry["leaders"]
+        _assert_e5_leaders_do_not_cross(geometry)
+
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_leaders_do_not_cross(_e5_comment_299_geometry(page))
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), f"comment 307 {variant} reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_leaders_do_not_cross(_e5_comment_299_geometry(page))
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("profile", ("desktop-chromium", "pixel7-chromium"))
+def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    profile: str,
+) -> None:
+    """Comment 307: harmless shared endpoints never hide a separate crossing."""
+    counts = COMMENT_307_SHARED_ENDPOINT_CONTROL
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        "light",
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        geometry = _e5_comment_299_geometry(page)
+        _assert_e5_leaders_do_not_cross(geometry)
+        shared = _e5_shared_leader_endpoint_pairs(geometry)
+        assert ("2", "3") in shared and ("2", "4") in shared and ("3", "4") in shared, (
+            shared,
+            geometry["leaders"],
+        )
+
+        crossing_point = _inject_e5_leader_crossing(page, geometry, "1", "2")
+        mutated = _e5_comment_299_geometry(page)
+        # The other leaders still share their endpoints; only the redirected
+        # leader now crosses separate association interiors.
+        shared_after = _e5_shared_leader_endpoint_pairs(mutated)
+        assert ("2", "3") in shared_after and ("3", "4") in shared_after, shared_after
+        crossings = _e5_leader_crossings(mutated)
+        matching = [entry for entry in crossings if {entry["first"], entry["second"]} == {"1", "2"}]
+        assert matching, crossings
+        assert any(
+            math.hypot(entry["point"][0] - crossing_point[0], entry["point"][1] - crossing_point[1])
+            <= 0.5
+            for entry in matching
+        ), (matching, crossing_point)
+        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+            _assert_e5_leaders_do_not_cross(mutated)
+    finally:
+        page.close()
