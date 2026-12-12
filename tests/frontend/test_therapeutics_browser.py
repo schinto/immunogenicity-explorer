@@ -10152,6 +10152,56 @@ def _segment_crosses_rect(
     return True
 
 
+def _overlapping_ink_blobs(markers: list[dict[str, Any]]) -> list[int]:
+    """Component id of each painted symbol in the shared-ink graph.
+
+    Two symbols whose centres are closer than one mark size overlap; a chain of
+    such symbols paints one contiguous ink blob, so a leader that passes through
+    any of them only crosses ink shared by the whole cluster.
+    """
+    count = len(markers)
+    parent = list(range(count))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for first in range(count):
+        for second in range(first + 1, count):
+            if (
+                abs(markers[first]["centerX"] - markers[second]["centerX"]) < COMMENT_299_MARK_SIZE
+                and abs(markers[first]["centerY"] - markers[second]["centerY"])
+                < COMMENT_299_MARK_SIZE
+            ):
+                parent[find(first)] = find(second)
+    return [find(index) for index in range(count)]
+
+
+def _leaders_cross(
+    first: dict[str, Any],
+    second: dict[str, Any],
+    epsilon: float = 0.02,
+) -> bool:
+    """True when two painted leaders cross away from their own endpoints.
+
+    Coincident observations share one anchor, so their leaders legitimately meet
+    at that shared endpoint; only an interior intersection makes two associations
+    ambiguous. Intersections within `epsilon` of either end are ignored.
+    """
+    ax, ay = first["startX"], first["startY"]
+    ex, ey = first["endX"] - ax, first["endY"] - ay
+    cx, cy = second["startX"], second["startY"]
+    fx, fy = second["endX"] - cx, second["endY"] - cy
+    denominator = ex * fy - ey * fx
+    if abs(denominator) < 1e-9:
+        return False
+    along_first = ((cx - ax) * fy - (cy - ay) * fx) / denominator
+    along_second = ((cx - ax) * ey - (cy - ay) * ex) / denominator
+    return epsilon < along_first < 1 - epsilon and epsilon < along_second < 1 - epsilon
+
+
 def _assert_e5_fixture_identity(page: Any) -> None:
     """Tie every painted E5 observation to its fixture-derived scientific point.
 
@@ -10933,29 +10983,61 @@ def _e5_comment_299_geometry(page: Any) -> dict[str, Any]:
     )
 
 
+def _e5_rendered_analyzed_counts(page: Any) -> list[int | None]:
+    """The analyzed counts the rendered E5 chart reports, in painted order.
+
+    The chart's accessible name is public rendered output: every painted ordinal
+    names the cohort it belongs to and its raw ``x / n``. Reading the analyzed
+    counts from there gives the numeric domain the chart *actually* rendered,
+    independently of the counts the caller expects, so a plot that autoscales a
+    wrong (for example tenfold) count set cannot pass by scaling its axis with it.
+    """
+    aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+    matches = re.findall(
+        r"Point\s+(\d+):.*?(\d+|unavailable)\s*/\s*(\d+|unavailable)\s+in\s+",
+        aria,
+    )
+    assert matches, aria
+    counts: list[int | None] = [None] * len(matches)
+    for ordinal, _positive, analyzed in matches:
+        index = int(ordinal) - 1
+        assert 0 <= index < len(counts), (ordinal, counts)
+        counts[index] = None if analyzed == "unavailable" else int(analyzed)
+    return counts
+
+
 def _e5_comment_299_expected(
-    geometry: dict[str, Any], counts: tuple[tuple[int, int], ...]
+    geometry: dict[str, Any],
+    counts: tuple[tuple[int, int], ...],
+    rendered_counts: list[int | None],
 ) -> list[tuple[float, float]]:
     """Expected (x, y) of every raw row from the painted numeric axes.
 
-    The value axis paints evenly spaced numeric split lines with a hidden
-    numeric label, so the numeric domain is reconstructed from the raw analysed
-    counts and the standard nice-interval rule the engine uses: the painted
-    interval count `k` and the largest raw count determine the single interval
-    whose k-fold extent is the smallest nice value that contains the data. The
-    mapping is then linear from the leftmost (zero) split line to the axis
-    maximum. Nothing below reads a payload, a data attribute or any marker
-    position, so an autoscaled but wrongly plotted count, or a wrongly painted
-    axis scale, cannot satisfy it.
+    The value axis paints evenly spaced split lines with a hidden numeric label,
+    so the numeric domain is reconstructed from the analyzed counts the chart
+    *actually rendered* (read from its accessible name) and the standard
+    nice-interval rule the engine uses: the painted interval count `k` and the
+    largest rendered analyzed count determine the single interval whose k-fold
+    extent is the smallest nice value that contains the data. The mapping is then
+    linear from the leftmost (zero) split line to that axis maximum.
+
+    The expected x of each row then divides the *raw fixture count* by that
+    domain, so an autoscaled tenfold plot maps the fixture's counts to a tenth of
+    the painted distance and is rejected instead of being validated by its own
+    scaled axis. The y mapping stays fixture-derived from the raw positive count
+    and rate; nothing below reads a payload or a marker position.
     """
+    assert len(rendered_counts) == len(counts), (rendered_counts, counts)
     ticks = sorted({round(value, 2) for value in geometry["vertical"]})
     assert len(ticks) >= 3, ticks
     gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
     assert max(gaps) - min(gaps) <= 1.0, gaps
     intervals = len(ticks) - 1
-    largest = max(count for _, count in counts)
+    actual = [count for count in rendered_counts if count is not None]
+    assert actual, rendered_counts
+    largest = max(actual)
     candidates = []
-    for decade in range(4):
+    for decade in range(6):
         for mantissa in (1, 2, 5):
             interval = mantissa * 10**decade
             extent = intervals * interval
@@ -11024,7 +11106,7 @@ def _assert_e5_comment_299_cluster(
 ) -> dict[str, Any]:
     """Every dense mark has a complete, readable, unambiguous association."""
     geometry = _e5_comment_299_geometry(page)
-    expected = _e5_comment_299_expected(geometry, counts)
+    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
     markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
     assert len(markers) == len(counts), markers
 
@@ -11055,6 +11137,7 @@ def _assert_e5_comment_299_cluster(
     assert sorted(leader["point"] for leader in leaders) == [
         str(ordinal) for ordinal in range(1, len(counts) + 1)
     ], leaders
+    blobs = _overlapping_ink_blobs(markers)
     endpoints: dict[int, tuple[float, float]] = {}
     for ordinal, leader in enumerate(sorted(leaders, key=lambda item: int(item["point"])), start=1):
         assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
@@ -11084,6 +11167,14 @@ def _assert_e5_comment_299_cluster(
             if _distance(own_centre, other_centre) < 0.5:
                 # Exact coincidences share one painted symbol.
                 continue
+            if not non_overlapping_ink and blobs[ordinal - 1] == blobs[other_index - 1]:
+                # The two symbols paint one overlapping ink blob, so a rim
+                # endpoint may sit nearer the other centre and the last stretch of
+                # the leader may pass through that shared ink. The endpoint is
+                # still bounded to its own symbol and the endpoints stay distinct
+                # and ordered, so this shared endpoint is not an ambiguous
+                # association.
+                continue
             # The endpoint belongs to its own symbol: it sits nearer that
             # centre than any other plotted observation's centre.
             assert _distance(endpoint, own_centre) <= _distance(endpoint, other_centre), (
@@ -11093,16 +11184,10 @@ def _assert_e5_comment_299_cluster(
                 other_centre,
             )
             crosses = _segment_crosses_rect(start, endpoint, other)
-            shared_ink = (
-                abs(own_centre[0] - other_centre[0]) < COMMENT_299_MARK_SIZE
-                and abs(own_centre[1] - other_centre[1]) < COMMENT_299_MARK_SIZE
-            )
             # Overlapping-but-distinguishable symbols (and every clearly
             # separate symbol) must stay clear of a leader. Only genuinely
             # overlapping ink may sit under the last stretch, and only when the
             # matrix opts into that allowance for a dense cluster.
-            if shared_ink and not non_overlapping_ink:
-                continue
             assert not crosses, (ordinal, other, leader)
         for other_label in labels:
             if other_label is label:
@@ -11142,13 +11227,23 @@ def _assert_e5_comment_299_cluster(
         ordered = sorted(distinguishable, key=lambda index: expected[index][1], reverse=True)
         painted = sorted(distinguishable, key=lambda index: endpoints[index + 1][1], reverse=True)
         assert ordered == painted, (expected, endpoints)
+
+    # Two leaders that cross away from their own endpoints leave the reader
+    # unable to trace a number to its dot. Coincident observations share an
+    # anchor, so leaders meeting at that shared endpoint are harmless.
+    for first_index, first_leader in enumerate(leaders):
+        for second_leader in leaders[first_index + 1 :]:
+            assert not _leaders_cross(first_leader, second_leader), (
+                first_leader,
+                second_leader,
+            )
     return geometry
 
 
 def _e5_comment_299_x_positions(page: Any, counts: tuple[tuple[int, int], ...]) -> list[float]:
     """The independent x-coordinate assertion: raw count -> painted position."""
     geometry = _e5_comment_299_geometry(page)
-    expected = _e5_comment_299_expected(geometry, counts)
+    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
     markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
     for index, (expected_x, _) in enumerate(expected):
         marker = markers[index]
@@ -11326,6 +11421,183 @@ def test_e5_x_oracle_rejects_a_wrong_plotted_count(
         _wait_enhanced(page)
         page.locator("#chart-e5").scroll_into_view_if_needed()
         _e5_comment_299_x_positions(page, counts)
+    finally:
+        page.close()
+
+
+#: Larger nearby clusters named in comment 301: the same analysed count with
+#: rates one point apart, plus the six-coincident control that already passed.
+COMMENT_301_LARGER_CLUSTERS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    (
+        "nearby-5",
+        ((10, 100), (11, 100), (12, 100), (13, 100), (14, 100)),
+    ),
+    (
+        "nearby-6",
+        ((10, 100), (11, 100), (12, 100), (13, 100), (14, 100), (15, 100)),
+    ),
+    (
+        "nearby-8",
+        (
+            (10, 100),
+            (11, 100),
+            (12, 100),
+            (13, 100),
+            (14, 100),
+            (15, 100),
+            (16, 100),
+            (17, 100),
+        ),
+    ),
+    ("coincident-6-control", ((10, 100),) * 6),
+)
+
+
+def _comment_301_painted_order(count: int) -> list[int]:
+    """Raw row index of each painted ordinal for the fixture's two categories.
+
+    `e5_variant_source` puts only raw row 4 in the second indication category, so
+    the producer paints rows 1, 2, 3, 5, 6, ... first and row 4 last.
+    """
+    return [1, 2, 3, *range(5, count + 1), 4]
+
+
+def _assert_comment_301_controls(
+    page: Any, counts: tuple[tuple[int, int], ...], touch: bool
+) -> None:
+    """Activate every painted ordinal's named control and check its own cohort."""
+    order = _comment_301_painted_order(len(counts))
+    assert sorted(order) == list(range(1, len(counts) + 1)), order
+    for painted, raw in enumerate(order, start=1):
+        positive, analyzed = counts[raw - 1]
+        _activate_chart_button(page, f"Details point {painted}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
+        assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * positive / analyzed:.2f}%", (
+            painted,
+            raw,
+            pairs,
+        )
+        assert pairs["Indication"] == _coincidence_category(raw), (painted, raw, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_301_LARGER_CLUSTERS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_301_larger_clusters_keep_complete_associations(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 301(1): larger nearby clusters stay readable and reachable."""
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
+    )
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    non_overlapping_ink = variant == "coincident-6-control"
+    ordered_counts = tuple(counts[raw - 1] for raw in _comment_301_painted_order(len(counts)))
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+        _assert_comment_301_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must keep every association readable,
+        # crossing-free and reachable.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), f"comment 301 {variant} reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+        _assert_comment_301_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_an_autoscaled_tenfold_plot(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 301(2): a tenfold count with a tenfold axis must not pass.
+
+    The attached probe showed that reconstructing the axis maximum from the
+    expected raw counts accepts a plot that scaled every count and the autoscaled
+    axis by ten. The oracle now reads the numeric domain the chart actually
+    rendered (its accessible per-point analysed counts) and divides the raw
+    fixture counts by that domain, so the same pixel geometry is rejected.
+    """
+    counts = COMMENT_299_MIXED_COUNTS
+    tenfold = tuple((positive * 10, analyzed * 10) for positive, analyzed in counts)
+    e5_variant_source(tenfold)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        geometry = _e5_comment_299_geometry(page)
+        rendered = _e5_rendered_analyzed_counts(page)
+        assert [count for count in rendered if count is not None] == [
+            analyzed for _, analyzed in tenfold
+        ], rendered
+        expected = _e5_comment_299_expected(geometry, counts, rendered)
+
+        # Fixture-derived y is preserved: the rates did not change, so only the
+        # plotted x scale is wrong and only the x assertion may fail.
+        for _, expected_y in expected:
+            assert any(
+                abs(marker["centerY"] - expected_y) <= 1.2 for marker in geometry["markers"]
+            ), (expected_y, geometry["markers"])
+
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        # The same plot of the raw fixture counts passes every assertion.
+        e5_variant_source(counts)
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        positions = _e5_comment_299_x_positions(page, counts)
+        assert positions == sorted(positions), positions
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
     finally:
         page.close()
 
