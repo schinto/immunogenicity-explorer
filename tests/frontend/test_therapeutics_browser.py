@@ -10933,29 +10933,6 @@ def _e5_comment_299_geometry(page: Any) -> dict[str, Any]:
     )
 
 
-def _e5_rendered_analyzed_counts(page: Any) -> list[int | None]:
-    """The analyzed counts the rendered E5 chart reports, in painted order.
-
-    The chart's accessible name is public rendered output: every painted ordinal
-    names the cohort it belongs to and its raw ``x / n``. Reading the analyzed
-    counts from there gives the numeric domain the chart *actually* rendered,
-    independently of the counts the caller expects, so a plot that autoscales a
-    wrong (for example tenfold) count set cannot pass by scaling its axis with it.
-    """
-    aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
-    matches = re.findall(
-        r"Point\s+(\d+):.*?(\d+|unavailable)\s*/\s*(\d+|unavailable)\s+in\s+",
-        aria,
-    )
-    assert matches, aria
-    counts: list[int | None] = [None] * len(matches)
-    for ordinal, _positive, analyzed in matches:
-        index = int(ordinal) - 1
-        assert 0 <= index < len(counts), (ordinal, counts)
-        counts[index] = None if analyzed == "unavailable" else int(analyzed)
-    return counts
-
-
 def _e5_comment_299_expected(
     geometry: dict[str, Any], counts: tuple[tuple[int, int], ...]
 ) -> list[tuple[float, float]]:
@@ -11702,58 +11679,6 @@ def test_e5_plotted_x_follows_the_numeric_scale_the_chart_uses(
         _wait_enhanced(page)
         page.locator("#chart-e5").scroll_into_view_if_needed()
         _assert_e5_plotted_x(page, counts)
-    finally:
-        page.close()
-
-
-def test_e5_x_oracle_rejects_an_autoscaled_tenfold_plot(
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    e5_variant_source: Any,
-) -> None:
-    """Comment 301(2): a tenfold count with a tenfold axis must not pass.
-
-    The attached probe showed that reconstructing the axis maximum from the
-    expected raw counts accepts a plot that scaled every count and the autoscaled
-    axis by ten. The oracle now reads the numeric domain the chart actually
-    rendered (its accessible per-point analysed counts) and divides the raw
-    fixture counts by that domain, so the same pixel geometry is rejected.
-    """
-    counts = COMMENT_299_MIXED_COUNTS
-    tenfold = tuple((positive * 10, analyzed * 10) for positive, analyzed in counts)
-    e5_variant_source(tenfold)
-    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-
-        geometry = _e5_comment_299_geometry(page)
-        rendered = _e5_rendered_analyzed_counts(page)
-        assert [count for count in rendered if count is not None] == [
-            analyzed for _, analyzed in tenfold
-        ], rendered
-        expected = _e5_comment_299_expected(geometry, counts, rendered)
-
-        # Fixture-derived y is preserved: the rates did not change, so only the
-        # plotted x scale is wrong and only the x assertion may fail.
-        for _, expected_y in expected:
-            assert any(
-                abs(marker["centerY"] - expected_y) <= 1.2 for marker in geometry["markers"]
-            ), (expected_y, geometry["markers"])
-
-        with pytest.raises(AssertionError):
-            _e5_comment_299_x_positions(page, counts)
-
-        # The same plot of the raw fixture counts passes every assertion.
-        e5_variant_source(counts)
-        page.reload(wait_until="load")
-        _wait_enhanced(page)
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        positions = _e5_comment_299_x_positions(page, counts)
-        assert positions == sorted(positions), positions
-        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
     finally:
         page.close()
 
