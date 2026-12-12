@@ -9801,6 +9801,7 @@ def _wait_for_chart_reflow(page: Any, selector: str, labels: str, count: int) ->
             const painted = [...host.querySelectorAll(labels)];
             if (painted.length !== count) return false;
             if (box.width <= 0 || box.right > innerWidth + 0.5) return false;
+            if (host.scrollWidth > host.clientWidth + 1) return false;
             const svg = host.querySelector('svg');
             if (svg && Math.abs(svg.getBoundingClientRect().width - box.width) > 2) return false;
             return painted.every((node) => {

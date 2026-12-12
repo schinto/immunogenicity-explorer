@@ -243,6 +243,15 @@ function scheduleChartReflow(): void {
     if (!section || section.hidden) return;
     for (const chart of charts) {
       chart.resize();
+      // Paint the resized geometry in this frame. A deferred SVG flush would
+      // otherwise keep the old pixel mapping on screen for one frame, so an
+      // ordinal could already name the new slot while the marks it describes
+      // still sit at the previous width.
+      try {
+        chart.getZr().flush();
+      } catch {
+        // An older renderer without an eager flush repaints on its own.
+      }
     }
     decorateCharts();
   });
