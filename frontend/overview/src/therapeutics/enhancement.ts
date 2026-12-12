@@ -660,6 +660,37 @@ function marksShareInk(first: PlottedPoint, second: PlottedPoint): boolean {
 }
 
 /**
+ * The painted anchor of every observation, shared exactly inside a coincidence.
+ *
+ * Observations whose plotted symbols land on one spot are indistinguishable ink:
+ * a reader sees one dot. Their leaders must therefore meet that one spot at the
+ * same painted point - a genuine shared endpoint - instead of at slightly
+ * different subpixel positions that would make the leaders graze each other.
+ * The anchor is computed once per coincidence group from one representative, so
+ * every member paints the identical endpoint; distinct groups keep their own.
+ */
+function pointInkAnchors(
+  points: PlottedPoint[],
+  chartWidth: number,
+  chartHeight: number,
+): Map<number, { x: number; y: number }> {
+  const anchors = new Map<number, { x: number; y: number }>();
+  const groups: PlottedPoint[][] = [];
+  for (const point of points) {
+    const group = groups.find(
+      (members) => Math.hypot(members[0].x - point.x, members[0].y - point.y) < COINCIDENT_POINT,
+    );
+    if (group) group.push(point);
+    else groups.push([point]);
+  }
+  for (const group of groups) {
+    const anchor = pointInkAnchor(group[0], points, chartWidth, chartHeight);
+    for (const member of group) anchors.set(member.ordinal, anchor);
+  }
+  return anchors;
+}
+
+/**
  * The painted spot where one observation's leader visibly meets its symbol.
  *
  * The centre is used while no other symbol covers it. Genuinely overlapping
@@ -757,13 +788,25 @@ function segmentCrossesBox(
   return true;
 }
 
+//: Numerical roundoff only, in painted CSS px. A contact closer than this is
+//: the same painted point; it is never a share of a leader's length.
+const LEADER_ROUNDOFF = 1e-6;
+
+function samePaintedPoint(ax: number, ay: number, bx: number, by: number): boolean {
+  return Math.hypot(ax - bx, ay - by) <= LEADER_ROUNDOFF;
+}
+
 /**
- * True when two painted leaders cross away from their own endpoints.
+ * True when two painted leaders intersect anywhere but a genuine shared end.
  *
- * Coincident observations share one anchor, so leaders may legitimately meet at
- * that shared endpoint, and a leader always touches its own label and mark. Only
- * an interior intersection makes two associations ambiguous, so intersections
- * within a small fraction of either segment's length are ignored.
+ * A genuine shared endpoint - an intersection that is an endpoint of both
+ * painted segments, e.g. coincident observations meeting one anchor - is
+ * harmless. Everything else is ambiguous: an intersection anywhere inside
+ * either segment, including a few hundredths of a pixel from an end, a
+ * junction where one leader's endpoint lands inside another, and a collinear
+ * run of positive length. Only numerical roundoff is tolerated, never a share
+ * of a segment's length: two ordinals a reader must be able to tell apart may
+ * never appear to meet anywhere but on a point they genuinely share.
  */
 function leadersCross(first: PaintedLeader, second: PaintedLeader): boolean {
   const ax = first.startX;
@@ -774,17 +817,46 @@ function leadersCross(first: PaintedLeader, second: PaintedLeader): boolean {
   const cy = second.startY;
   const fx = second.endX - cx;
   const fy = second.endY - cy;
+  const firstLength = Math.hypot(ex, ey);
+  const secondLength = Math.hypot(fx, fy);
+  if (firstLength <= 0 || secondLength <= 0) return false;
   const denominator = ex * fy - ey * fx;
-  if (Math.abs(denominator) < 1e-9) return false;
-  const alongFirst = ((cx - ax) * fy - (cy - ay) * fx) / denominator;
-  const alongSecond = ((cx - ax) * ey - (cy - ay) * ex) / denominator;
-  const epsilon = 0.02;
-  return (
-    alongFirst > epsilon &&
-    alongFirst < 1 - epsilon &&
-    alongSecond > epsilon &&
-    alongSecond < 1 - epsilon
-  );
+  if (Math.abs(denominator) > LEADER_ROUNDOFF * firstLength * secondLength) {
+    const offsetX = cx - ax;
+    const offsetY = cy - ay;
+    const alongFirst = (offsetX * fy - offsetY * fx) / denominator;
+    const alongSecond = (offsetX * ey - offsetY * ex) / denominator;
+    const firstPad = LEADER_ROUNDOFF / firstLength;
+    const secondPad = LEADER_ROUNDOFF / secondLength;
+    if (
+      alongFirst < -firstPad ||
+      alongFirst > 1 + firstPad ||
+      alongSecond < -secondPad ||
+      alongSecond > 1 + secondPad
+    ) {
+      return false;
+    }
+    const pointX = ax + alongFirst * ex;
+    const pointY = ay + alongFirst * ey;
+    const onFirstEnd =
+      samePaintedPoint(pointX, pointY, first.startX, first.startY) ||
+      samePaintedPoint(pointX, pointY, first.endX, first.endY);
+    const onSecondEnd =
+      samePaintedPoint(pointX, pointY, second.startX, second.startY) ||
+      samePaintedPoint(pointX, pointY, second.endX, second.endY);
+    return !(onFirstEnd && onSecondEnd);
+  }
+  // Parallel leaders only meet if they are collinear; a positive-length run is
+  // an overlap even when the two segments start from one shared endpoint.
+  const distance = Math.abs((cx - ax) * ey - (cy - ay) * ex) / firstLength;
+  if (distance > LEADER_ROUNDOFF) return false;
+  const spanStart = ((cx - ax) * ex + (cy - ay) * ey) / (firstLength * firstLength);
+  const spanEnd =
+    ((cx + fx - ax) * ex + (cy + fy - ay) * ey) / (firstLength * firstLength);
+  const overlap =
+    (Math.min(1, Math.max(spanStart, spanEnd)) - Math.max(0, Math.min(spanStart, spanEnd))) *
+    firstLength;
+  return overlap > LEADER_ROUNDOFF;
 }
 
 function pointLabelCandidates(
@@ -1024,11 +1096,7 @@ function addPointLabels(
       points.push({ ordinal, x: pixel[0], y: pixel[1] });
     });
   });
-  const anchors = new Map(
-    points.map(
-      (point) => [point.ordinal, pointInkAnchor(point, points, width, height)] as const,
-    ),
-  );
+  const anchors = pointInkAnchors(points, width, height);
   // Measure every ordinal first: the layout needs the full set of label sizes,
   // placed slots and painted leaders before it can pick a readable association.
   const labels = new Map<number, { label: HTMLElement; width: number; height: number }>();
@@ -1120,13 +1188,14 @@ function addPointLabels(
   } else {
     // Never omit an association and never fall back to overlapping ordinals:
     // stack every label in one readable column on the clearer side of the chart
-    // and fan a visible leader from each label to its own mark.
+    // and fan a visible leader from each label to its own mark. Both sides are
+    // tried and the first column whose painted leaders stay strictly apart is
+    // kept, so a fallback can never reintroduce a crossing the strict layout
+    // refused.
     const ordered = [...points].sort(
       (first, second) => first.y - second.y || first.x - second.x || first.ordinal - second.ordinal,
     );
-    const widest = Math.max(
-      ...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5),
-    );
+    const widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
     const totalHeight = ordered.reduce(
       (sum, point) => sum + (labels.get(point.ordinal)?.height ?? 10) + 2,
       0,
@@ -1135,19 +1204,42 @@ function addPointLabels(
     const markersRight = points.length - markersLeft;
     // Stack on the side away from most plotted symbols so the labels never cover
     // the marks they name and each leader leaves the column towards its own dot.
-    const stackLeft = markersRight >= markersLeft ? 1 : width - widest - 1;
-    let stackTop = clampInto((height - totalHeight) / 2, 1, height - 2);
-    for (const point of ordered) {
-      const size = labels.get(point.ordinal);
-      if (!size) continue;
-      const left = clampInto(stackLeft, 1, width - size.width - 1);
-      const top = clampInto(stackTop, 1, height - size.height - 1);
-      const slot = { left, top, box: paintedBox(left, top, size.width, size.height) };
-      slots.set(point.ordinal, slot);
-      const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
-      leaders.set(point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
-      stackTop += size.height + 2;
+    const preferredLeft = markersRight >= markersLeft;
+    const columnLayout = (
+      stackOnLeft: boolean,
+    ): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } => {
+      const columnSlots = new Map<number, LabelSlot>();
+      const columnLeaders = new Map<number, PaintedLeader>();
+      const stackLeft = stackOnLeft ? 1 : width - widest - 1;
+      let stackTop = clampInto((height - totalHeight) / 2, 1, height - 2);
+      for (const point of ordered) {
+        const size = labels.get(point.ordinal);
+        if (!size) continue;
+        const left = clampInto(stackLeft, 1, width - size.width - 1);
+        const top = clampInto(stackTop, 1, height - size.height - 1);
+        const slot = { left, top, box: paintedBox(left, top, size.width, size.height) };
+        columnSlots.set(point.ordinal, slot);
+        const anchor = anchors.get(point.ordinal) ?? { x: point.x, y: point.y };
+        columnLeaders.set(point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
+        stackTop += size.height + 2;
+      }
+      return { slots: columnSlots, leaders: columnLeaders };
+    };
+    let column = columnLayout(preferredLeft);
+    const paintedColumn = [...column.leaders.values()];
+    const columnCrosses = paintedColumn.some((first, index) =>
+      paintedColumn.slice(index + 1).some((second) => leadersCross(first, second)),
+    );
+    if (columnCrosses) {
+      const mirrored = columnLayout(!preferredLeft);
+      const mirroredLeaders = [...mirrored.leaders.values()];
+      const mirroredCrosses = mirroredLeaders.some((first, index) =>
+        mirroredLeaders.slice(index + 1).some((second) => leadersCross(first, second)),
+      );
+      if (!mirroredCrosses) column = mirrored;
     }
+    for (const [ordinal, slot] of column.slots) slots.set(ordinal, slot);
+    for (const [ordinal, leader] of column.leaders) leaders.set(ordinal, leader);
   }
   for (const point of points) {
     const slot = slots.get(point.ordinal);

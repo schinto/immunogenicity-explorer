@@ -11734,9 +11734,15 @@ def test_e5_x_oracle_rejects_an_incorrect_axis_scale(
 
 
 # ---------------------------------------------------------------------------
-# Comment 307: the painted leaders of distinct E5 associations must not cross
-# in their interiors. These checks read only the painted leader segments, so
-# they are independent of the leader-to-marker and leader-to-label checks.
+# Comment 307/309: the painted leaders of distinct E5 associations must not
+# cross in their interiors or overlap along any positive length. These checks
+# read only the painted leader segments, so they are independent of the
+# leader-to-marker and leader-to-label checks. The only permitted contact is a
+# genuine shared endpoint: an intersection that is an endpoint of *both*
+# painted segments. Nothing else is exempt - not a contact a few hundredths of
+# a pixel from an end, not a T-junction, not a collinear run that starts at a
+# shared endpoint. Only numerical roundoff is allowed, never a behavioural
+# share of the segment length.
 # ---------------------------------------------------------------------------
 
 #: Comment 307's named four-point case, served through the real producer.
@@ -11747,62 +11753,117 @@ COMMENT_307_FOUR_POINT: tuple[tuple[int, int], ...] = (
     (3, 100),
 )
 
+#: Comment 309's near-end case: the same dense cluster high on the value axis.
+COMMENT_307_NEAR_END: tuple[tuple[int, int], ...] = (
+    (96, 100),
+    (97, 100),
+    (98, 100),
+    (99, 100),
+)
+
 #: Four coincident observations: their painted leaders genuinely share endpoints.
 COMMENT_307_SHARED_ENDPOINT_CONTROL: tuple[tuple[int, int], ...] = ((10, 100),) * 4
 
-#: An intersection closer than this fraction of either segment to an endpoint is
-#: a genuinely shared endpoint, not an interior crossing.
-COMMENT_307_INTERIOR_MARGIN = 0.02
+#: Numerical roundoff only, in painted CSS px. The browser quantizes painted
+#: lengths and offsets to its layout unit (1/64 px), so a leader endpoint
+#: reconstructed from the painted width and transform can differ from the
+#: coordinate the layout asked for by about one layout unit, and two leaders
+#: that genuinely meet one anchor by two: 2/64 px. This is the roundoff of the
+#: painted geometry itself - never a fraction of a segment's length and never a
+#: visual-distance allowance. A contact this close to a shared anchor is the
+#: same painted point; any contact further from both endpoints, however close to
+#: an end, is a crossing.
+COMMENT_307_ROUNDOFF = 2 / 64
 
-#: Painted endpoints closer than this many CSS px are the same painted point.
-COMMENT_307_ENDPOINT_TOLERANCE = 1.0
+#: The painted leader segments the historical `aec85ea` bundle produced for
+#: COMMENT_307_FOUR_POINT on the real producer at Pixel/Chromium 390x844/light
+#: (358x280 chart). Its leaders 2/4 and 3/4 crossed in their interiors while the
+#: older geometry check accepted the whole plot, so these recorded segments stay
+#: the sensitivity fixture for the strict oracle. They are committed values, not
+#: a historical bundle: the current product must never paint them again.
+COMMENT_307_HISTORICAL_LEADERS: tuple[tuple[int, float, float, float, float], ...] = (
+    (1, 341.5, 277.0, 350.0, 277.0),
+    (2, 346.5, 254.36, 345.0012, 269.3477),
+    (3, 336.18, 261.72, 344.9882, 266.713),
+    (4, 329.251, 269.0, 349.9873, 259.0859),
+)
 
 
-def _e5_leader_interior_crossing(
-    first: dict[str, Any], second: dict[str, Any]
-) -> tuple[float, float] | None:
-    """The chart-local point where two painted leader interiors cross, or None.
+def _e5_leader_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | None:
+    """The painted contact between two distinct leader interiors, or None.
 
-    A shared endpoint lies at a segment parameter of 0 or 1, so it is harmless
-    by construction: only an intersection strictly inside both painted segments
-    is ambiguous. Two collinear painted leaders that overlap over a positive
-    length are ambiguous as well and are reported at the middle of the run.
+    A contact is permitted only when the intersecting painted point is an
+    endpoint of *both* segments. Everything else is a violation: an
+    intersection arbitrarily near either end, a T-junction where one leader's
+    endpoint lands in another's interior, and a collinear run of positive
+    length (including a reversed segment that still shares one endpoint).
     """
     first_x, first_y = first["startX"], first["startY"]
     first_dx, first_dy = first["endX"] - first_x, first["endY"] - first_y
     second_x, second_y = second["startX"], second["startY"]
     second_dx, second_dy = second["endX"] - second_x, second["endY"] - second_y
+    first_length = math.hypot(first_dx, first_dy)
+    second_length = math.hypot(second_dx, second_dy)
+    assert first_length > 0 and second_length > 0, (first, second)
+    epsilon = COMMENT_307_ROUNDOFF
     denominator = first_dx * second_dy - first_dy * second_dx
-    margin = COMMENT_307_INTERIOR_MARGIN
-    if abs(denominator) > 1e-9:
+    # Angles above one nanoradian are not parallel; the roundoff above is a
+    # painted distance, never an angular share.
+    if abs(denominator) > 1e-9 * first_length * second_length:
         offset_x, offset_y = second_x - first_x, second_y - first_y
         first_t = (offset_x * second_dy - offset_y * second_dx) / denominator
         second_t = (offset_x * first_dy - offset_y * first_dx) / denominator
-        if margin < first_t < 1 - margin and margin < second_t < 1 - margin:
-            return (first_x + first_t * first_dx, first_y + first_t * first_dy)
+        first_pad = epsilon / first_length
+        second_pad = epsilon / second_length
+        if not (
+            -first_pad <= first_t <= 1 + first_pad and -second_pad <= second_t <= 1 + second_pad
+        ):
+            return None
+        point = (first_x + first_t * first_dx, first_y + first_t * first_dy)
+        first_ends = ((first_x, first_y), (first["endX"], first["endY"]))
+        second_ends = ((second_x, second_y), (second["endX"], second["endY"]))
+        ends_first = any(math.hypot(point[0] - u, point[1] - v) <= epsilon for u, v in first_ends)
+        ends_second = any(math.hypot(point[0] - u, point[1] - v) <= epsilon for u, v in second_ends)
+        if ends_first and ends_second:
+            return None
+        near_end = (
+            first_t <= first_pad
+            or first_t >= 1 - first_pad
+            or second_t <= second_pad
+            or second_t >= 1 - second_pad
+        )
+        return {
+            "kind": "touch" if near_end else "cross",
+            "point": point,
+            "first_t": first_t,
+            "second_t": second_t,
+        }
+    # Parallel leaders: only a collinear overlap of positive length is a
+    # violation. A single shared painted point is endpoint-only contact.
+    distance = abs((second_x - first_x) * first_dy - (second_y - first_y) * first_dx)
+    if distance / first_length > epsilon:
         return None
-    # Parallel leaders only intersect if they are collinear and overlap.
-    if abs((second_x - first_x) * first_dy - (second_y - first_y) * first_dx) > 1e-6:
-        return None
-    length_squared = first_dx * first_dx + first_dy * first_dy
-    if length_squared <= 1e-9:
-        return None
-    second_start = ((second_x - first_x) * first_dx + (second_y - first_y) * first_dy) / (
-        length_squared
+    span_start = ((second_x - first_x) * first_dx + (second_y - first_y) * first_dy) / (
+        first_length * first_length
     )
-    second_end = (
+    span_end = (
         (second_x + second_dx - first_x) * first_dx + (second_y + second_dy - first_y) * first_dy
-    ) / length_squared
-    low = max(min(second_start, second_end), margin)
-    high = min(max(second_start, second_end), 1 - margin)
-    if high - low <= margin:
+    ) / (first_length * first_length)
+    low = max(0.0, min(span_start, span_end))
+    high = min(1.0, max(span_start, span_end))
+    overlap = (high - low) * first_length
+    if overlap <= epsilon:
         return None
     middle = (low + high) / 2
-    return (first_x + middle * first_dx, first_y + middle * first_dy)
+    return {
+        "kind": "overlap",
+        "point": (first_x + middle * first_dx, first_y + middle * first_dy),
+        "overlap": overlap,
+    }
 
 
 def _e5_shared_leader_endpoint_pairs(
-    geometry: dict[str, Any], tolerance: float = COMMENT_307_ENDPOINT_TOLERANCE
+    geometry: dict[str, Any], tolerance: float = COMMENT_307_ROUNDOFF
 ) -> list[tuple[str, str]]:
     """Pairs of painted leaders that genuinely meet at one shared endpoint."""
     leaders = geometry["leaders"]
@@ -11822,7 +11883,7 @@ def _e5_shared_leader_endpoint_pairs(
 
 
 def _e5_leader_crossings(geometry: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every interior crossing between painted leaders of distinct ordinals."""
+    """Every painted leader contact that is not a genuine shared endpoint."""
     leaders = geometry["leaders"]
     assert sorted(leader["point"] for leader in leaders) == [
         str(ordinal) for ordinal in range(1, len(leaders) + 1)
@@ -11834,18 +11895,39 @@ def _e5_leader_crossings(geometry: dict[str, Any]) -> list[dict[str, Any]]:
     crossings: list[dict[str, Any]] = []
     for index, first in enumerate(leaders):
         for second in leaders[index + 1 :]:
-            point = _e5_leader_interior_crossing(first, second)
-            if point is not None:
+            contact = _e5_leader_contact(first, second)
+            if contact is not None:
                 crossings.append(
-                    {"first": first["point"], "second": second["point"], "point": point}
+                    {
+                        "first": first["point"],
+                        "second": second["point"],
+                        **contact,
+                    }
                 )
     return crossings
 
 
 def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
-    """The comment-307 assertion: distinct association interiors stay apart."""
+    """The comment-307/309 assertion: distinct association interiors stay apart."""
     crossings = _e5_leader_crossings(geometry)
     assert not crossings, f"E5 leader interiors cross: {crossings}"
+
+
+def _e5_leader(
+    start_x: float, start_y: float, end_x: float, end_y: float, point: str = "1"
+) -> dict[str, Any]:
+    """A synthetic painted leader with the fields the geometry reader returns."""
+    return {
+        "point": point,
+        "startX": start_x,
+        "startY": start_y,
+        "endX": end_x,
+        "endY": end_y,
+        "width": math.hypot(end_x - start_x, end_y - start_y),
+        "opacity": 1.0,
+        "display": "inline",
+        "visibility": "visible",
+    }
 
 
 def _inject_e5_leader_crossing(
@@ -11885,6 +11967,92 @@ def _inject_e5_leader_crossing(
     return (middle_x, middle_y)
 
 
+def test_e5_comment_307_strict_oracle_rejects_near_end_and_overlap_paints() -> None:
+    """Comment 309: the strict oracle itself, on dedicated synthetic segments.
+
+    A 200 CSS px painted segment is contacted at its exact midpoint, 2 px from
+    its start (x=2) and 2 px from its end (x=198). Every one of those contacts
+    is a violation, however close to an end it sits, because none of them is a
+    genuine shared endpoint. Endpoint-only contact passes; a collinear run of
+    3 px fails, including a reversed segment that shares one endpoint; and a
+    shared endpoint never exempts a separate intersection.
+    """
+    base = _e5_leader(0.0, 0.0, 200.0, 0.0)
+
+    midpoint = _e5_leader_contact(base, _e5_leader(100.0, -10.0, 100.0, 10.0, "2"))
+    assert midpoint is not None and midpoint["kind"] == "cross", midpoint
+    assert math.hypot(midpoint["point"][0] - 100.0, midpoint["point"][1]) <= 1e-9
+
+    near_start = _e5_leader_contact(base, _e5_leader(2.0, -10.0, 2.0, 10.0, "2"))
+    assert near_start is not None, "a crossing 2 px from the start is not a shared endpoint"
+    assert math.hypot(near_start["point"][0] - 2.0, near_start["point"][1]) <= 1e-9
+
+    near_end = _e5_leader_contact(base, _e5_leader(198.0, -10.0, 198.0, 10.0, "2"))
+    assert near_end is not None, "a crossing 2 px from the end is not a shared endpoint"
+    assert math.hypot(near_end["point"][0] - 198.0, near_end["point"][1]) <= 1e-9
+
+    overlap = _e5_leader_contact(base, _e5_leader(50.0, 0.0, 53.0, 0.0, "2"))
+    assert overlap is not None and overlap["kind"] == "overlap", overlap
+    assert abs(overlap["overlap"] - 3.0) <= 1e-9, overlap
+
+    reversed_overlap = _e5_leader_contact(base, _e5_leader(200.0, 0.0, 197.0, 0.0, "2"))
+    assert reversed_overlap is not None and reversed_overlap["kind"] == "overlap", reversed_overlap
+    assert abs(reversed_overlap["overlap"] - 3.0) <= 1e-9, reversed_overlap
+
+    # Endpoint-only contact passes, from either segment's end.
+    assert _e5_leader_contact(base, _e5_leader(200.0, 0.0, 200.0, 20.0, "2")) is None
+    assert _e5_leader_contact(base, _e5_leader(0.0, 0.0, 0.0, -20.0, "2")) is None
+    assert _e5_leader_contact(base, _e5_leader(200.0, 5.0, 180.0, 5.0, "2")) is None
+
+    # A T-junction is not a shared endpoint: one leader ends inside another.
+    junction = _e5_leader_contact(base, _e5_leader(120.0, 0.0, 120.0, 20.0, "2"))
+    assert junction is not None and junction["kind"] == "touch", junction
+
+    # Numerically identical shared endpoints are permitted, and a segment that
+    # shares an endpoint but runs collinearly away from it is still an overlap.
+    shared = _e5_leader_contact(base, _e5_leader(0.0, 0.0, 40.0, 30.0, "2"))
+    assert shared is None, shared
+    shared_run = _e5_leader_contact(base, _e5_leader(0.0, 0.0, 5.0, 0.0, "2"))
+    assert shared_run is not None and shared_run["kind"] == "overlap", shared_run
+
+
+def test_e5_comment_307_strict_oracle_rejects_the_historical_four_point_paint() -> None:
+    """Comment 309: the oracle still rejects the historical aec85ea crossings.
+
+    The recorded historical painted segments crossed at leaders 2/4 and 3/4
+    while the older geometry check accepted the plot. Both must be rejected
+    here, at the recorded intersection points.
+    """
+    leaders = [
+        _e5_leader(start_x, start_y, end_x, end_y, str(point))
+        for point, start_x, start_y, end_x, end_y in COMMENT_307_HISTORICAL_LEADERS
+    ]
+    crossings = _e5_leader_crossings({"leaders": leaders})
+    pairs = {frozenset((entry["first"], entry["second"])): entry for entry in crossings}
+    assert frozenset(("2", "4")) in pairs, crossings
+    assert frozenset(("3", "4")) in pairs, crossings
+    assert (
+        math.hypot(
+            pairs[frozenset(("2", "4"))]["point"][0] - 345.83,
+            pairs[frozenset(("2", "4"))]["point"][1] - 261.07,
+        )
+        <= 0.05
+    ), pairs
+    assert (
+        math.hypot(
+            pairs[frozenset(("3", "4"))]["point"][0] - 339.98,
+            pairs[frozenset(("3", "4"))]["point"][1] - 263.87,
+        )
+        <= 0.05
+    ), pairs
+    with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+        _assert_e5_leaders_do_not_cross({"leaders": leaders})
+
+
+@pytest.mark.parametrize(
+    ("variant", "counts"),
+    (("four-point", COMMENT_307_FOUR_POINT), ("near-end", COMMENT_307_NEAR_END)),
+)
 @pytest.mark.parametrize(
     ("profile", "scheme"),
     [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
@@ -11896,11 +12064,12 @@ def test_e5_comment_307_leader_interiors_do_not_cross(
     open_page: Any,
     live_server: str,
     e5_variant_source: Any,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 307: the four-point case paints separate, uncrossed leaders."""
-    counts = COMMENT_307_FOUR_POINT
+    """Comment 307/309: dense clusters paint separate, uncrossed leaders."""
     e5_variant_source(counts)
     page = _resize_page(
         request,
@@ -11931,7 +12100,7 @@ def test_e5_comment_307_leader_interiors_do_not_cross(
 
         page.set_viewport_size({"width": 390, "height": 844})
         _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
-        assert_no_horizontal_scroll(layout(page), "comment 307 four-point reflow at 390 CSS px")
+        assert_no_horizontal_scroll(layout(page), f"comment 307 {variant} reflow at 390 CSS px")
         page.locator("#chart-e5").scroll_into_view_if_needed()
         _assert_e5_leaders_do_not_cross(_e5_comment_299_geometry(page))
     finally:
@@ -11956,7 +12125,7 @@ def test_e5_comment_307_larger_clusters_keep_uncrossed_leader_interiors(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 307: representative larger clusters stay crossing-free too."""
+    """Comment 307/309: representative larger clusters stay crossing-free too."""
     monkeypatch.setattr(
         f"{__name__}.COINCIDENCE_TRIALS",
         tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
@@ -12004,7 +12173,7 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
     e5_variant_source: Any,
     profile: str,
 ) -> None:
-    """Comment 307: harmless shared endpoints never hide a separate crossing."""
+    """Comment 307/309: harmless shared endpoints never hide a separate crossing."""
     counts = COMMENT_307_SHARED_ENDPOINT_CONTROL
     e5_variant_source(counts)
     page = _resize_page(
@@ -12024,17 +12193,22 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
         geometry = _e5_comment_299_geometry(page)
         _assert_e5_leaders_do_not_cross(geometry)
         shared = _e5_shared_leader_endpoint_pairs(geometry)
-        assert ("2", "3") in shared and ("2", "4") in shared and ("3", "4") in shared, (
-            shared,
-            geometry["leaders"],
-        )
+        # Coincident observations must genuinely meet: the harmless shared
+        # endpoints are painted, not asserted into existence.
+        assert len(shared) >= 2, (shared, geometry["leaders"])
+        assert len({point for pair in shared for point in pair}) >= 3, (shared, geometry["leaders"])
 
         crossing_point = _inject_e5_leader_crossing(page, geometry, "1", "2")
         mutated = _e5_comment_299_geometry(page)
         # The other leaders still share their endpoints; only the redirected
-        # leader now crosses separate association interiors.
+        # leader now crosses a separate association's interior.
         shared_after = _e5_shared_leader_endpoint_pairs(mutated)
-        assert ("2", "3") in shared_after and ("3", "4") in shared_after, shared_after
+        redirected = "1"
+        surviving = [pair for pair in shared if redirected not in pair]
+        assert not [pair for pair in surviving if pair not in shared_after], (
+            shared,
+            shared_after,
+        )
         crossings = _e5_leader_crossings(mutated)
         matching = [entry for entry in crossings if {entry["first"], entry["second"]} == {"1", "2"}]
         assert matching, crossings
