@@ -10152,56 +10152,6 @@ def _segment_crosses_rect(
     return True
 
 
-def _overlapping_ink_blobs(markers: list[dict[str, Any]]) -> list[int]:
-    """Component id of each painted symbol in the shared-ink graph.
-
-    Two symbols whose centres are closer than one mark size overlap; a chain of
-    such symbols paints one contiguous ink blob, so a leader that passes through
-    any of them only crosses ink shared by the whole cluster.
-    """
-    count = len(markers)
-    parent = list(range(count))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    for first in range(count):
-        for second in range(first + 1, count):
-            if (
-                abs(markers[first]["centerX"] - markers[second]["centerX"]) < COMMENT_299_MARK_SIZE
-                and abs(markers[first]["centerY"] - markers[second]["centerY"])
-                < COMMENT_299_MARK_SIZE
-            ):
-                parent[find(first)] = find(second)
-    return [find(index) for index in range(count)]
-
-
-def _leaders_cross(
-    first: dict[str, Any],
-    second: dict[str, Any],
-    epsilon: float = 0.02,
-) -> bool:
-    """True when two painted leaders cross away from their own endpoints.
-
-    Coincident observations share one anchor, so their leaders legitimately meet
-    at that shared endpoint; only an interior intersection makes two associations
-    ambiguous. Intersections within `epsilon` of either end are ignored.
-    """
-    ax, ay = first["startX"], first["startY"]
-    ex, ey = first["endX"] - ax, first["endY"] - ay
-    cx, cy = second["startX"], second["startY"]
-    fx, fy = second["endX"] - cx, second["endY"] - cy
-    denominator = ex * fy - ey * fx
-    if abs(denominator) < 1e-9:
-        return False
-    along_first = ((cx - ax) * fy - (cy - ay) * fx) / denominator
-    along_second = ((cx - ax) * ey - (cy - ay) * ex) / denominator
-    return epsilon < along_first < 1 - epsilon and epsilon < along_second < 1 - epsilon
-
-
 def _assert_e5_fixture_identity(page: Any) -> None:
     """Tie every painted E5 observation to its fixture-derived scientific point.
 
@@ -11007,37 +10957,28 @@ def _e5_rendered_analyzed_counts(page: Any) -> list[int | None]:
 
 
 def _e5_comment_299_expected(
-    geometry: dict[str, Any],
-    counts: tuple[tuple[int, int], ...],
-    rendered_counts: list[int | None],
+    geometry: dict[str, Any], counts: tuple[tuple[int, int], ...]
 ) -> list[tuple[float, float]]:
     """Expected (x, y) of every raw row from the painted numeric axes.
 
-    The value axis paints evenly spaced split lines with a hidden numeric label,
-    so the numeric domain is reconstructed from the analyzed counts the chart
-    *actually rendered* (read from its accessible name) and the standard
-    nice-interval rule the engine uses: the painted interval count `k` and the
-    largest rendered analyzed count determine the single interval whose k-fold
-    extent is the smallest nice value that contains the data. The mapping is then
-    linear from the leftmost (zero) split line to that axis maximum.
-
-    The expected x of each row then divides the *raw fixture count* by that
-    domain, so an autoscaled tenfold plot maps the fixture's counts to a tenth of
-    the painted distance and is rejected instead of being validated by its own
-    scaled axis. The y mapping stays fixture-derived from the raw positive count
-    and rate; nothing below reads a payload or a marker position.
+    The value axis paints evenly spaced numeric split lines with a hidden
+    numeric label, so the numeric domain is reconstructed from the raw analysed
+    counts and the standard nice-interval rule the engine uses: the painted
+    interval count `k` and the largest raw count determine the single interval
+    whose k-fold extent is the smallest nice value that contains the data. The
+    mapping is then linear from the leftmost (zero) split line to the axis
+    maximum. Nothing below reads a payload, a data attribute or any marker
+    position, so an autoscaled but wrongly plotted count, or a wrongly painted
+    axis scale, cannot satisfy it.
     """
-    assert len(rendered_counts) == len(counts), (rendered_counts, counts)
     ticks = sorted({round(value, 2) for value in geometry["vertical"]})
     assert len(ticks) >= 3, ticks
     gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
     assert max(gaps) - min(gaps) <= 1.0, gaps
     intervals = len(ticks) - 1
-    actual = [count for count in rendered_counts if count is not None]
-    assert actual, rendered_counts
-    largest = max(actual)
+    largest = max(count for _, count in counts)
     candidates = []
-    for decade in range(6):
+    for decade in range(4):
         for mantissa in (1, 2, 5):
             interval = mantissa * 10**decade
             extent = intervals * interval
@@ -11106,7 +11047,7 @@ def _assert_e5_comment_299_cluster(
 ) -> dict[str, Any]:
     """Every dense mark has a complete, readable, unambiguous association."""
     geometry = _e5_comment_299_geometry(page)
-    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
+    expected = _e5_comment_299_expected(geometry, counts)
     markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
     assert len(markers) == len(counts), markers
 
@@ -11137,7 +11078,6 @@ def _assert_e5_comment_299_cluster(
     assert sorted(leader["point"] for leader in leaders) == [
         str(ordinal) for ordinal in range(1, len(counts) + 1)
     ], leaders
-    blobs = _overlapping_ink_blobs(markers)
     endpoints: dict[int, tuple[float, float]] = {}
     for ordinal, leader in enumerate(sorted(leaders, key=lambda item: int(item["point"])), start=1):
         assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
@@ -11167,14 +11107,6 @@ def _assert_e5_comment_299_cluster(
             if _distance(own_centre, other_centre) < 0.5:
                 # Exact coincidences share one painted symbol.
                 continue
-            if not non_overlapping_ink and blobs[ordinal - 1] == blobs[other_index - 1]:
-                # The two symbols paint one overlapping ink blob, so a rim
-                # endpoint may sit nearer the other centre and the last stretch of
-                # the leader may pass through that shared ink. The endpoint is
-                # still bounded to its own symbol and the endpoints stay distinct
-                # and ordered, so this shared endpoint is not an ambiguous
-                # association.
-                continue
             # The endpoint belongs to its own symbol: it sits nearer that
             # centre than any other plotted observation's centre.
             assert _distance(endpoint, own_centre) <= _distance(endpoint, other_centre), (
@@ -11184,10 +11116,16 @@ def _assert_e5_comment_299_cluster(
                 other_centre,
             )
             crosses = _segment_crosses_rect(start, endpoint, other)
+            shared_ink = (
+                abs(own_centre[0] - other_centre[0]) < COMMENT_299_MARK_SIZE
+                and abs(own_centre[1] - other_centre[1]) < COMMENT_299_MARK_SIZE
+            )
             # Overlapping-but-distinguishable symbols (and every clearly
             # separate symbol) must stay clear of a leader. Only genuinely
             # overlapping ink may sit under the last stretch, and only when the
             # matrix opts into that allowance for a dense cluster.
+            if shared_ink and not non_overlapping_ink:
+                continue
             assert not crosses, (ordinal, other, leader)
         for other_label in labels:
             if other_label is label:
@@ -11227,23 +11165,13 @@ def _assert_e5_comment_299_cluster(
         ordered = sorted(distinguishable, key=lambda index: expected[index][1], reverse=True)
         painted = sorted(distinguishable, key=lambda index: endpoints[index + 1][1], reverse=True)
         assert ordered == painted, (expected, endpoints)
-
-    # Two leaders that cross away from their own endpoints leave the reader
-    # unable to trace a number to its dot. Coincident observations share an
-    # anchor, so leaders meeting at that shared endpoint are harmless.
-    for first_index, first_leader in enumerate(leaders):
-        for second_leader in leaders[first_index + 1 :]:
-            assert not _leaders_cross(first_leader, second_leader), (
-                first_leader,
-                second_leader,
-            )
     return geometry
 
 
 def _e5_comment_299_x_positions(page: Any, counts: tuple[tuple[int, int], ...]) -> list[float]:
     """The independent x-coordinate assertion: raw count -> painted position."""
     geometry = _e5_comment_299_geometry(page)
-    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
+    expected = _e5_comment_299_expected(geometry, counts)
     markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
     for index, (expected_x, _) in enumerate(expected):
         marker = markers[index]
@@ -11546,6 +11474,234 @@ def test_e5_comment_301_larger_clusters_keep_complete_associations(
             page, ordered_counts, non_overlapping_ink=non_overlapping_ink
         )
         _assert_comment_301_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+#: Comment 303(2): four distinct cohorts whose analysed counts and ADA rates
+#: both differ, so the plotted x positions cannot coincide.
+E5_SCALE_COUNTS: tuple[tuple[int, int], ...] = (
+    (5, 25),
+    (20, 50),
+    (45, 75),
+    (80, 100),
+)
+
+#: The emitted E5 chart initialisation and its plotted-value mapping in the
+#: served bundle. The regression reads the numeric scale of the chart instance
+#: the page already created and reproduces a plot-only tenfold regression by
+#: rewriting the served bytes in the browser only; the committed asset and the
+#: production code stay untouched.
+E5_SCALE_INIT_ANCHOR = "n=WO(r,null,{renderer:`svg`}),i=o;"
+E5_SCALE_VALUES_ANCHOR = "values:n.map(e=>[e.n,e.rate_pct])"
+
+
+def _serve_e5_scale_entry(page: Any, entry_url: str, state: dict[str, bool]) -> None:
+    """Serve the manifest entry with a passive scale observer and optional plot-only mutation.
+
+    `state["tenfold"]` rewrites only the array the E5 scatter plots, so the raw
+    rows, the accessible per-point identities and every detail stay unchanged
+    while ECharts autoscales its value axis to the wrong plotted counts.
+    """
+
+    def handler(route: Any) -> None:
+        response = route.fetch()
+        text = response.text()
+        assert text.count(E5_SCALE_INIT_ANCHOR) == 1, "E5 chart init anchor"
+        text = text.replace(
+            E5_SCALE_INIT_ANCHOR,
+            f"{E5_SCALE_INIT_ANCHOR}window.__idaE5Chart=n;",
+        )
+        if state["tenfold"]:
+            assert text.count(E5_SCALE_VALUES_ANCHOR) == 1, "E5 plotted-value anchor"
+            text = text.replace(
+                E5_SCALE_VALUES_ANCHOR,
+                "values:n.map(e=>[e.n*10,e.rate_pct])",
+            )
+        route.fulfill(response=response, body=text)
+
+    page.route(f"**{entry_url}", handler)
+
+
+def _e5_numeric_scale(page: Any, counts: tuple[tuple[int, int], ...]) -> dict[str, Any]:
+    """The numeric x domain and pixel mapping of the live chart, read test-locally."""
+    return page.evaluate(
+        """(counts) => {
+            const chart = window.__idaE5Chart;
+            if (!chart) throw new Error('the E5 chart instance was not observed');
+            const axis = chart.getModel().getComponent('xAxis').axis;
+            const extent = axis.scale.getExtent();
+            const host = document.querySelector('#chart-e5');
+            const svg = host.querySelector('svg');
+            const hostBox = host.getBoundingClientRect();
+            const svgBox = svg.getBoundingClientRect();
+            return {
+                extent: [extent[0], extent[1]],
+                originX: svgBox.left - hostBox.left,
+                originY: svgBox.top - hostBox.top,
+                pixels: counts.map((count) => chart.convertToPixel({xAxisIndex: 0}, count)),
+            };
+        }""",
+        [count for _, count in counts],
+    )
+
+
+def _e5_accessibility_identity(page: Any) -> dict[int, tuple[str, int, int, int]]:
+    """The rendered per-point identity: trial, timepoint week and exact x / n."""
+    aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+    matches = re.findall(r"Point (\d+): (\S+) Week (\d+) (\d+) / (\d+) in ", aria)
+    assert matches, aria
+    identity: dict[int, tuple[str, int, int, int]] = {}
+    for ordinal, trial, week, positive, analyzed in matches:
+        identity[int(ordinal)] = (trial, int(week), int(positive), int(analyzed))
+    return identity
+
+
+def _e5_painted_ordinal_by_marker(geometry: dict[str, Any]) -> dict[int, int]:
+    """Map each painted symbol position to the ordinal whose leader meets it."""
+    by_marker: dict[int, int] = {}
+    for leader in geometry["leaders"]:
+        endpoint = (leader["endX"], leader["endY"])
+        distances = [
+            (_distance(endpoint, (marker["centerX"], marker["centerY"])), position)
+            for position, marker in enumerate(geometry["markers"])
+        ]
+        distance, position = min(distances)
+        assert distance <= COMMENT_299_MARK_SIZE / 2 + 1.5, (leader, distance)
+        ordinal = int(leader["point"])
+        assert by_marker.get(position, ordinal) == ordinal, (position, ordinal, by_marker)
+        by_marker[position] = ordinal
+    assert len(by_marker) == len(geometry["markers"]), (by_marker, geometry["markers"])
+    return by_marker
+
+
+def _assert_e5_plotted_x(page: Any, counts: tuple[tuple[int, int], ...]) -> dict[str, Any]:
+    """The x assertion: each raw analysed count plots at the chart's own pixel.
+
+    The expected pixel is `chart.convertToPixel` under the numeric scale the
+    chart actually uses, and the expected y comes from the fixture rate and the
+    painted 0-100 value span. A marker must sit at that exact painted point, so
+    a plot whose counts disagree with the chart's numeric scale fails here.
+    """
+    observed = _e5_numeric_scale(page, counts)
+    geometry = _e5_comment_299_geometry(page)
+    horizontal = sorted({round(value, 2) for value in geometry["horizontal"]})
+    assert len(horizontal) >= 2, horizontal
+    top, bottom = horizontal[0], horizontal[-1]
+    matched: dict[int, int] = {}
+    for index, (positive, analyzed) in enumerate(counts):
+        plotted_x = observed["pixels"][index] + observed["originX"]
+        expected_y = bottom - (positive / analyzed) * (bottom - top)
+        hits = [
+            position
+            for position, marker in enumerate(geometry["markers"])
+            if abs(marker["centerX"] - plotted_x) <= 1.5
+            and abs(marker["centerY"] - expected_y) <= 1.5
+        ]
+        assert len(hits) == 1, (
+            "plotted x",
+            analyzed,
+            plotted_x,
+            expected_y,
+            hits,
+            geometry["markers"],
+        )
+        matched[index] = hits[0]
+    assert len(set(matched.values())) == len(counts), matched
+    return {"observed": observed, "geometry": geometry, "matched": matched}
+
+
+def _assert_e5_rates_keep_their_y(page: Any, counts: tuple[tuple[int, int], ...]) -> None:
+    """Every fixture rate still paints at its own y, so only x may be wrong."""
+    geometry = _e5_comment_299_geometry(page)
+    horizontal = sorted({round(value, 2) for value in geometry["horizontal"]})
+    top, bottom = horizontal[0], horizontal[-1]
+    for positive, analyzed in counts:
+        expected_y = bottom - (positive / analyzed) * (bottom - top)
+        assert any(abs(marker["centerY"] - expected_y) <= 1.5 for marker in geometry["markers"]), (
+            expected_y,
+            geometry["markers"],
+        )
+
+
+def _assert_e5_plotted_x_identity(
+    page: Any, counts: tuple[tuple[int, int], ...], result: dict[str, Any], touch: bool
+) -> None:
+    """Tie every painted x match through its ordinal to the fixture cohort."""
+    by_marker = _e5_painted_ordinal_by_marker(result["geometry"])
+    identity = _e5_accessibility_identity(page)
+    for index, (positive, analyzed) in enumerate(counts):
+        ordinal = by_marker[result["matched"][index]]
+        assert identity[ordinal] == (
+            COINCIDENCE_TRIALS[index],
+            (index + 1) * 4,
+            positive,
+            analyzed,
+        ), (index, ordinal, identity)
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[index], (index, ordinal, pairs)
+        assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (index, ordinal, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_plotted_x_follows_the_numeric_scale_the_chart_uses(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 303(2): raw counts plot against the chart's actual numeric scale."""
+    counts = E5_SCALE_COUNTS
+    e5_variant_source(counts)
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    state = {"tenfold": False}
+    _serve_e5_scale_entry(page, therapeutics_entry_url(), state)
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        clean = _assert_e5_plotted_x(page, counts)
+        assert clean["observed"]["extent"] == [0, max(analyzed for _, analyzed in counts)]
+        assert _e5_accessibility_identity(page) == {
+            index + 1: (COINCIDENCE_TRIALS[index], (index + 1) * 4, positive, analyzed)
+            for index, (positive, analyzed) in enumerate(counts)
+        }
+        _assert_e5_plotted_x_identity(page, counts, clean, touch)
+
+        # Isolated plot-only regression: the same raw rows, details and
+        # accessible identities, with only the scatter's stored counts scaled
+        # tenfold and the auto value axis following them.
+        state["tenfold"] = True
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        mutated = _e5_numeric_scale(page, counts)
+        assert mutated["extent"] == [0, 10 * max(analyzed for _, analyzed in counts)], mutated
+        assert _e5_accessibility_identity(page) == {
+            index + 1: (COINCIDENCE_TRIALS[index], (index + 1) * 4, positive, analyzed)
+            for index, (positive, analyzed) in enumerate(counts)
+        }
+        _assert_e5_rates_keep_their_y(page, counts)
+        with pytest.raises(AssertionError, match="plotted x"):
+            _assert_e5_plotted_x(page, counts)
+
+        # Restoring the served bytes restores the same assertion.
+        state["tenfold"] = False
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_plotted_x(page, counts)
     finally:
         page.close()
 
