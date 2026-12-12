@@ -15,7 +15,7 @@
 // import list or a rendered path.
 
 import { ECHARTS_REGISTRATIONS, echartsRegistrationEvidence, init } from "./charts";
-import { markEnhanced } from "./enhancement";
+import { load, markEnhanced } from "./enhancement";
 
 // Guarded so the emitted module can also be imported by the packaging checks
 // outside a browser; in the served page the guard is always true.
@@ -23,6 +23,7 @@ if (typeof document !== "undefined") markEnhanced(document.documentElement);
 
 // Exposed for the packaging checks and Slice 6: the constant pins the
 // registration list the build-output gate verifies, `echartsRegistrationEvidence`
-// reports which installers actually ran on this page, and `init` is the exact
-// ECharts instance the emitted entry registered its modules on.
-export { ECHARTS_REGISTRATIONS, echartsRegistrationEvidence, init };
+// reports which installers actually ran on this page, `init` is the exact
+// ECharts instance the emitted entry registered its modules on, and `load` is
+// the same guarded loader the page uses, for supersession evidence.
+export { ECHARTS_REGISTRATIONS, echartsRegistrationEvidence, init, load };

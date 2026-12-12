@@ -357,6 +357,13 @@ class InvalidDetailFilters(ValueError):
         super().__init__("Invalid therapeutic filters")
 
 
+#: The five linked-focus kinds in frozen entry order (spec 005, `Focus`).
+FOCUS_KINDS: tuple[str, ...] = ("trial", "product", "indication", "route", "year")
+#: The transient native form fields of one focus pair; never canonical state.
+FOCUS_PARAMS: tuple[str, ...] = ("focus_kind", "focus_value")
+_FOCUS_YEAR_RANGE = re.compile(r"([0-9]{4})\.\.([0-9]{4})")
+
+
 def _invalid_year(value: str) -> bool:
     """True unless the value is exactly a four-digit ASCII year in range."""
     return not (_YEAR.fullmatch(value) and YEAR_LOW <= int(value) <= YEAR_HIGH)
@@ -379,6 +386,10 @@ def parse_detail_query(
     seen: set[str] = set()
     values: dict[str, str] = {}
     for key, value in pairs:
+        if key in FOCUS_PARAMS:
+            # Transient linked-focus fields are validated separately and never
+            # part of the canonical query; they are not scientific filters.
+            continue
         if key not in PARAM_ORDER:
             invalid.add(key)
             continue
@@ -1828,6 +1839,380 @@ def detail_controls(
         "action": entry.href,
         "projection": build_therapeutic_projection(entry, snapshot, filters, published),
     }
+
+
+def parse_focus(
+    pairs: list[tuple[str, str]],
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+) -> dict[str, str] | None:
+    """Validate the transient linked-focus pair; never part of the canonical query.
+
+    Accepts no focus fields or exactly one nonempty pair. Tokens are compared
+    exactly, without trimming or case folding. Unknown kinds, an absent or
+    empty partner, repeated fields and unknown values are invalid-filter errors
+    carrying field names only.
+    """
+    values: dict[str, list[str]] = {}
+    for key, value in pairs:
+        if key in FOCUS_PARAMS:
+            values.setdefault(key, []).append(value)
+    if not values:
+        return None
+    repeated = [key for key, items in values.items() if len(items) > 1]
+    if repeated:
+        raise InvalidDetailFilters(sorted(repeated))
+    kind = values.get("focus_kind", [None])[0]
+    value = values.get("focus_value", [None])[0]
+    invalid: set[str] = set()
+    if not kind:
+        invalid.add("focus_kind")
+    if not value:
+        invalid.add("focus_value")
+    if invalid:
+        raise InvalidDetailFilters(sorted(invalid))
+    assert kind is not None and value is not None
+    if kind not in FOCUS_KINDS:
+        raise InvalidDetailFilters(["focus_kind"])
+    if kind == "year":
+        match = _FOCUS_YEAR_RANGE.fullmatch(value)
+        valid = bool(
+            match
+            and not _invalid_year(match.group(1))
+            and not _invalid_year(match.group(2))
+            and int(match.group(1)) <= int(match.group(2))
+        )
+    else:
+        valid = value in _focus_vocabulary(entry, snapshot, kind)
+    if not valid:
+        raise InvalidDetailFilters(["focus_value"])
+    return {"kind": kind, "value": value}
+
+
+def _focus_vocabulary(entry: TherapeuticIdentity, snapshot: Snapshot, kind: str) -> tuple[str, ...]:
+    """The unfiltered assessed-INN vocabulary of one non-year focus kind."""
+    rows = [
+        row
+        for row in snapshot.rows
+        if (row.clinical.get("Molecule Assessed for ADA INN Name") or "").strip() == entry.inn
+    ]
+    if kind == "trial":
+        return tuple(sorted({str(row.clinical.get("Trial ID", "")) for row in rows}))
+    if kind == "product":
+        return tuple(
+            sorted(
+                {
+                    product_id
+                    for row in rows
+                    if (product_id := _trimmed(row.clinical.get("Therapeutic Assessed for ADA ID")))
+                    is not None
+                }
+            )
+        )
+    if kind == "indication":
+        return facet_values(snapshot, entry.inn, "Disease Indication Category")
+    if kind == "route":
+        return facet_values(snapshot, entry.inn, "Therapeutic Route of Administration")
+    raise ValueError(f"unknown focus kind {kind!r}")
+
+
+def _focus_key(row: ProjectedRow, kind: str) -> str:
+    """The exact focus key of one selected row for one kind."""
+    if kind == "trial":
+        return str(row.clinical.get("Trial ID", ""))
+    if kind == "product":
+        return _row_product(row) or ""
+    if kind == "indication":
+        return facet_key(row.clinical.get("Disease Indication Category"))
+    if kind == "route":
+        return facet_key(row.clinical.get("Therapeutic Route of Administration"))
+    return year_key(row)
+
+
+def focus_projection(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    ordered: list[ProjectedRow],
+    selection: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Entries in kind order with ascending selected-row memberships.
+
+    The first four kinds enumerate the unfiltered assessed-INN vocabulary with
+    empty references when a key has no row in the current view; year entries
+    cover only the known years of the current cohorts. Only selected rows count
+    as members.
+    """
+    by_kind: dict[str, dict[str, list[int]]] = {
+        kind: {value: [] for value in _focus_vocabulary(entry, snapshot, kind)}
+        for kind in FOCUS_KINDS
+        if kind != "year"
+    }
+    years: set[str] = set()
+    for row in ordered:
+        for kind in FOCUS_KINDS:
+            key = _focus_key(row, kind)
+            if kind == "year":
+                if key != MISSING:
+                    years.add(key)
+                    by_kind.setdefault("year", {}).setdefault(key, []).append(row.source_index)
+                continue
+            by_kind[kind].setdefault(key, []).append(row.source_index)
+    by_kind["year"] = {value: sorted(by_kind.get("year", {}).get(value, [])) for value in years}
+    entries = [
+        {
+            "kind": kind,
+            "value": value,
+            "observations": sorted(refs),
+        }
+        for kind in FOCUS_KINDS
+        for value, refs in sorted(by_kind.get(kind, {}).items())
+    ]
+    return {"entries": entries, "selected": dict(selection) if selection is not None else None}
+
+
+# --- The frozen data-only HTTP contract (spec 005 revision 2, AC8) ----------
+
+
+def _wire_controls(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+) -> dict[str, Any]:
+    """The controls object: exploratory flag, facets, chips and reset target."""
+
+    def options(field: str) -> list[dict[str, str]]:
+        return [
+            {"value": value, "label": MISSING_LABEL if value == MISSING else value}
+            for value in facet_values(snapshot, entry.inn, field)
+        ]
+
+    indication = options("Disease Indication Category")
+    route = options("Therapeutic Route of Administration")
+    for facet in (indication, route):
+        facet.sort(key=lambda item: (item["label"] == MISSING_LABEL, item["label"], item["value"]))
+    return {
+        "exploratory": filters.has_active_filters,
+        "facets": [
+            {
+                "key": "product",
+                "options": [
+                    {"value": product.product_id, "label": product.label}
+                    for product in entry.products
+                ],
+            },
+            {"key": "indication", "options": indication},
+            {"key": "route", "options": route},
+        ],
+        "chips": [
+            {
+                "key": chip["name"],
+                "label": chip["label"],
+                "remove_href": chip["remove_href"],
+            }
+            for chip in filter_chips(entry, filters)
+        ],
+        "reset_href": entry.href,
+    }
+
+
+def _wire_panels(
+    projection: dict[str, Any],
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    ordered: list[ProjectedRow],
+    filters: DetailFilters,
+) -> dict[str, Any]:
+    """Map the internal projection onto the frozen wire shape.
+
+    Internal extras (the panel-level E1 trade-name list, E4 arm keys, E5's
+    eligibility flag and E6's cross-product flag) are presentation aids and do
+    not appear on the wire. E1 case variants are ordered by field key.
+    """
+    panels = projection["panels"]
+    tier = projection["tier"]
+    e1 = {key: value for key, value in panels["e1"].items() if key != "trade_names"}
+    e1["case_variants"] = sorted(
+        panels["e1"]["case_variants"], key=lambda item: (item["field"], item["values"])
+    )
+    e2 = {"tier": tier, "trials": panels["e2"]["trials"]}
+    e3 = {"tier": tier, **panels["e3"]}
+    e4 = None
+    if panels["e4"] is not None:
+        source = panels["e4"]
+        e4 = {
+            "mode": source["mode"],
+            "head_to_head_tier": source["head_to_head_tier"],
+            "originator_only_tier": source["originator_only_tier"],
+            "head_to_head": [
+                {
+                    "trial_id": pair["trial_id"],
+                    "year": pair["year"],
+                    "ada_target": pair["ada_target"],
+                    "biosimilar_id": pair["biosimilar_id"],
+                    "reference_id": pair["reference_id"],
+                    "biosimilar": pair["biosimilar"],
+                    "reference": pair["reference"],
+                    "difference_pp": pair["difference_pp"],
+                }
+                for pair in source["head_to_head"]
+            ],
+            "originator_only": source["originator_only"],
+        }
+    e5 = None
+    if panels["e5"] is not None:
+        e5 = {"tier": tier, "categories": panels["e5"]["categories"]}
+    e6 = None
+    if panels["e6"] is not None:
+        e6 = {key: value for key, value in panels["e6"].items() if key != "cross_product"}
+    return {
+        "kpi": panels["kpi"],
+        "e1": e1,
+        "e2": e2,
+        "e3": e3,
+        "e4": e4,
+        "e5": e5,
+        "e6": e6,
+        "e7": panels["e7"],
+        "e8": panels["e8"],
+        "controls": _wire_controls(entry, snapshot, filters),
+    }
+
+
+def _referenced_refs(panels: dict[str, Any]) -> set[int]:
+    """Exactly the selected and source-timepoint references the panels carry."""
+    refs: set[int] = set()
+    kpi = panels["kpi"]
+    refs.update(kpi["exposed"])
+    refs.update(kpi["naive"])
+    for trial in panels["e2"]["trials"]:
+        for cohort in trial["cohorts"]:
+            refs.add(cohort["selected"])
+            refs.update(cohort["timepoints"])
+    refs.update(panels["e3"]["exposed"]["observations"])
+    refs.update(panels["e3"]["naive"]["observations"])
+    if panels["e4"] is not None:
+        for pair in panels["e4"]["head_to_head"]:
+            refs.add(pair["biosimilar"])
+            refs.add(pair["reference"])
+    if panels["e5"] is not None:
+        for category in panels["e5"]["categories"]:
+            refs.update(category["observations"])
+    if panels["e6"] is not None:
+        for contrast in panels["e6"]["contrasts"]:
+            refs.update(contrast["sc"])
+            refs.update(contrast["iv"])
+    refs.update(panels["e7"]["cohorts"])
+    return refs
+
+
+def _wire_observation(observation: dict[str, Any]) -> dict[str, Any]:
+    """One Observation in the frozen wire shape (a single Wilson pair)."""
+    fields = (
+        "source_index",
+        "cohort_key",
+        "exposure",
+        "product_id",
+        "trade_name",
+        "trial_start_date",
+        "arm_description",
+        "timepoint_text",
+        "start_year",
+        "horizon_days",
+        "indication",
+        "route",
+        "indication_description",
+        "population",
+        "dose_text",
+        "schedule_text",
+        "co_medication",
+        "assay_description",
+        "assay_sensitivity",
+        "x",
+        "n",
+        "rate_pct",
+        "source_rate_pct",
+        "discrepancy_pp",
+        "small",
+        "source",
+        "assay_state",
+        "nab",
+        "ada_titer",
+        "nab_titer",
+        "hypersensitivity",
+        "pk_impact",
+        "efficacy_impact",
+    )
+    wire = {field: observation.get(field) for field in fields}
+    low, high = observation.get("wilson_lo_pct"), observation.get("wilson_hi_pct")
+    wire["wilson95_pct"] = None if low is None or high is None else [low, high]
+    return wire
+
+
+def _json_value(value: Any) -> Any:
+    """Coerce internal exact-precision values to finite JSON numbers.
+
+    Membership, ordering and flags are computed from the exact internal values;
+    only the serialized number is a float, so the wire never rounds membership.
+    """
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def detail_focus(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+    selection: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Focus entries for the native page's current view, in cohort order."""
+    visible = [
+        row
+        for row in selected_rows(snapshot, entry, filters)
+        if row.derived.get("cohort_key") and row.derived.get("identity_issue") is None
+    ]
+    return focus_projection(entry, snapshot, _cohort_order(visible), selection)
+
+
+def build_therapeutic_data(
+    entry: TherapeuticIdentity,
+    snapshot: Snapshot,
+    filters: DetailFilters,
+    focus: dict[str, str] | None = None,
+    published: PublishedAggregates | None = None,
+) -> dict[str, Any]:
+    """The complete frozen `view_version: 1` data-only response.
+
+    The payload is the same aggregation the native page renders: no estimator,
+    ordering or total changes with the wire. `state` is empty exactly when the
+    current view selects no cohort in a visible partition.
+    """
+    projection = build_therapeutic_projection(entry, snapshot, filters, published)
+    visible = [
+        row
+        for row in selected_rows(snapshot, entry, filters)
+        if row.derived.get("cohort_key") and row.derived.get("identity_issue") is None
+    ]
+    ordered = _cohort_order(visible)
+    panels = _wire_panels(projection, entry, snapshot, ordered, filters)
+    observations = projection["observations"]
+    refs = _referenced_refs(panels)
+    return _json_value(
+        {
+            "view_version": 1,
+            "dataset_version": snapshot.dataset_version,
+            "slug": entry.slug,
+            "query": canonical_query(filters),
+            "state": "ready" if visible else "empty",
+            "observations": [_wire_observation(observations[ref]) for ref in sorted(refs)],
+            "panels": panels,
+            "focus": focus_projection(entry, snapshot, ordered, focus),
+        }
+    )
 
 
 # --- Enhanced entry packaging (spec 005, AC9) -------------------------------

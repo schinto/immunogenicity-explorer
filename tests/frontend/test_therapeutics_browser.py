@@ -7,10 +7,13 @@ Chromium engine only; the full two-engine matrix stays in the CI browser job.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
+import math
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,7 @@ from urllib.request import urlopen
 
 import pytest
 from conftest import (
+    DESKTOP_VIEWPORT,
     assert_no_horizontal_scroll,
     contrast_ratio,
     focus_by_keyboard,
@@ -26,6 +30,8 @@ from conftest import (
     is_exact_loopback,
     layout,
     page_for,
+    phone_context,
+    phone_page_for,
     profile_report,
 )
 
@@ -1408,8 +1414,22 @@ def test_e4_mode_control_operates_and_submits_by_keyboard(
         assert page.evaluate("() => document.activeElement && document.activeElement.id") == (
             "e4-mode-submit"
         )
-        _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
-        _assert_e4_mode_content(page, mode)
+        if mode == "both":
+            # Owner sequencing: the unchanged default Apply adds no history entry,
+            # and the real activation still completes on the rendered page.
+            history_before = page.evaluate("() => history.length")
+            before_url = page.url
+            page.keyboard.press("Enter")
+            page.wait_for_function(
+                "() => document.getElementById('charts-status')"
+                "?.textContent.includes('No filter change')"
+            )
+            assert page.url == before_url
+            assert page.evaluate("() => history.length") == history_before
+            _assert_e4_mode_content(page, "both")
+        else:
+            _submit_and_land_mode(page, live_server, mode, lambda: page.keyboard.press("Enter"))
+            _assert_e4_mode_content(page, mode)
 
     # Reload keeps the submitted mode; native no-op history stays a Slice 6
     # deferral.
@@ -1439,8 +1459,20 @@ def test_e4_mode_control_operates_and_submits_by_touch(
         submit = page.locator("#e4-mode-submit")
         submit_box = submit.bounding_box()
         assert submit_box is not None and submit_box["height"] >= MIN_TOUCH
-        _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
-        _assert_e4_mode_content(page, mode)
+        if mode == "both":
+            history_before = page.evaluate("() => history.length")
+            before_url = page.url
+            submit.tap()
+            page.wait_for_function(
+                "() => document.getElementById('charts-status')"
+                "?.textContent.includes('No filter change')"
+            )
+            assert page.url == before_url
+            assert page.evaluate("() => history.length") == history_before
+            _assert_e4_mode_content(page, "both")
+        else:
+            _submit_and_land_mode(page, live_server, mode, lambda submit=submit: submit.tap())
+            _assert_e4_mode_content(page, mode)
 
 
 def test_e4_mode_history_restores_url_mode_subsections_and_control(
@@ -1913,3 +1945,9708 @@ def test_e8_is_closed_warns_before_values_and_opens_by_keyboard(
     assert "Therapeutic-naive baseline (published)" in baseline_text
     assert "3.00%" in baseline_text
     assert_no_horizontal_scroll(layout(page), "therapeutic E8 detail")
+
+
+# ---------------------------------------------------------------------------
+# Linked focus, enhanced parity and recovery (spec 005 AC7–AC9, slice 6)
+# ---------------------------------------------------------------------------
+
+#: Controlled source strings that look like markup but must stay literal text.
+MARKUP_TRADE_NAME = "<b>HUMIRA</b> & cohort"
+MARKUP_IDENTIFIER = "NCT<script>alert(1)</script>"
+
+
+def rate_row(
+    index: int,
+    inn: str,
+    product_id: str,
+    trade_name: str,
+    *,
+    trial_id: str,
+    indication: str,
+    x: int,
+    n: int,
+    route: str = "Subcutaneous",
+) -> ProjectedRow:
+    """One selected exposed row carrying the exact derived rate ECharts plots."""
+    row = make_row(
+        index,
+        inn,
+        product_id,
+        trade_name,
+        trial_id=trial_id,
+        indication=indication,
+        route=route,
+        x=x,
+        n=n,
+    )
+    row.derived.update(
+        {
+            "ada_rate_percent": round(100 * x / n, 2),
+            "wilson95": [0.0, 100.0],
+            "ada_discrepancy_flag": False,
+            "assay_reporting": "reported",
+            "nab_reporting": "not_reported",
+            "pk_impact": "not_reported",
+            "efficacy_impact": "not_reported",
+            "hypersensitivity": "not_reported",
+        }
+    )
+    return row
+
+
+def source_text_snapshot() -> Snapshot:
+    """Two indication categories whose exact source strings contain markup."""
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            rate_row(
+                1,
+                "Markupmab",
+                "PR_M1",
+                MARKUP_TRADE_NAME,
+                trial_id="CT9001",
+                indication="<i>Cancer</i>",
+                x=9,
+                n=90,
+            ),
+            rate_row(
+                2,
+                "Markupmab",
+                "PR_M2",
+                MARKUP_TRADE_NAME,
+                trial_id="CT9002",
+                indication="Inflammation & immunity",
+                x=3,
+                n=40,
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def markup_snapshot(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    value = source_text_snapshot()
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+def _wait_enhanced(page: Any) -> None:
+    page.wait_for_function("() => document.documentElement.dataset.therapeuticsEnhanced === 'true'")
+    page.wait_for_function("() => document.getElementById('therapeutic-charts')?.hidden === false")
+
+
+def _rendered_contrast(locator: Any) -> float:
+    """Contrast of one rendered mark or text against its painted background.
+
+    The colour is read from the computed style (`fill` for SVG marks, `color`
+    for text), composited over the first opaque ancestor background, and never
+    assumes a scheme: light and dark are measured from what the engine paints.
+    """
+    sample = locator.evaluate(
+        """(el) => {
+            const style = getComputedStyle(el);
+            const svg = el.namespaceURI === 'http://www.w3.org/2000/svg';
+            let background = 'rgb(255, 255, 255)';
+            for (let node = el; node; node = node.parentElement) {
+                const candidate = getComputedStyle(node).backgroundColor;
+                if (candidate && candidate !== 'rgba(0, 0, 0, 0)' &&
+                    candidate !== 'transparent') {
+                    background = candidate;
+                    break;
+                }
+            }
+            return {color: svg ? style.fill : style.color, background};
+        }"""
+    )
+    foreground = _parse_rgb(sample["color"])
+    background = _parse_rgb(sample["background"])
+    alpha = foreground["a"]
+    if alpha < 1.0:
+        foreground = {
+            "r": foreground["r"] * alpha + background["r"] * (1 - alpha),
+            "g": foreground["g"] * alpha + background["g"] * (1 - alpha),
+            "b": foreground["b"] * alpha + background["b"] * (1 - alpha),
+            "a": 1.0,
+        }
+    return contrast_ratio(foreground, background)
+
+
+@pytest.mark.parametrize(
+    ("engine_name", "scheme"),
+    [("chromium", "light"), ("chromium", "dark"), ("webkit", "light"), ("webkit", "dark")],
+)
+def test_enhanced_focus_highlights_membership_without_navigation(
+    playwright_session: Any,
+    browser: Any,
+    webkit_browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """Focus highlights matching keys at both pinned 390 px profiles, no URL edit."""
+    engine = browser if engine_name == "chromium" else webkit_browser
+    page = phone_page_for(engine, playwright_session, open_page, engine_name, scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    before_url = page.url
+    before_totals = page.locator("#therapeutic-kpi").inner_text()
+
+    page.select_option("#focus-value-trial", "CT0100")
+    page.click("#focus-apply-trial")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.url == before_url
+    assert "trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("#therapeutic-kpi").inner_text() == before_totals
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length === 0"
+    )
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+
+
+def test_focus_marks_partial_membership_and_dims_nonmatches(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """AC7: mixed rows read as partial, nonmatches are dimmed, totals unchanged.
+
+    Every E4 pair has one arm per product, so a product focus must mark the
+    matching arm as a match, the other arm as a nonmatch, and the pair row as a
+    partial membership. The E2 rows, the KPI line and the ordered cohort keys
+    stay untouched, and Clear removes every transient mark.
+    """
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+
+    mixed_rows = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs tbody tr')]
+            .filter((row) => {
+                const ids = [...row.querySelectorAll('[data-product-id]')]
+                    .map((span) => span.getAttribute('data-product-id'));
+                return ids.includes('PR_0003') && ids.some((id) => id !== 'PR_0003');
+            }).length"""
+    )
+    assert mixed_rows > 0
+    kpi_text = page.locator("#therapeutic-kpi").inner_text()
+    cohort_keys = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+            .map((row) => row.getAttribute('data-cohort-key'))"""
+    )
+    assert cohort_keys
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+
+    # Matching arms are marked; the other arm of the same pair is a nonmatch.
+    matched_arms = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs .e4-product[data-product-id]')]
+            .filter((span) => span.getAttribute('data-therapeutics-focus-match') === 'true')
+            .filter((span) => span.getAttribute('data-product-id') === 'PR_0003').length"""
+    )
+    assert matched_arms == page.locator('#e4-pairs .e4-product[data-product-id="PR_0003"]').count()
+    dimmed_arms = page.evaluate(
+        """() => [...document.querySelectorAll('#e4-pairs .e4-product[data-product-id]')]
+            .filter((span) => span.getAttribute('data-therapeutics-focus-match') === 'none')
+            .filter((span) => span.getAttribute('data-product-id') !== 'PR_0003').length"""
+    )
+    assert (
+        dimmed_arms
+        == page.locator(
+            '#e4-pairs .e4-product[data-product-id]:not([data-product-id="PR_0003"])'
+        ).count()
+    )
+
+    # A pair that holds both a match and a nonmatch is signalled as partial.
+    partial_rows = page.locator('#e4-pairs tbody tr[data-therapeutics-focus-match="partial"]')
+    assert partial_rows.count() == mixed_rows
+
+    # Nonmatching cohort rows stay readable: the nonmatch cue never lowers the
+    # text colour, so the source text keeps its contrast on this painted surface.
+    dimmed = page.locator('#panel-e2 .cohort-row[data-therapeutics-focus-match="none"]')
+    assert dimmed.count() > 0
+    assert float(dimmed.first.evaluate("(el) => getComputedStyle(el).opacity")) == 1
+    assert "underline" in dimmed.first.evaluate("(el) => getComputedStyle(el).textDecorationLine")
+    assert _rendered_contrast(dimmed.first) >= 4.5
+    assert dimmed.first.inner_text().strip()
+    # The cue is scheme-independent: the same text stays readable in dark.
+    page.emulate_media(color_scheme="dark")
+    assert _rendered_contrast(dimmed.first) >= 4.5
+    page.emulate_media(color_scheme="light")
+
+    # The KPI line reports the same partial selection without changing a total.
+    kpi_state = page.locator("#therapeutic-kpi").get_attribute("data-therapeutics-focus-match")
+    assert kpi_state == "partial"
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+    # No row, key or total moved.
+    assert (
+        page.evaluate(
+            """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+                .map((row) => row.getAttribute('data-cohort-key'))"""
+        )
+        == cohort_keys
+    )
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator('[data-therapeutics-focus-match="none"]').count() == 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+    # A year focus highlights exactly the served year membership, including the
+    # range form, and still leaves every total alone.
+    page.select_option("#focus-value-year", "2020..2020")
+    page.click("#focus-apply-year")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind=year&focus_value=2020..2020"
+    ).json()
+    expected_refs: set[int] = set()
+    for entry in payload["focus"]["entries"]:
+        if entry["kind"] != "year" or not 2020 <= int(entry["value"]) <= 2020:
+            continue
+        expected_refs.update(entry["observations"])
+    marked_refs = set(
+        page.evaluate(
+            """() => [...document.querySelectorAll(
+                    '[data-ref][data-therapeutics-focus-match="true"]')]
+                .map((el) => Number(el.getAttribute('data-ref')))"""
+        )
+    )
+    present_refs = set(
+        page.evaluate(
+            """() => [...document.querySelectorAll('[data-ref]')]
+                .map((el) => Number(el.getAttribute('data-ref')))"""
+        )
+    )
+    assert marked_refs
+    assert marked_refs == expected_refs & present_refs
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi_text
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_nonmatching_chart_marks_reach_the_graphical_contrast_floor(
+    browser: Any, open_page: Any, live_server: str, markup_snapshot: Snapshot, scheme: str
+) -> None:
+    """A nonmatch stays a readable mark in both themes, never a faded phantom."""
+    page = page_for(browser, open_page, scheme, viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/markupmab", wait_until="load")
+    _wait_enhanced(page)
+    page.select_option("#focus-value-product", "PR_M1")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"none\"]').length > 0"
+    )
+    # ECharts repaints after the focus setOption; wait for the neutral mark.
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('#chart-e3 svg path')]
+            .some((el) => getComputedStyle(el).fill === 'rgb(138, 138, 138)')"""
+    )
+    index = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-e3 svg path')]
+            .findIndex((el) => getComputedStyle(el).fill === 'rgb(138, 138, 138)')"""
+    )
+    assert index >= 0
+    assert _rendered_contrast(page.locator("#chart-e3 svg path").nth(index)) >= 3.0
+
+
+def test_unchanged_apply_adds_no_history_and_a_change_adds_exactly_one(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Native filter no-op leaves history alone; a committed mode change adds one."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    history_before = page.evaluate("() => history.length")
+    url_before = page.url
+
+    # Apply the unchanged default presentation: no navigation, no history entry.
+    page.click("#e4-mode-submit")
+    assert page.url == url_before
+    assert page.evaluate("() => history.length") == history_before
+
+    # A committed change navigates once and preserves canonical state.
+    page.check("#filter-comparison-originator-only")
+    _submit_and_land_mode(
+        page, live_server, "originator-only", lambda: page.click("#e4-mode-submit")
+    )
+    assert page.evaluate("() => history.length") == history_before + 1
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+    page.go_back()
+    page.wait_for_url(url_before)
+    assert page.locator("#filter-comparison-both").is_checked()
+
+
+def test_enhanced_source_text_is_literal_in_charts_tooltips_and_disclosures(
+    browser: Any, open_page: Any, live_server: str, markup_snapshot: Snapshot
+) -> None:
+    """Controlled markup-like source strings render as text, never as markup."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/markupmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#chart-e3 svg").is_visible()
+    assert page.locator("#chart-e5 svg").is_visible()
+
+    # The native disclosure keeps the literal source string.
+    assert MARKUP_TRADE_NAME in page.locator("#e1-products").inner_text()
+    assert page.locator("#e1-products b").count() == 0
+    assert page.locator("#chart-e3 b, #chart-e3 script, #chart-e5 b").count() == 0
+
+    # The rich-text tooltip is SVG text too, never a parsed HTML tooltip.
+    page.evaluate(
+        """() => {
+            const bar = [...document.querySelectorAll('#chart-e3 svg path')].find((el) => {
+                const box = el.getBoundingClientRect();
+                return box.width > 1 && box.height > 5;
+            });
+            bar.setAttribute('data-probe', 'bar');
+        }"""
+    )
+    page.locator('#chart-e3 [data-probe="bar"]').hover()
+    page.wait_for_function(
+        "() => document.querySelector('#chart-e3').textContent.includes('HUMIRA')"
+    )
+    assert "<b>HUMIRA</b> & cohort" in page.locator("#chart-e3").text_content()
+    assert page.locator("#chart-e3 .echarts-tooltip b").count() == 0
+    assert page.evaluate("() => document.querySelectorAll('#chart-e3 script').length") == 0
+
+    # A named selector beside the chart applies the same transient focus token.
+    selectors = page.locator("#chart-selectors button")
+    assert selectors.count() >= 1
+    selectors.first.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert selectors.first.get_attribute("aria-pressed") == "true"
+
+
+def test_no_script_parity_keeps_native_focus_and_hides_charts(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Without scripting the native page keeps focus controls and all panels."""
+    page = page_for(
+        browser, open_page, "light", viewport=PHONE, has_touch=True, java_script_enabled=False
+    )
+    response = page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    assert response is not None and response.status == 200
+    assert page.locator("#linked-focus").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#panel-e4").is_visible()
+    assert (
+        page.evaluate("() => 'therapeuticsEnhanced' in document.documentElement.dataset") is False
+    )
+
+
+def test_enhanced_entry_never_reaches_another_origin(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Every resource the enhanced page loads stays on the exact loopback origin."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    origins = page.evaluate(
+        "() => performance.getEntriesByType('resource').map(e => new URL(e.name).origin)"
+    )
+    assert set(origins) == {live_server}
+
+
+def test_enhanced_recovery_offers_one_retry_per_activation(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed data load shows a named recovery and retries only on request."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.abort(),
+    )
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert page.locator("#therapeutic-retry").is_visible()
+    assert page.locator("#panel-e1").is_visible()
+    attempts = []
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.on(
+        "request",
+        lambda request: (
+            attempts.append(request.url) if "/therapeutics/pairmab/data" in request.url else None
+        ),
+    )
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert len([url for url in attempts if "/data" in url]) == 1
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def _route_closing(error: Exception) -> bool:
+    """Whether a route failed only because its page or context closed."""
+    message = str(error).lower()
+    return any(
+        token in message
+        for token in (
+            "disposed",
+            "target closed",
+            "route is already handled",
+            "browser has been closed",
+        )
+    )
+
+
+def _fulfil(route: Any, response: Any) -> None:
+    """Fulfil a guarded response, tolerating teardown while a request is late."""
+    try:
+        route.fulfill(response=response)
+    except Exception as error:
+        if not _route_closing(error):
+            raise
+
+
+class _ExactOriginRedirectGuard:
+    """A test-local guard that follows only validated exact-origin redirects.
+
+    The shared loopback guard refuses every redirect because it must never
+    follow one to a second origin. This guard keeps that property for every
+    other request and additionally allows a real application redirect: it
+    fetches without following, validates the target's exact loopback origin,
+    and only then hands the redirect back to the browser so the browser's own
+    request is guarded again.
+    """
+
+    def __init__(self, origin: str) -> None:
+        self.origin = origin
+        self.blocked: list[dict[str, str]] = []
+
+    def install(self, context: Any) -> None:
+        context.route("**/*", self.handle)
+
+    def handle(self, route: Any) -> None:
+        request = route.request
+        if not is_exact_loopback(request.url, self.origin):
+            self.blocked.append({"url": request.url, "reason": "origin"})
+            route.abort("blockedbyclient")
+            return
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception as error:  # fail closed on a broken fetch
+            if _route_closing(error):
+                return
+            self.blocked.append({"url": request.url, "reason": f"error: {error}"})
+            route.abort("blockedbyclient")
+            return
+        location = response.headers.get("location")
+        if 300 <= response.status < 400 or location:
+            target = urljoin(request.url, location or "")
+            if not location or not is_exact_loopback(target, self.origin):
+                self.blocked.append({"url": request.url, "reason": f"redirect:{location}"})
+                route.abort("blockedbyclient")
+                return
+            _fulfil(route, response)
+            return
+        _fulfil(route, response)
+
+
+def test_no_script_unchanged_apply_keeps_back_reachable_and_a_change_adds_one_entry(
+    browser: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The real no-script form proves native no-op history, not a simulation.
+
+    An unchanged Apply answers the app's 204 no-content response, so the browser
+    keeps the current document, URL, applied state and history entry and Back
+    reaches the preceding directory. A committed change is a post/redirect/get
+    that adds exactly one canonical entry, and Back/Forward re-request it.
+    """
+    context = browser.new_context(
+        viewport=PHONE,
+        color_scheme="light",
+        has_touch=True,
+        java_script_enabled=False,
+    )
+    guard = _ExactOriginRedirectGuard(live_server)
+    guard.install(context)
+    page = context.new_page()
+    try:
+        page.goto(f"{live_server}/therapeutics", wait_until="load")
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        assert page.locator("#filter-comparison-both").is_checked()
+        history_before = page.evaluate("() => history.length")
+
+        # Unchanged Apply: the server answers 204, so nothing navigates.
+        with page.expect_response(
+            lambda response: (
+                response.request.method == "POST"
+                and response.url == f"{live_server}/therapeutics/pairmab"
+            )
+        ) as noop:
+            page.click("#e4-mode-submit")
+        assert noop.value.status == 204
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.evaluate("() => history.length") == history_before
+        assert page.locator("#filter-comparison-both").is_checked()
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value") == ""
+        )
+
+        page.go_back(wait_until="load")
+        assert page.url.endswith("/therapeutics")
+        page.go_forward(wait_until="load")
+        assert page.url.endswith("/therapeutics/pairmab")
+
+        # A committed mode change adds exactly one canonical entry.
+        page.check("#filter-comparison-originator-only")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#e4-mode-submit")
+        page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+        assert page.evaluate("() => history.length") == history_before + 1
+        assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+        page.go_back(wait_until="load")
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.locator("#filter-comparison-both").is_checked()
+        page.go_forward(wait_until="load")
+        page.wait_for_url("**/therapeutics/pairmab?comparison=originator-only")
+        assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+        # Multi-filter state: unchanged Apply is a no-op, one change is one entry.
+        multi_query = "product=PR_0003&route=Subcutaneous&year_from=2020&year_to=2020"
+        page.goto(f"{live_server}/therapeutics/pairmab?{multi_query}", wait_until="load")
+        multi_before = page.evaluate("() => history.length")
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == multi_query
+        )
+        with page.expect_response(
+            lambda response: (
+                response.request.method == "POST"
+                and response.url == f"{live_server}/therapeutics/pairmab"
+            )
+        ) as multi_noop:
+            page.click("#therapeutic-filters button[type='submit']")
+        assert multi_noop.value.status == 204
+        assert page.url.endswith(f"?{multi_query}")
+        assert page.evaluate("() => history.length") == multi_before
+
+        page.select_option("#filter-route", "Intravenous")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#therapeutic-filters button[type='submit']")
+        page.wait_for_url(
+            lambda url: (
+                "product=PR_0003&route=Intravenous" in url and "year_from=2020&year_to=2020" in url
+            )
+        )
+        assert page.evaluate("() => history.length") == multi_before + 1
+        page.go_back(wait_until="load")
+        assert page.url.endswith(f"?{multi_query}")
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == multi_query
+        )
+        # Forward restores exactly the changed multi-filter entry and its state.
+        changed_query = "product=PR_0003&route=Intravenous&year_from=2020&year_to=2020"
+        page.go_forward(wait_until="load")
+        page.wait_for_url(lambda url: all(part in url for part in changed_query.split("&")))
+        assert page.evaluate("() => history.length") == multi_before + 1
+        assert (
+            page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+            == changed_query
+        )
+        assert page.locator("#filter-route").input_value() == "Intravenous"
+
+        # Repeating the same native focus token clears it, one entry each way.
+        page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+        focus_before = page.evaluate("() => history.length")
+        page.select_option("#focus-value-trial", "CT0100")
+        with page.expect_navigation(wait_until="load"):
+            page.click("#focus-apply-trial")
+        page.wait_for_url("**focus_kind=trial**")
+        assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+        with page.expect_navigation(wait_until="load"):
+            page.click("#focus-apply-trial")
+        assert page.url.endswith("/therapeutics/pairmab")
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        assert page.evaluate("() => history.length") == focus_before + 2
+        assert guard.blocked == []
+    finally:
+        context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 slice 6: recovery, supersession, version latch and target budgets
+# ---------------------------------------------------------------------------
+
+
+def _data_payload(page: Any, live_server: str) -> dict[str, Any]:
+    """The real frozen success body for the paired fixture page."""
+    response = page.request.get(f"{live_server}/therapeutics/pairmab/data")
+    assert response.ok
+    return response.json()
+
+
+def _emptied(payload: dict[str, Any]) -> dict[str, Any]:
+    """A genuinely empty, canonically consistent view of the same dataset."""
+    empty = json.loads(json.dumps(payload))
+    empty["state"] = "empty"
+    empty["observations"] = []
+    panels = empty["panels"]
+    for partition in ("exposed", "naive"):
+        panels["e3"][partition] = {"cohorts": 0, "observations": []}
+    panels["kpi"].update(
+        {
+            "trials": 0,
+            "exposed_cohorts": 0,
+            "patients_analyzed": 0,
+            "naive_cohorts": 0 if panels["e3"]["baseline_enabled"] else None,
+            "exposed": [],
+            "naive": [],
+        }
+    )
+    panels["e2"]["trials"] = []
+    panels["e4"] = None
+    panels["e5"] = None
+    panels["e6"] = None
+    panels["e7"] = {"cohorts": []}
+    empty["focus"] = {"entries": [], "selected": None}
+    return empty
+
+
+def test_enhanced_rejects_an_incomplete_nested_response(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A nested panel that loses its reference list is not exposed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    payload = _data_payload(page, live_server)
+    payload["panels"]["e2"]["trials"][0]["cohorts"][0]["timepoints"] = "not-a-list"
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.fulfill(json=payload),
+    )
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert "invalid response" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
+
+
+def test_enhanced_timeout_is_the_five_second_deadline(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A request that never answers gives up inside the frozen deadline."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    started = time.monotonic()
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery-message')"
+        "?.textContent.includes('timed out')",
+        timeout=8000,
+    )
+    elapsed = time.monotonic() - started
+    assert 5.0 <= elapsed < 8.0
+    assert page.locator("#therapeutic-charts").is_hidden()
+    for route in held:
+        with contextlib.suppress(Exception):
+            route.abort()
+
+
+def test_enhanced_latches_the_rendered_dataset_version_even_when_empty(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A changed dataset is refused before exposure, including an empty view."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    rendered = page.locator("[data-therapeutics-detail]").get_attribute("data-dataset-version")
+    assert rendered == paired_snapshot.dataset_version
+
+    payload = _emptied(_data_payload(page, live_server))
+    payload["dataset_version"] = "9.9.9"
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.route(
+        "**/therapeutics/pairmab/data*",
+        lambda route: route.fulfill(json=payload),
+    )
+    page.reload(wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert paired_snapshot.dataset_version in message
+    assert "9.9.9" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
+
+
+def test_enhanced_retry_rearms_after_repeated_failures(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """Each activation is one retry, and the control re-arms after a failure."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    attempts: list[str] = []
+    failures = {"left": 2}
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request.url)
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            route.abort()
+            return
+        route.fallback()
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert len(attempts) == 1
+    assert page.locator("#therapeutic-retry").is_visible()
+
+    with page.expect_event("requestfailed"):
+        page.click("#therapeutic-retry")
+    assert len(attempts) == 2
+    assert page.locator("#therapeutic-retry").is_visible()
+
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert len(attempts) == 3
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def test_enhanced_superseded_response_never_replaces_a_newer_one(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A slow earlier response is ignored after a newer one has landed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    status = page.evaluate(
+        """async () => {
+            const realFetch = window.fetch.bind(window);
+            const base = await (await realFetch('/therapeutics/pairmab/data')).json();
+            const first = JSON.parse(JSON.stringify(base));
+            const second = JSON.parse(JSON.stringify(base));
+            second.state = 'empty';
+            second.observations = [];
+            for (const partition of ['exposed', 'naive']) {
+                second.panels.e3[partition] = {cohorts: 0, observations: []};
+            }
+            second.panels.kpi = {
+                trials: 0, exposed_cohorts: 0, patients_analyzed: 0,
+                naive_cohorts: second.panels.e3.baseline_enabled ? 0 : null,
+                exposed: [], naive: [],
+            };
+            second.panels.e2.trials = [];
+            second.panels.e4 = null;
+            second.panels.e5 = null;
+            second.panels.e6 = null;
+            second.panels.e7 = {cohorts: []};
+            second.focus = {entries: [], selected: null};
+            const module = await import('/assets/therapeutics/entry.js');
+            let calls = 0;
+            window.fetch = () => {
+                calls += 1;
+                if (calls === 1) {
+                    return new Promise((resolve) => {
+                        setTimeout(() => resolve(new Response(
+                            JSON.stringify(first),
+                            {status: 200, headers: {'content-type': 'application/json'}},
+                        )), 150);
+                    });
+                }
+                return Promise.resolve(new Response(
+                    JSON.stringify(second),
+                    {status: 200, headers: {'content-type': 'application/json'}},
+                ));
+            };
+            await Promise.all([module.load(), module.load()]);
+            return {
+                calls,
+                status: document.getElementById('charts-status')?.textContent ?? '',
+            };
+        }"""
+    )
+    assert status["calls"] == 2
+    assert "selects no cohort" in status["status"]
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+@pytest.mark.parametrize(
+    ("engine_name", "scheme"),
+    [("chromium", "light"), ("chromium", "dark"), ("webkit", "light"), ("webkit", "dark")],
+)
+def test_native_focus_controls_and_clear_measure_44px(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """Every represented dimension and Clear are named 44x44 CSS px targets."""
+    engine = browser if engine_name == "chromium" else request.getfixturevalue("webkit_browser")
+    page = phone_page_for(engine, playwright_session, open_page, engine_name, scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    for kind in ("trial", "product", "indication", "route", "year"):
+        form = page.locator(f"#focus-{kind}")
+        assert form.count() == 1
+        label = form.locator("label")
+        assert label.count() == 1 and label.inner_text().strip()
+        for selector in (f"#focus-value-{kind}", f"#focus-apply-{kind}"):
+            box = page.locator(selector).bounding_box()
+            assert box is not None
+            assert box["width"] >= MIN_TOUCH and box["height"] >= MIN_TOUCH, selector
+    clear = page.locator("#linked-focus-clear").bounding_box()
+    assert clear is not None
+    assert clear["width"] >= MIN_TOUCH and clear["height"] >= MIN_TOUCH
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [
+        ("desktop", "light"),
+        ("desktop", "dark"),
+        ("phone", "light"),
+        ("phone", "dark"),
+    ],
+)
+def test_enhanced_focus_and_clear_parity_across_profiles(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Focus/clear parity at the frozen desktop and 390px light/dark profiles."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, scheme, viewport=viewport)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    kpi = page.locator("#therapeutic-kpi").inner_text()
+    cohort_keys = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+            .map((row) => row.getAttribute('data-cohort-key'))"""
+    )
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert page.locator('[data-therapeutics-focus-match="none"]').count() > 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+    assert (
+        page.evaluate(
+            """() => [...document.querySelectorAll('#panel-e2 .cohort-row')]
+                .map((row) => row.getAttribute('data-cohort-key'))"""
+        )
+        == cohort_keys
+    )
+
+    # Repeating the same activation clears the token.
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+    page.select_option("#focus-value-product", "PR_0003")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+
+def test_enhanced_scatter_omits_a_missing_rate_instead_of_zeroing_it(
+    browser: Any, open_page: Any, live_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing rate is absent from the scatter and stays absent through focus."""
+    first = make_row(
+        1,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0001",
+        indication="Category A",
+        x=1,
+        n=10,
+    )
+    second = make_row(
+        2,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0002",
+        indication="Category B",
+        x=2,
+        n=20,
+    )
+    missing = make_row(
+        3,
+        "Scattermab",
+        "PR_A",
+        "Brand A",
+        trial_id="CT0003",
+        indication="Category C",
+    )
+    missing.clinical["Number of Patients analyzed for ADA"] = ""
+    missing.clinical["Number of ADA+ patients"] = ""
+    missing.derived["ada_n"] = None
+    missing.derived["ada_x"] = None
+    # Two rows carry an exact rate; the third has no rate at all.
+    first.derived["ada_rate_percent"] = 10
+    second.derived["ada_rate_percent"] = 10
+    value = Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(first, second, missing),
+        controlled_values={},
+        column_definitions={},
+    )
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/scattermab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#chart-e5 svg").is_visible()
+
+    def scatter_points() -> int:
+        return page.evaluate(
+            """() => [...document.querySelectorAll('#chart-e5 svg path')]
+                .filter((el) => {
+                    const box = el.getBoundingClientRect();
+                    return box.width > 1 && box.height > 1;
+                }).length"""
+        )
+
+    # Two observations carry a rate; the third is missing and contributes no
+    # symbol. A zero substitution would paint three points.
+    assert scatter_points() == 2
+    page.select_option("#focus-value-product", "PR_A")
+    page.click("#focus-apply-product")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert scatter_points() == 2
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert scatter_points() == 2
+
+
+# ---------------------------------------------------------------------------
+# Slice 6 rework: complete response validation, fallback focus, table-context
+# controls and persistent chart-mark details (comment 250 items 2-4)
+# ---------------------------------------------------------------------------
+
+
+def _mutate_trial(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e1"]
+
+
+def _mutate_source(payload: dict[str, Any]) -> None:
+    del payload["observations"][0]["source"]
+
+
+def _mutate_observation_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["identity"] = "unexpected"
+
+
+def _mutate_nab_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["nab"]["state"] = "bogus"
+
+
+def _mutate_rate_type(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["rate_pct"] = "12.5"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_mutate_trial, _mutate_source, _mutate_observation_key, _mutate_nab_state, _mutate_rate_type],
+    ids=[
+        "missing-e1",
+        "missing-source",
+        "extra-observation-key",
+        "invalid-nab-state",
+        "wrong-rate-type",
+    ],
+)
+def test_enhanced_validates_the_complete_response_before_exposing_it(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """An incomplete or noncanonical success body becomes recovery, never state."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.fulfill(json=payload))
+    page.reload(wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false", timeout=8000
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#chart-detail").is_hidden()
+
+
+def test_enhanced_valid_response_remains_the_control(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The unmodified payload is still accepted and displayed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def test_native_focus_stays_available_when_the_enhanced_load_fails(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed initial request leaves the native focus form fully working."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert page.locator("#focus-trial").is_visible()
+
+    def forward(route: Any) -> None:
+        """Let the real native form redirect land, on the exact origin only."""
+        if route.request.method != "POST":
+            route.fallback()
+            return
+        response = route.fetch(max_redirects=0)
+        location = response.headers.get("location")
+        assert location
+        target = urljoin(live_server + "/", location)
+        assert is_exact_loopback(target, live_server), target
+        route.fulfill(status=response.status, headers={"location": target})
+
+    page.route("**/therapeutics/pairmab", forward)
+    page.select_option("#focus-value-trial", "CT0100")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-apply-trial")
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert page.locator("#panel-e4").is_visible()
+    marked = page.locator('[data-therapeutics-focus-match="true"]')
+    assert marked.count() > 0
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+
+    # Every rendered mark carries the state its own constituent references
+    # imply, checked against the server's independent focus membership rather
+    # than against the marks themselves. A failed enhanced load must not turn a
+    # real trial into "zero selected rows".
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind=trial&focus_value=CT0100"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        for ref in entry["observations"]
+    }
+    assert expected
+    mismatches = page.evaluate(
+        """(selected) => {
+            const chosen = new Set(selected);
+            const wrong = [];
+            for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+                const refs = (mark.getAttribute('data-focus-refs') || '')
+                    .split(',').filter((part) => part !== '').map(Number);
+                if (!refs.length) continue;
+                const hits = refs.filter((ref) => chosen.has(ref)).length;
+                const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+                const got = mark.getAttribute('data-therapeutics-focus-match');
+                if (got !== want) wrong.push({
+                    refs, want, got,
+                    text: (mark.textContent || '').trim().slice(0, 60),
+                });
+            }
+            return wrong;
+        }""",
+        sorted(expected),
+    )
+    assert mismatches == []
+
+
+@pytest.mark.parametrize("scope", ["e2", "e3", "e4", "e5", "e6", "e7"])
+def test_table_context_focus_controls_are_named_and_operable(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot, scope: str
+) -> None:
+    """Every applicable table carries its own named focus controls."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    group = page.locator(f'[data-focus-scope="{scope}"]')
+    if page.locator(f"#panel-{scope}").count() == 0:
+        # A conditional panel is only applicable when this view has its data.
+        assert group.count() == 0
+        return
+    assert group.count() == 1
+    forms = group.locator("form.focus-form")
+    assert forms.count() >= 1
+    for index in range(forms.count()):
+        form = forms.nth(index)
+        assert form.locator("label").inner_text().strip()
+        assert form.locator("select[name='focus_value']").count() == 1
+        assert form.locator("button[type='submit']").count() == 1
+    # The year control offers a genuine inclusive range.
+    assert group.locator("select option[value*='..']").count() >= 1
+    # Operating a table-context control focuses in place, without navigation.
+    url = page.url
+    first = forms.first
+    kind = first.locator("input[name='focus_kind']").input_value()
+    first.locator("button[type='submit']").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length > 0"
+    )
+    assert page.url == url
+    assert f"Focus: {kind} =" in page.locator("#linked-focus-status").inner_text()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [("desktop", "light"), ("desktop", "dark"), ("phone", "light"), ("phone", "dark")],
+)
+def test_chart_mark_details_match_the_accessible_tables(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Chart-mark details expose the same independently expected cohort facts."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, scheme, viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    assert page.locator("#chart-detail").is_hidden()
+    buttons = page.locator("#chart-selectors [data-chart-details]")
+    assert buttons.count() >= len(payload["observations"])
+    # Focus and details are distinct actions.
+    assert page.locator("#chart-selectors [data-focus-selector]").count() >= 1
+    # A composite focus mark lists every contributing cohort, so details remain
+    # selectable on the composite itself.
+    composite = page.evaluate(
+        """() => {
+            const item = [...document.querySelectorAll('#chart-selectors li')]
+                .find((li) => li.querySelector(
+                    '[data-focus-selector][data-focus-value="CT0100"]'));
+            if (!item) return null;
+            return [...item.querySelectorAll('[data-chart-details]')]
+                .map((button) => Number(button.getAttribute('data-chart-details')));
+        }"""
+    )
+    assert composite is not None
+    trial_refs = sorted(
+        next(
+            entry["observations"]
+            for entry in payload["focus"]["entries"]
+            if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        )
+    )
+    assert sorted(composite) == trial_refs
+    button = page.locator(
+        '#chart-selectors li:has([data-focus-selector][data-focus-value="CT0100"])'
+        f' [data-chart-details="{trial_refs[-1]}"]'
+    ).first
+    ref = int(button.get_attribute("data-chart-details"))
+    if profile == "phone":
+        button.tap()
+    else:
+        button.focus()
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_visible()
+    assert button.get_attribute("aria-expanded") == "true"
+    observation = next(item for item in payload["observations"] if item["source_index"] == ref)
+    body = page.locator("#chart-detail-body").inner_text()
+    assert "Wilson 95%" in body
+    assert f"{observation['x']} / {observation['n']}" in body
+    assert "Selected timepoint" in body
+    assert "Trial" in body and "Arm" in body
+    if observation["wilson95_pct"] is not None:
+        low, high = observation["wilson95_pct"]
+        assert f"{low:.2f}%" in body and f"{high:.2f}%" in body
+    source = page.locator("#chart-detail-source")
+    href = observation["source"]["href"]
+    if href is None:
+        assert source.is_hidden()
+    else:
+        assert source.get_attribute("href") == href
+    close = page.locator("#chart-detail-close")
+    assert close.is_visible()
+    box = close.bounding_box()
+    assert box is not None and box["width"] >= 44 and box["height"] >= 44
+    if profile == "phone":
+        close.tap()
+    else:
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_hidden()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a: accept every valid producer response and reject the complete
+# malformed nested-schema class before exposure (comment 254, findings 1-2)
+# ---------------------------------------------------------------------------
+
+
+def _naive_only_snapshot() -> Snapshot:
+    """One therapeutic-naive cohort and no exposed cohort of the same product."""
+    product = {
+        "Therapeutic ID": "PR_N1",
+        "Protein Modality": "Protein",
+        "Labelled as Biosimilar?": "No",
+        "Progeny of": "",
+    }
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=(
+            make_row(
+                1,
+                "Naivemab",
+                "PR_N1",
+                "Naive brand",
+                x=0,
+                n=18,
+                exposure="Therapeutic Naive",
+                therapeutic=product,
+            ),
+        ),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def naive_only_view(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The real producer view of a baseline-enabled, zero-exposed cohort.
+
+    The published aggregates reuse one group ID at a different level and again
+    at a different exposure: both are distinct identities in the frozen wire
+    shape, so both responses are valid.
+    """
+    value = _naive_only_snapshot()
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    published = PublishedAggregates(
+        diagnostics={
+            "missing_product_id": 0,
+            "unknown_product_id": 0,
+            "missing_or_mismatched_inn": 0,
+        },
+        groups={
+            "Naivemab": (
+                PublishedGroup("cohort", "SHARED", "exposed", 12.5, 100),
+                PublishedGroup("cohort", "SHARED", "naive", 3.0, 40),
+                PublishedGroup("trial", "SHARED", "exposed", 12.5, 100),
+                PublishedGroup("inn", "SHARED", "exposed", 12.5, 100),
+            )
+        },
+    )
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+def test_ready_naive_only_response_and_reused_e8_identities_are_accepted(
+    browser: Any, open_page: Any, live_server: str, naive_only_view: Snapshot
+) -> None:
+    """A real `state=ready` body with zero exposed cohorts still displays.
+
+    The same group ID appears at a different level and at a different exposure;
+    only an exact `(level, group_id, exposure)` triple is a duplicate.
+    """
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+    payload = page.request.get(f"{live_server}/therapeutics/naivemab/data?baseline=1").json()
+    assert payload["state"] == "ready"
+    assert payload["dataset_version"] == naive_only_view.dataset_version
+    assert payload["panels"]["e3"]["exposed"] == {"cohorts": 0, "observations": []}
+    assert payload["panels"]["e3"]["naive"]["cohorts"] == 1
+    assert payload["panels"]["kpi"]["naive_cohorts"] == 1
+    identities = [
+        (group["level"], group["group_id"], group["exposure"])
+        for group in payload["panels"]["e8"]["groups"]
+    ]
+    assert len(identities) == len(set(identities))
+    assert ("cohort", "SHARED", "exposed") in identities
+    assert ("cohort", "SHARED", "naive") in identities
+    assert ("trial", "SHARED", "exposed") in identities
+
+
+def test_genuine_empty_producer_view_is_accepted(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The producer's own empty state is a valid response, not recovery."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab?year_from=2010&year_to=2011", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?year_from=2010&year_to=2011"
+    ).json()
+    assert payload["state"] == "empty"
+    assert payload["observations"] == []
+    assert payload["panels"]["e3"]["exposed"]["cohorts"] == 0
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+def _reload_with_payload(page: Any, live_server: str, payload: dict[str, Any]) -> None:
+    """Serve exactly this success body and reload the real detail page."""
+    page.unroute("**/therapeutics/*/data*")
+    page.route("**/therapeutics/*/data*", lambda route: route.fulfill(json=payload))
+    page.goto(page.url, wait_until="load")
+
+
+def _assert_rejected(page: Any) -> None:
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false",
+        timeout=8000,
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#chart-detail").is_hidden()
+
+
+def _first_relation(payload: dict[str, Any]) -> dict[str, Any]:
+    for product in payload["panels"]["e1"]["products"]:
+        if product["related"]:
+            return product["related"][0]
+    raise AssertionError("the paired fixture carries no product relation to mutate")
+
+
+def _drop_e1_species(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e1"]["products"][0]["species"]
+
+
+def _extra_e1_product_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e1"]["products"][0]["trade_name"] = "Unexpected"
+
+
+def _drop_relation_key(payload: dict[str, Any]) -> None:
+    del _first_relation(payload)["href"]
+
+
+def _invalid_relation_role(payload: dict[str, Any]) -> None:
+    _first_relation(payload)["role"] = "sibling"
+
+
+def _wrong_case_variant_type(payload: dict[str, Any]) -> None:
+    payload["panels"]["e1"]["case_variants"] = [{"field": 1, "values": ["brand"]}]
+
+
+def _drop_trial_year(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e2"]["trials"][0]["year"]
+
+
+def _extra_trial_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["trials"][0]["arms"] = []
+
+
+def _invalid_tier(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["tier"] = "pooled across everything"
+
+
+def _invalid_e3_tier(payload: dict[str, Any]) -> None:
+    payload["panels"]["e3"]["tier"] = "bogus"
+
+
+def _invalid_e5_tier(payload: dict[str, Any]) -> None:
+    if payload["panels"]["e5"] is None:
+        payload["panels"]["e5"] = {"tier": "bogus", "categories": []}
+    else:
+        payload["panels"]["e5"]["tier"] = "bogus"
+
+
+def _invalid_e6_tier(payload: dict[str, Any]) -> None:
+    assert payload["panels"]["e6"] is not None
+    payload["panels"]["e6"]["tier"] = "bogus"
+
+
+def _invalid_nab_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["nab"]["state"] = "maybe"
+
+
+def _invalid_assay_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["assay_state"] = "maybe"
+
+
+def _invalid_hypersensitivity_state(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["hypersensitivity"]["state"] = "maybe"
+
+
+def _short_cohort_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["cohort_key"] = payload["observations"][0]["cohort_key"][:2]
+
+
+def _null_indication(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["indication"] = None
+
+
+def _null_route(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["route"] = None
+
+
+def _short_wilson_bounds(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["wilson95_pct"] = [1.0]
+
+
+def _wrong_product_id_type(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["product_id"] = 7
+
+
+def _extra_observation_key(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["identity"] = "unexpected"
+
+
+def _missing_kpi_key(payload: dict[str, Any]) -> None:
+    del payload["panels"]["kpi"]["trials"]
+
+
+def _invalid_facet_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["controls"]["facets"][0]["key"] = "year"
+
+
+def _invalid_chip_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["controls"]["chips"] = [
+        {
+            "key": "sort",
+            "label": "Sorted",
+            "remove_href": "/therapeutics/pairmab",
+        }
+    ]
+
+
+def _non_string_query(payload: dict[str, Any]) -> None:
+    payload["query"]["comparison"] = 1
+
+
+def _invalid_focus_kind(payload: dict[str, Any]) -> None:
+    payload["focus"]["entries"] = [{"kind": "trial_id", "value": "CT0100", "observations": []}]
+
+
+def _wrong_focus_ref_type(payload: dict[str, Any]) -> None:
+    ref = payload["panels"]["e3"]["exposed"]["observations"][0]
+    payload["focus"]["entries"] = [{"kind": "trial", "value": "CT0100", "observations": [str(ref)]}]
+
+
+def _extra_focus_entry_key(payload: dict[str, Any]) -> None:
+    payload["focus"]["entries"][0]["count"] = 1
+
+
+def _extra_chip_key(payload: dict[str, Any]) -> None:
+    chips = payload["panels"]["controls"]["chips"]
+    if not chips:
+        chips.append({"key": "product", "label": "PR", "remove_href": "/therapeutics/pairmab"})
+    chips[0]["sort"] = "label"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _drop_e1_species,
+        _extra_e1_product_key,
+        _drop_relation_key,
+        _invalid_relation_role,
+        _wrong_case_variant_type,
+        _drop_trial_year,
+        _extra_trial_key,
+        _invalid_tier,
+        _invalid_e3_tier,
+        _invalid_e5_tier,
+        _invalid_e6_tier,
+        _invalid_nab_state,
+        _invalid_assay_state,
+        _invalid_hypersensitivity_state,
+        _short_cohort_key,
+        _null_indication,
+        _null_route,
+        _short_wilson_bounds,
+        _wrong_product_id_type,
+        _extra_observation_key,
+        _missing_kpi_key,
+        _invalid_facet_key,
+        _invalid_chip_key,
+        _non_string_query,
+        _invalid_focus_kind,
+        _wrong_focus_ref_type,
+        _extra_focus_entry_key,
+        _extra_chip_key,
+    ],
+    ids=[
+        "missing-e1-species",
+        "extra-e1-product-key",
+        "missing-relation-key",
+        "invalid-relation-role",
+        "wrong-case-variant-type",
+        "missing-trial-year",
+        "extra-trial-key",
+        "invalid-tier",
+        "invalid-e3-tier",
+        "invalid-e5-tier",
+        "invalid-e6-tier",
+        "invalid-nab-state",
+        "invalid-assay-state",
+        "invalid-hypersensitivity-state",
+        "short-cohort-key",
+        "null-indication",
+        "null-route",
+        "short-wilson-bounds",
+        "wrong-product-id-type",
+        "extra-observation-key",
+        "missing-kpi-key",
+        "invalid-facet-key",
+        "invalid-chip-key",
+        "non-string-query",
+        "invalid-focus-kind",
+        "wrong-focus-ref-type",
+        "extra-focus-entry-key",
+        "extra-chip-key",
+    ],
+)
+def test_enhanced_rejects_each_malformed_schema_variant(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """Every malformed nested variant becomes recovery, never enhanced state."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+
+
+def _duplicate_e8_identity(payload: dict[str, Any]) -> None:
+    groups = payload["panels"]["e8"]["groups"]
+    groups.append(json.loads(json.dumps(groups[0])))
+
+
+def _invalid_e8_level(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["level"] = "study"
+
+
+def _e8_diagnostics_missing_key(payload: dict[str, Any]) -> None:
+    del payload["panels"]["e8"]["diagnostics"]["missing_product_id"]
+
+
+def _e8_percent_type(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["percent"] = "12.5"
+
+
+def _extra_e8_group_key(payload: dict[str, Any]) -> None:
+    payload["panels"]["e8"]["groups"][0]["arm"] = "A1"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_invalid_e8_level, _e8_diagnostics_missing_key, _e8_percent_type, _extra_e8_group_key],
+    ids=["invalid-e8-level", "e8-diagnostics-key", "e8-percent-type", "extra-e8-group-key"],
+)
+def test_enhanced_rejects_a_malformed_e8_variant(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    naive_only_view: Snapshot,
+    mutate: Any,
+) -> None:
+    """The E8 diagnostics and group identities are validated, not trusted."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/naivemab/data?baseline=1").json()
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a (spec 005 revision 3): the browser validates structure only and
+# fails at the point of use when a rendered reference cannot be resolved.
+# ---------------------------------------------------------------------------
+
+
+def test_structurally_valid_unresolved_visible_reference_aborts_without_partial_results(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A well-typed missing target used by a visible panel never renders partially."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    needed = payload["panels"]["e3"]["exposed"]["observations"][0]
+    payload["observations"] = [
+        observation
+        for observation in payload["observations"]
+        if observation["source_index"] != needed
+    ]
+    _reload_with_payload(page, live_server, payload)
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false", timeout=8000
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    assert page.locator("#chart-selectors button").count() == 0
+    # The native page and its navigation stay complete.
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+
+    # A user-triggered Retry renders a valid response for the same request.
+    page.unroute("**/therapeutics/*/data*")
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    page.wait_for_selector("#chart-e3 svg", state="visible", timeout=8000)
+
+
+def test_enhanced_never_activates_an_unsafe_source_link(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A structurally valid but unsafe href is not activated in chart details."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    ref = payload["observations"][0]["source_index"]
+    for observation in payload["observations"]:
+        if observation["source_index"] == ref:
+            observation["source"]["href"] = "javascript:alert(1)"
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    button = page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first
+    button.click()
+    assert page.locator("#chart-detail").is_visible()
+    source = page.locator("#chart-detail-source")
+    assert source.is_hidden()
+    assert source.get_attribute("href") in (None, "")
+    assert page.locator('#chart-detail a[href^="javascript:"]').count() == 0
+
+
+def _edge_snapshot(rows: list[ProjectedRow]) -> Snapshot:
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit=PINNED_COMMIT,
+        rows=tuple(rows),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+@pytest.fixture
+def producer_nab_x_over_n(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """A real producer body whose NAb cells are parsed independently: x may exceed n."""
+    row = make_row(1, "Nabmab", "PR_NAB", "NAB brand", x=5, n=100)
+    row.clinical["Number of patients analyzed for nADA"] = "10"
+    row.clinical["Number of patients with nADAs"] = "12"
+    row.derived["nab_reporting"] = "reported"
+    value = _edge_snapshot([row])
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_producer_nab_x_greater_than_n_is_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_nab_x_over_n: Snapshot,
+    profile: str,
+) -> None:
+    """Independently parsed NAb cells are accepted even when x > n."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/nabmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/nabmab/data").json()
+    nab = payload["observations"][0]["nab"]
+    assert nab["state"] == "reported"
+    assert nab["x"] == 12 and nab["n"] == 10
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+@pytest.fixture
+def producer_missing_product(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One selected cohort whose product ID is missing, so its focus key is empty."""
+    row = make_row(1, "Orphanmab", "", "Unnamed brand", trial_id="CT0100", arm="A1")
+    value = _edge_snapshot([row])
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_missing_product_cohort_stays_visible_without_an_empty_focus_control(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_missing_product: Snapshot,
+    profile: str,
+) -> None:
+    """A missing product ID keeps its cohort visible but never offers an empty key."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/orphanmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/orphanmab/data").json()
+    empty = [
+        entry
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "product" and entry["value"] == ""
+    ]
+    assert empty and empty[0]["observations"] == [1]
+    # The affected cohort remains visible in the native tables.
+    assert page.locator('tr.e3-row[data-product=""]').count() >= 1
+    # No native or enhanced product control offers the empty key.
+    values = page.locator('select[id^="focus"] option').evaluate_all(
+        "(nodes) => nodes.map((node) => node.value)"
+    )
+    assert values and "" not in values
+    assert (
+        page.locator('#chart-selectors [data-focus-selector][data-focus-kind="product"]').count()
+        == 0
+    )
+    # Another applicable selector still works.
+    assert page.locator("#focus-value-trial").is_visible()
+    selector = page.locator('#chart-selectors [data-focus-selector][data-focus-kind="trial"]').first
+    assert selector.count() == 1
+    selector.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+
+
+@pytest.fixture
+def producer_unicode_e8(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Real E8 CSV whose same-level IDs differ only under UTF-16 ordering."""
+    import csv
+    import io
+
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    row = make_row(1, "Unimab", "PR_U", "Uni brand", trial_id="CT8000", arm="A1")
+    value = _edge_snapshot([row])
+
+    def source_row(group_id: str) -> dict[str, str]:
+        item = {
+            "Therapeutic Assessed for ADA ID": "PR_U",
+            "Therapeutic Assessed for ADA INN Name": "Unimab",
+            "Therapeutic Exposure Status": "Therapeutic Exposed",
+        }
+        for _, group_column, percent_column, count_column in PUBLISHED_LEVELS:
+            item[group_column] = group_id
+            item[percent_column] = "10"
+            item[count_column] = "50"
+        return item
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(PUBLISHED_FIELDS)
+    # U+E000 (BMP) sorts after U+1F48A only under UTF-16 code-unit order.
+    for group_id in ("\ue000", "\U0001f48a"):
+        writer.writerow([source_row(group_id).get(field, "") for field in PUBLISHED_FIELDS])
+    published = project_published_aggregates(value, buffer.getvalue().encode("utf-8"))
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+@pytest.mark.parametrize("profile", ["desktop", "phone"])
+def test_producer_unicode_code_point_order_is_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    producer_unicode_e8: Snapshot,
+    profile: str,
+) -> None:
+    """Code-point-ordered group IDs are accepted, not re-sorted as UTF-16 units."""
+    viewport = DESKTOP_VIEWPORT if profile == "desktop" else PHONE
+    page = page_for(browser, open_page, "light", viewport=viewport, has_touch=profile == "phone")
+    page.goto(f"{live_server}/therapeutics/unimab", wait_until="load")
+    _wait_enhanced(page)
+    payload = page.request.get(f"{live_server}/therapeutics/unimab/data").json()
+    groups = payload["panels"]["e8"]["groups"]
+    by_level: dict[str, list[str]] = {}
+    for group in groups:
+        by_level.setdefault(group["level"], []).append(group["group_id"])
+    for level_ids in by_level.values():
+        assert level_ids == sorted(level_ids), level_ids
+    assert groups[0]["group_id"] == "\ue000" and groups[1]["group_id"] == "\U0001f48a"
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a rework (owner option 1, comment 259): declared enums without
+# coercion, representation-only year/integer checks, sink-level source-link
+# safety, the empty product-form guard, and distinct real-producer acceptance
+# cases per finding class.
+# ---------------------------------------------------------------------------
+
+
+def _page_payload(page: Any, live_server: str) -> dict[str, Any]:
+    """The real success body for this page's own detail path and query."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(page.url)
+    response = page.request.get(
+        f"{live_server}{urlunsplit(('', '', parts.path + '/data', parts.query, ''))}"
+    )
+    assert response.ok
+    return response.json()
+
+
+def _set_year_strings(payload: dict[str, Any]) -> None:
+    payload["panels"]["e2"]["trials"][0]["year"] = "20xx"
+
+
+def _set_observation_start_year_text(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["start_year"] = "2020-01-01"
+
+
+def _set_observation_start_year_word(payload: dict[str, Any]) -> None:
+    payload["observations"][0]["start_year"] = "unknown"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [_set_year_strings, _set_observation_start_year_text, _set_observation_start_year_word],
+    ids=["trial-year-nonchronological", "start-year-date-text", "start-year-word"],
+)
+def test_structurally_valid_year_strings_do_not_cause_recovery(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """A `YearKey` is a declared string; only its own chronology is domain."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+    # The unmodified response remains a control in the same test.
+    page.unroute("**/therapeutics/*/data*")
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+def _coerced_impact_state(payload: dict[str, Any]) -> None:
+    state = payload["observations"][0]["pk_impact"]["state"]
+    payload["observations"][0]["pk_impact"]["state"] = [state]
+
+
+def _coerced_efficacy_impact_state(payload: dict[str, Any]) -> None:
+    state = payload["observations"][0]["efficacy_impact"]["state"]
+    payload["observations"][0]["efficacy_impact"]["state"] = [state]
+
+
+def _coerced_e4_mode(payload: dict[str, Any]) -> None:
+    payload["panels"]["e4"]["mode"] = [payload["panels"]["e4"]["mode"]]
+
+
+def _coerced_focus_entry_kind(payload: dict[str, Any]) -> None:
+    entries = payload["focus"]["entries"]
+    entries[0]["kind"] = [entries[0]["kind"]]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _coerced_impact_state,
+        _coerced_efficacy_impact_state,
+        _coerced_e4_mode,
+        _coerced_focus_entry_kind,
+    ],
+    ids=["impact-array-state", "efficacy-array-state", "e4-array-mode", "focus-array-kind"],
+)
+def test_declared_enum_fields_reject_a_coercible_wrong_wire_type(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mutate: Any,
+) -> None:
+    """A one-element array is not the declared string enum member."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+    assert page.locator("#panel-e1").is_visible()
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("#chart-e3 svg").count() == 0
+
+
+def test_selected_focus_kind_is_a_string_and_not_an_enum(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """The selected kind is string-typed; wrong wire types are rejected and any
+    string is accepted without a browser-imposed focus vocabulary."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    payload["focus"]["selected"] = {"kind": 7, "value": "CT0100"}
+    _reload_with_payload(page, live_server, payload)
+    _assert_rejected(page)
+    assert page.locator("#focus-apply-trial").is_visible()
+
+    payload = _data_payload(page, live_server)
+    payload["focus"]["selected"] = {"kind": "sector", "value": "oncology"}
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#chart-e3 svg").is_visible()
+
+
+def _source_href_variant(href: str) -> Any:
+    def mutate(payload: dict[str, Any]) -> None:
+        ref = payload["observations"][0]["source_index"]
+        for observation in payload["observations"]:
+            if observation["source_index"] == ref:
+                observation["source"]["href"] = href
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "//example.invalid/elsewhere",
+        "/\\example.invalid/elsewhere",
+        "https://example.invalid/elsewhere",
+        "https://clinicaltrials.gov.example.invalid/study/NCT01234567",
+        "javascript:alert(1)",
+        "data:text/html,<p>x</p>",
+    ],
+    ids=[
+        "protocol-relative",
+        "backslash-authority",
+        "off-registry-https",
+        "registry-lookalike-host",
+        "javascript-scheme",
+        "data-scheme",
+    ],
+)
+def test_source_link_sink_never_activates_an_off_registry_destination(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    href: str,
+) -> None:
+    """A parsed destination outside the accepted registries is not activated."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    _source_href_variant(href)(payload)
+    ref = payload["observations"][0]["source_index"]
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first.click()
+    assert page.locator("#chart-detail").is_visible()
+    source = page.locator("#chart-detail-source")
+    assert source.is_hidden()
+    assert source.get_attribute("href") in (None, "")
+    assert page.locator("#chart-detail a[href]").count() == 0
+
+
+@pytest.mark.parametrize(
+    ("href", "expected"),
+    [
+        (
+            "https://clinicaltrials.gov/study/NCT01234567",
+            "https://clinicaltrials.gov/study/NCT01234567",
+        ),
+        (
+            "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23",
+            "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2004-001236-23",
+        ),
+        ("https://doi.org/10.1002/example", "https://doi.org/10.1002/example"),
+        ("/therapeutics/pairmab", "{origin}/therapeutics/pairmab"),
+    ],
+    ids=["clinicaltrials", "eu-register", "doi", "same-origin-path"],
+)
+def test_source_link_sink_activates_registry_and_same_origin_destinations(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    href: str,
+    expected: str,
+) -> None:
+    """A safe but noncanonical destination still activates; no recovery."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    _source_href_variant(href)(payload)
+    ref = payload["observations"][0]["source_index"]
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    page.locator(f'#chart-selectors [data-chart-details="{ref}"]').first.click()
+    source = page.locator("#chart-detail-source")
+    assert source.is_visible()
+    assert (source.get_attribute("href") or "").endswith(expected.format(origin=""))
+
+
+def _published_e8_view(
+    monkeypatch: pytest.MonkeyPatch,
+    groups: list[tuple[str, str, str]],
+) -> Snapshot:
+    """Serve a real E8 CSV projected by the producer for these exact groups."""
+    import csv
+    import io
+
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    value = _edge_snapshot(
+        [make_row(1, "Reusemab", "PR_R", "Reuse brand", trial_id="CT7000", arm="A1")]
+    )
+    by_level = {name: (column, percent, count) for name, column, percent, count in PUBLISHED_LEVELS}
+    exposure_text = {"exposed": "Therapeutic Exposed", "naive": "Therapeutic Naive"}
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(PUBLISHED_FIELDS)
+    for level, group_id, exposure in groups:
+        row = {
+            "Therapeutic Assessed for ADA ID": "PR_R",
+            "Therapeutic Assessed for ADA INN Name": "Reusemab",
+            "Therapeutic Exposure Status": exposure_text[exposure],
+        }
+        for name, (column, percent, count) in by_level.items():
+            row[column] = group_id if name == level else ""
+            row[percent] = "10" if name == level else ""
+            row[count] = "50" if name == level else ""
+        writer.writerow([row.get(field, "") for field in PUBLISHED_FIELDS])
+    published = project_published_aggregates(value, buffer.getvalue().encode("utf-8"))
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: value)
+    monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return value
+
+
+@pytest.fixture
+def producer_e8_reused_levels(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The same group ID reused at cohort and trial level."""
+    return _published_e8_view(
+        monkeypatch,
+        [("cohort", "SHARED", "exposed"), ("trial", "SHARED", "exposed")],
+    )
+
+
+@pytest.fixture
+def producer_e8_reused_exposures(monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """The same group ID reused across the exposed and naive partitions."""
+    return _published_e8_view(
+        monkeypatch,
+        [("cohort", "SHARED", "exposed"), ("cohort", "SHARED", "naive")],
+    )
+
+
+def _e8_identities(payload: dict[str, Any]) -> list[tuple[str, str, str]]:
+    return [
+        (group["level"], group["group_id"], group["exposure"])
+        for group in payload["panels"]["e8"]["groups"]
+    ]
+
+
+def test_producer_e8_identity_reuse_across_levels_is_accepted(
+    browser: Any, open_page: Any, live_server: str, producer_e8_reused_levels: Snapshot
+) -> None:
+    """The identity is the whole triple; a level reuse is not a duplicate."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/reusemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert _e8_identities(payload) == [
+        ("cohort", "SHARED", "exposed"),
+        ("trial", "SHARED", "exposed"),
+    ]
+
+
+def test_producer_e8_identity_reuse_across_exposures_is_accepted(
+    browser: Any, open_page: Any, live_server: str, producer_e8_reused_exposures: Snapshot
+) -> None:
+    """The identity includes exposure; exposed and naive reuse is valid."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/reusemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert _e8_identities(payload) == [
+        ("cohort", "SHARED", "exposed"),
+        ("cohort", "SHARED", "naive"),
+    ]
+
+
+def test_producer_naive_only_response_displays_without_recovery(
+    browser: Any, open_page: Any, live_server: str, naive_only_view: Snapshot
+) -> None:
+    """A genuinely naive-only ready view (zero exposed cohorts) is displayed."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.goto(f"{live_server}/therapeutics/naivemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    assert payload["state"] == "ready"
+    assert payload["panels"]["kpi"]["exposed_cohorts"] == 0
+    assert payload["panels"]["kpi"]["naive_cohorts"] == 1
+    assert page.locator("#kpi-naive-cohorts .kpi-value").inner_text() == "1"
+    assert page.locator("#chart-e3").is_visible()
+
+
+def test_missing_product_does_not_render_a_product_focus_form_without_scripting(
+    browser: Any, open_page: Any, live_server: str, producer_missing_product: Snapshot
+) -> None:
+    """The two product forms are guarded and another native selector works."""
+    page = page_for(
+        browser,
+        open_page,
+        "light",
+        viewport=PHONE,
+        has_touch=True,
+        java_script_enabled=False,
+    )
+    response = page.goto(f"{live_server}/therapeutics/orphanmab", wait_until="load")
+    assert response is not None and response.status == 200
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    assert page.locator('tr.e3-row[data-product=""]').count() >= 1
+    assert page.locator("#focus-value-trial").is_visible()
+    assert page.locator('#focus-value-trial option[value="CT0100"]').count() == 1
+    assert page.locator("#focus-apply-trial").is_visible()
+    assert page.locator("form#focus-trial").get_attribute("action") == "/therapeutics/orphanmab"
+    # A directly loaded native focus token marks its rows without scripting.
+    page.goto(
+        f"{live_server}/therapeutics/orphanmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    response = page.request.get(
+        f"{live_server}/therapeutics/orphanmab?focus_kind=trial&focus_value=CT0100"
+    )
+    assert response.ok
+    assert "Focus: trial = CT0100" in page.content()
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert page.locator("[data-therapeutics-enhanced]").count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a additive evidence (owner work order, comment 262 findings 1-4):
+# raw source rows projected by the real producer, served by the unmodified HTTP
+# route, with literal visible expectations and the named profile matrix.
+# The fixtures, helpers and tests above are unchanged.
+# ---------------------------------------------------------------------------
+
+AC8_PROFILES = ("desktop-chromium", "pixel7-chromium", "iphone-webkit")
+
+_RAW_CONTROLLED_FIELDS = ["Table", "Column Header", "Allowed Value", "Value Order"]
+_RAW_VARIABLES_FIELDS = ["Table", "Column Header", "Explanation"]
+
+
+def _raw_text_csv(fields: list[str], records: list[dict[str, str]]) -> bytes:
+    """Encode complete source records under an exact field header."""
+    import csv
+    import io
+
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(fields)
+    for record in records:
+        writer.writerow([record.get(field, "") for field in fields])
+    return buffer.getvalue().encode("utf-8")
+
+
+def _raw_therapeutic_row(
+    product_id: str, *, biosimilar: str = "No", progeny: str = ""
+) -> dict[str, str]:
+    """One complete therapeutics source row under the frozen allowlist."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS
+
+    values = dict.fromkeys(THERAPEUTIC_FIELDS, "")
+    values.update(
+        {
+            "Therapeutic ID": product_id,
+            "Protein Modality": "Protein",
+            "Labelled as Biosimilar?": biosimilar,
+            "Progeny of": progeny,
+        }
+    )
+    return values
+
+
+def _raw_clinical_row(
+    index: int,
+    inn: str,
+    product_id: str,
+    *,
+    trial: str,
+    arm: str,
+    x: int = 5,
+    n: int = 100,
+    route: str = "Subcutaneous",
+    target: str = "Anti-Testmab Antibodies",
+    exposure: str = "Therapeutic Exposed",
+    start: str = "2020-01-01",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """One complete clinical source row; only the input cells are set."""
+    values = dict.fromkeys(CLINICAL_FIELDS, "")
+    values.update(
+        {
+            "Trial ID": trial,
+            "Molecule Assessed for ADA INN Name": inn,
+            "Therapeutic Assessed for ADA Trade name": f"{inn} brand",
+            "Therapeutic Assessed for ADA ID": product_id,
+            "IDC Row identifier": f"{trial}_{arm}_{index:03d}",
+            "Immunogenicity testing": target,
+            "Therapeutic Exposure Status": exposure,
+            "Disease Indication Category": "Cancer and neoplasms",
+            "Therapeutic Route of Administration": route,
+            "Trial Start Date": start,
+            "Number of Patients analyzed for ADA": str(n),
+            "Number of ADA+ patients": str(x),
+        }
+    )
+    if extra:
+        values.update(extra)
+    return values
+
+
+def _raw_producer_snapshot(tmp_path: Path, clinical, therapeutic) -> Snapshot:
+    """Write raw source CSVs and project them with the real `load_snapshot`."""
+    from ida.data_v2 import THERAPEUTIC_FIELDS, load_snapshot
+    from ida.idc_manifest import V2_RUNTIME_FILES
+
+    payloads = {
+        "clinical_trials.csv": _raw_text_csv(CLINICAL_FIELDS, clinical),
+        "therapeutics.csv": _raw_text_csv(THERAPEUTIC_FIELDS, therapeutic),
+        "controlled_language.csv": _raw_text_csv(
+            _RAW_CONTROLLED_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Allowed Value": "CT0001",
+                    "Value Order": "1",
+                }
+            ],
+        ),
+        "variables_explained.csv": _raw_text_csv(
+            _RAW_VARIABLES_FIELDS,
+            [
+                {
+                    "Table": "clinical_trials",
+                    "Column Header": "Trial ID",
+                    "Explanation": "Trial identifier.",
+                }
+            ],
+        ),
+    }
+    for name, payload in payloads.items():
+        (tmp_path / name).write_bytes(payload)
+    digests = {
+        name: hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+        for name in V2_RUNTIME_FILES
+    }
+    return load_snapshot(tmp_path, expected_digests=digests)
+
+
+def _raw_published_view(
+    snapshot: Snapshot, inn: str, product_id: str, groups: list[tuple[str, str, str]]
+):
+    """Project the dedicated E8 source rows with the real producer."""
+    from ida.therapeutics import (
+        PUBLISHED_FIELDS,
+        PUBLISHED_LEVELS,
+        project_published_aggregates,
+    )
+
+    by_level = {name: (column, percent, count) for name, column, percent, count in PUBLISHED_LEVELS}
+    exposure_text = {"exposed": "Therapeutic Exposed", "naive": "Therapeutic Naive"}
+    records = []
+    for level, group_id, exposure in groups:
+        record = dict.fromkeys(PUBLISHED_FIELDS, "")
+        record["Therapeutic Assessed for ADA INN Name"] = inn
+        record["Therapeutic Assessed for ADA ID"] = product_id
+        record["Therapeutic Exposure Status"] = exposure_text[exposure]
+        column, percent, count = by_level[level]
+        record[column] = group_id
+        record[percent] = "10"
+        record[count] = "50"
+        records.append(record)
+    payload = _raw_text_csv(list(PUBLISHED_FIELDS), records)
+    return project_published_aggregates(snapshot, payload)
+
+
+def _serve_raw_ac8(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot: Snapshot,
+    *,
+    inn: str | None = None,
+    product_id: str | None = None,
+    groups: list[tuple[str, str, str]] | None = None,
+) -> Snapshot:
+    """Serve the raw-producer snapshot, with optional real-projected E8 groups."""
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: snapshot)
+    if groups is not None:
+        assert inn is not None and product_id is not None
+        published = _raw_published_view(snapshot, inn, product_id, groups)
+        monkeypatch.setattr(app_module, "_published_aggregates", lambda _snapshot: published)
+    return snapshot
+
+
+@pytest.fixture
+def ac8_nab_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with independently parsed nADA cells x=12 over n=10."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Nabsourcemab",
+            "PR_NS",
+            trial="CT1400",
+            arm="A1",
+            x=5,
+            n=100,
+            extra={
+                "Number of patients analyzed for nADA": "10",
+                "Number of patients with nADAs": "12",
+            },
+        )
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_NS")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def ac8_naive_only_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with only a therapeutic-naive cohort and reused E8 identities."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Naivesourcemab",
+            "PR_NV",
+            trial="CT1500",
+            arm="A1",
+            x=0,
+            n=18,
+            exposure="Therapeutic Naive",
+        )
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_NV")])
+    groups = [
+        (level, "SHARED", exposure)
+        for level in ("cohort", "trial", "product", "inn")
+        for exposure in ("exposed", "naive")
+    ]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Naivesourcemab",
+        product_id="PR_NV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_e8_levels_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose E8 group ID is reused at cohort and trial level."""
+    clinical = [
+        _raw_clinical_row(1, "Levelsourcemab", "PR_LV", trial="CT1600", arm="A1", x=6, n=60)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_LV")])
+    groups = [("cohort", "SHARED", "exposed"), ("trial", "SHARED", "exposed")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Levelsourcemab",
+        product_id="PR_LV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_e8_exposures_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose E8 group ID is reused across the two exposure partitions."""
+    clinical = [
+        _raw_clinical_row(1, "Exposuresourcemab", "PR_EV", trial="CT1700", arm="A1", x=7, n=70),
+        _raw_clinical_row(
+            2,
+            "Exposuresourcemab",
+            "PR_EV",
+            trial="CT1700",
+            arm="A1",
+            x=1,
+            n=20,
+            exposure="Therapeutic Naive",
+            start="2019-01-01",
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_EV")])
+    groups = [("cohort", "SHARED", "exposed"), ("cohort", "SHARED", "naive")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Exposuresourcemab",
+        product_id="PR_EV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_unicode_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with E8 group IDs that differ only in code-point order."""
+    clinical = [
+        _raw_clinical_row(1, "Unicodesourcemab", "PR_UV", trial="CT1800", arm="A1", x=8, n=80)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_UV")])
+    groups = [("cohort", "\ue000", "exposed"), ("cohort", "\U0001f48a", "exposed")]
+    return _serve_raw_ac8(
+        monkeypatch,
+        snapshot,
+        inn="Unicodesourcemab",
+        product_id="PR_UV",
+        groups=groups,
+    )
+
+
+@pytest.fixture
+def ac8_missing_product_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source with one visible cohort whose product ID is missing."""
+    clinical = [_raw_clinical_row(1, "Orphansourcemab", "", trial="CT0100", arm="A1", x=4, n=40)]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_UNUSED")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def ac8_empty_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose only cohort is excluded by a real year filter."""
+    clinical = [
+        _raw_clinical_row(1, "Emptysourcemab", "PR_ES", trial="CT1900", arm="A1", x=9, n=90)
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_ES")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+def _ac8_page(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    *,
+    scheme: str = "light",
+    java_script_enabled: bool = True,
+) -> Any:
+    """Open the named frozen profile: desktop Chromium, Pixel 7 or iPhone."""
+    extra = {"java_script_enabled": java_script_enabled}
+    if profile == "desktop-chromium":
+        return page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT, **extra)
+    if profile == "pixel7-chromium":
+        return phone_page_for(browser, playwright_session, open_page, "chromium", scheme, **extra)
+    assert profile == "iphone-webkit"
+    engine = request.getfixturevalue("webkit_browser")
+    return phone_page_for(engine, playwright_session, open_page, "webkit", scheme, **extra)
+
+
+def _visible_e8_rows(page: Any) -> list[tuple[str, str, str, str, str]]:
+    """The exactly rendered E8 table: level, group, exposure, percent, denominator.
+
+    The E8 panel sits in a collapsed `<details>`, so its cells have text but no
+    layout; `text_content()` reads exactly the rendered characters.
+    """
+    rows = []
+    for row in page.locator("#e8-groups tr.e8-group-row").all():
+        rows.append(
+            (
+                row.get_attribute("data-level") or "",
+                (row.locator('[data-label="Source group"]').text_content() or "").strip(),
+                (row.locator('[data-label="Exposure partition"]').text_content() or "").strip(),
+                (row.locator('[data-label="Published percent"]').text_content() or "").strip(),
+                (row.locator('[data-label="Source denominator"]').text_content() or "").strip(),
+            )
+        )
+    return rows
+
+
+def _forward_native_post_redirects(page: Any, live_server: str) -> list[str]:
+    """Fulfil a same-origin native form POST and forward only a same-origin redirect.
+
+    The shared loopback guard intentionally aborts every redirect, and Playwright
+    cannot fulfil a 3xx status. The server-issued `Location` is therefore turned
+    into a zero-delay HTML refresh to that exact target, which is requested
+    normally (and guarded). Both the POST target and the resolved redirect target
+    must be the exact loopback origin; anything else is not forwarded. The
+    returned list records each forwarded POST URL for the test to assert.
+    """
+    pattern = "**/therapeutics/*"
+    forwarded: list[str] = []
+
+    def handler(route: Any) -> None:
+        request = route.request
+        if request.method != "POST":
+            route.fallback()
+            return
+        assert is_exact_loopback(request.url, live_server)
+        response = route.fetch(max_redirects=0)
+        assert 300 <= response.status < 400
+        location = response.headers.get("location")
+        assert location
+        target = urljoin(request.url, location)
+        assert is_exact_loopback(target, live_server)
+        forwarded.append(request.url)
+        refreshed = target.replace("&", "&amp;")
+        route.fulfill(
+            status=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=(f'<!doctype html><meta http-equiv="refresh" content="0; url={refreshed}">'),
+        )
+
+    page.route(pattern, handler)
+    return forwarded
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_nab_x_over_n_renders_not_reported_cells(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_nab_source: Snapshot,
+    profile: str,
+) -> None:
+    """The visible NAb cell keeps the source-derived state and its own counts."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/nabsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    row = page.locator("#e7-cohorts tr.e7-cohort-row")
+    assert row.count() == 1
+    assert row.get_attribute("data-nab-state") == "not_reported"
+    cell = row.locator('td[data-label="NAb"]')
+    assert cell.get_attribute("data-nab-x") == "12"
+    assert cell.get_attribute("data-nab-n") == "10"
+    assert " ".join(cell.inner_text().split()) == ("Not reported nADA-positive 12 nADA analyzed 10")
+    assert page.locator(".nab-ratio").count() == 0
+    payload = _page_payload(page, live_server)
+    assert payload["observations"][0]["nab"]["state"] == "not_reported"
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_naive_only_view_renders_exact_e8_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_naive_only_source: Snapshot,
+    profile: str,
+) -> None:
+    """Zero exposed cohorts render, and every reused E8 identity is visible in order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/naivesourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#kpi-exposed-cohorts .kpi-value").inner_text() == "0"
+    assert page.locator("#kpi-naive-cohorts .kpi-value").inner_text() == "1"
+    assert page.locator("#e3-exposed-marks tbody tr").count() == 0
+    assert page.locator("#e3-naive-marks tbody tr").count() == 1
+    exposed_text = "Therapeutic exposed (published)"
+    naive_text = "Therapeutic-naive baseline (published)"
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", exposed_text, "10.00%", "50"),
+        ("cohort", "SHARED", naive_text, "10.00%", "50"),
+        ("trial", "SHARED", exposed_text, "10.00%", "50"),
+        ("trial", "SHARED", naive_text, "10.00%", "50"),
+        ("product", "SHARED", exposed_text, "10.00%", "50"),
+        ("product", "SHARED", naive_text, "10.00%", "50"),
+        ("inn", "SHARED", exposed_text, "10.00%", "50"),
+        ("inn", "SHARED", naive_text, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_e8_reuse_across_levels_renders_both_rows(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_levels_source: Snapshot,
+    profile: str,
+) -> None:
+    """A level reuse is one accepted response with two visible E8 rows."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/levelsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    exposed_text = "Therapeutic exposed (published)"
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", exposed_text, "10.00%", "50"),
+        ("trial", "SHARED", exposed_text, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_e8_reuse_across_exposures_renders_both_rows(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_exposures_source: Snapshot,
+    profile: str,
+) -> None:
+    """An exposure reuse is one accepted response with exposed before naive."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/exposuresourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert _visible_e8_rows(page) == [
+        ("cohort", "SHARED", "Therapeutic exposed (published)", "10.00%", "50"),
+        ("cohort", "SHARED", "Therapeutic-naive baseline (published)", "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_unicode_group_ids_render_in_code_point_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_unicode_source: Snapshot,
+    profile: str,
+) -> None:
+    """U+E000 sorts before U+1F48A, as the producer emits it."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/unicodesourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert [row[1] for row in _visible_e8_rows(page)] == ["\ue000", "\U0001f48a"]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_empty_view_renders_the_exact_empty_ui(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_empty_source: Snapshot,
+    profile: str,
+) -> None:
+    """A genuinely empty filtered view shows the exact empty state, not recovery."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(
+        f"{live_server}/therapeutics/emptysourcemab?year_from=2010&year_to=2011",
+        wait_until="load",
+    )
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-empty").inner_text() == ("No cohorts match these filters.")
+    assert page.locator("#therapeutic-ready").count() == 0
+    assert page.locator("#e3-exposed-marks tbody tr").count() == 0
+    assert page.locator("#chart-selectors button").count() == 0
+    assert page.locator("#kpi-exposed-cohorts .kpi-value").inner_text() == "0"
+    payload = _page_payload(page, live_server)
+    assert payload["state"] == "empty"
+    assert payload["observations"] == []
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_raw_source_missing_product_keeps_the_cohort_and_native_focus_works(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_missing_product_source: Snapshot,
+    profile: str,
+) -> None:
+    """The empty product key is never offered; a real native selector still applies."""
+    page = _ac8_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        java_script_enabled=False,
+    )
+    response = page.goto(f"{live_server}/therapeutics/orphansourcemab", wait_until="load")
+    assert response is not None and response.status == 200
+    _forward_native_post_redirects(page, live_server)
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    assert page.locator('tr.e3-row[data-product=""]').count() == 1
+    assert page.locator("#focus-value-trial").is_visible()
+    assert page.locator('#focus-value-trial option[value="CT0100"]').count() == 1
+    forwarded = _forward_native_post_redirects(page, live_server)
+    page.locator("#focus-value-trial").select_option("CT0100")
+    with page.expect_navigation(wait_until="load"):
+        page.locator("#focus-apply-trial").click()
+    assert len(forwarded) == 1 and forwarded[0].endswith("/therapeutics/orphansourcemab")
+    assert page.locator("#focus-value-trial").input_value() == "CT0100"
+    assert "Focus: trial = CT0100" in page.content()
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() >= 1
+    assert (
+        page.locator('tr.e3-row[data-product=""]').get_attribute("data-therapeutics-focus-match")
+        == "true"
+    )
+    assert page.locator("[data-therapeutics-enhanced]").count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Representation-only integers: well-typed values never trigger recovery, while
+# a reference actually needed for rendering still aborts (comment 262 finding 4).
+# These tests mutate a real success body in the browser only; they are isolated
+# browser response controls, labelled apart from the unmodified producer
+# controls above.
+# ---------------------------------------------------------------------------
+
+
+_INTEGER_MUTATIONS = [
+    ("negative-nab-n", lambda payload: payload["observations"][0]["nab"].__setitem__("n", -1)),
+    ("negative-nab-x", lambda payload: payload["observations"][0]["nab"].__setitem__("x", -3)),
+    ("negative-observation-n", lambda payload: payload["observations"][0].__setitem__("n", -5)),
+    ("negative-observation-x", lambda payload: payload["observations"][0].__setitem__("x", -2)),
+    (
+        "negative-kpi-count",
+        lambda payload: payload["panels"]["kpi"].__setitem__("exposed_cohorts", -1),
+    ),
+]
+
+
+@pytest.mark.parametrize("case,mutate", _INTEGER_MUTATIONS, ids=[c[0] for c in _INTEGER_MUTATIONS])
+def test_representation_only_integers_are_accepted(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    case: str,
+    mutate: Any,
+) -> None:
+    """Any declared integer is structurally valid, including a negative NAb count."""
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+def test_unused_observation_is_not_a_rendering_dependency(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """An extra well-typed observation that no panel references does not abort."""
+    page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    template = json.loads(json.dumps(payload["observations"][0]))
+    template["source_index"] = 99999
+    payload["observations"].append(template)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert page.locator('#chart-selectors [data-chart-details="99999"]').count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Slice 6a evidence delta (owner work order, comment 264 option 1): the real
+# E8 disclosure is actually opened and its cells are visible, the enhanced
+# missing-product path runs on every named profile, and the representation-only
+# integer/reference acceptance cases run under those same profiles. Additive
+# only: every fixture, helper and test above stays unchanged.
+# ---------------------------------------------------------------------------
+
+_E8_CELL_LABELS = (
+    "Level",
+    "Source group",
+    "Exposure partition",
+    "Published percent",
+    "Source denominator",
+)
+
+
+def _open_e8_disclosure(page: Any) -> None:
+    """Activate the real E8 disclosure and require the details element to open."""
+    panel = page.locator("#panel-e8")
+    assert panel.count() == 1
+    assert panel.get_attribute("open") is None, "E8 starts closed"
+    page.locator("#panel-e8 > summary#e8-heading").click()
+    page.wait_for_function("() => document.getElementById('panel-e8')?.open === true")
+    assert panel.get_attribute("open") is not None
+    assert page.locator("#e8-groups").is_visible()
+
+
+def _opened_e8_entries(page: Any) -> list[tuple[str, str, str, str, str]]:
+    """The visible, opened E8 table as complete level/group/exposure/pct/n rows."""
+    rows: list[tuple[str, str, str, str, str]] = []
+    for row in page.locator("#e8-groups tr.e8-group-row").all():
+        values: list[str] = []
+        for label in _E8_CELL_LABELS:
+            cell = row.locator(f'[data-label="{label}"]')
+            assert cell.count() == 1, f"E8 row has no single {label} cell"
+            assert cell.is_visible(), f"E8 {label} cell is not visible after opening"
+            values.append(" ".join((cell.inner_text() or "").split()))
+        rows.append((values[0], values[1], values[2], values[3], values[4]))
+    return rows
+
+
+_EXPOSED_E8_TEXT = "Therapeutic exposed (published)"
+_NAIVE_E8_TEXT = "Therapeutic-naive baseline (published)"
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_every_naive_only_entry(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_naive_only_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals all eight naive-only entries in order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/naivesourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("product", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("product", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+        ("inn", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("inn", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_both_level_reuse_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_levels_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals the complete reused-level entries."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/levelsourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("trial", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_both_exposure_reuse_entries(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_e8_exposures_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals exposed before naive, each complete."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/exposuresourcemab?baseline=1", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "SHARED", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "SHARED", _NAIVE_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_opened_e8_disclosure_shows_unicode_entries_in_code_point_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_unicode_source: Snapshot,
+    profile: str,
+) -> None:
+    """Opening the real disclosure reveals both Unicode entries with all cells."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/unicodesourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _open_e8_disclosure(page)
+    assert _opened_e8_entries(page) == [
+        ("cohort", "\ue000", _EXPOSED_E8_TEXT, "10.00%", "50"),
+        ("cohort", "\U0001f48a", _EXPOSED_E8_TEXT, "10.00%", "50"),
+    ]
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_real_missing_product_source_keeps_the_enhanced_cohort_and_another_focus(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_missing_product_source: Snapshot,
+    profile: str,
+) -> None:
+    """The enhanced path keeps the cohort, never offers the empty key, and focuses."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/orphansourcemab", wait_until="load")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    payload = _page_payload(page, live_server)
+    empty = [
+        entry
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "product" and entry["value"] == ""
+    ]
+    assert empty and empty[0]["observations"] == [1]
+    cohort = page.locator('#e3-exposed-marks tr.e3-row[data-product=""]')
+    assert cohort.count() == 1
+    assert cohort.is_visible()
+    # No native or enhanced product control offers the empty option.
+    assert page.locator("#focus-product").count() == 0
+    assert page.locator("#focus-e2-product").count() == 0
+    values = page.locator('select[id^="focus"] option').evaluate_all(
+        "(nodes) => nodes.map((node) => node.value)"
+    )
+    assert values and "" not in values
+    assert (
+        page.locator('#chart-selectors [data-focus-selector][data-focus-kind="product"]').count()
+        == 0
+    )
+    # Another applicable selector actually operates on that exact cohort.
+    selector = page.locator(
+        '#chart-selectors [data-focus-selector][data-focus-kind="trial"][data-focus-value="CT0100"]'
+    )
+    assert selector.count() == 1
+    selector.click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert cohort.get_attribute("data-therapeutics-focus-match") == "true"
+    assert page.locator("#linked-focus-status").inner_text().startswith("Focus: trial = CT0100")
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+@pytest.mark.parametrize(
+    "case,mutate", _INTEGER_MUTATIONS, ids=[case[0] for case in _INTEGER_MUTATIONS]
+)
+def test_representation_only_integers_are_accepted_on_each_named_profile(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    case: str,
+    mutate: Any,
+) -> None:
+    """Every declared integer representation applies without recovery per profile."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    mutate(payload)
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_nonpositive_unused_reference_is_structurally_accepted(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A nonpositive unused `Ref` is a declared integer, not a rendering dependency."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    payload = _data_payload(page, live_server)
+    payload["focus"]["entries"].append(
+        {"kind": "route", "value": "Unrepresented route", "observations": [-9]}
+    )
+    _reload_with_payload(page, live_server, payload)
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.locator("#therapeutic-charts").is_visible()
+    assert (
+        page.locator('[data-focus-selector][data-focus-value="Unrepresented route"]').count() == 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 3, slice 6b: fallback Clear/reapply, general year ranges and
+# disclosure state
+# ---------------------------------------------------------------------------
+
+
+def test_native_clear_and_reapply_when_the_initial_enhanced_load_fails(
+    browser: Any, open_page: Any, live_server: str, paired_snapshot: Snapshot
+) -> None:
+    """A failed initial load leaves Clear and reselection as real native actions."""
+    page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(
+        f"{live_server}/therapeutics/pairmab"
+        "?comparison=originator-only&focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+
+    # While the native page owns the document, Clear is a real native GET.
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url and "focus_value" not in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator("#filter-comparison-originator-only").is_checked()
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+
+    # Reselecting the very same trial after Clear applies it again, and the
+    # applied scientific filter/comparison mode survives the native round trip.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    assert "focus_kind=trial" in page.url and "focus_value=CT0100" in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+
+    # The exact selected marks must match the server's independent membership,
+    # not just the status label.
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data"
+        "?comparison=originator-only&focus_kind=trial&focus_value=CT0100"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == "trial" and entry["value"] == "CT0100"
+        for ref in entry["observations"]
+    }
+    assert expected
+    mismatches = page.evaluate(
+        """(selected) => {
+            const chosen = new Set(selected);
+            const wrong = [];
+            for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+                const refs = (mark.getAttribute('data-focus-refs') || '')
+                    .split(',').filter((part) => part !== '').map(Number);
+                if (!refs.length) continue;
+                const hits = refs.filter((ref) => chosen.has(ref)).length;
+                const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+                const got = mark.getAttribute('data-therapeutics-focus-match');
+                if (got !== want) wrong.push({ refs, want, got });
+            }
+            return wrong;
+        }""",
+        sorted(expected),
+    )
+    assert mismatches == []
+
+    # Once a validated enhanced view owns the page, Clear is transient and adds
+    # no history entry.
+    page.unroute("**/therapeutics/pairmab/data*")
+    page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    url = page.url
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.url == url
+
+
+@pytest.fixture
+def ac8_years_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Raw source whose cohorts start in 2010, 2020 and 2030."""
+    clinical = [
+        _raw_clinical_row(1, "Yearrangemab", "PR_YR", trial="CT2010", arm="A1", start="2010-01-01"),
+        _raw_clinical_row(2, "Yearrangemab", "PR_YR", trial="CT2020", arm="A2", start="2020-01-01"),
+        _raw_clinical_row(3, "Yearrangemab", "PR_YR", trial="CT2030", arm="A3", start="2030-01-01"),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_YR")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+def _year_marks(page: Any) -> dict[str, str | None]:
+    """The focus state of every rendered E2 cohort row, keyed by trial ID."""
+    states = page.evaluate(
+        """() => [...document.querySelectorAll('#panel-e2 tr.cohort-row')]
+            .map((row) => ({
+                key: row.getAttribute('data-cohort-key') || '',
+                mark: row.getAttribute('data-therapeutics-focus-match'),
+            }))"""
+    )
+    return {state["key"].split(" / ")[0]: state["mark"] for state in states}
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_general_inclusive_year_range_operates_in_enhanced_controls(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_years_source: Snapshot,
+    profile: str,
+) -> None:
+    """An arbitrary inclusive range focuses, shows zero matches and clears in place."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(f"{live_server}/therapeutics/yearrangemab?year_from=2000", wait_until="load")
+    _wait_enhanced(page)
+    url = page.url
+    kpi = page.locator("#therapeutic-kpi").inner_text()
+    assert page.locator("#filter-year-from").input_value() == "2000"
+
+    # The table-context control offers the same general range entry.
+    page.fill("#focus-range-e2-from", "2025")
+    page.fill("#focus-range-e2-to", "2035")
+    page.click("#focus-range-e2-apply")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+    )
+    assert page.url == url
+    assert "year = 2025..2035" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "true"}
+
+    # The global control takes an arbitrary inclusive 2015..2025 entry.
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    page.click("#focus-range-apply")
+    page.wait_for_function(
+        "() => (document.getElementById('linked-focus-status')?.textContent || '')"
+        ".includes('year = 2015..2025')"
+    )
+    assert page.url == url
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+    # A range with no visible match still selects the token, keeps totals and
+    # marks every visible row as a readable nonmatch.
+    page.fill("#focus-range-from", "1990")
+    page.fill("#focus-range-to", "1995")
+    page.click("#focus-range-apply")
+    page.wait_for_function(
+        "() => (document.getElementById('linked-focus-status')?.textContent || '')"
+        ".includes('0 selected rows')"
+    )
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "none"}
+    assert page.locator("#therapeutic-kpi").inner_text() == kpi
+
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.url == url
+    assert page.locator("#filter-year-from").input_value() == "2000"
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_general_year_range_round_trips_with_filters(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    ac8_years_source: Snapshot,
+    profile: str,
+) -> None:
+    """The no-script range helper feeds the native focus validation and keeps filters."""
+    page = _ac8_page(
+        request, playwright_session, browser, open_page, profile, java_script_enabled=False
+    )
+    _forward_native_post_redirects(page, live_server)
+    page.goto(f"{live_server}/therapeutics/yearrangemab?year_from=2000", wait_until="load")
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=2015\.\.2025"))
+    assert "focus_kind=year" in page.url and "focus_value=2015..2025" in page.url
+    assert "year_from=2000" in page.url
+    assert "Focus: year = 2015..2025" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+
+    # Clear is a real native navigation that drops the focus pair but keeps the
+    # scientific filter, and the same range can then be applied again.
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url
+    assert "year_from=2000" in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    page.fill("#focus-range-from", "2015")
+    page.fill("#focus-range-to", "2025")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=2015\.\.2025"))
+    assert "focus_value=2015..2025" in page.url
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "true", "CT2030": "none"}
+
+    # A range with no visible match is still a valid token and marks none.
+    page.fill("#focus-range-from", "1990")
+    page.fill("#focus-range-to", "1995")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#focus-range-apply")
+    page.wait_for_url(re.compile(r"focus_value=1990\.\.1995"))
+    assert "focus_value=1990..1995" in page.url
+    assert "Focus: year = 1990..1995" in page.locator("#linked-focus-status").inner_text()
+    assert _year_marks(page) == {"CT2010": "none", "CT2020": "none", "CT2030": "none"}
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_chart_detail_trigger_expanded_state_and_focus_restore(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Open/Close keeps aria-expanded truthful and returns focus to the trigger."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    page.goto(f"{live_server}/therapeutics/pairmab", wait_until="load")
+    _wait_enhanced(page)
+    button = page.locator("#chart-selectors [data-chart-details]").first
+    ref = button.get_attribute("data-chart-details")
+    assert ref is not None
+    if profile == "desktop-chromium":
+        button.focus()
+        page.keyboard.press("Enter")
+    else:
+        button.tap()
+    assert page.locator("#chart-detail").is_visible()
+    assert button.get_attribute("aria-expanded") == "true"
+    close = page.locator("#chart-detail-close")
+    if profile == "desktop-chromium":
+        page.keyboard.press("Enter")
+    else:
+        close.tap()
+    assert page.locator("#chart-detail").is_hidden()
+    assert button.get_attribute("aria-expanded") == "false"
+    restored = page.evaluate("""() => document.activeElement?.getAttribute('data-chart-details')""")
+    assert restored == ref
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 3, slice 6b rework: native focus ownership through recovery
+# ---------------------------------------------------------------------------
+
+MARK_STATE_JS = """
+    (selected) => {
+        const chosen = new Set(selected);
+        const wrong = [];
+        for (const mark of document.querySelectorAll('[data-focus-refs]')) {
+            const refs = (mark.getAttribute('data-focus-refs') || '')
+                .split(',').filter((part) => part !== '').map(Number);
+            if (!refs.length) continue;
+            const hits = refs.filter((ref) => chosen.has(ref)).length;
+            const want = hits === refs.length ? 'true' : hits === 0 ? 'none' : 'partial';
+            const got = mark.getAttribute('data-therapeutics-focus-match');
+            if (got !== want) wrong.push({ refs, want, got });
+        }
+        return wrong;
+    }
+"""
+
+
+def _versioned(snapshot: Snapshot, version: str) -> Snapshot:
+    """The same real rows under another dataset version."""
+    return Snapshot(
+        dataset_version=version,
+        source_commit=snapshot.source_commit,
+        rows=snapshot.rows,
+        controlled_values=snapshot.controlled_values,
+        column_definitions=snapshot.column_definitions,
+    )
+
+
+def _assert_marks_match_server(
+    page: Any, live_server: str, kind: str, value: str, suffix: str = ""
+) -> int:
+    """Every rendered mark must equal the server's independent membership."""
+    payload = page.request.get(
+        f"{live_server}/therapeutics/pairmab/data?focus_kind={kind}&focus_value={value}{suffix}"
+    ).json()
+    expected = {
+        ref
+        for entry in payload["focus"]["entries"]
+        if entry["kind"] == kind and entry["value"] == value
+        for ref in entry["observations"]
+    }
+    assert expected
+    assert page.evaluate(MARK_STATE_JS, sorted(expected)) == []
+    matching = page.locator('[data-therapeutics-focus-match="true"]').count()
+    return matching
+
+
+def _assert_native_focus_state(
+    page: Any, live_server: str, value: str, *, expected: int | None = None
+) -> int:
+    """Status, URL, hidden applied token and exact marks of a native focus page."""
+    assert "focus_kind=trial" in page.url and f"focus_value={value}" in page.url
+    assert f"Focus: trial = {value}" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").first.get_attribute("value") == "trial"
+    assert page.locator("input[name='focus_applied_value']").first.get_attribute("value") == value
+    matching = _assert_marks_match_server(page, live_server, "trial", value)
+    assert matching > 0
+    if expected is not None:
+        assert matching == expected
+    return matching
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_initial_loading(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """While the first data request is pending the native marks stay intact."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    assert page.locator("#therapeutic-charts").is_hidden()
+    matching = _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert matching == 41
+
+    # The pending request is discarded; a real failure keeps the same marks.
+    for route in held:
+        with contextlib.suppress(Exception):
+            route.abort()
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100")
+
+    # Clear is a real native navigation that reconciles the URL and the token.
+    before = page.evaluate("() => history.length")
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert page.evaluate("() => history.length") == before + 1
+    assert "focus_kind" not in page.url and "focus_value" not in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    assert "No focus selected" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_value']").count() == 0
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_a_failed_initial_load_and_reapply(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A failed first load leaves the server-rendered focus fully usable."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.route("**/therapeutics/pairmab/data*", lambda route: route.abort())
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?comparison=originator-only"
+        "&focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100")
+    assert "comparison=originator-only" in page.url
+
+    # Clear is native, then the same trial is re-applied through the real POST.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert "focus_kind" not in page.url
+    assert "comparison=originator-only" in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    _assert_native_focus_state(page, live_server, "CT0100")
+    assert "comparison=originator-only" in page.url
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_focus_marks_survive_retry_progress_failure_and_success(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Retry in progress, a failed retry and a successful retry keep the marks."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    attempts = {"count": 0}
+    release = {"value": False}
+    held: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        elif release["value"]:
+            route.continue_()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    history = page.evaluate("() => history.length")
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # Retry in progress: the request is pending, the native marks are not ours.
+    with page.expect_request(lambda req: "/data" in req.url):
+        page.click("#therapeutic-retry")
+    assert len(held) == 1
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert page.evaluate("() => history.length") == history
+    assert page.locator("#therapeutic-charts").is_hidden()
+
+    # A failed retry returns to recovery without touching the native marks.
+    with contextlib.suppress(Exception):
+        held.pop().abort()
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        " && document.getElementById('therapeutic-retry')?.getAttribute('aria-disabled') === null"
+    )
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # A successful retry exposes exactly the same membership from the payload.
+    release["value"] = True
+    with page.expect_request(lambda req: "/data" in req.url):
+        page.click("#therapeutic-retry")
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    assert page.evaluate("() => history.length") == history
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_dataset_rollover_preserves_native_focus_marks(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+) -> None:
+    """The version latch keeps the native focus the served document rendered."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    holder = {"snapshot": paired_snapshot}
+    newer = _versioned(paired_snapshot, "9.9.9")
+    requests = {"count": 0}
+    monkeypatch.setattr(app_module, "_verified_v2_snapshot", lambda: holder["snapshot"])
+
+    def handle(route: Any) -> None:
+        # The ordinary rollover: the first data request sees a newer dataset
+        # than the HTML document was rendered from. Later pages keep native
+        # ownership by failing their own enhanced load.
+        requests["count"] += 1
+        if requests["count"] == 1:
+            holder["snapshot"] = newer
+            route.fallback()
+        else:
+            route.abort()
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    assert (
+        page.locator("[data-therapeutics-detail]").get_attribute("data-dataset-version") == "1.0.0"
+    )
+    page.wait_for_function(
+        "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+    )
+    message = page.locator("#therapeutic-recovery-message").inner_text()
+    assert "1.0.0" in message and "9.9.9" in message
+    assert page.locator("#therapeutic-charts").is_hidden()
+    history = page.evaluate("() => history.length")
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    assert page.evaluate("() => history.length") == history
+
+    # Clear is a real native navigation, and reselecting restores the marks.
+    _forward_native_post_redirects(page, live_server)
+    with page.expect_navigation(wait_until="load"):
+        page.click("#linked-focus-clear")
+    assert page.evaluate("() => history.length") == history + 1
+    assert "focus_kind" not in page.url
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    with page.expect_navigation(wait_until="load"):
+        page.select_option("#focus-value-trial", "CT0100")
+        page.click("#focus-apply-trial")
+    page.wait_for_url(re.compile(r"focus_value=CT0100"))
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+    page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_same_dataset_version_keeps_native_focus_marks(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The unmodified control exposes the same membership without recovery."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.goto(
+        f"{live_server}/therapeutics/pairmab?focus_kind=trial&focus_value=CT0100",
+        wait_until="load",
+    )
+    _wait_enhanced(page)
+    assert page.locator("#therapeutic-recovery").is_hidden()
+    _assert_native_focus_state(page, live_server, "CT0100", expected=41)
+
+    # Once the validated enhanced view owns the page, Clear is transient.
+    history = page.evaluate("() => history.length")
+    page.click("#linked-focus-clear")
+    page.wait_for_function(
+        "() => document.querySelectorAll('[data-therapeutics-focus-match]').length === 0"
+    )
+    assert page.evaluate("() => history.length") == history
+    page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 274 finding 1):
+# real Clear and reapply while the initial request and a Retry request are
+# actually pending, and after a Retry fails. The cases above are read-only
+# controls and are not modified.
+# ---------------------------------------------------------------------------
+
+_FILTERED_FOCUS_FILTERS = (
+    "product=PR_0003&route=Subcutaneous&year_from=2020&year_to=2020&comparison=originator-only"
+)
+_FILTERED_FOCUS_SUFFIX = f"&{_FILTERED_FOCUS_FILTERS}"
+_FILTERED_FOCUS_DETAIL = f"/therapeutics/pairmab?{_FILTERED_FOCUS_FILTERS}"
+_FILTERED_FOCUS_URL = f"{_FILTERED_FOCUS_DETAIL}&focus_kind=trial&focus_value=CT0100"
+
+
+def _assert_filtered_applied_state(page: Any) -> None:
+    """The nondefault scientific filters and E4 mode survive a native action."""
+    assert (
+        page.locator("#therapeutic-filters input[name='applied']").get_attribute("value")
+        == _FILTERED_FOCUS_FILTERS
+    )
+    assert page.locator("#filter-product").input_value() == "PR_0003"
+    assert page.locator("#filter-route").input_value() == "Subcutaneous"
+    assert page.locator("#filter-year-from").input_value() == "2020"
+    assert page.locator("#filter-year-to").input_value() == "2020"
+    assert page.locator("#filter-comparison-originator-only").is_checked()
+    assert page.locator("#e4-mode").get_attribute("data-mode") == "originator-only"
+
+
+def _assert_filtered_native_focus(page: Any, live_server: str) -> int:
+    """Status, URL, hidden token and exact filtered membership of a focus page."""
+    assert page.url == f"{live_server}{_FILTERED_FOCUS_URL}"
+    assert "Focus: trial = CT0100" in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").first.get_attribute("value") == "trial"
+    assert (
+        page.locator("input[name='focus_applied_value']").first.get_attribute("value") == "CT0100"
+    )
+    _assert_filtered_applied_state(page)
+    matching = _assert_marks_match_server(
+        page, live_server, "trial", "CT0100", suffix=_FILTERED_FOCUS_SUFFIX
+    )
+    assert matching > 0
+    assert page.locator('[data-therapeutics-focus-match="true"]').count() > 0
+    return matching
+
+
+def _assert_filtered_native_clear(page: Any, live_server: str) -> None:
+    """The native Clear page has no focus token or mark but keeps the filters."""
+    assert page.url == f"{live_server}{_FILTERED_FOCUS_DETAIL}"
+    assert "No focus selected." in page.locator("#linked-focus-status").inner_text()
+    assert page.locator("input[name='focus_applied_kind']").count() == 0
+    assert page.locator("input[name='focus_applied_value']").count() == 0
+    assert page.locator("[data-therapeutics-focus-match]").count() == 0
+    _assert_filtered_applied_state(page)
+
+
+def _abort_held(held: list[Any]) -> None:
+    """Discard every still-held request, tolerating a navigation that ended it."""
+    while held:
+        with contextlib.suppress(Exception):
+            held.pop().abort()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_while_the_initial_data_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The action starts while the first /data request is genuinely pending."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        _assert_filtered_native_focus(page, live_server)
+        assert len(held) == 1
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        # A real Clear is a native GET while the initial request is still held.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert len(held) == 2
+        # Reapply is a real native POST while that document's request is held.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert len(held) == 3
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_while_a_user_retry_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Clear and reapply start while the user-triggered Retry request is held."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts = {"count": 0}
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        )
+        _assert_filtered_native_focus(page, live_server)
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        # Retry is pending: recovery is visible and the request has not failed.
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        assert page.locator("#therapeutic-recovery").is_visible()
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert len(held) == 1
+
+        # A real Clear starts in that pending state and navigates natively.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert len(held) == 2
+
+        # Reapply starts while the new document's initial request is held.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        assert len(held) == 3
+
+        # A successful enhanced load after the native reapply adds no history.
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _wait_enhanced(page)
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_clear_and_reapply_after_a_user_retry_has_failed(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A failed Retry returns to recovery; Clear and reapply remain native."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts = {"count": 0}
+
+    def handle(route: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            route.abort()
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+        )
+        _assert_filtered_native_focus(page, live_server)
+        history = page.evaluate("() => history.length")
+        _forward_native_post_redirects(page, live_server)
+
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert len(held) == 1
+        with contextlib.suppress(Exception):
+            held.pop().abort()
+        page.wait_for_function(
+            "() => document.getElementById('therapeutic-recovery')?.hidden === false"
+            " && document.getElementById('therapeutic-retry')"
+            "?.getAttribute('aria-disabled') === null"
+        )
+        assert page.evaluate("() => history.length") == history
+        _assert_filtered_native_focus(page, live_server)
+
+        # The failure state is the starting state of the real Clear.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 279): the two
+# Retry action boundaries are established independently of elapsed time and of
+# predicates that are already true after the first failure, and the rendered
+# marks are checked against identities derived from the frozen fixture instead
+# of from the served payload. The cases above stay read-only controls.
+# ---------------------------------------------------------------------------
+
+_LOAD_TIMEOUT_MS = 5000
+
+#: Test-local probe: records every window.setTimeout, whether it fired and
+#: whether it was cleared. The app's five-second load timeout is therefore an
+#: observable object, not an elapsed-time guess.
+_TIMEOUT_PROBE_JS = """
+    (() => {
+        const records = [];
+        window.__appTimers = records;
+        const nativeSetTimeout = window.setTimeout.bind(window);
+        const nativeClearTimeout = window.clearTimeout.bind(window);
+        window.setTimeout = function (handler, delay) {
+            const record = { delay: delay, fired: false, cleared: false, id: undefined };
+            const id = nativeSetTimeout(() => {
+                record.fired = true;
+                if (typeof handler === "function") handler();
+            }, delay);
+            record.id = id;
+            records.push(record);
+            return id;
+        };
+        window.clearTimeout = function (id) {
+            for (const record of records) {
+                if (record.id === id) record.cleared = true;
+            }
+            return nativeClearTimeout(id);
+        };
+    })();
+"""
+
+#: Test-local checker: every mark's state must equal the state derived from the
+#: independent expected identities, and every mark that must match must be
+#: visible in the rendered page.
+_MARK_IDENTITY_JS = """
+    ([selected, requiredVisible]) => {
+        const chosen = new Set(selected);
+        const required = new Set(requiredVisible);
+        const violations = [];
+        const trueSingles = new Set();
+        for (const mark of document.querySelectorAll("[data-focus-refs]")) {
+            const refs = (mark.getAttribute("data-focus-refs") || "")
+                .split(",")
+                .map((part) => part.trim())
+                .filter((part) => part !== "")
+                .map(Number);
+            if (!refs.length) continue;
+            const hits = refs.filter((ref) => chosen.has(ref)).length;
+            const want = hits === refs.length ? "true" : hits === 0 ? "none" : "partial";
+            const got = mark.getAttribute("data-therapeutics-focus-match");
+            if (got !== want) violations.push({ kind: "state", refs: refs, want: want, got: got });
+            if (want === "true") {
+                const style = window.getComputedStyle(mark);
+                const box = mark.getBoundingClientRect();
+                const visible = style.display !== "none" && style.visibility !== "hidden"
+                    && box.width > 0 && box.height > 0 && !mark.closest("[hidden]");
+                if (!visible) violations.push({ kind: "hidden", refs: refs, want: want, got: got });
+                if (refs.length === 1) trueSingles.add(refs[0]);
+            }
+        }
+        for (const ref of required) {
+            if (!trueSingles.has(ref)) violations.push({ kind: "missing", ref: ref });
+        }
+        return { violations: violations, trueSingles: Array.from(trueSingles) };
+    }
+"""
+
+
+def _fixture_focus_membership(snapshot: Snapshot) -> tuple[set[int], set[int]]:
+    """Filtered cohort and CT0100 focus refs derived from the frozen fixture.
+
+    The query is the nondefault one used by these cases: product `PR_0003`,
+    route `Subcutaneous`, trial year 2020 and originator-only mode. Nothing here
+    reads the served payload; the refs are the fixture rows' source indexes.
+    """
+    filtered = {
+        row.source_index
+        for row in snapshot.rows
+        if row.clinical.get("Therapeutic Assessed for ADA ID") == "PR_0003"
+        and row.clinical.get("Therapeutic Route of Administration") == "Subcutaneous"
+        and (row.clinical.get("Trial Start Date") or "").startswith("2020")
+        and row.clinical.get("Therapeutic Exposure Status") != "Therapeutic Naive"
+    }
+    focused = {
+        row.source_index
+        for row in snapshot.rows
+        if row.source_index in filtered and row.clinical.get("Trial ID") == "CT0100"
+    }
+    return filtered, focused
+
+
+def _open_mark_disclosures(page: Any) -> None:
+    """Open every collapsed disclosure that holds a mark, so visibility is real.
+
+    The E2 timepoint rows sit in a closed `<details>` by design; opening it is a
+    test action on the native page, not a product mutation, and makes the
+    visibility assertion about rendered content instead of hidden DOM.
+    """
+    page.evaluate(
+        """
+        () => {
+            for (const mark of document.querySelectorAll("[data-focus-refs]")) {
+                const details = mark.closest("details");
+                if (details && !details.open) details.open = true;
+            }
+        }
+        """
+    )
+
+
+def _mark_identity_violations(page: Any, expected: set[int]) -> list[dict[str, Any]]:
+    """Run the test-local checker for one expected identity set."""
+    result = page.evaluate(_MARK_IDENTITY_JS, [sorted(expected), sorted(expected)])
+    return result["violations"]
+
+
+def _assert_independent_mark_identities(page: Any, snapshot: Snapshot) -> None:
+    """Exact fixture-derived membership and visibility of the rendered marks."""
+    filtered, focused = _fixture_focus_membership(snapshot)
+    assert focused and focused <= filtered
+    _open_mark_disclosures(page)
+    result = page.evaluate(_MARK_IDENTITY_JS, [sorted(focused), sorted(focused)])
+    assert result["violations"] == []
+    assert sorted(result["trueSingles"]) == sorted(focused)
+    for ref in sorted(filtered):
+        cohort = page.locator(f'tr.cohort-row[data-ref="{ref}"]')
+        assert cohort.count() == 1, f"the fixture cohort {ref} is not rendered exactly once"
+        assert cohort.is_visible()
+        want = "true" if ref in focused else "none"
+        assert cohort.get_attribute("data-therapeutics-focus-match") == want
+    for ref in sorted(filtered - focused):
+        marks = page.locator(f'[data-focus-refs="{ref}"]')
+        assert marks.count() > 0, f"the nonmember {ref} has no rendered mark"
+        assert marks.first.get_attribute("data-therapeutics-focus-match") == "none"
+        assert marks.first.is_visible()
+        assert (
+            page.locator(f'[data-focus-refs="{ref}"][data-therapeutics-focus-match="true"]').count()
+            == 0
+        )
+
+
+def _wait_for_recovery_message(page: Any, message: str) -> None:
+    """Wait until the app itself rendered the exact recovery message."""
+    page.wait_for_function(
+        """(expected) => {
+            const region = document.getElementById("therapeutic-recovery");
+            const text = document.getElementById("therapeutic-recovery-message");
+            return region !== null && region.hidden === false
+                && text !== null && text.textContent === expected;
+        }""",
+        arg=message,
+    )
+
+
+def _wait_for_routes(page: Any, routes: list[Any], expected: int) -> None:
+    """Wait (by pumping page round-trips, not by a fixed sleep) for route handlers.
+
+    Playwright delivers the route callback just after the request event, so the
+    handler can lag the request by one dispatcher turn. Each evaluate is a
+    synchronisation point; the bounded loop keeps the test free of elapsed-time
+    sleeps.
+    """
+    for _ in range(200):
+        if len(routes) >= expected:
+            break
+        page.evaluate("() => 0")
+    assert len(routes) == expected
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_mark_identities_while_the_initial_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Fixture-derived marks stay exact while the first /data request is held."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_TIMEOUT_PROBE_JS)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_routes(page, held, 1)
+        timers = page.evaluate("() => window.__appTimers.slice()")
+        load_timers = [timer for timer in timers if timer["delay"] == _LOAD_TIMEOUT_MS]
+        assert len(load_timers) == 1
+        assert load_timers[0]["fired"] is False
+        assert load_timers[0]["cleared"] is False
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+
+        # A real native Clear starts while that first request is still held.
+        history = page.evaluate("() => history.length")
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        _wait_for_routes(page, held, 2)
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+        # A real native reapply lands the exact fixture identities again.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_mark_identities_at_the_outstanding_retry_boundary(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Clear starts while the user-triggered Retry request is outstanding."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_TIMEOUT_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+    data_responses: list[str] = []
+    data_failures: list[str] = []
+
+    def track_response(response: Any) -> None:
+        if "/therapeutics/pairmab/data" in response.url:
+            data_responses.append(response.url)
+
+    def track_failure(request: Any) -> None:
+        if "/therapeutics/pairmab/data" in request.url:
+            data_failures.append(request.url)
+
+    page.on("response", track_response)
+    page.on("requestfailed", track_failure)
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert len(attempts) == 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+
+        responses_before = len(data_responses)
+        failures_before = len(data_failures)
+        timers_before = page.evaluate("() => window.__appTimers.length")
+        history = page.evaluate("() => history.length")
+
+        # The user-triggered Retry is exactly the second /data request: the
+        # first one already answered, so only the click can add an attempt.
+        with page.expect_request(
+            lambda request: "/therapeutics/pairmab/data" in request.url
+        ) as seen:
+            page.click("#therapeutic-retry")
+        retry_request = seen.value
+        assert len(attempts) == 2
+        assert attempts[-1].url == retry_request.url
+        assert "product=PR_0003" in retry_request.url
+        assert "route=Subcutaneous" in retry_request.url
+        assert "comparison=originator-only" in retry_request.url
+        assert "focus_kind=trial" in retry_request.url and "focus_value=CT0100" in retry_request.url
+        assert retry_request.resource_type == "fetch"
+        assert retry_request.method == "GET"
+        _wait_for_routes(page, held, 1)
+
+        # Outstanding at the Clear boundary: no response, no failure/abort and
+        # no app timeout callback happened, and the recovery message is still
+        # the first failure's message.
+        assert len(data_responses) == responses_before
+        assert len(data_failures) == failures_before == 0
+        assert page.locator("#therapeutic-recovery-message").inner_text() == (
+            "The enhanced view could not load its data (HTTP 500)."
+        )
+        assert page.locator("#therapeutic-recovery").is_visible()
+        assert page.locator("#therapeutic-charts").is_hidden()
+        timers = page.evaluate("() => window.__appTimers.slice()")[timers_before:]
+        load_timers = [timer for timer in timers if timer["delay"] == _LOAD_TIMEOUT_MS]
+        assert len(load_timers) == 1
+        assert load_timers[0]["fired"] is False
+        assert load_timers[0]["cleared"] is False
+        assert page.evaluate("() => history.length") == history
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+
+        # A real native Clear starts in that exact outstanding state.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        _wait_for_routes(page, held, 2)
+
+        # A real native reapply lands the exact fixture identities again.
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+        _wait_for_routes(page, held, 3)
+
+        # The successful enhanced load after the native reapply adds no history.
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _wait_enhanced(page)
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_native_mark_identities_after_the_retry_failure_is_processed(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """A distinct app-processed Retry failure precedes the native Clear."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        elif len(attempts) == 2:
+            route.fulfill(status=503, body=b"retry failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        assert len(attempts) == 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        # The Retry gets its own, distinct failure body. Only the app processing
+        # the second request can turn HTTP 500 into HTTP 503 in the message.
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 503).")
+        assert len(attempts) == 2
+        assert page.locator("#therapeutic-recovery").is_visible()
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.evaluate("() => history.length") == history
+        assert len(held) == 0
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+
+        # Clear starts from the processed failure state and stays native.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_independent_mark_identities(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+def test_mark_identity_check_detects_missing_and_hidden_marks(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """Test-local evidence control, not a product defect.
+
+    Proves that the new fixture-derived checker rejects a missing expected
+    identity, a hidden expected mark and a nonmember treated as a member, and
+    that it returns to clean once the test-local mutations are reverted.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_routes(page, held, 1)
+        _assert_filtered_native_focus(page, live_server)
+        filtered, focused = _fixture_focus_membership(paired_snapshot)
+        assert focused and focused <= filtered
+        _open_mark_disclosures(page)
+        assert _mark_identity_violations(page, focused) == []
+
+        # A missing expected identity is reported: every mark that carries the
+        # expected ref is re-pointed at a foreign identity by the test, so no
+        # rendered mark identifies the expected row any more.
+        missing = sorted(focused)[0]
+        page.evaluate(
+            """(ref) => {
+                window.__savedFocusRefs = [];
+                for (const mark of document.querySelectorAll("[data-focus-refs]")) {
+                    const refs = (mark.getAttribute("data-focus-refs") || "")
+                        .split(",")
+                        .map((part) => Number(part.trim()));
+                    if (refs.includes(ref)) {
+                        window.__savedFocusRefs.push([mark, mark.getAttribute("data-focus-refs")]);
+                        mark.setAttribute("data-focus-refs", "99");
+                    }
+                }
+            }""",
+            missing,
+        )
+        assert any(
+            violation["kind"] == "missing" and violation["ref"] == missing
+            for violation in _mark_identity_violations(page, focused)
+        )
+        page.evaluate(
+            """() => {
+                while (window.__savedFocusRefs.length) {
+                    const [mark, value] = window.__savedFocusRefs.pop();
+                    mark.setAttribute("data-focus-refs", value);
+                }
+            }"""
+        )
+
+        # A hidden expected mark is reported.
+        page.evaluate(
+            """(ref) => {
+                for (const mark of document.querySelectorAll('[data-focus-refs="' + ref + '"]')) {
+                    mark.setAttribute("hidden", "");
+                }
+            }""",
+            missing,
+        )
+        hidden_violations = _mark_identity_violations(page, focused)
+        assert any(violation["kind"] == "hidden" for violation in hidden_violations)
+        page.evaluate(
+            """(ref) => {
+                for (const mark of document.querySelectorAll('[data-focus-refs="' + ref + '"]')) {
+                    mark.removeAttribute("hidden");
+                }
+            }""",
+            missing,
+        )
+
+        # A nonmember treated as a member is reported.
+        nonmember = sorted(filtered - focused)[0]
+        assert any(
+            violation["kind"] == "state"
+            for violation in _mark_identity_violations(page, focused | {nonmember})
+        )
+
+        # Reverted mutations leave the real state clean again.
+        assert _mark_identity_violations(page, focused) == []
+        _assert_independent_mark_identities(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 280 option 1):
+# (1) the outstanding-request state is captured at the actual native Clear
+# activation, not at an earlier round-trip, and a timeout-before-Clear
+# counterexample must fail that guard; (2) the expected marks are checked per
+# panel and cohort/mark identity instead of from the surviving DOM, with
+# test-local missing/hidden controls. The cases above stay read-only controls.
+# ---------------------------------------------------------------------------
+
+#: Test-local probe: records the app's load timer and every `/data` fetch, and
+#: captures the whole boundary state synchronously in a capture-phase click
+#: listener, i.e. at the native Clear activation itself. The record survives the
+#: navigation in `sessionStorage`, so nothing is inferred from a later round-trip.
+_ACTION_BOUNDARY_PROBE_JS = """
+    (() => {
+        const timers = [];
+        window.__appTimers = timers;
+        const nativeSetTimeout = window.setTimeout.bind(window);
+        const nativeClearTimeout = window.clearTimeout.bind(window);
+        window.setTimeout = function (handler, delay) {
+            const timer = { delay: delay, fired: false, cleared: false, id: undefined };
+            const id = nativeSetTimeout(() => {
+                timer.fired = true;
+                if (typeof handler === "function") handler();
+            }, delay);
+            timer.id = id;
+            timers.push(timer);
+            return id;
+        };
+        window.clearTimeout = function (id) {
+            for (const timer of timers) {
+                if (timer.id === id) timer.cleared = true;
+            }
+            return nativeClearTimeout(id);
+        };
+
+        const fetches = [];
+        window.__dataFetches = fetches;
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            let url = "";
+            try {
+                url = typeof input === "string" ? input : (input && input.url) || String(input);
+            } catch (error) {
+                url = "";
+            }
+            const fetchRecord = { url: url, state: "pending" };
+            if (url.indexOf("/therapeutics/pairmab/data") !== -1) fetches.push(fetchRecord);
+            let promise;
+            try {
+                promise = nativeFetch(input, init);
+            } catch (error) {
+                fetchRecord.state = "threw";
+                throw error;
+            }
+            promise.then(
+                () => { if (fetchRecord.state === "pending") fetchRecord.state = "completed"; },
+                (error) => {
+                    if (fetchRecord.state !== "pending") return;
+                    const name = error && error.name ? String(error.name) : "";
+                    fetchRecord.state = name === "AbortError" ? "aborted" : "failed";
+                }
+            );
+            return promise;
+        };
+
+        window.__readClearBoundary = function (link) {
+            const recovery = document.getElementById("therapeutic-recovery");
+            const message = document.getElementById("therapeutic-recovery-message");
+            const charts = document.getElementById("therapeutic-charts");
+            return {
+                href: link ? link.getAttribute("href") : null,
+                dataRequests: (window.__dataFetches || []).map(
+                    (item) => ({ url: item.url, state: item.state })
+                ),
+                loadTimers: (window.__appTimers || [])
+                    .filter((timer) => timer.delay === 5000)
+                    .map((timer) => ({ fired: timer.fired, cleared: timer.cleared })),
+                recoveryHidden: recovery ? recovery.hidden : null,
+                recoveryText: message ? message.textContent : null,
+                chartsHidden: charts ? charts.hidden : null,
+                historyLength: window.history.length,
+            };
+        };
+
+        document.addEventListener("click", (event) => {
+            const target = event.target;
+            if (!target || typeof target.closest !== "function") return;
+            const link = target.closest("#linked-focus-clear");
+            if (!link) return;
+            const boundary = window.__readClearBoundary(link);
+            boundary.phase = "activation";
+            window.__clearBoundary = boundary;
+            try {
+                window.sessionStorage.setItem("__clearBoundary", JSON.stringify(boundary));
+            } catch (error) {
+                window.__clearBoundaryError = String(error);
+            }
+        }, true);
+    })();
+"""
+
+
+def _read_boundary_state(page: Any) -> dict[str, Any]:
+    """Read the same boundary state the activation listener records, on demand."""
+    return page.evaluate(
+        "() => window.__readClearBoundary(document.getElementById('linked-focus-clear'))"
+    )
+
+
+def _activation_boundary(page: Any) -> dict[str, Any]:
+    """The record the capture-phase listener wrote at the actual Clear click."""
+    raw = page.evaluate("() => window.sessionStorage.getItem('__clearBoundary')")
+    assert raw, "the Clear activation did not record a boundary state"
+    record = json.loads(raw)
+    assert record.get("phase") == "activation"
+    return record
+
+
+def _clear_boundary_violations(
+    record: dict[str, Any],
+    *,
+    history_before: int,
+    request_states: list[str],
+    recovery_hidden: bool,
+    recovery_text: str | None,
+) -> list[str]:
+    """Every property a genuine outstanding state must have at the Clear click.
+
+    A record taken while the app had already timed out, answered, failed or
+    aborted the identified request yields a non-empty list, so the pending-state
+    cases cannot silently pass from a recovery state.
+    """
+    violations: list[str] = []
+    requests = record["dataRequests"]
+    if [item["state"] for item in requests] != request_states:
+        violations.append(
+            f"data request states {[item['state'] for item in requests]!r} "
+            f"!= {request_states!r} at the activation"
+        )
+    for item in requests:
+        for marker in (
+            "product=PR_0003",
+            "route=Subcutaneous",
+            "year_from=2020",
+            "year_to=2020",
+            "comparison=originator-only",
+            "focus_kind=trial",
+            "focus_value=CT0100",
+        ):
+            if marker not in item["url"]:
+                violations.append(f"request {item['url']!r} lacks {marker!r}")
+    href = record["href"] or ""
+    for marker in ("product=PR_0003", "route=Subcutaneous", "comparison=originator-only"):
+        if marker not in href:
+            violations.append(f"Clear target {href!r} lacks {marker!r}")
+    if "focus_kind" in href:
+        violations.append(f"Clear target {href!r} must not carry a focus selection")
+    timers = record["loadTimers"]
+    if not timers:
+        violations.append("no five-second load timer was recorded")
+    if any(timer["fired"] for timer in timers):
+        violations.append("the app load timeout fired before the Clear activation")
+    if timers and timers[-1]["cleared"]:
+        violations.append("the active load timer was cleared before the Clear activation")
+    if record["recoveryHidden"] != recovery_hidden:
+        violations.append(f"recovery hidden state is {record['recoveryHidden']!r}")
+    if record["recoveryText"] != recovery_text:
+        violations.append(
+            f"recovery text is {record['recoveryText']!r}, expected {recovery_text!r}"
+        )
+    if record["chartsHidden"] is not True:
+        violations.append("the enhanced charts are not hidden at the activation")
+    if record["historyLength"] != history_before:
+        violations.append(
+            f"history grew to {record['historyLength']} before the activation, "
+            f"expected {history_before}"
+        )
+    return violations
+
+
+def _expected_panel_marks(
+    snapshot: Snapshot,
+) -> list[tuple[str, str, str, tuple[int, ...], str]]:
+    """Expected mark per panel and cohort/mark identity for the filtered view.
+
+    The expectation is keyed by panel and identity and derived from the frozen
+    fixture: `filtered` are the source rows the nondefault query selects and
+    `focused` those of trial `CT0100`. Nothing here enumerates the served DOM or
+    the served payload, so a template regression that drops a single panel's
+    copy of the focused cohort (or hides one mark) is reported.
+    """
+    filtered, focused = _fixture_focus_membership(snapshot)
+    assert focused and focused <= filtered
+    assert len(filtered) == 3 and len(focused) == 1
+    member = next(iter(focused))
+    first, second = sorted(filtered - focused)
+    composite = tuple(sorted(filtered))
+    return [
+        # Applicable composites: the KPI section and its items carry all selected
+        # cohorts, so a single focused member makes them `partial`.
+        ("kpi", "section", "#therapeutic-kpi", composite, "partial"),
+        ("kpi", "trials", "#kpi-trials", composite, "partial"),
+        ("kpi", "exposed-cohorts", "#kpi-exposed-cohorts", composite, "partial"),
+        ("kpi", "patients-analyzed", "#kpi-patients-analyzed", composite, "partial"),
+        # E2 carries the focused cohort and both filtered nonmembers.
+        ("e2", "cohort-member", f'#panel-e2 tr.cohort-row[data-ref="{member}"]', (member,), "true"),
+        (
+            "e2",
+            "timepoint-member",
+            f'#panel-e2 tr.timepoint-row[data-ref="{member}"]',
+            (member,),
+            "true",
+        ),
+        (
+            "e2",
+            "cohort-nonmember",
+            f'#panel-e2 tr.cohort-row[data-ref="{first}"]',
+            (first,),
+            "none",
+        ),
+        (
+            "e2",
+            "timepoint-nonmember",
+            f'#panel-e2 tr.timepoint-row[data-ref="{first}"]',
+            (first,),
+            "none",
+        ),
+        (
+            "e2",
+            "cohort-second-nonmember",
+            f'#panel-e2 tr.cohort-row[data-ref="{second}"]',
+            (second,),
+            "none",
+        ),
+        (
+            "e2",
+            "timepoint-second-nonmember",
+            f'#panel-e2 tr.timepoint-row[data-ref="{second}"]',
+            (second,),
+            "none",
+        ),
+        # E3 has its own copy of the focus marks, independent of E2.
+        ("e3", "cohort-member", f'#panel-e3 tr.e3-row[data-ref="{member}"]', (member,), "true"),
+        ("e3", "cohort-nonmember", f'#panel-e3 tr.e3-row[data-ref="{first}"]', (first,), "none"),
+        (
+            "e3",
+            "cohort-second-nonmember",
+            f'#panel-e3 tr.e3-row[data-ref="{second}"]',
+            (second,),
+            "none",
+        ),
+        # E4 (originator-only) and E7 carry one filtered nonmember each.
+        (
+            "e4",
+            "originator-nonmember",
+            f'#panel-e4 tr.e4-originator-row[data-ref="{second}"]',
+            (second,),
+            "none",
+        ),
+        (
+            "e7",
+            "cohort-member",
+            f'#panel-e7 tr.e7-cohort-row[data-ref="{member}"]',
+            (member,),
+            "true",
+        ),
+        (
+            "e7",
+            "cohort-nonmember",
+            f'#panel-e7 tr.e7-cohort-row[data-ref="{first}"]',
+            (first,),
+            "none",
+        ),
+        (
+            "e7",
+            "cohort-second-nonmember",
+            f'#panel-e7 tr.e7-cohort-row[data-ref="{second}"]',
+            (second,),
+            "none",
+        ),
+    ]
+
+
+def _expected_panel_mark_violations(page: Any, snapshot: Snapshot) -> list[str]:
+    """Check the expected per-panel marks by their own selectors, not by DOM sweep."""
+    violations: list[str] = []
+    for panel, identity, selector, refs, state in _expected_panel_marks(snapshot):
+        mark = page.locator(selector)
+        count = mark.count()
+        if count != 1:
+            violations.append(f"{panel}/{identity}: expected exactly one {selector}, found {count}")
+            continue
+        actual_refs = tuple(
+            int(part)
+            for part in (mark.get_attribute("data-focus-refs") or "").split(",")
+            if part.strip()
+        )
+        if actual_refs != refs:
+            violations.append(f"{panel}/{identity}: focus refs {actual_refs} != {refs}")
+        got = mark.get_attribute("data-therapeutics-focus-match")
+        if got != state:
+            violations.append(f"{panel}/{identity}: focus state {got!r} != {state!r}")
+        if not mark.is_visible():
+            violations.append(f"{panel}/{identity}: {selector} is not visible")
+    return violations
+
+
+def _assert_expected_panel_marks(page: Any, snapshot: Snapshot) -> None:
+    """Require every expected per-panel mark to exist, be visible and carry its state."""
+    _open_mark_disclosures(page)
+    violations = _expected_panel_mark_violations(page, snapshot)
+    assert violations == [], "expected per-panel marks differ:\n" + "\n".join(violations)
+
+
+def _assert_filtered_enhanced_history_free(page: Any, history: int) -> None:
+    """A successful enhanced load after a native action adds no history entry."""
+    _wait_enhanced(page)
+    assert page.evaluate("() => history.length") == history
+    assert page.locator("#therapeutic-recovery").is_hidden()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_clear_boundary_and_panel_marks_while_the_initial_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The first /data request is outstanding at the actual Clear activation."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_routes(page, held, 1)
+        assert page.locator("#therapeutic-charts").is_hidden()
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+
+        history = page.evaluate("() => history.length")
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+
+        # The record was taken inside the click, before the navigation started.
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                request_states=["pending"],
+                recovery_hidden=True,
+                recovery_text="",
+            )
+            == []
+        )
+
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _wait_for_routes(page, held, 3)
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _assert_filtered_enhanced_history_free(page, history + 1)
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_clear_boundary_and_panel_marks_at_the_outstanding_retry(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The user-triggered Retry request is outstanding at the actual Clear activation."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        assert len(attempts) == 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+
+        with page.expect_request(
+            lambda request: "/therapeutics/pairmab/data" in request.url
+        ) as seen:
+            page.click("#therapeutic-retry")
+        retry_request = seen.value
+        assert len(attempts) == 2
+        assert attempts[-1].url == retry_request.url
+        assert retry_request.resource_type == "fetch" and retry_request.method == "GET"
+        _wait_for_routes(page, held, 1)
+
+        history = page.evaluate("() => history.length")
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                request_states=["completed", "pending"],
+                recovery_hidden=False,
+                recovery_text="The enhanced view could not load its data (HTTP 500).",
+            )
+            == []
+        )
+
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        _wait_for_routes(page, held, 2)
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _wait_for_routes(page, held, 3)
+
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _assert_filtered_enhanced_history_free(page, history + 1)
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_expected_panel_marks_through_the_processed_failed_retry(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """The per-panel marks hold through a Retry failure the app itself processed."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        elif len(attempts) == 2:
+            route.fulfill(status=503, body=b"retry failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        # Only processing the Retry's distinct body turns the message into HTTP 503.
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 503).")
+        assert len(attempts) == 2 and len(held) == 0
+        assert page.evaluate("() => history.length") == history
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _wait_for_routes(page, held, 2)
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _assert_filtered_enhanced_history_free(page, history + 1)
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("mode", ["initial-load", "retry"])
+def test_timeout_before_clear_fails_the_action_boundary_guard(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mode: str,
+) -> None:
+    """Test-local counterexample from comment 280, not a product defect.
+
+    The pre-Clear signal is clean, then the app's own five-second timer fires;
+    the same guard run at the actual Clear activation must report the timeout
+    instead of passing from the recovery state.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if mode == "retry" and len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        if mode == "retry":
+            _wait_for_recovery_message(
+                page, "The enhanced view could not load its data (HTTP 500)."
+            )
+            with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+                page.click("#therapeutic-retry")
+            _wait_for_routes(page, held, 1)
+        else:
+            _wait_for_routes(page, held, 1)
+
+        # The old, pre-round-trip observation is clean at this instant.
+        before = _read_boundary_state(page)
+        request_states = ["completed", "pending"] if mode == "retry" else ["pending"]
+        recovery_hidden = mode != "retry"
+        recovery_text = (
+            ""
+            if mode == "initial-load"
+            else ("The enhanced view could not load its data (HTTP 500).")
+        )
+        history = page.evaluate("() => history.length")
+        assert (
+            _clear_boundary_violations(
+                before,
+                history_before=history,
+                request_states=request_states,
+                recovery_hidden=recovery_hidden,
+                recovery_text=recovery_text,
+            )
+            == []
+        )
+
+        # Wait for the app's own timeout to fire (event, not a fixed sleep).
+        page.wait_for_function(
+            "() => (window.__appTimers || []).some("
+            "(timer) => timer.delay === 5000 && timer.fired === true)",
+            timeout=20000,
+        )
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+
+        record = _activation_boundary(page)
+        violations = _clear_boundary_violations(
+            record,
+            history_before=history,
+            request_states=["pending"],
+            recovery_hidden=True,
+            recovery_text="",
+        )
+        assert violations, "the timeout-before-Clear counterexample passed the guard"
+        assert any("timed out" in violation for violation in violations)
+        assert record["recoveryText"] == (
+            "The enhanced view could not load its data (The data request timed out.)."
+        )
+        # The interaction itself still reaches the native Clear page.
+        _assert_filtered_native_clear(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+def test_expected_panel_mark_check_detects_a_missing_e3_row_and_a_hidden_mark(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """Test-local sensitivity controls, not a product defect.
+
+    Removing only E3's focused copy (E2 intact) and, separately, hiding one
+    expected mark must both trip the per-panel assertion; reverting is clean.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    held: list[Any] = []
+    page.route("**/therapeutics/pairmab/data*", lambda route: held.append(route))
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_routes(page, held, 1)
+        filtered, focused = _fixture_focus_membership(paired_snapshot)
+        member = next(iter(focused))
+        _open_mark_disclosures(page)
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Drop only E3's focused row; its E2 counterpart stays rendered.
+        page.evaluate(
+            """(ref) => {
+                const row = document.querySelector(
+                    '#panel-e3 tr.e3-row[data-ref="' + ref + '"]'
+                );
+                window.__removedE3 = { row: row, parent: row.parentNode, next: row.nextSibling };
+                row.remove();
+            }""",
+            member,
+        )
+        assert page.locator(f'#panel-e2 tr.cohort-row[data-ref="{member}"]').count() == 1
+        missing = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any("e3/cohort-member" in violation for violation in missing)
+        assert not any("e2/cohort-member" in violation for violation in missing)
+        page.evaluate(
+            """() => {
+                const saved = window.__removedE3;
+                saved.parent.insertBefore(saved.row, saved.next);
+            }"""
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Hide one individual expected mark.
+        hidden_selector = f'#panel-e7 tr.e7-cohort-row[data-ref="{member}"]'
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.dataset.savedVisibility = mark.style.visibility;
+                mark.style.visibility = "hidden";
+            }""",
+            hidden_selector,
+        )
+        hidden = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any(
+            "e7/cohort-member" in violation and "not visible" in violation for violation in hidden
+        )
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.style.visibility = mark.dataset.savedVisibility || "";
+            }""",
+            hidden_selector,
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        assert page.locator(filtered and f'#panel-e3 tr.e3-row[data-ref="{member}"]').count() == 1
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6b additions-only evidence (owner work order, comment 282 option 1):
+# after the user activates Retry, every independently expected panel mark
+# (member, nonmember and applicable composite) and the server projection are
+# checked while the identified Retry request is still held, so a slow check may
+# not silently turn the journey into a timeout recovery. The timeout-before-
+# Clear sensitivity controls use exactly the per-mode guard arguments of each
+# clean positive journey, before and at the actual Clear activation, and
+# require the request timeout/abort boundary rule itself to trip. The cases
+# above stay read-only controls; these are test-local sensitivity controls, not
+# claims of a product defect.
+# ---------------------------------------------------------------------------
+
+#: Clean initial-load boundary: the first request is outstanding, recovery is
+#: hidden and the message element is empty.
+_INITIAL_LOAD_BOUNDARY: dict[str, Any] = {
+    "request_states": ["pending"],
+    "recovery_hidden": True,
+    "recovery_text": "",
+}
+
+#: Clean Retry boundary: the first request completed, the user-triggered Retry
+#: request is outstanding and the prior HTTP 500 recovery stays visible.
+_RETRY_BOUNDARY: dict[str, Any] = {
+    "request_states": ["completed", "pending"],
+    "recovery_hidden": False,
+    "recovery_text": "The enhanced view could not load its data (HTTP 500).",
+}
+
+#: The app's own message once its five-second load timer has aborted the request.
+_TIMEOUT_RECOVERY_TEXT = "The enhanced view could not load its data (The data request timed out.)."
+
+#: The boundary rule a clean journey must never trip before the Clear click.
+_TIMEOUT_VIOLATION = "the app load timeout fired before the Clear activation"
+
+
+def _boundary_expectations(mode: str) -> dict[str, Any]:
+    """The exact state-specific guard arguments of each clean positive journey."""
+    return dict(_RETRY_BOUNDARY if mode == "retry" else _INITIAL_LOAD_BOUNDARY)
+
+
+def _assert_outstanding_boundary(
+    page: Any,
+    mode: str,
+    *,
+    history_before: int,
+) -> dict[str, Any]:
+    """The identified request is still outstanding right now, not in recovery."""
+    boundary = _read_boundary_state(page)
+    violations = _clear_boundary_violations(
+        boundary,
+        history_before=history_before,
+        **_boundary_expectations(mode),
+    )
+    assert violations == [], "the boundary state changed while observing:\n" + "\n".join(violations)
+    return boundary
+
+
+@pytest.mark.parametrize("profile", AC8_PROFILES)
+def test_expected_panel_marks_while_the_retry_request_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    profile: str,
+) -> None:
+    """Expected panel marks and server projection hold during the held Retry."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile)
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        assert len(attempts) == 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        # The Retry click is exactly the second /data request and it is held.
+        with page.expect_request(
+            lambda request: "/therapeutics/pairmab/data" in request.url
+        ) as seen:
+            page.click("#therapeutic-retry")
+        retry_request = seen.value
+        assert len(attempts) == 2
+        assert attempts[-1].url == retry_request.url
+        for marker in (
+            "product=PR_0003",
+            "route=Subcutaneous",
+            "year_from=2020",
+            "year_to=2020",
+            "comparison=originator-only",
+            "focus_kind=trial",
+            "focus_value=CT0100",
+        ):
+            assert marker in retry_request.url
+        assert retry_request.resource_type == "fetch" and retry_request.method == "GET"
+        _wait_for_routes(page, held, 1)
+
+        # Outstanding before the mark round-trips, so the check starts in the
+        # pending Retry state and not in a recovery state.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+
+        # Every expected member, nonmember and composite mark by its own panel
+        # selector, plus the server's independent projection, while the
+        # identified Retry request remains held.
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+
+        # The mark checks did not let the app timeout silently take over: the
+        # identified request is still outstanding and no recovery was entered.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+        assert page.evaluate("() => history.length") == history
+
+        # A real native Clear, proved at the activation itself, then the real
+        # native reapply, each with URL/history/filter/mode parity.
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                **_RETRY_BOUNDARY,
+            )
+            == []
+        )
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_clear(page, live_server)
+        assert page.locator("[data-therapeutics-focus-match]").count() == 0
+        _wait_for_routes(page, held, 2)
+
+        history = page.evaluate("() => history.length")
+        with page.expect_navigation(wait_until="load"):
+            page.select_option("#focus-value-trial", "CT0100")
+            page.click("#focus-apply-trial")
+        page.wait_for_url(re.compile(r"focus_value=CT0100"))
+        assert page.evaluate("() => history.length") == history + 1
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+        _wait_for_routes(page, held, 3)
+
+        with contextlib.suppress(Exception):
+            held[-1].continue_()
+        _assert_filtered_enhanced_history_free(page, history + 1)
+        _assert_filtered_native_focus(page, live_server)
+        _assert_expected_panel_marks(page, paired_snapshot)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+def test_panel_mark_sensitivity_while_a_retry_is_pending(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+) -> None:
+    """Test-local sensitivity control, not a product defect.
+
+    The isolated E3 missing/hidden mark control runs while the user-triggered
+    Retry request is held: dropping only E3's focused copy (its E2 counterpart
+    stays rendered) and hiding one individual mark must each trip the per-panel
+    assertion, and the pending state must survive the control into the real
+    Clear activation.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        _wait_for_recovery_message(page, "The enhanced view could not load its data (HTTP 500).")
+        _forward_native_post_redirects(page, live_server)
+        history = page.evaluate("() => history.length")
+
+        with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+            page.click("#therapeutic-retry")
+        _wait_for_routes(page, held, 1)
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+
+        filtered, focused = _fixture_focus_membership(paired_snapshot)
+        member = next(iter(focused))
+        _open_mark_disclosures(page)
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Drop only E3's focused row; its E2 counterpart stays rendered.
+        page.evaluate(
+            """(ref) => {
+                const row = document.querySelector(
+                    '#panel-e3 tr.e3-row[data-ref="' + ref + '"]'
+                );
+                window.__removedE3 = { row: row, parent: row.parentNode, next: row.nextSibling };
+                row.remove();
+            }""",
+            member,
+        )
+        assert page.locator(f'#panel-e2 tr.cohort-row[data-ref="{member}"]').count() == 1
+        missing = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any("e3/cohort-member" in violation for violation in missing)
+        assert not any("e2/cohort-member" in violation for violation in missing)
+        page.evaluate(
+            """() => {
+                const saved = window.__removedE3;
+                saved.parent.insertBefore(saved.row, saved.next);
+            }"""
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+
+        # Hide one individual expected mark.
+        hidden_selector = f'#panel-e7 tr.e7-cohort-row[data-ref="{member}"]'
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.dataset.savedVisibility = mark.style.visibility;
+                mark.style.visibility = "hidden";
+            }""",
+            hidden_selector,
+        )
+        hidden = _expected_panel_mark_violations(page, paired_snapshot)
+        assert any(
+            "e7/cohort-member" in violation and "not visible" in violation for violation in hidden
+        )
+        page.evaluate(
+            """(selector) => {
+                const mark = document.querySelector(selector);
+                mark.style.visibility = mark.dataset.savedVisibility || "";
+            }""",
+            hidden_selector,
+        )
+        assert _expected_panel_mark_violations(page, paired_snapshot) == []
+        assert page.locator(f'#panel-e3 tr.e3-row[data-ref="{member}"]').count() == 1
+
+        # The sensitivity control never left the pending Retry state, and the
+        # real Clear activation still satisfies the same-state guard.
+        _assert_outstanding_boundary(page, "retry", history_before=history)
+        assert page.evaluate("() => history.length") == history
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+        record = _activation_boundary(page)
+        assert (
+            _clear_boundary_violations(
+                record,
+                history_before=history,
+                **_RETRY_BOUNDARY,
+            )
+            == []
+        )
+        _assert_filtered_native_clear(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+@pytest.mark.parametrize("mode", ["initial-load", "retry"])
+def test_timeout_before_clear_trips_the_state_specific_boundary_rule(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    paired_snapshot: Snapshot,
+    mode: str,
+) -> None:
+    """Test-local counterexample, not a product defect.
+
+    The clean guard is satisfied with exactly the arguments of the
+    corresponding positive journey, then the app's own five-second timer fires.
+    At the actual Clear activation the same arguments must now report the
+    request timeout/abort boundary itself (the fired timer and the aborted
+    request), not merely a recovery-text or state-configuration mismatch.
+    """
+    page = _ac8_page(request, playwright_session, browser, open_page, "desktop-chromium")
+    page.add_init_script(_ACTION_BOUNDARY_PROBE_JS)
+    held: list[Any] = []
+    attempts: list[Any] = []
+
+    def handle(route: Any) -> None:
+        attempts.append(route.request)
+        if mode == "retry" and len(attempts) == 1:
+            route.fulfill(status=500, body=b"first failure", headers={"content-type": "text/plain"})
+        else:
+            held.append(route)
+
+    page.route("**/therapeutics/pairmab/data*", handle)
+    try:
+        page.goto(f"{live_server}{_FILTERED_FOCUS_URL}", wait_until="load")
+        if mode == "retry":
+            _wait_for_recovery_message(
+                page, "The enhanced view could not load its data (HTTP 500)."
+            )
+            with page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url):
+                page.click("#therapeutic-retry")
+            _wait_for_routes(page, held, 1)
+        else:
+            _wait_for_routes(page, held, 1)
+
+        expectations = _boundary_expectations(mode)
+        history = page.evaluate("() => history.length")
+
+        # The clean state is accepted with the same arguments the positive
+        # journey uses for this mode.
+        before = _read_boundary_state(page)
+        assert (
+            _clear_boundary_violations(
+                before,
+                history_before=history,
+                **expectations,
+            )
+            == []
+        )
+
+        # Wait for the app's own timeout to fire (event, not a fixed sleep).
+        page.wait_for_function(
+            "() => (window.__appTimers || []).some("
+            "(timer) => timer.delay === 5000 && timer.fired === true)",
+            timeout=20000,
+        )
+        with (
+            page.expect_request(lambda request: "/therapeutics/pairmab/data" in request.url),
+            page.expect_navigation(wait_until="load"),
+        ):
+            page.click("#linked-focus-clear")
+
+        record = _activation_boundary(page)
+        violations = _clear_boundary_violations(
+            record,
+            history_before=history,
+            **expectations,
+        )
+        assert violations, f"the timed-out {mode} state passed the clean guard"
+        # The fired app timer is the actual timeout boundary rule.
+        assert _TIMEOUT_VIOLATION in violations
+        # The request itself crossed the abort boundary: it is no longer pending.
+        states_at_activation = [item["state"] for item in record["dataRequests"]]
+        assert states_at_activation[-1] == "aborted"
+        assert states_at_activation != expectations["request_states"]
+        assert any(
+            "data request states" in violation and "aborted" in violation
+            for violation in violations
+        )
+        assert record["recoveryText"] == _TIMEOUT_RECOVERY_TEXT
+        # The interaction itself still reaches the native Clear page.
+        _assert_filtered_native_clear(page, live_server)
+    finally:
+        _abort_held(held)
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c: chart preview and persistent-detail parity (comment 254 findings
+# 4 and 6). The oracle is this module's own raw source input and the frozen
+# Wilson definition, never the enhanced response the scenario exercises.
+# ---------------------------------------------------------------------------
+
+#: Literal source strings that look like markup on every chart surface.
+CHART_PARITY_TRADE_NAME = "Parity <b>brand</b>"
+CHART_PARITY_DETECTION = "Yes (<b>neutralising</b>)"
+CHART_PARITY_PK_TEXT = "Antibodies <b>reduced</b> exposure"
+CHART_PARITY_TIMEPOINT = "Day 28 (± 2 days)"
+CHART_PARITY_SOURCE_HREF = "https://clinicaltrials.gov/study/NCT00000001"
+
+
+def _wilson_text(x: int, n: int) -> str:
+    """The frozen two-sided 95% Wilson interval, derived from x and n here."""
+    import math
+
+    z = 1.959963984540054
+    p = x / n
+    denominator = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denominator
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+    return f"{(centre - half) * 100:.2f}%\u2013{(centre + half) * 100:.2f}%"
+
+
+def chart_parity_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Two exposed cohorts of one indication whose source cells carry every detail."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7001",
+            arm="A1",
+            x=12,
+            n=90,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A1 (<b>cohort</b>)",
+                "Trial Arm Timepoint Description": CHART_PARITY_TIMEPOINT,
+                "ADA detection assay used": "ELISA <b>screen</b>",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": CHART_PARITY_DETECTION,
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "ADA interpreted to impact PK": CHART_PARITY_PK_TEXT,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000001",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7002",
+            arm="A2",
+            x=4,
+            n=50,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A2 (<b>cohort</b>)",
+                "Trial Arm Timepoint Description": "Week 24",
+                "ADA detection assay used": "ELISA",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000002",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Paritymab",
+            "PR_P1",
+            trial="CT7003",
+            arm="A1",
+            x=7,
+            n=100,
+            extra={
+                "Therapeutic Assessed for ADA Trade name": CHART_PARITY_TRADE_NAME,
+                "Trial Arm Description": "A1",
+                "Trial Arm Timepoint Description": "Week 8",
+                "ADA detection assay used": "ELISA",
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000003",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_P1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_parity_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the dedicated chart-parity source rows through the real routes."""
+    return chart_parity_source(tmp_path, monkeypatch)
+
+
+def _tag_chart_marks(page: Any, selector: str) -> int:
+    """Tag the plotted marks of one chart in visual order and return the count."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            if (!chart) return 0;
+            const marks = [...chart.querySelectorAll('svg path')]
+                .filter((element) => {
+                    const box = element.getBoundingClientRect();
+                    return box.width > 2 && box.height > 2
+                        && box.width < 800 && box.height < 120;
+                })
+                .sort((left, right) => {
+                    const a = left.getBoundingClientRect();
+                    const b = right.getBoundingClientRect();
+                    return a.x - b.x || a.y - b.y;
+                });
+            marks.forEach((element, index) => {
+                element.setAttribute('data-parity-mark', String(index));
+            });
+            return marks.length;
+        }""",
+        selector,
+    )
+
+
+def _hover_chart_mark(page: Any, selector: str, index: int, needle: str) -> None:
+    """Hover one tagged mark and wait for its own tooltip text."""
+    page.locator(selector).scroll_into_view_if_needed()
+    assert _point_at(page, selector, index)
+    try:
+        page.wait_for_function(
+            "([selector, needle]) => (document.querySelector(selector)?.textContent || '')"
+            ".includes(needle)",
+            arg=[selector, needle],
+            timeout=8000,
+        )
+    except Exception:
+        print("PREVIEW", selector, page.locator(selector).text_content()[:1200])
+        print(
+            "POINT",
+            page.evaluate(
+                "() => ({x: window.scrollX, y: window.scrollY, w: innerWidth, h: innerHeight})"
+            ),
+        )
+        raise
+
+
+def _point_at(page: Any, selector: str, index: int) -> bool:
+    """Move the pointer to the centre of one tagged mark, if it is reachable."""
+    point = page.evaluate(
+        """([selector, index]) => {
+            const element = document.querySelector(
+                selector + ' [data-parity-mark="' + index + '"]');
+            if (!element) return null;
+            const box = element.getBoundingClientRect();
+            const x = box.x + box.width / 2;
+            const y = box.y + box.height / 2;
+            if (x < 1 || y < 1 || x > window.innerWidth - 1 || y > window.innerHeight - 1) {
+                return null;
+            }
+            return { x, y };
+        }""",
+        [selector, index],
+    )
+    if point is None:
+        return False
+    page.mouse.move(point["x"], point["y"])
+    return True
+
+
+def _hover_chart_mark_with(page: Any, selector: str, count: int, needle: str) -> int:
+    """Hover each tagged mark until the tooltip names `needle`; return its index."""
+    page.wait_for_selector(f"{selector} svg", state="visible", timeout=8000)
+    page.locator(selector).scroll_into_view_if_needed()
+    assert count > 0, f"no plotted mark was found in {selector}"
+    for index in range(count):
+        if not _point_at(page, selector, index):
+            continue
+        try:
+            page.wait_for_function(
+                "([selector, needle]) => (document.querySelector(selector)?.textContent || '')"
+                ".includes(needle)",
+                arg=[selector, needle],
+                timeout=2000,
+            )
+            return index
+        except Exception:
+            continue
+    raise AssertionError(f"no hovered mark in {selector} exposed {needle!r}")
+
+
+def _assert_literal_markup(page: Any, surface: str) -> None:
+    """A markup-like source string stays literal text on a chart surface."""
+    text = page.locator(surface).text_content() or ""
+    assert "<b>" in text and "</b>" in text, text
+    assert page.locator(f"{surface} b").count() == 0
+    assert page.locator(f"{surface} script").count() == 0
+
+
+def _assert_chart_surface_fits(page: Any, label: str) -> None:
+    """The page never scrolls sideways and the new detail region fits the viewport."""
+    report = layout(page)
+    assert report["document"] <= report["viewport"], f"{label}: {report['offenders']}"
+    assert report["offenders"] == [], f"{label}: {report['offenders']}"
+    fits = page.evaluate(
+        """() => {
+            const element = document.querySelector('#chart-detail');
+            const box = element.getBoundingClientRect();
+            return {
+                left: box.left,
+                right: box.right,
+                scroll: element.scrollWidth,
+                client: element.clientWidth,
+                viewport: window.innerWidth,
+            };
+        }"""
+    )
+    assert fits["left"] >= -0.5 and fits["right"] <= fits["viewport"] + 0.5, fits
+    assert fits["scroll"] <= fits["client"] + 1, fits
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e3_bar_hover_preview_matches_the_accessible_table(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: an actual E3 hover exposes the table's cohort facts, literally."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.locator("#therapeutic-recovery").is_hidden()
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        # E3 lists the exposed cohorts in E2 order: the first bar is row 1.
+        _hover_chart_mark(page, "#chart-e3", 0, "12 / 90")
+
+        preview = page.locator("#chart-e3").text_content() or ""
+        assert "Parity <b>brand</b>: 12/90 (13.33%)" in preview
+        assert "Trial: CT7001" in preview
+        assert "Arm: A1" in preview
+        assert f"Selected timepoint: {CHART_PARITY_TIMEPOINT}" in preview
+        assert "ADA x / n: 12 / 90" in preview
+        assert "ADA frequency at a timepoint: 13.33%" in preview
+        assert f"Wilson 95%: {_wilson_text(12, 90)}" in preview
+        assert "Assay reporting: reported" in preview
+        assert "NAb reporting: reported" in preview
+        assert "NAb x / n: 6 / 40" in preview
+        assert "NAb source percentage: 15.00%" in preview
+        assert f"NAb detection: {CHART_PARITY_DETECTION}" in preview
+        assert "ADA titer reporting: reported" in preview
+        assert "ADA titer denominator: 12" in preview
+        assert "ADA titer average: <10" in preview
+        assert "PK impact classification: Inconclusive" in preview
+        assert f"PK impact source text: {CHART_PARITY_PK_TEXT}" in preview
+        assert f"Source link: {CHART_PARITY_SOURCE_HREF}" in preview
+        # The same facts are rendered by the native accessible table.
+        native = page.locator("#panel-e2").inner_text()
+        assert "12" in native and "90" in native and CHART_PARITY_TIMEPOINT in native
+        _assert_literal_markup(page, "#chart-e3")
+        _assert_chart_surface_fits(page, f"E3 hover preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_scatter_hover_preview_and_composite_contributors(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: an actual scatter hover and the composite list its cohorts."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        marks = _tag_chart_marks(page, "#chart-e5")
+        index = _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        assert index >= 0
+
+        preview = page.locator("#chart-e5").text_content() or ""
+        assert "Parity <b>brand</b>: 12/90 (13.33%)" in preview
+        assert "Trial: CT7001" in preview
+        assert f"Selected timepoint: {CHART_PARITY_TIMEPOINT}" in preview
+        assert "ADA x / n: 12 / 90" in preview
+        assert f"Wilson 95%: {_wilson_text(12, 90)}" in preview
+        assert f"NAb detection: {CHART_PARITY_DETECTION}" in preview
+        assert "ADA titer average: <10" in preview
+        assert "PK impact classification: Inconclusive" in preview
+        assert f"Source link: {CHART_PARITY_SOURCE_HREF}" in preview
+        _assert_literal_markup(page, "#chart-e5")
+
+        # The composite category offers every contributing cohort as details.
+        item = page.locator(
+            "#chart-selectors li:has([data-focus-selector]"
+            '[data-focus-value="Cancer and neoplasms"])'
+        )
+        assert item.count() == 1
+        contributor_refs = sorted(
+            int(button.get_attribute("data-chart-details"))
+            for button in item.locator("[data-chart-details]").all()
+        )
+        assert contributor_refs == [1, 2]
+        expected = {1: ("12 / 90", "CT7001"), 2: ("4 / 50", "CT7002")}
+        for ref, (counts, trial) in expected.items():
+            mark = item.locator(f'[data-chart-details="{ref}"]').first
+            if touch:
+                mark.tap()
+            else:
+                mark.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.locator("#chart-detail-body").inner_text()
+            assert counts in body
+            assert trial in body
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+        _assert_chart_surface_fits(page, f"E5 hover preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_persistent_chart_details_survive_pointer_movement(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_parity_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 6: keyboard/touch details keep their exact fields and source link."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/paritymab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.locator("#chart-detail").is_hidden()
+
+        button = page.locator('#chart-selectors [data-chart-details="1"]').first
+        box = button.bounding_box()
+        assert box is not None and box["width"] >= 44 and box["height"] >= 44
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_visible()
+        assert button.get_attribute("aria-expanded") == "true"
+        # Focus and disclosure stay distinct named controls.
+        assert (
+            page.locator("#chart-selectors [data-focus-selector][aria-pressed='true']").count() == 0
+        )
+
+        body = page.locator("#chart-detail-body").inner_text()
+        assert "Trial" in body and "CT7001" in body
+        assert "Arm" in body and "A1" in body
+        assert "Selected timepoint" in body and CHART_PARITY_TIMEPOINT in body
+        assert "ADA x / n" in body and "12 / 90" in body
+        assert "Wilson 95%" in body and _wilson_text(12, 90) in body
+        assert "NAb reporting" in body and "reported" in body
+        assert "NAb source percentage" in body and "15.00%" in body
+        assert "NAb detection" in body and CHART_PARITY_DETECTION in body
+        assert "ADA titer reporting" in body and "reported" in body
+        assert "ADA titer denominator" in body and "12" in body
+        assert "ADA titer average" in body and "<10" in body
+        assert "PK impact classification" in body and "Inconclusive" in body
+        assert CHART_PARITY_PK_TEXT in body
+        assert page.locator("#chart-detail-body b, #chart-detail-body script").count() == 0
+
+        source = page.locator("#chart-detail-source")
+        assert source.is_visible()
+        assert source.get_attribute("href") == CHART_PARITY_SOURCE_HREF
+        # A persistent disclosure does not depend on pointer position.
+        page.mouse.move(4, 4)
+        assert page.locator("#chart-detail").is_visible()
+        assert source.get_attribute("href") == CHART_PARITY_SOURCE_HREF
+        assert button.get_attribute("aria-expanded") == "true"
+
+        # An independent focus selector does not replace the open disclosure.
+        focus = page.locator(
+            '#chart-selectors [data-focus-selector][data-focus-kind="trial"]'
+            '[data-focus-value="CT7001"]'
+        ).first
+        assert focus.count() == 1
+        focus.click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('[data-therapeutics-focus-match=\"true\"]').length > 0"
+        )
+        assert focus.get_attribute("aria-pressed") == "true"
+        assert page.locator("#chart-detail").is_visible()
+        assert button.get_attribute("aria-expanded") == "true"
+
+        if touch:
+            page.locator("#chart-detail-close").tap()
+        else:
+            page.locator("#chart-detail-close").focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_hidden()
+        assert button.get_attribute("aria-expanded") == "false"
+        restored = page.evaluate("() => document.activeElement?.getAttribute('data-chart-details')")
+        assert restored == "1"
+        _assert_chart_surface_fits(page, f"chart details on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework: visible previews, literal ECharts syntax, mark association
+# and activated source destinations (comment 288 findings 1-4).
+# ---------------------------------------------------------------------------
+
+R3_TOKENS_TRADE = "Tokensmab {danger|brand}"
+R3_TOKENS_DETECTION = "Yes {style|detect} text"
+R3_TOKENS_PK = "{emphasis|PK} exposure reduction"
+R3_TOKENS_EFFICACY = "No {style|effect} on efficacy"
+R3_TOKENS_ARM = "Arm {note|one}"
+R3_TOKENS_TIMEPOINT = "Day 28 {visit|A}"
+R3_TOKENS_ASSAY = "ELISA {assay|first}"
+R3_TOKENS_POPULATION = "Adults with solid tumours"
+R3_TOKENS_DOSE = "40 mg weekly"
+R3_TOKENS_SCHEDULE = "Every 2 weeks"
+R3_TOKENS_COMEDICATION = "Methotrexate"
+R3_SOURCE_HREF_1 = "https://clinicaltrials.gov/study/NCT00000001"
+R3_SOURCE_HREF_2 = "https://clinicaltrials.gov/study/NCT00000002"
+
+
+def chart_tokens_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Reordered, sparse, token-syntax source rows projected by the real producer.
+
+    Chronological E3 order (2010, 2012, 2024) differs from source order and the
+    first source row is plotted last. Row 4 has no ADA denominator, so the E3
+    reference list is sparse (2, 3, 1) even though fine-grained source rows 1-4
+    exist. Each token field is raw source text, never markup.
+    """
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7001",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2024-01-15",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": R3_TOKENS_ARM,
+                "Trial Arm Timepoint Description": R3_TOKENS_TIMEPOINT,
+                "Disease Indication Description": "Solid tumour cohort",
+                "Patient Population": R3_TOKENS_POPULATION,
+                "Dosing Description": R3_TOKENS_DOSE,
+                "Therapeutic Dosing Schedule Description": R3_TOKENS_SCHEDULE,
+                "Co-administered drugs": R3_TOKENS_COMEDICATION,
+                "ADA detection assay used": R3_TOKENS_ASSAY,
+                "ADA assay sensitivity or calculation": "0.5 ng/mL",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": R3_TOKENS_DETECTION,
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "Number of patients analyzed for nADAs titers": "8",
+                "Average nADA's titers": "20",
+                "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+                "ADA interpreted to impact PK": R3_TOKENS_PK,
+                "ADA interpreted to impact Efficacy": R3_TOKENS_EFFICACY,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000001",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7002",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2010-05-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": "A2",
+                "Trial Arm Timepoint Description": "Week 24",
+                "Patient Population": R3_TOKENS_POPULATION,
+                "Dosing Description": "80 mg",
+                "Therapeutic Dosing Schedule Description": "Every 4 weeks",
+                "ADA detection assay used": "ELISA",
+                "Number of patients analyzed for nADA": "20",
+                "Number of patients with nADAs": "2",
+                "Frequency nADA+ patients reported": "10.0",
+                "nADAs detected": "Neutralising positive",
+                "Number of patients analyzed for ADA titers": "5",
+                "Average ADA titers": "20",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000002",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7003",
+            arm="A1",
+            x=7,
+            n=100,
+            start="2012-03-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Trial Arm Description": "A1",
+                "Trial Arm Timepoint Description": "Week 12",
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000003",
+            },
+        ),
+        _raw_clinical_row(
+            4,
+            "Tokensmab",
+            "PR_T1",
+            trial="CT7004",
+            arm="A9",
+            x=0,
+            n=0,
+            start="2015-07-01",
+            extra={
+                "Therapeutic Assessed for ADA Trade name": R3_TOKENS_TRADE,
+                "Disease Indication Category": "Infections and infestations",
+                "Number of Patients analyzed for ADA": "",
+                "Number of ADA+ patients": "",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000004",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_T1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_tokens_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the token/reordered/sparse source rows through the real routes."""
+    return chart_tokens_source(tmp_path, monkeypatch)
+
+
+def _preview_visibility(page: Any, selector: str, labels: list[str]) -> dict[str, Any]:
+    """Measure every named preview line inside the viewport and its own surface."""
+    return page.evaluate(
+        """([selector, labels]) => {
+            const chart = document.querySelector(selector);
+            const report = {
+                tooltip: null, lines: {}, viewport: { w: innerWidth, h: innerHeight },
+            };
+            if (!chart) { report.error = 'no chart'; return report; }
+            const tooltip = chart.querySelector('.chart-preview');
+            if (!tooltip) { report.error = 'no .chart-preview'; return report; }
+            const rect = tooltip.getBoundingClientRect();
+            const style = getComputedStyle(tooltip);
+            report.tooltip = {
+                display: style.display,
+                visibility: style.visibility,
+                opacity: style.opacity,
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                width: rect.width, height: rect.height,
+                scrollHeight: tooltip.scrollHeight,
+                clientHeight: tooltip.clientHeight,
+            };
+            for (const label of labels) {
+                const line = tooltip.querySelector('[data-preview-label="' + label + '"]');
+                if (!line) { report.lines[label] = null; continue; }
+                const lineRect = line.getBoundingClientRect();
+                report.lines[label] = {
+                    text: line.textContent || '',
+                    visible: !!(lineRect.width && lineRect.height),
+                    left: lineRect.left, top: lineRect.top,
+                    right: lineRect.right, bottom: lineRect.bottom,
+                };
+            }
+            return report;
+        }""",
+        [selector, labels],
+    )
+
+
+def _assert_preview_is_painted(page: Any, selector: str, expected: dict[str, str]) -> None:
+    """Every required line is painted, readable and wholly inside the viewport."""
+    report = _preview_visibility(page, selector, list(expected))
+    assert "error" not in report, report
+    tooltip = report["tooltip"]
+    assert tooltip is not None, report
+    assert tooltip["display"] != "none" and tooltip["visibility"] != "hidden", tooltip
+    assert float(tooltip["opacity"] or 0) > 0.9, tooltip
+    assert tooltip["width"] > 0 and tooltip["height"] > 0, tooltip
+    assert tooltip["scrollHeight"] <= tooltip["clientHeight"] + 1, tooltip
+    viewport = report["viewport"]
+    assert tooltip["top"] >= -0.5 and tooltip["left"] >= -0.5, tooltip
+    assert tooltip["bottom"] <= viewport["h"] + 0.5, tooltip
+    assert tooltip["right"] <= viewport["w"] + 0.5, tooltip
+    for label, expected_text in expected.items():
+        line = report["lines"][label]
+        assert line is not None, f"{selector}: missing preview line {label!r}: {report}"
+        assert line["visible"], f"{selector}: {label} is not painted: {line}"
+        assert expected_text in line["text"], f"{selector}: {label}: {line['text']!r}"
+        assert line["top"] >= -0.5 and line["left"] >= -0.5, (label, line)
+        assert line["bottom"] <= viewport["h"] + 0.5, (label, line)
+        assert line["right"] <= viewport["w"] + 0.5, (label, line)
+
+
+PREVIEW_FIELDS_AFTER_NAB_REF1 = {
+    "NAb x / n": "NAb x / n: 6 / 40",
+    "NAb source percentage": "NAb source percentage: 15.00%",
+    "NAb detection": f"NAb detection: {R3_TOKENS_DETECTION}",
+    "ADA titer average": "ADA titer average: <10",
+    "PK impact classification": "PK impact classification: Inconclusive",
+    "PK impact source text": f"PK impact source text: {R3_TOKENS_PK}",
+    "Source link": f"Source link: {R3_SOURCE_HREF_1}",
+}
+PREVIEW_FIELDS_AFTER_NAB_REF2 = {
+    "NAb x / n": "NAb x / n: 2 / 20",
+    "NAb source percentage": "NAb source percentage: 10.00%",
+    "NAb detection": "NAb detection: Neutralising positive",
+    "ADA titer average": "ADA titer average: 20",
+    "PK impact classification": "PK impact classification: Not reported",
+    "Source link": f"Source link: {R3_SOURCE_HREF_2}",
+}
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_hover_previews_are_painted_in_full_on_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 1: the fields after NAb x/n are readable in the painted surface."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        _hover_chart_mark(page, "#chart-e3", 0, "4 / 50")
+        _assert_preview_is_painted(page, "#chart-e3", PREVIEW_FIELDS_AFTER_NAB_REF2)
+        # The whole preview stays literal text: no parsed markup elements.
+        assert page.locator("#chart-e3 .chart-preview b").count() == 0
+        assert page.locator("#chart-e3 .chart-preview script").count() == 0
+        _assert_chart_surface_fits(page, f"E3 painted preview on {profile}/{scheme}")
+
+        marks = _tag_chart_marks(page, "#chart-e5")
+        _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        _assert_preview_is_painted(page, "#chart-e5", PREVIEW_FIELDS_AFTER_NAB_REF1)
+        assert page.locator("#chart-e5 .chart-preview b").count() == 0
+        _assert_chart_surface_fits(page, f"E5 painted preview on {profile}/{scheme}")
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_chart_surfaces_render_echarts_token_syntax_literally(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 2: `{style|text}` and HTML-like source cells stay literal text."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") >= 3
+        # The third bar is the token source row (12 / 90).
+        _hover_chart_mark(page, "#chart-e3", 2, "12 / 90")
+        e3 = page.locator("#chart-e3 .chart-preview")
+        assert e3.count() == 1
+        text = e3.inner_text()
+        for literal in (R3_TOKENS_TRADE, R3_TOKENS_ARM, R3_TOKENS_ASSAY, R3_TOKENS_DETECTION):
+            assert literal in text, (literal, text)
+        assert e3.locator("b, i, span").count() == 0
+
+        # The persistent detail renders the same raw source cells literally.
+        button = page.locator('#chart-selectors [data-chart-details="1"]').first
+        button.focus()
+        page.keyboard.press("Enter")
+        body = page.locator("#chart-detail-body")
+        assert body.is_visible()
+        detail_text = body.inner_text()
+        for literal in (
+            R3_TOKENS_TRADE,
+            R3_TOKENS_ARM,
+            R3_TOKENS_ASSAY,
+            R3_TOKENS_DETECTION,
+            R3_TOKENS_PK,
+            R3_TOKENS_EFFICACY,
+        ):
+            assert literal in detail_text, (literal, detail_text)
+        assert body.locator("b, i, script").count() == 0
+
+        marks = _tag_chart_marks(page, "#chart-e5")
+        _hover_chart_mark_with(page, "#chart-e5", marks, "12 / 90")
+        e5 = page.locator("#chart-e5 .chart-preview")
+        assert e5.count() == 1
+        e5_text = e5.inner_text()
+        for literal in (R3_TOKENS_TRADE, R3_TOKENS_DETECTION, R3_TOKENS_PK):
+            assert literal in e5_text, (literal, e5_text)
+        assert e5.locator("b, i, span").count() == 0
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e3_detail_controls_associate_with_the_visual_bar_order(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 3: ordinals and identities match the chronological bar order."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == 3
+        # The chronological visual order is CT7002 (2010), CT7003 (2012), CT7001
+        # (2024); source order and reference order differ.
+        expected_order = [
+            ("CT7002", "4 / 50"),
+            ("CT7003", "7 / 100"),
+            ("CT7001", "12 / 90"),
+        ]
+        for index, (trial, counts) in enumerate(expected_order):
+            _hover_chart_mark(page, "#chart-e3", index, trial)
+            preview = page.locator("#chart-e3 .chart-preview").inner_text()
+            assert f"Trial: {trial}" in preview, (index, preview)
+            assert f"ADA x / n: {counts}" in preview, (index, preview)
+
+        # The visible ordinals identify the same marks without hover.
+        ordinals = page.evaluate(
+            "() => [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]"
+            ".map((node) => node.textContent)"
+        )
+        assert ordinals == ["1", "2", "3"], ordinals
+        geometry = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#chart-e3').getBoundingClientRect();
+                return [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                    .map((node) => {
+                        const box = node.getBoundingClientRect();
+                        const style = getComputedStyle(node);
+                        return {
+                            text: node.textContent,
+                            width: box.width, height: box.height,
+                            insideChart:
+                                box.top >= chart.top - 0.5 && box.bottom <= chart.bottom + 0.5,
+                            insideViewport: box.left >= 0 && box.right <= innerWidth
+                                && box.top >= 0 && box.bottom <= innerHeight,
+                            display: style.display, visibility: style.visibility,
+                        };
+                    });
+            }"""
+        )
+        for item in geometry:
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
+        aria = page.locator("#chart-e3").get_attribute("aria-label") or ""
+        for trial, counts in expected_order:
+            assert trial in aria and counts in aria, aria
+
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == 3, labels
+        for index, (trial, counts) in enumerate(expected_order):
+            assert labels[index].startswith(f"Details bar {index + 1}"), labels
+            assert trial in labels[index], labels
+            assert counts in labels[index], labels
+
+        # Keyboard or touch activation opens exactly that visual mark's cohort.
+        for index, (trial, counts) in enumerate(expected_order):
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {index + 1}",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            body = page.locator("#chart-detail-body").inner_text()
+            assert "Trial" in body and trial in body, (index, body)
+            assert "ADA x / n" in body and counts in body, (index, body)
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _detail_pairs_by_label(page: Any) -> dict[str, str]:
+    """Read the persistent disclosure's term/description pairs."""
+    return page.evaluate(
+        """() => {
+            const body = document.querySelector('#chart-detail-body');
+            const pairs = {};
+            const terms = [...body.querySelectorAll('dt')];
+            for (const term of terms) {
+                const description = term.nextElementSibling;
+                pairs[term.textContent || ''] = description ? (description.textContent || '') : '';
+            }
+            return pairs;
+        }"""
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_composite_contributors_expose_every_field_and_the_source_link_activates(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Finding 4: every contributor's fields, then a real stubbed source visit."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    expected = {
+        1: {
+            "Product ID": "PR_T1",
+            "Trade name": R3_TOKENS_TRADE,
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Solid tumour cohort",
+            "Route": "Subcutaneous",
+            "Trial": "CT7001",
+            "Arm": "A1",
+            "Arm description": R3_TOKENS_ARM,
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Selected timepoint": R3_TOKENS_TIMEPOINT,
+            "Patient population": R3_TOKENS_POPULATION,
+            "Dose": R3_TOKENS_DOSE,
+            "Schedule": R3_TOKENS_SCHEDULE,
+            "Co-administered drugs": R3_TOKENS_COMEDICATION,
+            "ADA assay used": R3_TOKENS_ASSAY,
+            "Assay sensitivity or calculation": "0.5 ng/mL",
+            "ADA x / n": "12 / 90",
+            "ADA frequency at a timepoint": "13.33%",
+            "Wilson 95%": _wilson_text(12, 90),
+            "Assay reporting": "reported",
+            "NAb reporting": "reported",
+            "NAb x / n": "6 / 40",
+            "NAb source percentage": "15.00%",
+            "NAb detection": R3_TOKENS_DETECTION,
+            "ADA titer reporting": "reported",
+            "ADA titer denominator": "12",
+            "ADA titer average": "<10",
+            "NAb titer reporting": "reported",
+            "NAb titer denominator": "8",
+            "NAb titer average": "20",
+            "Hypersensitivity reporting": "reported",
+            "Hypersensitivity source percentage": "3.00%",
+            "PK impact classification": "Inconclusive",
+            "PK impact source text": R3_TOKENS_PK,
+            "Efficacy impact classification": "Inconclusive",
+            "Efficacy impact source text": R3_TOKENS_EFFICACY,
+            "Source": "Clinicaltrials.gov",
+        },
+        2: {
+            "Product ID": "PR_T1",
+            "Trade name": R3_TOKENS_TRADE,
+            "Indication": "Cancer and neoplasms",
+            "Route": "Subcutaneous",
+            "Trial": "CT7002",
+            "Arm": "A2",
+            "Partition": "Therapeutic exposed",
+            "Selected timepoint": "Week 24",
+            "Patient population": R3_TOKENS_POPULATION,
+            "Dose": "80 mg",
+            "Schedule": "Every 4 weeks",
+            "ADA assay used": "ELISA",
+            "ADA x / n": "4 / 50",
+            "ADA frequency at a timepoint": "8.00%",
+            "Wilson 95%": _wilson_text(4, 50),
+            "NAb reporting": "reported",
+            "NAb x / n": "2 / 20",
+            "NAb source percentage": "10.00%",
+            "NAb detection": "Neutralising positive",
+            "ADA titer denominator": "5",
+            "ADA titer average": "20",
+            "Source": "Clinicaltrials.gov",
+        },
+    }
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        item = page.locator(
+            "#chart-selectors li:has([data-focus-selector]"
+            '[data-focus-value="Cancer and neoplasms"])'
+        )
+        assert item.count() == 1
+        assert sorted(
+            int(button.get_attribute("data-chart-details"))
+            for button in item.locator("[data-chart-details]").all()
+        ) == [1, 2]
+        for ref, fields in expected.items():
+            button = item.locator(f'[data-chart-details="{ref}"]').first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            pairs = _detail_pairs_by_label(page)
+            for label, value in fields.items():
+                assert label in pairs, (ref, label, pairs)
+                assert pairs[label] == value, (ref, label, pairs[label], value)
+            if touch:
+                page.locator("#chart-detail-close").tap()
+            else:
+                page.locator("#chart-detail-close").focus()
+                page.keyboard.press("Enter")
+
+        # Activate the actual source link after pointer movement. The stubbed
+        # destination is fulfilled locally, so no request leaves the browser.
+        assert loopback_guard.blocked == []
+        requests: list[str] = []
+
+        def stub_source(route: Any) -> None:
+            requests.append(route.request.url)
+            route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body='<!doctype html><h1 id="stub-destination">STUB SOURCE</h1>',
+            )
+
+        page.route("https://clinicaltrials.gov/**", stub_source)
+        button = item.locator('[data-chart-details="1"]').first
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        source = page.locator("#chart-detail-source")
+        assert source.is_visible()
+        assert source.get_attribute("href") == R3_SOURCE_HREF_1
+        page.mouse.move(4, 4)
+        assert source.get_attribute("href") == R3_SOURCE_HREF_1
+        # Merely rendering the link performs no outbound request.
+        assert requests == [] and loopback_guard.blocked == []
+        source.focus()
+        with page.expect_navigation(wait_until="load", timeout=8000):
+            page.keyboard.press("Enter")
+        assert page.url == R3_SOURCE_HREF_1, page.url
+        assert page.locator("#stub-destination").inner_text() == "STUB SOURCE"
+        assert requests == [R3_SOURCE_HREF_1], requests
+        assert loopback_guard.blocked == [], loopback_guard.blocked
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 290). The oracle is this module's own raw source
+# input projected by the real producer; never the payload or the rendered node
+# under test.
+# ---------------------------------------------------------------------------
+
+LONG_PROSE_INDICATION = (
+    "Adults with histologically confirmed advanced or metastatic solid tumours who had "
+    "progressed during or after at least one prior systemic therapy and were enrolled in "
+    "the open-label extension phase of the programme at participating sites"
+)
+LONG_PROSE_POPULATION = (
+    "Adults aged 18 years or older with measurable disease per RECIST version 1.1 and an "
+    "Eastern Cooperative Oncology Group performance status of zero or one who had received "
+    "no more than two prior lines of therapy for advanced disease"
+)
+LONG_PROSE_DOSE = (
+    "A fixed dose of 400 mg administered as an intravenous infusion over approximately 60 "
+    "minutes on day one of every treatment cycle, with premedication according to local "
+    "institutional practice and no dose reduction permitted below 200 mg"
+)
+LONG_PROSE_SCHEDULE = (
+    "Every three weeks for the first four cycles followed by every four weeks until "
+    "documented disease progression, unacceptable toxicity, withdrawal of consent or the "
+    "end of the study, whichever occurred first"
+)
+LONG_PROSE_COMEDICATION = (
+    "Concomitant corticosteroids up to 10 mg prednisone equivalent per day, methotrexate, "
+    "and supportive care including antiemetics and granulocyte colony stimulating factor "
+    "were permitted and recorded in the case report form"
+)
+LONG_PROSE_ASSAY = (
+    "A validated electrochemiluminescent bridging immunoassay was used to screen and confirm "
+    "anti-drug antibodies, with acid dissociation for drug tolerance and a tiered confirmatory "
+    "and titre strategy at a central laboratory"
+)
+LONG_PROSE_SENSITIVITY = (
+    "The assay sensitivity was 1.2 ng/mL in the presence of 500 ng/mL of drug and the "
+    "drug tolerance was confirmed at 100 micrograms per millilitre across three independent "
+    "validation runs at the central laboratory"
+)
+LONG_PROSE_DETECTION = (
+    "Yes, neutralising antibodies were detected in the confirmatory assay and reported "
+    "against the validated cut point for the tiered neutralisation method used at the "
+    "central laboratory throughout the study"
+)
+LONG_PROSE_PK = (
+    "Antibodies were associated with an increased clearance of the therapeutic protein and a "
+    "reduction in the observed trough concentration relative to antibody negative participants "
+    "during the maintenance phase of treatment"
+)
+LONG_PROSE_EFFICACY = (
+    "No consistent effect on progression free survival or overall response rate was observed "
+    "among antibody positive participants when compared with antibody negative participants in "
+    "the same treatment arm"
+)
+LONG_PROSE_EXTRA = {
+    "Disease Indication Description": LONG_PROSE_INDICATION,
+    "Patient Population": LONG_PROSE_POPULATION,
+    "Dosing Description": LONG_PROSE_DOSE,
+    "Therapeutic Dosing Schedule Description": LONG_PROSE_SCHEDULE,
+    "Co-administered drugs": LONG_PROSE_COMEDICATION,
+    "ADA detection assay used": LONG_PROSE_ASSAY,
+    "ADA assay sensitivity or calculation": LONG_PROSE_SENSITIVITY,
+    "nADAs detected": LONG_PROSE_DETECTION,
+    "ADA interpreted to impact PK": LONG_PROSE_PK,
+    "ADA interpreted to impact Efficacy": LONG_PROSE_EFFICACY,
+    "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+    "Number of patients analyzed for nADA": "40",
+    "Number of patients with nADAs": "6",
+    "Frequency nADA+ patients reported": "15.0",
+    "Number of patients analyzed for ADA titers": "12",
+    "Average ADA titers": "<10",
+    "Number of patients analyzed for nADAs titers": "8",
+    "Average nADA's titers": "20",
+}
+
+
+def chart_long_prose_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Two ordinary cohorts whose full clinical context is taller than a phone."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Prosemba",
+            "PR_L1",
+            trial="CT7401",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2021-03-01",
+            extra={
+                **LONG_PROSE_EXTRA,
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000901",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Prosemba",
+            "PR_L1",
+            trial="CT7402",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2019-06-01",
+            extra={
+                **LONG_PROSE_EXTRA,
+                "Disease Indication Category": "Infections and infestations",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000902",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_L1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_long_prose_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the long clinical prose rows through the real routes."""
+    return chart_long_prose_source(tmp_path, monkeypatch)
+
+
+def chart_arm_split_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One cohort with a distinct arm id/description and one without a description."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Armsplitta",
+            "PR_M1",
+            trial="CT7301",
+            arm="A1",
+            x=10,
+            n=50,
+            start="2021-01-01",
+            extra={
+                "Trial Arm Description": "Cohort one (biologic-naive arm)",
+                "Trial Arm Timepoint Description": "Day 28",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000731",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Armsplitta",
+            "PR_M1",
+            trial="CT7302",
+            arm="A2",
+            x=5,
+            n=40,
+            start="2020-01-01",
+            extra={
+                "Disease Indication Category": "Infections and infestations",
+                "Trial Arm Timepoint Description": "Week 12",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000732",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_M1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_arm_split_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the arm id/description rows through the real routes."""
+    return chart_arm_split_source(tmp_path, monkeypatch)
+
+
+DENSE_COHORTS = 40
+
+
+def _dense_counts(index: int) -> tuple[int, int]:
+    return (index % 10) + 1, 50 + index
+
+
+def chart_dense_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Forty exposed cohorts in one indication, ordered by trial start date."""
+    clinical = []
+    for index in range(1, DENSE_COHORTS + 1):
+        x, n = _dense_counts(index)
+        clinical.append(
+            _raw_clinical_row(
+                index,
+                "Densemba",
+                "PR_D1",
+                trial=f"CT8{index:03d}",
+                arm="A1",
+                x=x,
+                n=n,
+                start=f"{1999 + index}-01-01",
+                extra={
+                    "Trial Arm Timepoint Description": "Day 28",
+                    "Trial External Source": "Clinicaltrials.gov",
+                    "External Source Identifier": f"NCT9{index:07d}",
+                },
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_D1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_dense_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the forty-cohort dense source rows through the real routes."""
+    return chart_dense_source(tmp_path, monkeypatch)
+
+
+def chart_composite_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """One fully reported and one mostly missing composite contributor."""
+    clinical = [
+        _raw_clinical_row(
+            1,
+            "Composita",
+            "PR_C1",
+            trial="CT7201",
+            arm="A1",
+            x=12,
+            n=90,
+            start="2021-02-03",
+            extra={
+                "Trial Arm Description": "Cohort one (biologic-naive arm)",
+                "Trial Arm Timepoint Description": "Day 28 (± 2 days)",
+                "Disease Indication Description": "Solid tumour cohort",
+                "Patient Population": "Adults with solid tumours",
+                "Dosing Description": "40 mg weekly",
+                "Therapeutic Dosing Schedule Description": "Every 2 weeks",
+                "Co-administered drugs": "Methotrexate",
+                "ADA detection assay used": "ELISA screen",
+                "ADA assay sensitivity or calculation": "0.5 ng/mL",
+                "Frequency of ADA+ patients": "15.0",
+                "Number of patients analyzed for nADA": "40",
+                "Number of patients with nADAs": "6",
+                "Frequency nADA+ patients reported": "15.0",
+                "nADAs detected": "Yes",
+                "Number of patients analyzed for ADA titers": "12",
+                "Average ADA titers": "<10",
+                "Number of patients analyzed for nADAs titers": "8",
+                "Average nADA's titers": "20",
+                "Frequency of patients with hypersensitivity or injection site reactions": "3.0",
+                "ADA interpreted to impact PK": "Yes",
+                "ADA interpreted to impact Efficacy": "No",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000601",
+            },
+        ),
+        _raw_clinical_row(
+            2,
+            "Composita",
+            "PR_C1",
+            trial="CT7202",
+            arm="A2",
+            x=4,
+            n=50,
+            start="2019-05-06",
+            extra={
+                "Trial Arm Timepoint Description": "Week 24",
+                "Frequency of ADA+ patients": "4.0",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000602",
+            },
+        ),
+        _raw_clinical_row(
+            3,
+            "Composita",
+            "PR_C1",
+            trial="CT7203",
+            arm="A3",
+            x=2,
+            n=20,
+            start="2022-07-08",
+            extra={
+                "Disease Indication Category": "Infections and infestations",
+                "Trial Arm Timepoint Description": "Week 8",
+                "Trial External Source": "Clinicaltrials.gov",
+                "External Source Identifier": "NCT00000603",
+            },
+        ),
+    ]
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_C1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_composite_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the composite contributor rows through the real routes."""
+    return chart_composite_source(tmp_path, monkeypatch)
+
+
+def _profile_page_at(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    scheme: str,
+    viewport: dict[str, int],
+) -> Any:
+    """Open one named engine at an exact CSS viewport for the chart scenarios."""
+    engine = request.getfixturevalue("webkit_browser") if profile == "iphone-webkit" else browser
+    return page_for(engine, open_page, scheme, viewport=viewport)
+
+
+def _preview_geometry(page: Any, selector: str) -> dict[str, Any]:
+    """Measure the painted preview surface and its scroll range."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const content = chart ? chart.querySelector('.chart-preview') : null;
+            // The scroll range lives on the ECharts tooltip container that holds
+            // the preview block, not on the content block itself.
+            const tooltip = content ? content.parentElement : null;
+            if (!tooltip) return { error: 'no .chart-preview',
+                viewport: { w: innerWidth, h: innerHeight } };
+            const rect = tooltip.getBoundingClientRect();
+            return {
+                viewport: { w: innerWidth, h: innerHeight },
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                width: rect.width, height: rect.height,
+                clientHeight: tooltip.clientHeight,
+                scrollHeight: tooltip.scrollHeight,
+                scrollTop: tooltip.scrollTop,
+                display: getComputedStyle(tooltip).display,
+                visibility: getComputedStyle(tooltip).visibility,
+                opacity: getComputedStyle(tooltip).opacity,
+            };
+        }""",
+        selector,
+    )
+
+
+def _preview_line_rect(page: Any, selector: str, label: str) -> dict[str, Any] | None:
+    """The painted rectangle and text of one labeled preview line."""
+    return page.evaluate(
+        """([selector, label]) => {
+            const tooltip = document.querySelector(selector + ' .chart-preview');
+            if (!tooltip) return null;
+            const line = [...tooltip.querySelectorAll('[data-preview-label]')]
+                .find((node) => node.getAttribute('data-preview-label') === label);
+            if (!line) return null;
+            const rect = line.getBoundingClientRect();
+            return {
+                text: line.textContent || '',
+                visible: !!(rect.width && rect.height),
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+            };
+        }""",
+        [selector, label],
+    )
+
+
+def _scroll_preview_until_painted(page: Any, selector: str, label: str) -> dict[str, Any]:
+    """Enter the painted preview and wheel until `label` lies inside the viewport."""
+    geometry = _preview_geometry(page, selector)
+    assert "error" not in geometry, geometry
+    # Enter the tooltip the way a reader would: move the pointer onto it. ECharts
+    # `enterable` keeps it open while the pointer is over its own surface.
+    page.mouse.move(geometry["left"] + min(24, geometry["width"] / 2), geometry["top"] + 12)
+    for _ in range(40):
+        line = _preview_line_rect(page, selector, label)
+        assert line is not None, f"{selector}: no preview line {label!r}"
+        viewport = _preview_geometry(page, selector)["viewport"]
+        if line["visible"] and line["top"] >= 0 and line["bottom"] <= viewport["h"]:
+            return line
+        page.mouse.wheel(0, 200)
+    raise AssertionError(f"{selector}: wheel never painted {label!r} inside the viewport")
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_over_height_preview_is_reachable_from_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_long_prose_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(a): ordinary long prose at 390x844 keeps its lower facts reachable."""
+    page = _profile_page_at(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        {"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/prosemba", wait_until="load")
+        _wait_enhanced(page)
+        height = page.evaluate("() => innerHeight")
+        assert height == 844
+
+        for selector, index in (("#chart-e3", 1), ("#chart-e5", 1)):
+            page.goto(f"{live_server}/therapeutics/prosemba", wait_until="load")
+            _wait_enhanced(page)
+            marks = _tag_chart_marks(page, selector)
+            assert marks == 2, (selector, marks)
+            _hover_chart_mark(page, selector, index, "12 / 90")
+            geometry = _preview_geometry(page, selector)
+            assert "error" not in geometry, geometry
+            # The preview is taller than its own capped surface, which is the
+            # counterexample: without a scroll range the lower facts would be
+            # painted past the bottom of the window and be unreadable.
+            assert geometry["scrollHeight"] > geometry["clientHeight"] + 4, geometry
+            assert geometry["bottom"] <= geometry["viewport"]["h"] + 0.5, geometry
+
+            pk = _scroll_preview_until_painted(page, selector, "PK impact classification")
+            assert "Inconclusive" in pk["text"], pk
+            source = _scroll_preview_until_painted(page, selector, "Source link")
+            assert "https://clinicaltrials.gov/study/NCT00000901" in source["text"], source
+            # Scrolling the preview left the surface itself asserted in place.
+            assert _preview_geometry(page, selector)["display"] != "none"
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_over_height_committed_preview_scrolls_on_both_charts(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(a): the committed token fixture at 390x600 stays reachable."""
+    page = _profile_page_at(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        {"width": 390, "height": 600},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert page.evaluate("() => innerHeight") == 600
+
+        for selector, index, href in (
+            ("#chart-e3", 2, R3_SOURCE_HREF_1),
+            ("#chart-e5", 1, R3_SOURCE_HREF_1),
+        ):
+            page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, selector) == 3
+            _hover_chart_mark(page, selector, index, "12 / 90")
+            geometry = _preview_geometry(page, selector)
+            assert "error" not in geometry, geometry
+            assert geometry["scrollHeight"] > geometry["clientHeight"] + 4, geometry
+            assert geometry["bottom"] <= geometry["viewport"]["h"] + 0.5, geometry
+            pk = _scroll_preview_until_painted(page, selector, "PK impact source text")
+            assert R3_TOKENS_PK in pk["text"], pk
+            source = _scroll_preview_until_painted(page, selector, "Source link")
+            assert href in source["text"], source
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_preview_and_detail_keep_the_source_arm_id_and_description(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_arm_split_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(b): the arm ID and the distinct arm description stay separate."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/armsplitta", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == 2
+        # The accessible table keeps the same two values.
+        table = page.locator("#panel-e2").inner_text()
+        assert "CT7301 / A1 /" in table, table
+        # The native source-context list keeps the description beside that id.
+        assert "Cohort one (biologic-naive arm)" in (page.locator("#panel-e2").text_content() or "")
+
+        expected = {
+            0: ("A2", "Not reported"),
+            1: ("A1", "Cohort one (biologic-naive arm)"),
+        }
+        for index, (arm, description) in expected.items():
+            page.goto(f"{live_server}/therapeutics/armsplitta", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, "#chart-e3") == 2
+            _hover_chart_mark(page, "#chart-e3", index, arm)
+            preview = page.locator("#chart-e3 .chart-preview").inner_text()
+            assert f"Arm: {arm}" in preview, (index, preview)
+            assert f"Arm description: {description}" in preview, (index, preview)
+            # Reading the id must not be satisfied by the description alone.
+            if description != "Not reported":
+                assert f"Arm: {description}" not in preview, preview
+
+        for index, (arm, description) in expected.items():
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {index + 1}",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            pairs = page.evaluate(
+                """() => {
+                    const list = document.querySelector('#chart-detail-body');
+                    const terms = [...list.querySelectorAll('dt')].map((n) => n.textContent || '');
+                    const values = [...list.querySelectorAll('dd')].map((n) => n.textContent || '');
+                    return Object.fromEntries(terms.map((term, index) => [term, values[index]]));
+                }"""
+            )
+            assert pairs.get("Arm") == arm, (index, pairs)
+            assert pairs.get("Arm description") == description, (index, pairs)
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _point_label_geometry(page: Any, selector: str) -> list[dict[str, Any]]:
+    """Every painted point label with its center and owning chart rectangle."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-point-label')].map((node) => {
+                const box = node.getBoundingClientRect();
+                return {
+                    text: node.textContent || '',
+                    centerX: box.x + box.width / 2,
+                    centerY: box.y + box.height / 2,
+                    width: box.width, height: box.height,
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    insideChart: box.left >= chartBox.left - 0.5
+                        && box.right <= chartBox.right + 0.5
+                        && box.top >= chartBox.top - 0.5
+                        && box.bottom <= chartBox.bottom + 0.5,
+                    insideViewport: box.left >= 0 && box.right <= innerWidth
+                        && box.top >= 0 && box.bottom <= innerHeight,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                };
+            });
+        }""",
+        selector,
+    )
+
+
+def _marker_centers(page: Any, selector: str) -> list[tuple[float, float, float, float]]:
+    """The plotted SVG marks with their center and size."""
+    return page.evaluate(
+        """(selector) => [...document.querySelectorAll(selector + ' svg path')]
+            .map((element) => element.getBoundingClientRect())
+            .filter((box) => box.width > 2 && box.height > 2
+                && box.width < 800 && box.height < 120)
+            .map((box) => [box.x + box.width / 2, box.y + box.height / 2,
+                box.width, box.height])""",
+        selector,
+    )
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_every_e5_mark_maps_to_a_named_detail_without_hover(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_tokens_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(c): the sparse E5 scatter marks are visibly and accessibly named."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/tokensmab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == 3
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        labels = _point_label_geometry(page, "#chart-e5")
+        assert [item["text"] for item in labels] == ["1", "2", "3"], labels
+        for item in labels:
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
+
+        # Every painted mark has a visible ordinal at its own coordinates.
+        markers = _marker_centers(page, "#chart-e5")
+        assert len(markers) == 3, markers
+        for item in labels:
+            distances = [
+                ((item["centerX"] - x) ** 2 + (item["centerY"] - y) ** 2) ** 0.5
+                for x, y, _, _ in markers
+            ]
+            assert min(distances) <= 22, (item, markers)
+
+        expected = {
+            # E5 keeps the producer's chronological cohort order inside each
+            # indication category, not source-reference order.
+            1: ("CT7002", "4 / 50", 2),
+            2: ("CT7001", "12 / 90", 1),
+            3: ("CT7003", "7 / 100", 3),
+        }
+        aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+        controls = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => ({text: button.textContent || '',
+                    ref: button.getAttribute('data-chart-details')}))
+                .filter((item) => item.text.startsWith('Details point '))"""
+        )
+        assert len(controls) == 3, controls
+        for point, (trial, counts, ref) in expected.items():
+            assert f"Point {point}:" in aria, aria
+            assert trial in aria and counts in aria, aria
+            matches = [
+                item for item in controls if item["text"].startswith(f"Details point {point}:")
+            ]
+            assert len(matches) == 1, (point, controls)
+            assert matches[0]["text"].find(trial) >= 0 and counts in matches[0]["text"], matches
+            assert int(matches[0]["ref"]) == ref, matches
+
+        # The hovered mark, its painted ordinal and its control must agree.
+        mark_index = _hover_chart_mark_with(page, "#chart-e5", 3, "CT7002")
+        preview = page.locator("#chart-e5 .chart-preview").inner_text()
+        assert "12 / 90" not in preview and "4 / 50" in preview, preview
+        center = page.evaluate(
+            """(index) => {
+                const box = document.querySelector(
+                    '#chart-e5 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                return [box.x + box.width / 2, box.y + box.height / 2];
+            }""",
+            mark_index,
+        )
+        label = min(
+            labels,
+            key=lambda item: (
+                (item["centerX"] - center[0]) ** 2 + (item["centerY"] - center[1]) ** 2
+            ),
+        )
+        assert label["text"] == "1", (mark_index, center, label, markers)
+
+        button = page.locator(
+            "#chart-selectors button[data-chart-details]",
+            has_text="Details point 1:",
+        ).first
+        box = button.bounding_box()
+        assert box is not None and box["width"] >= 44 and box["height"] >= 44
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_visible()
+        body = page.locator("#chart-detail-body").inner_text()
+        assert "CT7002" in body and "4 / 50" in body, body
+        closer = page.locator("#chart-detail-close")
+        if touch:
+            closer.tap()
+        else:
+            closer.focus()
+            page.keyboard.press("Enter")
+        assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_dense_e3_ordinals_and_controls_stay_unambiguous(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_dense_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(c): forty bars at 390x844 keep distinct ordinals and controls."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/densemba", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == DENSE_COHORTS
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+
+        ordinals = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                .map((node) => node.textContent)"""
+        )
+        assert ordinals == [str(index) for index in range(1, DENSE_COHORTS + 1)], ordinals
+        geometry = page.evaluate(
+            """() => {
+                const chart = document.querySelector('#chart-e3').getBoundingClientRect();
+                return [...document.querySelectorAll('#chart-e3 .chart-bar-ordinal')]
+                    .map((node) => {
+                        const box = node.getBoundingClientRect();
+                        return {
+                            text: node.textContent,
+                            left: box.left, right: box.right, top: box.top, bottom: box.bottom,
+                            width: box.width, height: box.height,
+                            insideChart: box.left >= chart.left - 0.5
+                                && box.right <= chart.right + 0.5
+                                && box.top >= chart.top - 0.5
+                                && box.bottom <= chart.bottom + 0.5,
+                            insideViewport: box.left >= 0 && box.right <= innerWidth
+                                && box.top >= 0 && box.bottom <= innerHeight,
+                            display: getComputedStyle(node).display,
+                            visibility: getComputedStyle(node).visibility,
+                        };
+                    });
+            }"""
+        )
+        for index, item in enumerate(geometry):
+            assert item["width"] > 0 and item["height"] > 0, item
+            assert item["display"] != "none" and item["visibility"] != "hidden", item
+            assert item["insideChart"] and item["insideViewport"], item
+            # The ordinal sits over its own bar, in the visual bar order.
+            bar = page.evaluate(
+                """(index) => {
+                    const box = document.querySelector(
+                        '#chart-e3 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                    return { left: box.left, right: box.right };
+                }""",
+                index,
+            )
+            centre = (item["left"] + item["right"]) / 2
+            assert bar["left"] - 6 <= centre <= bar["right"] + 6, (index, item, bar)
+            for other in geometry[index + 1 :]:
+                overlaps = (
+                    item["left"] < other["right"] - 0.5
+                    and other["left"] < item["right"] - 0.5
+                    and item["top"] < other["bottom"] - 0.5
+                    and other["top"] < item["bottom"] - 0.5
+                )
+                assert not overlaps, (item, other)
+
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == DENSE_COHORTS, labels
+        for index in range(DENSE_COHORTS):
+            x, n = _dense_counts(index + 1)
+            assert labels[index].startswith(f"Details bar {index + 1}"), labels[index]
+            assert f"CT8{index + 1:03d}" in labels[index], labels[index]
+            assert f"{x} / {n}" in labels[index], labels[index]
+
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"Details bar {bar}:",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.locator("#chart-detail-body").inner_text()
+            assert f"CT8{bar:03d}" in body and f"{x} / {n}" in body, (bar, body)
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+def _composite_expected() -> dict[int, dict[str, str]]:
+    """The exact contributor facts this module wrote into the raw source rows."""
+    return {
+        1: {
+            "Product ID": "PR_C1",
+            "Trade name": "Composita brand",
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Solid tumour cohort",
+            "Route": "Subcutaneous",
+            "Source discrepancy": "Source 15.00%; difference 1.67 pp",
+            "Trial": "CT7201",
+            "Trial start date": "2021-02-03",
+            "Arm": "A1",
+            "Arm description": "Cohort one (biologic-naive arm)",
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Patient population": "Adults with solid tumours",
+            "Dose": "40 mg weekly",
+            "Schedule": "Every 2 weeks",
+            "Co-administered drugs": "Methotrexate",
+            "ADA assay used": "ELISA screen",
+            "Assay sensitivity or calculation": "0.5 ng/mL",
+            "Selected timepoint": "Day 28 (± 2 days)",
+            "ADA x / n": "12 / 90",
+            "ADA frequency at a timepoint": "13.33%",
+            "Wilson 95%": _wilson_text(12, 90),
+            "Assay reporting": "reported",
+            "NAb reporting": "reported",
+            "NAb x / n": "6 / 40",
+            "NAb source percentage": "15.00%",
+            "NAb detection": "Yes",
+            "ADA titer reporting": "reported",
+            "ADA titer denominator": "12",
+            "ADA titer average": "<10",
+            "NAb titer reporting": "reported",
+            "NAb titer denominator": "8",
+            "NAb titer average": "20",
+            "Hypersensitivity reporting": "reported",
+            "Hypersensitivity source percentage": "3.00%",
+            "PK impact classification": "Documented",
+            "PK impact source text": "Yes",
+            "Efficacy impact classification": "Investigated without effect",
+            "Efficacy impact source text": "No",
+            "Source": "Clinicaltrials.gov",
+            "Source identifier": "NCT00000601",
+        },
+        2: {
+            "Product ID": "PR_C1",
+            "Trade name": "Composita brand",
+            "Indication": "Cancer and neoplasms",
+            "Indication description": "Not reported",
+            "Route": "Subcutaneous",
+            "Source discrepancy": "Source 4.00%; difference 4.00 pp",
+            "Trial": "CT7202",
+            "Trial start date": "2019-05-06",
+            "Arm": "A2",
+            "Arm description": "Not reported",
+            "ADA target": "Anti-Testmab Antibodies",
+            "Partition": "Therapeutic exposed",
+            "Patient population": "Not reported",
+            "Dose": "Not reported",
+            "Schedule": "Not reported",
+            "Co-administered drugs": "Not reported",
+            "ADA assay used": "Not reported",
+            "Assay sensitivity or calculation": "Not reported",
+            "Selected timepoint": "Week 24",
+            "ADA x / n": "4 / 50",
+            "ADA frequency at a timepoint": "8.00%",
+            "Wilson 95%": _wilson_text(4, 50),
+            "Assay reporting": "not_reported",
+            "NAb reporting": "not_reported",
+            "NAb x / n": "unavailable / unavailable",
+            "NAb source percentage": "unavailable",
+            "NAb detection": "Not reported",
+            "ADA titer reporting": "not_reported",
+            "ADA titer denominator": "unavailable",
+            "ADA titer average": "Not reported",
+            "NAb titer reporting": "not_reported",
+            "NAb titer denominator": "unavailable",
+            "NAb titer average": "Not reported",
+            "Hypersensitivity reporting": "not_reported",
+            "Hypersensitivity source percentage": "unavailable",
+            "PK impact classification": "Not reported",
+            "PK impact source text": "Not reported",
+            "Efficacy impact classification": "Not reported",
+            "Efficacy impact source text": "Not reported",
+            "Source": "Clinicaltrials.gov",
+            "Source identifier": "NCT00000602",
+        },
+    }
+
+
+def _composite_pair_mismatches(actual: dict[str, str], expected: dict[str, str]) -> list[str]:
+    """Every field whose rendered value differs from the fixture-derived value."""
+    return [
+        f"{label}: rendered {actual.get(label)!r} != expected {value!r}"
+        for label, value in expected.items()
+        if actual.get(label) != value
+    ]
+
+
+def test_composite_assertion_detects_each_independent_omission() -> None:
+    """The field-by-field check fails for a missing or altered contributor value."""
+    for ref, expected in _composite_expected().items():
+        assert _composite_pair_mismatches(dict(expected), expected) == []
+        for label in expected:
+            omitted = dict(expected)
+            del omitted[label]
+            assert _composite_pair_mismatches(omitted, expected), (ref, label)
+            altered = dict(expected)
+            altered[label] = "not the source value"
+            assert _composite_pair_mismatches(altered, expected), (ref, label)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_each_composite_contributor_exposes_every_source_field(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_composite_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 290(d): both E5 contributors are checked field by field."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/composita", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == 3
+        expected = _composite_expected()
+
+        for ref, fields in ((2, expected[2]), (1, expected[1])):
+            page.goto(f"{live_server}/therapeutics/composita", wait_until="load")
+            _wait_enhanced(page)
+            assert _tag_chart_marks(page, "#chart-e5") == 3
+            _hover_chart_mark(page, "#chart-e5", 2 if ref == 1 else 1, fields["ADA x / n"])
+            preview = page.locator("#chart-e5").inner_text()
+            for label, value in fields.items():
+                assert f"{label}: {value}" in preview, (ref, label, value, preview)
+
+            button = page.locator(
+                "#chart-selectors button[data-chart-details]",
+                has_text=f"cohort {ref}:",
+            ).first
+            if touch:
+                button.tap()
+            else:
+                button.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_visible()
+            body = page.evaluate(
+                """() => {
+                    const list = document.querySelector('#chart-detail-body');
+                    const terms = [...list.querySelectorAll('dt')].map((n) => n.textContent || '');
+                    const values = [...list.querySelectorAll('dd')].map((n) => n.textContent || '');
+                    return Object.fromEntries(terms.map((term, index) => [term, values[index]]));
+                }"""
+            )
+            problems = _composite_pair_mismatches(body, fields)
+            assert problems == [], problems
+
+            source = page.locator("#chart-detail-source")
+            assert source.is_visible()
+            assert source.get_attribute("href") == (
+                "https://clinicaltrials.gov/study/NCT00000601"
+                if ref == 1
+                else "https://clinicaltrials.gov/study/NCT00000602"
+            )
+            closer = page.locator("#chart-detail-close")
+            if touch:
+                closer.tap()
+            else:
+                closer.focus()
+                page.keyboard.press("Enter")
+            assert page.locator("#chart-detail").is_hidden()
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 292): coincident/nearby E5 marks and ordinary
+# viewport changes. The oracle is this module's own raw source input projected
+# by the real producer; never the payload or the painted node under test.
+# ---------------------------------------------------------------------------
+
+COINCIDENCE_TRIALS = ("CT0001", "CT0002", "CT0003", "CT0004")
+
+
+def _coincidence_counts(point: int) -> tuple[int, int]:
+    """The exact x/n of each plotted E5 observation, 1-based by ordinal."""
+    return (6, 50) if point == 4 else (5, 50)
+
+
+def _coincidence_category(point: int) -> str:
+    return "Infections and infestations" if point == 4 else "Cancer and neoplasms"
+
+
+def chart_coincidence_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Three cohorts at one exact E5 point and a fourth two points away.
+
+    Four ordinary source rows: CT0001-CT0003 all report 5/50 in one indication
+    category, so they plot at exactly the same coordinate; CT0004 reports 6/50
+    in a second category, two percentage points away. At 390 CSS px the four
+    points and their ordinal labels visually collide.
+    """
+    clinical = []
+    for point, trial in enumerate(COINCIDENCE_TRIALS, start=1):
+        x, n = _coincidence_counts(point)
+        extra = {
+            "Trial Arm Timepoint Description": f"Week {point * 4}",
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{point:08d}",
+        }
+        if point == 4:
+            extra["Disease Indication Category"] = _coincidence_category(point)
+        clinical.append(
+            _raw_clinical_row(
+                point,
+                "Coincidemab",
+                "PR_K1",
+                trial=trial,
+                arm=f"A{point}",
+                x=x,
+                n=n,
+                start=f"2020-0{point}-01",
+                extra=extra,
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_K1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def chart_coincidence_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Snapshot:
+    """Serve the coincident and nearby cohort rows through the real routes."""
+    return chart_coincidence_source(tmp_path, monkeypatch)
+
+
+def _rects_overlap(first: dict[str, Any], second: dict[str, Any], gap: float = 0.5) -> bool:
+    """True when two painted rectangles share any area."""
+    return (
+        first["left"] < second["right"] - gap
+        and second["left"] < first["right"] - gap
+        and first["top"] < second["bottom"] - gap
+        and second["top"] < first["bottom"] - gap
+    )
+
+
+def _point_leader_geometry(page: Any, selector: str) -> list[dict[str, Any]]:
+    """Every painted leader, with its chart-local endpoints in page coordinates."""
+    return page.evaluate(
+        """(selector) => {
+            const chart = document.querySelector(selector);
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-point-leader')].map((node) => {
+                const box = node.getBoundingClientRect();
+                const [fromX, fromY] = (node.dataset.leaderFrom || '').split(',').map(Number);
+                const [toX, toY] = (node.dataset.leaderTo || '').split(',').map(Number);
+                return {
+                    point: node.dataset.point || '',
+                    fromPageX: chartBox.left + fromX,
+                    fromPageY: chartBox.top + fromY,
+                    toPageX: chartBox.left + toX,
+                    toPageY: chartBox.top + toY,
+                    width: box.width,
+                    height: box.height,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                    opacity: Number(getComputedStyle(node).opacity),
+                };
+            });
+        }""",
+        selector,
+    )
+
+
+def _distance(first: tuple[float, float], second: tuple[float, float]) -> float:
+    return ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
+
+
+def _near_marker(
+    target: tuple[float, float], markers: list[tuple[float, float, float, float]]
+) -> float:
+    return min(_distance(target, (x, y)) for x, y, _, _ in markers)
+
+
+def _assert_point_labels_are_painted(page: Any, selector: str, count: int) -> None:
+    """Every ordinal label is visible, inside its chart, and share-free."""
+    labels = _point_label_geometry(page, selector)
+    assert [item["text"] for item in labels] == [str(index) for index in range(1, count + 1)], (
+        labels
+    )
+    for item in labels:
+        assert item["width"] > 0 and item["height"] > 0, item
+        assert item["display"] != "none" and item["visibility"] != "hidden", item
+        assert item["insideChart"] and item["insideViewport"], item
+    for index, item in enumerate(labels):
+        for other in labels[index + 1 :]:
+            assert not _rects_overlap(item, other), (item, other)
+
+
+def _assert_point_leaders_match_markers(
+    page: Any,
+    selector: str,
+    expected: dict[int, tuple[str, str, str]],
+) -> list[dict[str, Any]]:
+    """Every painted leader ends at its own mark and its control names that cohort."""
+    leaders = _point_leader_geometry(page, selector)
+    markers = _marker_centers(page, selector)
+    assert sorted(item["point"] for item in leaders) == [str(i) for i in sorted(expected)], leaders
+    for leader in leaders:
+        assert leader["width"] > 0 and leader["height"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        reach = _near_marker((leader["toPageX"], leader["toPageY"]), markers)
+        assert reach <= 1.5, (leader, markers)
+    control_texts = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+            .map((button) => ({
+                text: button.textContent || '',
+                ref: button.getAttribute('data-chart-details'),
+            }))
+            .filter((item) => item.text.startsWith('Details point '))"""
+    )
+    aria = page.locator(selector).get_attribute("aria-label") or ""
+    for point, (trial, counts, category) in expected.items():
+        matches = [
+            item for item in control_texts if item["text"].startswith(f"Details point {point}:")
+        ]
+        assert len(matches) == 1, (point, control_texts)
+        assert trial in matches[0]["text"] and counts in matches[0]["text"], matches[0]
+        assert category in matches[0]["text"], matches[0]
+        assert f"Point {point}:" in aria and trial in aria, aria
+    return leaders
+
+
+def _activate_chart_button(page: Any, text: str, touch: bool) -> None:
+    buttons = page.locator("#chart-selectors button[data-chart-details]", has_text=text)
+    assert buttons.count() == 1, text
+    button = buttons.first
+    if touch:
+        button.tap()
+    else:
+        button.focus()
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_visible()
+
+
+def _close_chart_detail(page: Any, touch: bool) -> None:
+    closer = page.locator("#chart-detail-close")
+    if touch:
+        closer.tap()
+    else:
+        closer.focus()
+        page.keyboard.press("Enter")
+    assert page.locator("#chart-detail").is_hidden()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_coincident_and_nearby_points_keep_distinct_associations(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(1): colliding E5 labels still map to the right detail controls."""
+    page = _ac8_page(request, playwright_session, browser, open_page, profile, scheme=scheme)
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        # Three marks sit at one exact point and the fourth is a near neighbour,
+        # so the four ordinal labels were painted on top of each other before the
+        # fix. Readable mapping means no two painted labels share a rectangle.
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        markers = _marker_centers(page, "#chart-e5")
+        assert len(markers) == len(COINCIDENCE_TRIALS), markers
+        distinct: list[tuple[float, float]] = []
+        for x, y, _width, _height in markers:
+            if all(_distance((x, y), other) > 1 for other in distinct):
+                distinct.append((x, y))
+        assert len(distinct) == 2, distinct
+        assert abs(distinct[0][0] - distinct[1][0]) <= 1.5, distinct
+        assert 2 <= abs(distinct[0][1] - distinct[1][1]) <= 12, distinct
+
+        expected = {
+            point: (
+                COINCIDENCE_TRIALS[point - 1],
+                f"{_coincidence_counts(point)[0]} / {_coincidence_counts(point)[1]}",
+                _coincidence_category(point),
+            )
+            for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+        }
+        leaders = _assert_point_leaders_match_markers(page, "#chart-e5", expected)
+        by_point = {int(item["point"]): item for item in leaders}
+        # The three exact coincidences visibly point at the one shared mark; the
+        # near neighbour has its own, distinct destination.
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[2]["toPageX"], by_point[2]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[3]["toPageX"], by_point[3]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[4]["toPageX"], by_point[4]["toPageY"]),
+            )
+            >= 2
+        )
+
+        # Exact cohort identity through real keyboard/touch activation of the
+        # named control, never through proximity to a painted mark.
+        for point in sorted(expected):
+            trial, counts, category = expected[point]
+            _activate_chart_button(page, f"Details point {point}:", touch)
+            pairs = _detail_pairs_by_label(page)
+            assert pairs["Trial"] == trial, (point, pairs)
+            assert pairs["ADA x / n"] == counts, (point, pairs)
+            assert pairs["Indication"] == category, (point, pairs)
+            _close_chart_detail(page, touch)
+    finally:
+        page.close()
+
+
+def _resize_page(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    profile: str,
+    scheme: str,
+    viewport: dict[str, int],
+) -> Any:
+    """Open one named profile at an exact CSS viewport, keeping its device descriptor.
+
+    The Pixel/Chromium and iPhone/WebKit contexts keep the descriptor's real user
+    agent, scale factor and touch support; only the viewport is overridden, which
+    is what an ordinary orientation change changes. This is a viewport-only run
+    of the named device descriptor, not a physical-device smoke test.
+    """
+    if profile == "desktop-chromium":
+        return page_for(browser, open_page, scheme, viewport=viewport)
+    engine_name = "webkit" if profile == "iphone-webkit" else "chromium"
+    engine = request.getfixturevalue("webkit_browser") if engine_name == "webkit" else browser
+    options = phone_context(playwright_session, engine_name, scheme)
+    options["viewport"] = viewport
+    return open_page(engine, **options)
+
+
+def _wait_for_chart_reflow(page: Any, selector: str, labels: str, count: int) -> None:
+    """Wait until the chart and its painted mapping follow the new container."""
+    page.wait_for_function(
+        """([selector, labels, count]) => {
+            const host = document.querySelector(selector);
+            if (!host) return false;
+            const box = host.getBoundingClientRect();
+            const painted = [...host.querySelectorAll(labels)];
+            if (painted.length !== count) return false;
+            if (box.width <= 0 || box.right > innerWidth + 0.5) return false;
+            if (host.scrollWidth > host.clientWidth + 1) return false;
+            const svg = host.querySelector('svg');
+            if (svg && Math.abs(svg.getBoundingClientRect().width - box.width) > 2) return false;
+            return painted.every((node) => {
+                const rect = node.getBoundingClientRect();
+                return rect.width > 0
+                    && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5
+                    && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+            });
+        }""",
+        arg=[selector, labels, count],
+        timeout=8000,
+    )
+
+
+def _e3_ordinal_geometry(page: Any) -> list[dict[str, Any]]:
+    """Every painted E3 bar ordinal with its owning chart rectangle."""
+    return page.evaluate(
+        """() => {
+            const chart = document.querySelector('#chart-e3');
+            const chartBox = chart.getBoundingClientRect();
+            return [...chart.querySelectorAll('.chart-bar-ordinal')].map((node) => {
+                const box = node.getBoundingClientRect();
+                return {
+                    text: node.textContent || '',
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    width: box.width, height: box.height,
+                    insideChart: box.left >= chartBox.left - 0.5
+                        && box.right <= chartBox.right + 0.5
+                        && box.top >= chartBox.top - 0.5
+                        && box.bottom <= chartBox.bottom + 0.5,
+                    insideViewport: box.left >= 0 && box.right <= innerWidth
+                        && box.top >= 0 && box.bottom <= innerHeight,
+                    display: getComputedStyle(node).display,
+                    visibility: getComputedStyle(node).visibility,
+                };
+            });
+        }"""
+    )
+
+
+def _assert_e3_ordinals_painted(page: Any, count: int) -> None:
+    ordinals = _e3_ordinal_geometry(page)
+    assert [item["text"] for item in ordinals] == [str(index) for index in range(1, count + 1)], (
+        ordinals
+    )
+    for index, item in enumerate(ordinals):
+        assert item["width"] > 0 and item["height"] > 0, item
+        assert item["display"] != "none" and item["visibility"] != "hidden", item
+        assert item["insideChart"] and item["insideViewport"], item
+        for other in ordinals[index + 1 :]:
+            assert not _rects_overlap(item, other), (item, other)
+        bar = page.evaluate(
+            """(index) => {
+                const box = document.querySelector(
+                    '#chart-e3 [data-parity-mark="' + index + '"]').getBoundingClientRect();
+                return { left: box.left, right: box.right };
+            }""",
+            index,
+        )
+        centre = (item["left"] + item["right"]) / 2
+        assert bar["left"] - 6 <= centre <= bar["right"] + 6, (index, item, bar)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_dense_e3_geometry_and_mappings_follow_a_real_resize(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_dense_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(2): the 40-cohort E3 reflows on a viewport change and back."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/densemba", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e3") == DENSE_COHORTS
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+
+        # A real focus selection and an open persistent disclosure must survive
+        # the viewport change.
+        selector = page.locator(
+            "#chart-selectors button[data-focus-selector][data-focus-kind='trial']",
+            has_text="Focus trial CT8001",
+        ).first
+        if touch:
+            selector.tap()
+        else:
+            selector.focus()
+            page.keyboard.press("Enter")
+        status = page.locator("#linked-focus-status").inner_text()
+        assert "Focus: trial = CT8001" in status, status
+        assert selector.get_attribute("aria-pressed") == "true"
+        _activate_chart_button(page, "Details bar 1:", touch)
+        opened = page.locator("#chart-detail-body").inner_text()
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e3", ".chart-bar-ordinal", DENSE_COHORTS)
+        assert_no_horizontal_scroll(layout(page), "resized dense E3 at 390 CSS px")
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+        assert "Focus: trial = CT8001" in page.locator("#linked-focus-status").inner_text()
+        assert selector.get_attribute("aria-pressed") == "true"
+        assert page.locator("#chart-detail").is_visible()
+        assert page.locator("#chart-detail-body").inner_text() == opened
+        labels = page.evaluate(
+            """() => [...document.querySelectorAll('#chart-selectors button[data-chart-details]')]
+                .map((button) => button.textContent || '')
+                .filter((text) => text.startsWith('Details bar '))"""
+        )
+        assert len(labels) == DENSE_COHORTS, labels
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            assert labels[bar - 1].startswith(f"Details bar {bar}:"), labels[bar - 1]
+            assert f"CT8{bar:03d}" in labels[bar - 1] and f"{x} / {n}" in labels[bar - 1], labels
+
+        # Activation after the reflow still identifies the exact cohort.
+        _close_chart_detail(page, touch)
+        for bar in (11, DENSE_COHORTS):
+            x, n = _dense_counts(bar)
+            _activate_chart_button(page, f"Details bar {bar}:", touch)
+            body = page.locator("#chart-detail-body").inner_text()
+            assert f"CT8{bar:03d}" in body and f"{x} / {n}" in body, (bar, body)
+            _close_chart_detail(page, touch)
+
+        # Restoring the orientation restores the wide geometry too.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e3", ".chart-bar-ordinal", DENSE_COHORTS)
+        report = layout(page)
+        assert report["document"] <= report["viewport"], report["offenders"]
+        page.locator("#chart-e3").scroll_into_view_if_needed()
+        _assert_e3_ordinals_painted(page, DENSE_COHORTS)
+        wide = page.locator("#chart-e3").bounding_box()
+        assert wide is not None and wide["width"] > 700, wide
+        assert "Focus: trial = CT8001" in page.locator("#linked-focus-status").inner_text()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_coincident_e5_mapping_follows_a_real_resize(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 292(2): the coincident E5 marks reflow without losing identity."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+
+        _activate_chart_button(page, "Details point 1:", touch)
+        first_body = page.locator("#chart-detail-body").inner_text()
+        assert "CT0001" in first_body
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        assert_no_horizontal_scroll(layout(page), "resized coincident E5 at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        assert page.locator("#chart-detail").is_visible()
+        assert page.locator("#chart-detail-body").inner_text() == first_body
+        expected = {
+            point: (
+                COINCIDENCE_TRIALS[point - 1],
+                f"{_coincidence_counts(point)[0]} / {_coincidence_counts(point)[1]}",
+                _coincidence_category(point),
+            )
+            for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+        }
+        leaders = _assert_point_leaders_match_markers(page, "#chart-e5", expected)
+        by_point = {int(item["point"]): item for item in leaders}
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[2]["toPageX"], by_point[2]["toPageY"]),
+            )
+            <= 1
+        )
+        assert (
+            _distance(
+                (by_point[1]["toPageX"], by_point[1]["toPageY"]),
+                (by_point[4]["toPageX"], by_point[4]["toPageY"]),
+            )
+            >= 2
+        )
+
+        _close_chart_detail(page, touch)
+        for point in sorted(expected):
+            trial, counts, _category = expected[point]
+            _activate_chart_button(page, f"Details point {point}:", touch)
+            pairs = _detail_pairs_by_label(page)
+            assert pairs["Trial"] == trial, (point, pairs)
+            assert pairs["ADA x / n"] == counts, (point, pairs)
+            _close_chart_detail(page, touch)
+
+        # Restoring the orientation recovers the wide geometry.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        report = layout(page)
+        assert report["document"] <= report["viewport"], report["offenders"]
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        wide = page.locator("#chart-e5").bounding_box()
+        assert wide is not None and wide["width"] > 700, wide
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 295): the painted E5 marks and their leaders are an
+# independent, fixture-derived oracle. Locations come from the source rows
+# projected by the real producer; painted geometry is measured from rendered
+# rectangles and computed CSS transforms, never from `data-leader-*`.
+# ---------------------------------------------------------------------------
+
+
+def _e5_paint_geometry(page: Any) -> dict[str, Any]:
+    """Measure painted E5 symbols, leaders and the axis plot span."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const svgBox = host.querySelector('svg').getBoundingClientRect();
+            const paths = [...host.querySelectorAll('svg path')];
+            const rects = paths.map((element) => element.getBoundingClientRect());
+            const markers = rects
+                .filter((box) => box.width > 2 && box.height > 2
+                    && box.width < 800 && box.height < 120)
+                .map((box) => ({
+                    left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+                    width: box.width, height: box.height,
+                    centerX: box.left + box.width / 2,
+                    centerY: box.top + box.height / 2,
+                }));
+            const gridLineY = rects
+                .filter((box) => box.width > 100 && box.height <= 1)
+                .map((box) => box.top + box.height / 2);
+            const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
+                const style = getComputedStyle(node);
+                const matrix = style.transform === 'none'
+                    ? new DOMMatrix()
+                    : new DOMMatrix(style.transform);
+                const left = parseFloat(style.left);
+                const top = parseFloat(style.top);
+                const width = parseFloat(style.width);
+                return {
+                    point: node.dataset.point || '',
+                    // The painted segment, reconstructed from the rendered style,
+                    // not from any implementation-authored destination attribute.
+                    startX: hb.left + left,
+                    startY: hb.top + top,
+                    endX: hb.left + left + matrix.a * width,
+                    endY: hb.top + top + matrix.b * width,
+                    width,
+                    opacity: Number(style.opacity),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            return {
+                chart: {
+                    left: hb.left, top: hb.top, right: hb.right, bottom: hb.bottom,
+                    width: hb.width, height: hb.height,
+                },
+                svg: {
+                    left: svgBox.left, top: svgBox.top, right: svgBox.right,
+                    bottom: svgBox.bottom, width: svgBox.width, height: svgBox.height,
+                },
+                markers,
+                leaders,
+                gridLineY,
+            };
+        }"""
+    )
+
+
+def _segment_crosses_rect(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    marker: dict[str, Any],
+) -> bool:
+    """True when the painted leader segment enters a painted marker rectangle."""
+    ax, ay = start
+    bx, by = end
+    delta_x = bx - ax
+    delta_y = by - ay
+    edges = (-delta_x, delta_x, -delta_y, delta_y)
+    offsets = (
+        ax - marker["left"],
+        marker["right"] - ax,
+        ay - marker["top"],
+        marker["bottom"] - ay,
+    )
+    enter = 0.0
+    leave = 1.0
+    for edge, offset in zip(edges, offsets, strict=True):
+        if edge == 0:
+            if offset < 0:
+                return False
+            continue
+        ratio = offset / edge
+        if edge < 0:
+            if ratio > leave:
+                return False
+            enter = max(enter, ratio)
+        else:
+            if ratio < enter:
+                return False
+            leave = min(leave, ratio)
+    return True
+
+
+def _overlapping_ink_blobs(markers: list[dict[str, Any]]) -> list[int]:
+    """Component id of each painted symbol in the shared-ink graph.
+
+    Two symbols whose centres are closer than one mark size overlap; a chain of
+    such symbols paints one contiguous ink blob, so a leader that passes through
+    any of them only crosses ink shared by the whole cluster.
+    """
+    count = len(markers)
+    parent = list(range(count))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for first in range(count):
+        for second in range(first + 1, count):
+            if (
+                abs(markers[first]["centerX"] - markers[second]["centerX"]) < COMMENT_299_MARK_SIZE
+                and abs(markers[first]["centerY"] - markers[second]["centerY"])
+                < COMMENT_299_MARK_SIZE
+            ):
+                parent[find(first)] = find(second)
+    return [find(index) for index in range(count)]
+
+
+def _leaders_cross(
+    first: dict[str, Any],
+    second: dict[str, Any],
+    epsilon: float = 0.02,
+) -> bool:
+    """True when two painted leaders cross away from their own endpoints.
+
+    Coincident observations share one anchor, so their leaders legitimately meet
+    at that shared endpoint; only an interior intersection makes two associations
+    ambiguous. Intersections within `epsilon` of either end are ignored.
+    """
+    ax, ay = first["startX"], first["startY"]
+    ex, ey = first["endX"] - ax, first["endY"] - ay
+    cx, cy = second["startX"], second["startY"]
+    fx, fy = second["endX"] - cx, second["endY"] - cy
+    denominator = ex * fy - ey * fx
+    if abs(denominator) < 1e-9:
+        return False
+    along_first = ((cx - ax) * fy - (cy - ay) * fx) / denominator
+    along_second = ((cx - ax) * ey - (cy - ay) * ex) / denominator
+    return epsilon < along_first < 1 - epsilon and epsilon < along_second < 1 - epsilon
+
+
+def _assert_e5_fixture_identity(page: Any) -> None:
+    """Tie every painted E5 observation to its fixture-derived scientific point.
+
+    The oracle is the raw coincidence source: CT0001-CT0003 report 5/50 (10%)
+    and CT0004 reports 6/50 (12%), all with n = 50, so three observations share
+    one exact coordinate and the fourth is two percentage points above it on a
+    0-100 ADA axis. Nothing below reads a payload, a data attribute or the
+    surviving DOM structure to decide where a point should be.
+    """
+    geometry = _e5_paint_geometry(page)
+    markers = geometry["markers"]
+    assert len(markers) == len(COINCIDENCE_TRIALS), markers
+
+    # Every painted symbol is fully inside the clipped chart area: a mark cut by
+    # the edge would leave a half-circle that cannot be associated with a label.
+    chart = geometry["chart"]
+    for marker in markers:
+        assert marker["left"] >= chart["left"] - 0.5, (marker, chart)
+        assert marker["right"] <= chart["right"] + 0.5, (marker, chart)
+        assert marker["top"] >= chart["top"] - 0.5, (marker, chart)
+        assert marker["bottom"] <= chart["bottom"] + 0.5, (marker, chart)
+
+    # The value-axis plot span is painted by the horizontal grid lines; the
+    # bottom line is 0% and the top line 100% of the ADA axis.
+    grid = sorted(geometry["gridLineY"])
+    assert len(grid) >= 2, grid
+    plot_top, plot_bottom = grid[0], grid[-1]
+    plot_height = plot_bottom - plot_top
+    assert plot_height > 50, geometry["gridLineY"]
+
+    rates = [
+        100 * _coincidence_counts(point)[0] / _coincidence_counts(point)[1]
+        for point in range(1, len(COINCIDENCE_TRIALS) + 1)
+    ]
+    expected_y = {rate: plot_bottom - (rate / 100) * plot_height for rate in set(rates)}
+    assert expected_y[12] < expected_y[10] - 2, expected_y
+
+    # The fixture's exact scientific locations are painted: one symbol per
+    # observation, three at 10% and one at 12%, all at the same n = 50 abscissa.
+    at_rate: dict[float, list[dict[str, Any]]] = {10.0: [], 12.0: []}
+    for marker in markers:
+        for rate in at_rate:
+            if abs(marker["centerY"] - expected_y[rate]) <= 1.5:
+                at_rate[rate].append(marker)
+    assert len(at_rate[10.0]) == 3, at_rate
+    assert len(at_rate[12.0]) == 1, at_rate
+    centres = [marker["centerX"] for marker in markers]
+    assert max(centres) - min(centres) <= 1.5, centres
+
+    # Each painted leader ends on its own cohort's scientific location and never
+    # crosses another observation's painted symbol.
+    leaders = {int(leader["point"]): leader for leader in geometry["leaders"]}
+    assert sorted(leaders) == list(range(1, len(COINCIDENCE_TRIALS) + 1)), geometry["leaders"]
+    for ordinal, rate in enumerate(rates, start=1):
+        leader = leaders[ordinal]
+        assert leader["width"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        assert abs(leader["endY"] - expected_y[rate]) <= 1.5, (leader, expected_y[rate])
+        assert abs(leader["endX"] - sum(centres) / len(centres)) <= 1.5, (leader, centres)
+        endpoint = (leader["endX"], leader["endY"])
+        for marker in markers:
+            if _distance(endpoint, (marker["centerX"], marker["centerY"])) <= 1.5:
+                continue
+            assert not _segment_crosses_rect(
+                (leader["startX"], leader["startY"]), endpoint, marker
+            ), (ordinal, leader, marker)
+
+
+def _assert_e5_control_identity(page: Any, touch: bool) -> None:
+    """A real keyboard/touch activation of each named control opens its cohort."""
+    for ordinal, trial in enumerate(COINCIDENCE_TRIALS, start=1):
+        x, n = _coincidence_counts(ordinal)
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == trial, (ordinal, pairs)
+        assert pairs["ADA x / n"] == f"{x} / {n}", (ordinal, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * x / n:.2f}%", (ordinal, pairs)
+        assert pairs["Indication"] == _coincidence_category(ordinal), (ordinal, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_painted_marks_and_leaders_match_the_fixture_identity(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 295(2): the painted E5 mapping is derived, exact and reflows."""
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(COINCIDENCE_TRIALS)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_fixture_identity(page)
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_control_identity(page, touch)
+        # The same painted identity survives an ordinary orientation change and
+        # its restoration.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(COINCIDENCE_TRIALS))
+        assert_no_horizontal_scroll(layout(page), "reflowed coincidence E5 at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+        _assert_e5_control_identity(page, touch)
+    finally:
+        page.close()
+
+
+def test_e5_identity_guard_detects_a_swapped_destination(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+) -> None:
+    """Comment 295(2) sensitivity: a swapped 10%/12% destination is rejected."""
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_fixture_identity(page)
+
+        # Test-local mutation of the painted geometry only: point 1 (10%) now
+        # visually ends on the 12% symbol and point 4 (12%) on the 10% symbol.
+        swapped = page.evaluate(
+            """() => {
+                const leaders = [...document.querySelectorAll('#chart-e5 .chart-point-leader')];
+                const byPoint = Object.fromEntries(
+                    leaders.map((node) => [node.dataset.point, node]));
+                const read = (node) => ({
+                    left: node.style.left, top: node.style.top,
+                    width: node.style.width, transform: node.style.transform});
+                const write = (node, style) => {
+                    node.style.left = style.left; node.style.top = style.top;
+                    node.style.width = style.width; node.style.transform = style.transform;
+                };
+                const first = read(byPoint['1']);
+                const fourth = read(byPoint['4']);
+                write(byPoint['1'], fourth);
+                write(byPoint['4'], first);
+                return true;
+            }"""
+        )
+        assert swapped
+        with pytest.raises(AssertionError):
+            _assert_e5_fixture_identity(page)
+
+        # Restoring the painted destinations restores the exact mapping, so the
+        # rejection is caused by the swapped destination and nothing else.
+        page.evaluate(
+            """() => {
+                const leaders = [...document.querySelectorAll('#chart-e5 .chart-point-leader')];
+                const byPoint = Object.fromEntries(
+                    leaders.map((node) => [node.dataset.point, node]));
+                const read = (node) => ({
+                    left: node.style.left, top: node.style.top,
+                    width: node.style.width, transform: node.style.transform});
+                const write = (node, style) => {
+                    node.style.left = style.left; node.style.top = style.top;
+                    node.style.width = style.width; node.style.transform = style.transform;
+                };
+                const first = read(byPoint['1']);
+                const fourth = read(byPoint['4']);
+                write(byPoint['1'], fourth);
+                write(byPoint['4'], first);
+                return true;
+            }"""
+        )
+        _assert_e5_fixture_identity(page)
+
+        # Second test-local control: a leader that ends on its own cohort but
+        # crosses the other observation's painted symbol must be rejected even
+        # though its destination identity is correct.
+        geometry = _e5_paint_geometry(page)
+        chart = geometry["chart"]
+        low = max(geometry["markers"], key=lambda marker: marker["centerY"])
+        high = min(geometry["markers"], key=lambda marker: marker["centerY"])
+        start_y = high["centerY"] - 6
+        length = low["centerY"] - start_y
+        page.evaluate(
+            """([left, top, width]) => {
+                const node = [...document.querySelectorAll('#chart-e5 .chart-point-leader')]
+                    .find((leader) => leader.dataset.point === '3');
+                node.style.left = left + 'px';
+                node.style.top = top + 'px';
+                node.style.width = width + 'px';
+                node.style.transform = 'rotate(90deg)';
+            }""",
+            [low["centerX"] - chart["left"], start_y - chart["top"], length],
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_fixture_identity(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_resize_geometry_follows_the_rotated_host_before_any_collision_check(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    chart_coincidence_snapshot: Snapshot,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 295(3): the resize path is reached directly and is baseline-sensitive.
+
+    Nothing here inspects label collisions or number positions before the
+    resize; the only pre-resize evidence is the chart's own painted width. On
+    the historical ``7009cb3`` build the SVG keeps its landscape width inside a
+    portrait host and this assertion fails on that stale geometry, not on an
+    earlier coincidence check.
+    """
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 844, "height": 390},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        wide = _e5_paint_geometry(page)
+        assert len(wide["markers"]) == len(COINCIDENCE_TRIALS), wide["markers"]
+        assert abs(wide["svg"]["width"] - wide["chart"]["width"]) <= 2, wide
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        try:
+            page.wait_for_function(
+                """() => {
+                    const host = document.querySelector('#chart-e5');
+                    const box = host.getBoundingClientRect();
+                    const svg = host.querySelector('svg').getBoundingClientRect();
+                    return box.width > 0 && box.width < 380
+                        && Math.abs(svg.width - box.width) <= 2
+                        && host.scrollWidth <= host.clientWidth + 1;
+                }""",
+                timeout=8000,
+            )
+        except Exception as error:  # noqa: BLE001 - report the measured stale width
+            stale = _e5_paint_geometry(page)
+            raise AssertionError(
+                "E5 chart geometry did not follow the resized host: "
+                f"host width {stale['chart']['width']}, painted SVG width "
+                f"{stale['svg']['width']}"
+            ) from error
+
+        narrow = _e5_paint_geometry(page)
+        assert_no_horizontal_scroll(layout(page), "resized coincidence E5 at 390 CSS px")
+        assert abs(narrow["svg"]["width"] - narrow["chart"]["width"]) <= 2, narrow
+        assert len(narrow["markers"]) == len(COINCIDENCE_TRIALS), narrow["markers"]
+        for marker in narrow["markers"]:
+            assert marker["left"] >= narrow["chart"]["left"] - 0.5, (marker, narrow["chart"])
+            assert marker["right"] <= narrow["chart"]["right"] + 0.5, (marker, narrow["chart"])
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_point_labels_are_painted(page, "#chart-e5", len(COINCIDENCE_TRIALS))
+        _assert_e5_fixture_identity(page)
+
+        # Restoration: the wide geometry comes back with the landscape host.
+        page.set_viewport_size({"width": 844, "height": 390})
+        page.wait_for_function(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                const box = host.getBoundingClientRect();
+                const svg = host.querySelector('svg').getBoundingClientRect();
+                return box.width > 700 && Math.abs(svg.width - box.width) <= 2;
+            }""",
+            timeout=8000,
+        )
+        restored = _e5_paint_geometry(page)
+        assert restored["svg"]["width"] > 700, restored
+        for marker in restored["markers"]:
+            assert marker["left"] >= restored["chart"]["left"] - 0.5, marker
+            assert marker["right"] <= restored["chart"]["right"] + 0.5, marker
+        _assert_e5_fixture_identity(page)
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 297): genuinely overlapping E5 symbols and the
+# independent identity oracle behind every painted ordinal.
+#
+# The two observed counterexamples are reproduced from ordinary source rows and
+# projected by the real producer: three ordinals at one exact point with a
+# near neighbour one percentage point above, and an earlier leader that crossed
+# a later placed label. `5/50,5/50,5/50,6/50` is the already-correct geometry
+# control. Both expected axes below are derived from the raw fixture values and
+# the axes the engine actually painted, and every painted ordinal is tied
+# geometrically through its own rendered leader to the plotted location and to
+# the result of activating its named persistent control.
+# ---------------------------------------------------------------------------
+
+COMMENT_297_VARIANTS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    ("coincident-10-11", ((10, 100), (10, 100), (10, 100), (11, 100))),
+    ("crossing-0-5-10", ((0, 100), (0, 100), (5, 100), (10, 100))),
+    ("control-5-6", ((5, 50), (5, 50), (5, 50), (6, 50))),
+)
+
+
+def _e5_variant_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    counts: tuple[tuple[int, int], ...],
+) -> Snapshot:
+    """Serve the exact raw x/n inputs for one comment-297 geometry through the producer."""
+    clinical = []
+    for point, (x, n) in enumerate(counts, start=1):
+        extra = {
+            "Trial Arm Timepoint Description": f"Week {point * 4}",
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": f"NCT{point:08d}",
+        }
+        if point == 4:
+            extra["Disease Indication Category"] = _coincidence_category(point)
+        clinical.append(
+            _raw_clinical_row(
+                point,
+                "Coincidemab",
+                "PR_K1",
+                trial=COINCIDENCE_TRIALS[point - 1],
+                arm=f"A{point}",
+                x=x,
+                n=n,
+                start=f"2020-0{point}-01",
+                extra=extra,
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_K1")])
+    return _serve_raw_ac8(monkeypatch, snapshot)
+
+
+@pytest.fixture
+def e5_variant_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Build one served comment-297 source variant inside the test."""
+
+    def build(counts: tuple[tuple[int, int], ...]) -> Snapshot:
+        return _e5_variant_source(tmp_path, monkeypatch, counts)
+
+    return build
+
+
+def _e5_rendered_axes(page: Any) -> dict[str, Any]:
+    """The axis geometry the engine actually painted: x ticks and the chart box."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const rects = [...host.querySelectorAll('svg path')]
+                .map((element) => element.getBoundingClientRect());
+            const xTicks = [...new Set(rects
+                .filter((box) => box.width <= 1.5 && box.height >= 3 && box.height <= 7)
+                .map((box) => box.left + box.width / 2))].sort((a, b) => a - b);
+            return {
+                chart: {left: hb.left, top: hb.top, right: hb.right, bottom: hb.bottom},
+                xTicks,
+            };
+        }"""
+    )
+
+
+def _point_box_distance(point: tuple[float, float], box: dict[str, Any]) -> float:
+    """Distance from a point to a painted rectangle, zero while inside it."""
+    delta_x = max(box["left"] - point[0], 0.0, point[0] - box["right"])
+    delta_y = max(box["top"] - point[1], 0.0, point[1] - box["bottom"])
+    return (delta_x**2 + delta_y**2) ** 0.5
+
+
+def _assert_e5_variant_association(
+    page: Any, counts: tuple[tuple[int, int], ...]
+) -> dict[str, Any]:
+    """Derive both axes from the raw fixture and the painted axis, then tie labels.
+
+    The x oracle is the rendered value-axis maximum: every raw row reports the
+    same analysed count, so that common value is the axis maximum and its
+    painted symbol must sit on the rightmost x-axis tick. The y oracle is the
+    painted 0-100% plot span. Each painted ordinal is then linked to its leader
+    purely geometrically (nearest leader start to the label rectangle), and the
+    leader's painted endpoint must meet its own symbol, be nearer to its own
+    centre than to any other distinct symbol, and never cross another ordinal's
+    painted label.
+    """
+    geometry = _e5_paint_geometry(page)
+    axes = _e5_rendered_axes(page)
+    labels = _point_label_geometry(page, "#chart-e5")
+    markers = geometry["markers"]
+    chart = geometry["chart"]
+    ordinals = len(counts)
+    assert len(markers) == ordinals, markers
+
+    # x axis: the fixture has one common analysed count, so it is the axis
+    # maximum; the rendered rightmost tick is where that value must be painted.
+    analysed = {n for _, n in counts}
+    assert len(analysed) == 1, counts
+    ticks = axes["xTicks"]
+    assert len(ticks) >= 2, axes
+    gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
+    assert max(gaps) - min(gaps) <= 1.5, gaps
+    assert ticks[-1] - ticks[0] > 50, ticks
+    expected_x = ticks[-1]
+
+    # y axis: the painted 0% and 100% grid lines of the ADA axis.
+    grid = sorted({round(value, 2) for value in geometry["gridLineY"]})
+    assert len(grid) >= 2, grid
+    plot_top, plot_bottom = grid[0], grid[-1]
+    plot_height = plot_bottom - plot_top
+    assert plot_height > 50, grid
+    expected_y = {
+        rate: plot_bottom - (rate / 100) * plot_height for rate in {100 * x / n for x, n in counts}
+    }
+
+    for marker in markers:
+        assert marker["left"] >= chart["left"] - 0.5, (marker, chart)
+        assert marker["right"] <= chart["right"] + 0.5, (marker, chart)
+        assert marker["top"] >= chart["top"] - 0.5, (marker, chart)
+        assert marker["bottom"] <= chart["bottom"] + 0.5, (marker, chart)
+
+    # The painted symbols are the fixture's scientific coordinates, not merely
+    # mutually consistent pixel positions.
+    for rate, expected in expected_y.items():
+        painted = [
+            marker
+            for marker in markers
+            if abs(marker["centerY"] - expected) <= 1.5
+            and abs(marker["centerX"] - expected_x) <= 1.5
+        ]
+        assert len(painted) == sum(1 for x, n in counts if 100 * x / n == rate), (rate, markers)
+    for marker in markers:
+        assert any(abs(marker["centerY"] - expected) <= 1.5 for expected in expected_y.values()), (
+            marker
+        )
+
+    # Every ordinal is painted once, readably, and the labels never overlap.
+    _assert_point_labels_are_painted(page, "#chart-e5", ordinals)
+    by_text = {item["text"]: item for item in labels}
+    assert sorted(by_text) == [str(index) for index in range(1, ordinals + 1)], labels
+
+    leaders = geometry["leaders"]
+    assert len(leaders) == ordinals, leaders
+    linked: dict[int, dict[str, Any]] = {}
+    for ordinal in range(1, ordinals + 1):
+        label = by_text[str(ordinal)]
+        ranked = sorted(
+            (
+                (_point_box_distance((leader["startX"], leader["startY"]), label), leader)
+                for leader in leaders
+            ),
+            key=lambda item: item[0],
+        )
+        assert ranked[0][0] <= 2.0, (ordinal, label, ranked)
+        if len(ranked) > 1:
+            # The nearest leader start belongs to this label alone, so the
+            # painted connection is unambiguous on the rendered page.
+            assert ranked[1][0] >= ranked[0][0] + 1.0, (ordinal, label, ranked)
+        linked[ordinal] = ranked[0][1]
+    assert len({id(leader) for leader in linked.values()}) == ordinals, linked
+
+    distinct_centres: list[tuple[float, float]] = []
+    for marker in markers:
+        centre = (marker["centerX"], marker["centerY"])
+        if all(_distance(centre, other) > 1 for other in distinct_centres):
+            distinct_centres.append(centre)
+
+    for ordinal, (x, n) in enumerate(counts, start=1):
+        rate = 100 * x / n
+        own = [
+            marker
+            for marker in markers
+            if abs(marker["centerY"] - expected_y[rate]) <= 1.5
+            and abs(marker["centerX"] - expected_x) <= 1.5
+        ]
+        assert own, (ordinal, rate, markers)
+        marker = own[0]
+        leader = linked[ordinal]
+        assert leader["width"] > 0, leader
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        endpoint = (leader["endX"], leader["endY"])
+        assert _point_box_distance(endpoint, marker) <= 1.0, (ordinal, leader, marker)
+        own_distance = _distance(endpoint, (marker["centerX"], marker["centerY"]))
+        for centre in distinct_centres:
+            if _distance(centre, (marker["centerX"], marker["centerY"])) <= 1:
+                continue
+            assert own_distance <= _distance(endpoint, centre) - 1.0, (
+                ordinal,
+                endpoint,
+                centre,
+                marker,
+            )
+        for other in labels:
+            if other["text"] == str(ordinal):
+                continue
+            assert not _segment_crosses_rect(
+                (leader["startX"], leader["startY"]), endpoint, other
+            ), (ordinal, leader, other)
+    return geometry
+
+
+def _assert_e5_variant_controls(
+    page: Any, counts: tuple[tuple[int, int], ...], touch: bool
+) -> None:
+    """Real keyboard/touch activation of each named control opens its cohort."""
+    for ordinal, (x, n) in enumerate(counts, start=1):
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[ordinal - 1], (ordinal, pairs)
+        assert pairs["ADA x / n"] == f"{x} / {n}", (ordinal, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * x / n:.2f}%", (ordinal, pairs)
+        assert pairs["Indication"] == _coincidence_category(ordinal), (ordinal, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_297_VARIANTS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_297_ink_geometry_and_ordinal_association(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 297(2): both variants plus the control, at reflow, by real identity."""
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_variant_association(page, counts)
+        _assert_e5_variant_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must repaint an equally exact and
+        # readable mapping at both sizes.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), "comment 297 E5 reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_comment_297_sensitivity_controls(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 297(2) controls: a common horizontal shift and exchanged ordinals."""
+    counts = dict(COMMENT_297_VARIANTS)["coincident-10-11"]
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+
+        # Control 1: every symbol, label and leader shifts 20 CSS px left while
+        # the painted axis stays put. Only the rendered x geometry changes, so a
+        # passing x oracle that merely compares marks with each other would miss
+        # this; the fixture-derived axis anchor must reject it.
+        page.evaluate(
+            """() => {
+                for (const path of document.querySelectorAll('#chart-e5 svg path')) {
+                    const transform = path.getAttribute('transform');
+                    if (!transform) continue;
+                    const match = transform.match(/matrix\\(([^)]+)\\)/);
+                    if (!match) continue;
+                    const values = match[1].split(',').map(Number);
+                    if (values.length !== 6) continue;
+                    values[4] -= 20;
+                    path.setAttribute('transform', 'matrix(' + values.join(',') + ')');
+                }
+                for (const node of document.querySelectorAll(
+                    '#chart-e5 .chart-point-label, #chart-e5 .chart-point-leader'
+                )) {
+                    node.style.left = (parseFloat(node.style.left) - 20) + 'px';
+                }
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_variant_association(page, counts)
+
+        # Control 2: the painted ordinal positions of points 1 and 4 are
+        # exchanged while their leaders stay attached to their own symbols, so a
+        # label-to-leader identity check that trusts rendered text must reject it.
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+        page.evaluate(
+            """() => {
+                const labels = [...document.querySelectorAll('#chart-e5 .chart-point-label')];
+                const first = labels.find((node) => node.textContent === '1');
+                const fourth = labels.find((node) => node.textContent === '4');
+                first.textContent = '4';
+                fourth.textContent = '1';
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _assert_e5_variant_association(page, counts)
+
+        # Restoring the painted ordinals restores the exact mapping, so each
+        # rejection comes from the mutation and not from unrelated state.
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_variant_association(page, counts)
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 6c rework (comment 299): dense E5 clusters and the independent
+# x-coordinate oracle.
+#
+# Four ordinary cohorts whose analysed counts are equal and whose ADA rates are
+# one percentage point apart paint four symbols in one tight column. The
+# reported baseline painted overlapping ordinals (2/3/4 on one rectangle) and
+# omitted one leader, so a reader could not pair the observations with their
+# named detail controls. These regressions use the real producer, derive the
+# expected x from the raw analysed count and the rendered numeric value axis,
+# derive the expected y from the raw rate and the painted 0-100% span, and tie
+# every painted ordinal through its rendered leader to its own plotted mark and
+# to the result of activating its own persistent control.
+# ---------------------------------------------------------------------------
+
+COMMENT_299_VARIANTS: tuple[tuple[str, tuple[tuple[int, int], ...], bool], ...] = (
+    ("dense-10-11-12-13", ((10, 100), (11, 100), (12, 100), (13, 100)), False),
+    ("dense-0-1-2-3", ((0, 100), (1, 100), (2, 100), (3, 100)), False),
+    ("dense-10-10-11-12", ((10, 100), (10, 100), (11, 100), (12, 100)), False),
+    ("control-all-10", ((10, 100), (10, 100), (10, 100), (10, 100)), True),
+    ("control-10-12-14-16", ((10, 100), (12, 100), (14, 100), (16, 100)), True),
+)
+
+#: Mixed analysed counts: every observation sits on its own interior axis
+#: anchor, so the expected x of each mark is determined by its raw count and the
+#: rendered numeric domain, never by the rightmost tick alone.
+COMMENT_299_MIXED_COUNTS: tuple[tuple[int, int], ...] = (
+    (5, 25),
+    (20, 50),
+    (45, 75),
+    (80, 100),
+)
+
+#: One painted symbol radius, in CSS px, from the enhancement's paint geometry.
+COMMENT_299_MARK_SIZE = 10.0
+
+
+def _e5_comment_299_geometry(page: Any) -> dict[str, Any]:
+    """Painted E5 symbols, split lines and leaders in chart-local CSS px."""
+    return page.evaluate(
+        """() => {
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const rel = (box) => ({
+                left: box.left - hb.left,
+                top: box.top - hb.top,
+                right: box.right - hb.left,
+                bottom: box.bottom - hb.top,
+            });
+            const paths = [...host.querySelectorAll('svg path')].map((node) => ({
+                rect: node.getBoundingClientRect(),
+                transform: node.getAttribute('transform') || '',
+            }));
+            const markers = [];
+            const vertical = [];
+            const horizontal = [];
+            for (const path of paths) {
+                const box = path.rect;
+                if (box.width > 2 && box.height > 2 && box.width < 40 && box.height < 40) {
+                    markers.push({
+                        ...rel(box),
+                        centerX: box.left + box.width / 2 - hb.left,
+                        centerY: box.top + box.height / 2 - hb.top,
+                    });
+                } else if (box.width <= 1.5 && box.height > 40) {
+                    vertical.push(box.left + box.width / 2 - hb.left);
+                } else if (box.height <= 1 && box.width > 40) {
+                    horizontal.push(box.top + box.height / 2 - hb.top);
+                }
+            }
+            const labels = [...host.querySelectorAll('.chart-point-label')].map((node) => {
+                const style = getComputedStyle(node);
+                return {
+                    text: node.textContent || '',
+                    ...rel(node.getBoundingClientRect()),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
+                const style = getComputedStyle(node);
+                const matrix = style.transform === 'none'
+                    ? new DOMMatrix()
+                    : new DOMMatrix(style.transform);
+                const left = parseFloat(style.left);
+                const top = parseFloat(style.top);
+                const width = parseFloat(style.width);
+                return {
+                    point: node.dataset.point || '',
+                    startX: left,
+                    startY: top,
+                    endX: left + matrix.a * width,
+                    endY: top + matrix.b * width,
+                    width,
+                    opacity: Number(style.opacity),
+                    display: style.display,
+                    visibility: style.visibility,
+                };
+            });
+            return {
+                width: hb.width, height: hb.height,
+                markers, vertical, horizontal, labels, leaders,
+            };
+        }"""
+    )
+
+
+def _e5_rendered_analyzed_counts(page: Any) -> list[int | None]:
+    """The analyzed counts the rendered E5 chart reports, in painted order.
+
+    The chart's accessible name is public rendered output: every painted ordinal
+    names the cohort it belongs to and its raw ``x / n``. Reading the analyzed
+    counts from there gives the numeric domain the chart *actually* rendered,
+    independently of the counts the caller expects, so a plot that autoscales a
+    wrong (for example tenfold) count set cannot pass by scaling its axis with it.
+    """
+    aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+    matches = re.findall(
+        r"Point\s+(\d+):.*?(\d+|unavailable)\s*/\s*(\d+|unavailable)\s+in\s+",
+        aria,
+    )
+    assert matches, aria
+    counts: list[int | None] = [None] * len(matches)
+    for ordinal, _positive, analyzed in matches:
+        index = int(ordinal) - 1
+        assert 0 <= index < len(counts), (ordinal, counts)
+        counts[index] = None if analyzed == "unavailable" else int(analyzed)
+    return counts
+
+
+def _e5_comment_299_expected(
+    geometry: dict[str, Any],
+    counts: tuple[tuple[int, int], ...],
+    rendered_counts: list[int | None],
+) -> list[tuple[float, float]]:
+    """Expected (x, y) of every raw row from the painted numeric axes.
+
+    The value axis paints evenly spaced split lines with a hidden numeric label,
+    so the numeric domain is reconstructed from the analyzed counts the chart
+    *actually rendered* (read from its accessible name) and the standard
+    nice-interval rule the engine uses: the painted interval count `k` and the
+    largest rendered analyzed count determine the single interval whose k-fold
+    extent is the smallest nice value that contains the data. The mapping is then
+    linear from the leftmost (zero) split line to that axis maximum.
+
+    The expected x of each row then divides the *raw fixture count* by that
+    domain, so an autoscaled tenfold plot maps the fixture's counts to a tenth of
+    the painted distance and is rejected instead of being validated by its own
+    scaled axis. The y mapping stays fixture-derived from the raw positive count
+    and rate; nothing below reads a payload or a marker position.
+    """
+    assert len(rendered_counts) == len(counts), (rendered_counts, counts)
+    ticks = sorted({round(value, 2) for value in geometry["vertical"]})
+    assert len(ticks) >= 3, ticks
+    gaps = [second - first for first, second in zip(ticks, ticks[1:], strict=False)]
+    assert max(gaps) - min(gaps) <= 1.0, gaps
+    intervals = len(ticks) - 1
+    actual = [count for count in rendered_counts if count is not None]
+    assert actual, rendered_counts
+    largest = max(actual)
+    candidates = []
+    for decade in range(6):
+        for mantissa in (1, 2, 5):
+            interval = mantissa * 10**decade
+            extent = intervals * interval
+            if extent >= largest and extent == math.ceil(largest / interval) * interval:
+                candidates.append(interval)
+    assert candidates, (largest, intervals)
+    interval = min(candidates)
+    extent = intervals * interval
+    left, right = ticks[0], ticks[-1]
+    lines = sorted({round(value, 2) for value in geometry["horizontal"]})
+    assert len(lines) >= 3, lines
+    bottom, top = lines[-1], lines[0]
+    assert abs(bottom - top) > 40, lines
+    return [
+        (
+            left + (count / extent) * (right - left),
+            bottom - (positive / count) * (bottom - top),
+        )
+        for positive, count in counts
+    ]
+
+
+def _point_box_overlaps(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """True when two painted rectangles share any area at all."""
+    return (
+        first["left"] < second["right"]
+        and second["left"] < first["right"]
+        and first["top"] < second["bottom"]
+        and second["top"] < first["bottom"]
+    )
+
+
+def _e5_comment_299_matched_markers(
+    expected: list[tuple[float, float]], markers: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Pair each raw row's expected position with one painted symbol.
+
+    Painter order is an implementation detail, so the association is made by
+    matching the independently derived scientific position with the painted
+    rectangle. Every expected position needs its own symbol and no symbol may be
+    left over, so a wrong count or a wrong axis scale leaves a row unmatched.
+    """
+    remaining = list(markers)
+    matched = []
+    for expected_x, expected_y in expected:
+        index = next(
+            (
+                offset
+                for offset, marker in enumerate(remaining)
+                if abs(marker["centerX"] - expected_x) <= 1.2
+                and abs(marker["centerY"] - expected_y) <= 1.2
+            ),
+            None,
+        )
+        assert index is not None, (expected_x, expected_y, remaining)
+        matched.append(remaining.pop(index))
+    assert not remaining, remaining
+    return matched
+
+
+def _assert_e5_comment_299_cluster(
+    page: Any,
+    counts: tuple[tuple[int, int], ...],
+    *,
+    non_overlapping_ink: bool,
+) -> dict[str, Any]:
+    """Every dense mark has a complete, readable, unambiguous association."""
+    geometry = _e5_comment_299_geometry(page)
+    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
+    markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
+    assert len(markers) == len(counts), markers
+
+    # Independent scientific identity: raw count -> painted x, raw rate ->
+    # painted y, through the rendered numeric axes only.
+    for index, (expected_x, expected_y) in enumerate(expected):
+        marker = markers[index]
+        assert abs(marker["centerX"] - expected_x) <= 1.2, (index, marker, expected_x)
+        assert abs(marker["centerY"] - expected_y) <= 1.2, (index, marker, expected_y)
+
+    labels = geometry["labels"]
+    assert [label["text"] for label in labels] == [
+        str(ordinal) for ordinal in range(1, len(counts) + 1)
+    ], labels
+    for label in labels:
+        assert label["display"] != "none" and label["visibility"] != "hidden", label
+        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
+        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
+    for first_index, first in enumerate(labels):
+        for second in labels[first_index + 1 :]:
+            assert not _point_box_overlaps(first, second), (first, second)
+    # No ordinal may hide the ink of a symbol it does not name.
+    for label in labels:
+        for marker in markers:
+            assert not _point_box_overlaps(label, marker), (label, marker)
+
+    leaders = geometry["leaders"]
+    assert sorted(leader["point"] for leader in leaders) == [
+        str(ordinal) for ordinal in range(1, len(counts) + 1)
+    ], leaders
+    blobs = _overlapping_ink_blobs(markers)
+    endpoints: dict[int, tuple[float, float]] = {}
+    for ordinal, leader in enumerate(sorted(leaders, key=lambda item: int(item["point"])), start=1):
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        assert leader["opacity"] > 0.2, leader
+        assert leader["width"] >= 2.0, leader
+        label = labels[ordinal - 1]
+        start = (leader["startX"], leader["startY"])
+        endpoint = (leader["endX"], leader["endY"])
+        offset_x = max(label["left"] - start[0], 0, start[0] - label["right"])
+        offset_y = max(label["top"] - start[1], 0, start[1] - label["bottom"])
+        assert math.hypot(offset_x, offset_y) <= 2.0, (ordinal, leader, label)
+        own_marker = markers[ordinal - 1]
+        gap_x = max(own_marker["left"] - endpoint[0], 0, endpoint[0] - own_marker["right"])
+        gap_y = max(own_marker["top"] - endpoint[1], 0, endpoint[1] - own_marker["bottom"])
+        assert math.hypot(gap_x, gap_y) <= 1.0, (ordinal, endpoint, own_marker)
+        own_centre = (own_marker["centerX"], own_marker["centerY"])
+        assert _distance(endpoint, own_centre) <= COMMENT_299_MARK_SIZE / 2 + 1.0, (
+            ordinal,
+            endpoint,
+            own_centre,
+        )
+        endpoints[ordinal] = endpoint
+        for other_index, other in enumerate(markers, start=1):
+            if other_index == ordinal:
+                continue
+            other_centre = (other["centerX"], other["centerY"])
+            if _distance(own_centre, other_centre) < 0.5:
+                # Exact coincidences share one painted symbol.
+                continue
+            if not non_overlapping_ink and blobs[ordinal - 1] == blobs[other_index - 1]:
+                # The two symbols paint one overlapping ink blob, so a rim
+                # endpoint may sit nearer the other centre and the last stretch of
+                # the leader may pass through that shared ink. The endpoint is
+                # still bounded to its own symbol and the endpoints stay distinct
+                # and ordered, so this shared endpoint is not an ambiguous
+                # association.
+                continue
+            # The endpoint belongs to its own symbol: it sits nearer that
+            # centre than any other plotted observation's centre.
+            assert _distance(endpoint, own_centre) <= _distance(endpoint, other_centre), (
+                ordinal,
+                endpoint,
+                own_centre,
+                other_centre,
+            )
+            crosses = _segment_crosses_rect(start, endpoint, other)
+            # Overlapping-but-distinguishable symbols (and every clearly
+            # separate symbol) must stay clear of a leader. Only genuinely
+            # overlapping ink may sit under the last stretch, and only when the
+            # matrix opts into that allowance for a dense cluster.
+            assert not crosses, (ordinal, other, leader)
+        for other_label in labels:
+            if other_label is label:
+                continue
+            assert not _segment_crosses_rect(start, endpoint, other_label), (
+                ordinal,
+                leader,
+                other_label,
+            )
+
+    for ordinal, endpoint in endpoints.items():
+        for other_ordinal, other_endpoint in endpoints.items():
+            if other_ordinal <= ordinal:
+                continue
+            if (
+                _distance(
+                    (markers[ordinal - 1]["centerX"], markers[ordinal - 1]["centerY"]),
+                    (markers[other_ordinal - 1]["centerX"], markers[other_ordinal - 1]["centerY"]),
+                )
+                < 0.5
+            ):
+                continue
+            assert _distance(endpoint, other_endpoint) >= 1.5, (ordinal, endpoint, other_endpoint)
+
+    # The painted endpoints keep the plotted order of the observations, so the
+    # vertical order itself names which of the overlapping dots a leader meets.
+    # Exactly coincident rows share one coordinate and cannot be ordered.
+    counts_by_y: dict[float, int] = {}
+    for _, expected_y in expected:
+        counts_by_y[round(expected_y, 2)] = counts_by_y.get(round(expected_y, 2), 0) + 1
+    distinguishable = [
+        index
+        for index, (_, expected_y) in enumerate(expected)
+        if counts_by_y[round(expected_y, 2)] == 1
+    ]
+    if len(distinguishable) > 1:
+        ordered = sorted(distinguishable, key=lambda index: expected[index][1], reverse=True)
+        painted = sorted(distinguishable, key=lambda index: endpoints[index + 1][1], reverse=True)
+        assert ordered == painted, (expected, endpoints)
+
+    # Two leaders that cross away from their own endpoints leave the reader
+    # unable to trace a number to its dot. Coincident observations share an
+    # anchor, so leaders meeting at that shared endpoint are harmless.
+    for first_index, first_leader in enumerate(leaders):
+        for second_leader in leaders[first_index + 1 :]:
+            assert not _leaders_cross(first_leader, second_leader), (
+                first_leader,
+                second_leader,
+            )
+    return geometry
+
+
+def _e5_comment_299_x_positions(page: Any, counts: tuple[tuple[int, int], ...]) -> list[float]:
+    """The independent x-coordinate assertion: raw count -> painted position."""
+    geometry = _e5_comment_299_geometry(page)
+    expected = _e5_comment_299_expected(geometry, counts, _e5_rendered_analyzed_counts(page))
+    markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
+    for index, (expected_x, _) in enumerate(expected):
+        marker = markers[index]
+        assert abs(marker["centerX"] - expected_x) <= 1.2, (index, marker, expected_x)
+    return [marker["centerX"] for marker in markers]
+
+
+@pytest.mark.parametrize(("variant", "counts", "non_overlapping_ink"), COMMENT_299_VARIANTS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_dense_cluster_ordinals_and_leaders_stay_unambiguous(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    non_overlapping_ink: bool,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 299(1): dense clusters keep one readable association per mark."""
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+        _assert_e5_variant_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must repaint the whole mapping.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), f"comment 299 {variant} reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=non_overlapping_ink)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_dense_cluster_control_keeps_its_passing_geometry(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(1): the two controls that already fitted keep every leader."""
+    for counts in (
+        ((10, 100), (10, 100), (10, 100), (10, 100)),
+        ((10, 100), (12, 100), (14, 100), (16, 100)),
+        ((5, 50), (5, 50), (5, 50), (6, 50)),
+    ):
+        e5_variant_source(counts)
+        page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+        try:
+            page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+            _wait_enhanced(page)
+            page.locator("#chart-e5").scroll_into_view_if_needed()
+            geometry = _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
+            assert len(geometry["leaders"]) == len(counts)
+        finally:
+            page.close()
+
+
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_mixed_counts_paint_their_independent_x_positions(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 299(2): mixed raw counts pin the x axis at interior anchors."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        positions = _e5_comment_299_x_positions(page, counts)
+        # The distinct counts must be distinguishable: a wrong plotted count
+        # cannot coincide with the neighbours it would autoscale against.
+        assert positions == sorted(positions), positions
+        gaps = [second - first for first, second in zip(positions, positions[1:], strict=False)]
+        assert min(gaps) > 20, positions
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
+        _assert_e5_variant_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_a_wrong_plotted_count(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(2): an autoscaled but wrongly plotted count is detected."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+
+        # Move only the leftmost symbol one axis interval to the right. The axis
+        # and the other observations keep their positions, so the plot now
+        # claims the smallest cohort reported the next cohort's count. A test
+        # that only compared the marks with each other would still pass.
+        page.evaluate(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                const hb = host.getBoundingClientRect();
+                const symbols = [...host.querySelectorAll('svg path')].filter((path) => {
+                    const box = path.getBoundingClientRect();
+                    return box.width > 2 && box.height > 2 && box.width < 40 && box.height < 40;
+                });
+                const lines = [...new Set([...host.querySelectorAll('svg path')]
+                    .map((path) => path.getBoundingClientRect())
+                    .filter((box) => box.width <= 1.5 && box.height > 40)
+                    .map((box) => box.left))].sort((first, second) => first - second);
+                const interval = lines[1] - lines[0];
+                const target = symbols[0];
+                const attr = target.getAttribute('transform') || '';
+                const match = attr.match(/matrix\\(([^)]+)\\)/);
+                const values = match[1].split(',').map(Number);
+                values[4] += interval;
+                target.setAttribute('transform', `matrix(${values.join(',')})`);
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+    finally:
+        page.close()
+
+
+#: Larger nearby clusters named in comment 301: the same analysed count with
+#: rates one point apart, plus the six-coincident control that already passed.
+COMMENT_301_LARGER_CLUSTERS: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    (
+        "nearby-5",
+        ((10, 100), (11, 100), (12, 100), (13, 100), (14, 100)),
+    ),
+    (
+        "nearby-6",
+        ((10, 100), (11, 100), (12, 100), (13, 100), (14, 100), (15, 100)),
+    ),
+    (
+        "nearby-8",
+        (
+            (10, 100),
+            (11, 100),
+            (12, 100),
+            (13, 100),
+            (14, 100),
+            (15, 100),
+            (16, 100),
+            (17, 100),
+        ),
+    ),
+    ("coincident-6-control", ((10, 100),) * 6),
+)
+
+
+def _comment_301_painted_order(count: int) -> list[int]:
+    """Raw row index of each painted ordinal for the fixture's two categories.
+
+    `e5_variant_source` puts only raw row 4 in the second indication category, so
+    the producer paints rows 1, 2, 3, 5, 6, ... first and row 4 last.
+    """
+    return [1, 2, 3, *range(5, count + 1), 4]
+
+
+def _assert_comment_301_controls(
+    page: Any, counts: tuple[tuple[int, int], ...], touch: bool
+) -> None:
+    """Activate every painted ordinal's named control and check its own cohort."""
+    order = _comment_301_painted_order(len(counts))
+    assert sorted(order) == list(range(1, len(counts) + 1)), order
+    for painted, raw in enumerate(order, start=1):
+        positive, analyzed = counts[raw - 1]
+        _activate_chart_button(page, f"Details point {painted}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
+        assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
+        assert pairs["ADA frequency at a timepoint"] == f"{100 * positive / analyzed:.2f}%", (
+            painted,
+            raw,
+            pairs,
+        )
+        assert pairs["Indication"] == _coincidence_category(raw), (painted, raw, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_301_LARGER_CLUSTERS)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_comment_301_larger_clusters_keep_complete_associations(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 301(1): larger nearby clusters stay readable and reachable."""
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
+    )
+    e5_variant_source(counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    non_overlapping_ink = variant == "coincident-6-control"
+    ordered_counts = tuple(counts[raw - 1] for raw in _comment_301_painted_order(len(counts)))
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+        _assert_comment_301_controls(page, counts, touch)
+
+        # Ordinary reflow (wide, then back) must keep every association readable,
+        # crossing-free and reachable.
+        page.set_viewport_size({"width": 844, "height": 390})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+        assert_no_horizontal_scroll(layout(page), f"comment 301 {variant} reflow at 390 CSS px")
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _assert_e5_comment_299_cluster(
+            page, ordered_counts, non_overlapping_ink=non_overlapping_ink
+        )
+        _assert_comment_301_controls(page, counts, touch)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_an_autoscaled_tenfold_plot(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 301(2): a tenfold count with a tenfold axis must not pass.
+
+    The attached probe showed that reconstructing the axis maximum from the
+    expected raw counts accepts a plot that scaled every count and the autoscaled
+    axis by ten. The oracle now reads the numeric domain the chart actually
+    rendered (its accessible per-point analysed counts) and divides the raw
+    fixture counts by that domain, so the same pixel geometry is rejected.
+    """
+    counts = COMMENT_299_MIXED_COUNTS
+    tenfold = tuple((positive * 10, analyzed * 10) for positive, analyzed in counts)
+    e5_variant_source(tenfold)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+
+        geometry = _e5_comment_299_geometry(page)
+        rendered = _e5_rendered_analyzed_counts(page)
+        assert [count for count in rendered if count is not None] == [
+            analyzed for _, analyzed in tenfold
+        ], rendered
+        expected = _e5_comment_299_expected(geometry, counts, rendered)
+
+        # Fixture-derived y is preserved: the rates did not change, so only the
+        # plotted x scale is wrong and only the x assertion may fail.
+        for _, expected_y in expected:
+            assert any(
+                abs(marker["centerY"] - expected_y) <= 1.2 for marker in geometry["markers"]
+            ), (expected_y, geometry["markers"])
+
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        # The same plot of the raw fixture counts passes every assertion.
+        e5_variant_source(counts)
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        positions = _e5_comment_299_x_positions(page, counts)
+        assert positions == sorted(positions), positions
+        _assert_e5_comment_299_cluster(page, counts, non_overlapping_ink=True)
+    finally:
+        page.close()
+
+
+def test_e5_x_oracle_rejects_an_incorrect_axis_scale(
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+) -> None:
+    """Comment 299(2): a wrongly painted x scale is detected, not presumed."""
+    counts = COMMENT_299_MIXED_COUNTS
+    e5_variant_source(counts)
+    page = page_for(browser, open_page, "light", viewport={"width": 390, "height": 844})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+
+        # Shift every painted x split line by 20 CSS px while the symbols stay
+        # put: the rendered numeric scale no longer agrees with the marks, so a
+        # correct oracle must reject it even though the marks did not move.
+        page.evaluate(
+            """() => {
+                const host = document.querySelector('#chart-e5');
+                for (const path of host.querySelectorAll('svg path')) {
+                    const box = path.getBoundingClientRect();
+                    if (!(box.width <= 1.5 && box.height > 40)) continue;
+                    const attr = path.getAttribute('transform') || '';
+                    const match = attr.match(/matrix\\(([^)]+)\\)/);
+                    if (match) {
+                        const values = match[1].split(',').map(Number);
+                        values[4] -= 20;
+                        path.setAttribute('transform', `matrix(${values.join(',')})`);
+                        continue;
+                    }
+                    const shift = `translate(-20 0)`;
+                    const current = path.getAttribute('transform');
+                    path.setAttribute('transform', current ? `${current} ${shift}` : shift);
+                }
+            }"""
+        )
+        with pytest.raises(AssertionError):
+            _e5_comment_299_x_positions(page, counts)
+
+        page.reload(wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_299_x_positions(page, counts)
+    finally:
+        page.close()

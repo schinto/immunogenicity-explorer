@@ -15,7 +15,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -48,15 +48,19 @@ from ida.overview import (
     resolve_query,
 )
 from ida.therapeutics import (
+    FOCUS_PARAMS,
     IdentityIndex,
     InvalidDetailFilters,
     PublishedAggregates,
     PublishedAggregatesError,
     build_identity_index,
+    build_therapeutic_data,
     detail_controls,
+    detail_focus,
     detail_state,
     load_published_aggregates,
     parse_detail_query,
+    parse_focus,
     selected_rows,
 )
 
@@ -350,14 +354,12 @@ def therapeutics_directory(request: Request, q: str = "") -> Response:
 
 @app.get("/therapeutics/{slug}/data")
 def therapeutic_data(request: Request, slug: str) -> Response:
-    """Serve the frozen JSON error contract without any success projection.
+    """Serve the complete frozen `view_version: 1` data-only contract.
 
-    Slice 1 deliberately exposes no success body: the full frozen
-    `view_version: 1` payload and E4 eligibility arrive in separately authorized
-    slices. The error cases (503 dataset, 404 slug, 422 filters) are real, and a
-    valid ready or empty request is answered with the same
-    `therapeutic_evidence_unavailable` 503 rather than a partial or placeholder
-    `200`, so a client can never mistake an incomplete projection for evidence.
+    A valid ready or empty request is answered with the full aggregation the
+    native page renders; filters are validated and canonical, focus is a
+    transient selection, and a snapshot failure, unknown slug or invalid filter
+    keeps its exact typed body. No partial success body exists.
     """
     snapshot, error = _therapeutic_snapshot()
     if error is not None or snapshot is None:
@@ -368,15 +370,55 @@ def therapeutic_data(request: Request, slug: str) -> Response:
     if entry is None:
         return _overview_error(404, "unknown_therapeutic")
     try:
-        parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        focus = parse_focus(request.query_params.multi_items(), entry, snapshot)
     except InvalidDetailFilters as invalid:
         return _overview_error(422, "invalid_filters", fields=invalid.fields)
-    return _overview_error(503, "therapeutic_evidence_unavailable")
+    payload = build_therapeutic_data(
+        entry,
+        snapshot,
+        filters,
+        focus,
+        _published_aggregates(snapshot),
+    )
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+#: Native form transport fields: they describe the state the form was rendered
+#: from and are never canonical filters. A POST whose submitted state equals
+#: this marker is a no-op and answers 204, so the browser keeps the current
+#: document, URL and history entry instead of pushing a duplicate one.
+FORM_STATE_PARAMS: tuple[str, ...] = ("applied", "focus_applied_kind", "focus_applied_value")
+
+#: The native general year-range helper fields. They are form transport only:
+#: they are folded into one frozen `focus_kind=year`/`focus_value=FROM..TO`
+#: pair before validation and never become scientific filters.
+RANGE_FORM_PARAMS: tuple[str, ...] = ("focus_year_from", "focus_year_to")
+
+
+def _form_state(pairs: list[tuple[str, str]], name: str) -> str | None:
+    """Return the single value of one transient form field, empty included."""
+    values = [value for key, value in pairs if key == name]
+    return values[0] if len(values) == 1 else None
 
 
 @app.get("/therapeutics/{slug}", response_class=HTMLResponse)
 def therapeutic_detail(request: Request, slug: str) -> Response:
     """Render the identity state of one canonical therapeutic detail page."""
+    pairs = [(str(key), str(value)) for key, value in request.query_params.multi_items()]
+    return _therapeutic_detail(request, slug, pairs)
+
+
+@app.post("/therapeutics/{slug}", response_class=HTMLResponse)
+async def therapeutic_detail_submit(request: Request, slug: str) -> Response:
+    """Apply one native form submission without leaving a duplicate history entry."""
+    body = await request.body()
+    pairs = parse_qsl(body.decode("utf-8"), keep_blank_values=True)
+    return _therapeutic_detail(request, slug, pairs)
+
+
+def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]]) -> Response:
+    """Render or canonicalise one detail request from query or form fields."""
     snapshot, error = _therapeutic_snapshot()
     if error is not None or snapshot is None:
         return _therapeutic_recovery(
@@ -395,8 +437,46 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "Back to the therapeutic directory",
             404,
         )
+    state_pairs = [(key, value) for key, value in pairs if key not in FORM_STATE_PARAMS]
+    # The general year-range helper is POST transport only: a GET carrying one
+    # keeps the frozen public grammar, where the key is unknown and rejected by
+    # `parse_detail_query` like any other unaccepted query field.
+    range_helpers = [key for key, _ in state_pairs if key in RANGE_FORM_PARAMS]
+    if range_helpers and request.method == "POST":
+        repeated = sorted({key for key in range_helpers if range_helpers.count(key) > 1})
+        focus_fields = sorted({key for key, _ in state_pairs if key in FOCUS_PARAMS})
+        # The range form itself carries one `focus_kind=year`. Any other focus
+        # field alongside the helper is ambiguous: reject it by name instead of
+        # deleting or overriding the submitted focus state.
+        allowed = [value for key, value in state_pairs if key == "focus_kind"] == [
+            "year"
+        ] and "focus_value" not in focus_fields
+        conflicting = [] if allowed else focus_fields
+        invalid = sorted(set(repeated) | set(conflicting))
+        if invalid:
+            return _therapeutic_recovery(
+                request,
+                "The filters are not valid.",
+                entry.href,
+                "Reset",
+                422,
+                recovery_id="therapeutic-reset",
+                invalid_fields=invalid,
+            )
+        range_from = _form_state(state_pairs, "focus_year_from")
+        range_to = _form_state(state_pairs, "focus_year_to")
+        # Fold one unambiguous pair into the frozen focus grammar, then let the
+        # existing validation decide.
+        state_pairs = [
+            (key, value)
+            for key, value in state_pairs
+            if key not in RANGE_FORM_PARAMS and key not in FOCUS_PARAMS
+        ]
+        state_pairs.append(("focus_kind", "year"))
+        state_pairs.append(("focus_value", f"{range_from or ''}..{range_to or ''}"))
     try:
-        filters = parse_detail_query(request.query_params.multi_items(), entry, snapshot)
+        filters = parse_detail_query(state_pairs, entry, snapshot)
+        focus = parse_focus(state_pairs, entry, snapshot)
     except InvalidDetailFilters as invalid:
         return _therapeutic_recovery(
             request,
@@ -407,13 +487,50 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             recovery_id="therapeutic-reset",
             invalid_fields=invalid.fields,
         )
+    canonical = filters.as_query()
+    applied = _form_state(pairs, "applied")
+    applied_focus = None
+    applied_kind = _form_state(pairs, "focus_applied_kind")
+    applied_value = _form_state(pairs, "focus_applied_value")
+    if applied_kind is not None and applied_value is not None:
+        applied_focus = {"kind": applied_kind, "value": applied_value}
+
+    def canonical_target() -> str:
+        query = urlencode(canonical)
+        return entry.href + ("?" + query if query else "")
+
+    # Reactivating the focus token the form was rendered from clears it.
+    if focus is not None and applied_focus == focus:
+        return RedirectResponse(canonical_target(), status_code=303)
+    # An unchanged native Apply leaves the document, URL, focus and history
+    # untouched. The marker is rendered from the page's own canonical state, so
+    # only a submission that really restates that state answers 204.
+    if (
+        request.method == "POST"
+        and applied is not None
+        and applied == urlencode(canonical)
+        and focus is None
+        and applied_focus is None
+    ):
+        return Response(status_code=204)
+    if request.method == "POST":
+        # A committed form change uses post/redirect/get, so the visited entry
+        # is the canonical GET state and Back/Forward re-request exactly it.
+        redirect_state = dict(canonical)
+        if focus is not None:
+            redirect_state["focus_kind"] = focus["kind"]
+            redirect_state["focus_value"] = focus["value"]
+        query = urlencode(redirect_state)
+        return RedirectResponse(entry.href + ("?" + query if query else ""), status_code=303)
     # A native GET form submits every field, including blank defaults. Send the
     # request to the canonical omitted-default URL so the address bar and any
-    # shared link describe only permitted active state.
-    canonical = filters.as_query()
+    # shared link describe only permitted active state. The transient focus
+    # pair is preserved on that redirect but never enters the canonical query.
     incoming: dict[str, str] = {}
     needs_redirect = False
-    for key, value in request.query_params.multi_items():
+    for key, value in state_pairs:
+        if key in FOCUS_PARAMS:
+            continue
         if value == "":
             needs_redirect = True
         else:
@@ -421,10 +538,28 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
     if incoming != canonical:
         needs_redirect = True
     if needs_redirect:
-        query = urlencode(canonical)
+        redirect_state = dict(canonical)
+        if focus is not None:
+            redirect_state["focus_kind"] = focus["kind"]
+            redirect_state["focus_value"] = focus["value"]
+        query = urlencode(redirect_state)
         target = entry.href + ("?" + query if query else "")
         return RedirectResponse(target, status_code=303)
     rows = selected_rows(snapshot, entry, filters)
+    focus_view = detail_focus(entry, snapshot, filters, focus)
+    focus_refs: set[int] = set()
+    if focus_view["selected"] is not None:
+        kind = focus_view["selected"]["kind"]
+        value = focus_view["selected"]["value"]
+        for item in focus_view["entries"]:
+            if item["kind"] != kind:
+                continue
+            if kind == "year":
+                low, high = (int(part) for part in value.split(".."))
+                if low <= int(item["value"]) <= high:
+                    focus_refs.update(item["observations"])
+            elif item["value"] == value:
+                focus_refs.update(item["observations"])
     return templates.TemplateResponse(
         request,
         "therapeutics_detail.html",
@@ -434,6 +569,9 @@ def therapeutic_detail(request: Request, slug: str) -> Response:
             "controls": detail_controls(entry, snapshot, filters, _published_aggregates(snapshot)),
             "state": detail_state(rows),
             "exploratory": filters.has_active_filters,
+            "focus": focus_view,
+            "focus_refs": focus_refs,
+            "dataset_version": snapshot.dataset_version,
         },
     )
 
