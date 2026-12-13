@@ -596,12 +596,18 @@ function paintedBox(left: number, top: number, width: number, height: number): P
 /** Overlap with a small breathing gap, so two labels are never painted flush. */
 const PAINT_GAP = 2.5;
 
-function boxesOverlap(first: PaintedBox, second: PaintedBox): boolean {
+//: The dense fallback packs labels along the chart perimeter, so it uses the
+//: smallest readable gap that still keeps every painted box distinct. Its
+//: capacity therefore follows the measured label boxes and the live chart size
+//: rather than a configured observation count.
+const FALLBACK_GAP = 1;
+
+function boxesOverlap(first: PaintedBox, second: PaintedBox, gap = PAINT_GAP): boolean {
   return (
-    first.left < second.right + PAINT_GAP &&
-    second.left < first.right + PAINT_GAP &&
-    first.top < second.bottom + PAINT_GAP &&
-    second.top < first.bottom + PAINT_GAP
+    first.left < second.right + gap &&
+    second.left < first.right + gap &&
+    first.top < second.bottom + gap &&
+    second.top < first.bottom + gap
   );
 }
 
@@ -1182,12 +1188,12 @@ function denseFallbackIsReadable(
     if (slot.box.left < -0.5 || slot.box.top < -0.5) return false;
     if (slot.box.right > width + 0.5 || slot.box.bottom > height + 0.5) return false;
     for (const point of points) {
-      if (boxesOverlap(slot.box, markBox(point.x, point.y))) return false;
+      if (boxesOverlap(slot.box, markBox(point.x, point.y), FALLBACK_GAP)) return false;
     }
   }
   for (let index = 0; index < placed.length; index += 1) {
     for (let other = index + 1; other < placed.length; other += 1) {
-      if (boxesOverlap(placed[index][1].box, placed[other][1].box)) return false;
+      if (boxesOverlap(placed[index][1].box, placed[other][1].box, FALLBACK_GAP)) return false;
     }
   }
   const byOrdinal = new Map(points.map((point) => [point.ordinal, point]));
@@ -1281,6 +1287,18 @@ function addPointLabels(
       height: Math.max(10, Math.ceil(measured.height)),
     });
   }
+  // The dense fallback can tighten the ordinal type when a coincidence fills
+  // the chart's readable perimeter at the ordinary size. Type is never smaller
+  // than the smallest readable step, and the measured boxes drive the layout,
+  // so the capacity keeps following the live geometry instead of a count.
+  const remeasure = (fontSize: number): void => {
+    for (const entry of labels.values()) entry.label.style.fontSize = `${fontSize}px`;
+    for (const entry of labels.values()) {
+      const measured = entry.label.getBoundingClientRect();
+      entry.width = Math.max(5, Math.ceil(measured.width));
+      entry.height = Math.max(fontSize, Math.ceil(measured.height));
+    }
+  };
   const layout = (
     relax: boolean,
     order: PlottedPoint[],
@@ -1364,7 +1382,7 @@ function addPointLabels(
     const ordered = [...points].sort(
       (first, second) => first.y - second.y || first.x - second.x || first.ordinal - second.ordinal,
     );
-    const widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
+    let widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
     const markersLeft = points.filter((point) => point.x < width / 2).length;
     const markersRight = points.length - markersLeft;
     // Stack on the side away from most plotted symbols so the labels never cover
@@ -1446,22 +1464,93 @@ function addPointLabels(
       }
       return build(entries);
     };
-    const candidates = [
-      column(preferredLeft),
-      column(!preferredLeft),
-      columnWithRows(preferredLeft),
-      columnWithRows(!preferredLeft),
-    ];
-    let fallback: { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null = null;
-    for (const candidate of candidates) {
-      if (!candidate) continue;
-      // Only a fully validated arrangement is ever emitted. A rejected
-      // candidate is never painted just because it was the first one built:
-      // that is exactly how crossing leaders leaked onto the chart.
-      if (denseFallbackIsReadable(candidate.slots, candidate.leaders, points, width, height)) {
-        fallback = candidate;
-        break;
+    // A perimeter run derives its capacity from the live chart geometry and the
+    // measured label boxes: the clear side's full-height column, then the top
+    // edge, then the bottom edge. It places every observation until those runs
+    // are physically full, so a dense coincidence is never dropped merely
+    // because it crossed a configured count. Leaders leave a column along its
+    // inner edge and a row along the direction of its own mark, so a column
+    // leader never re-enters the column and a row leader only crosses the
+    // shared end and rows on its own side. Anything that does not fit every
+    // remaining observation returns null and is never painted.
+    const perimeter = (stackOnLeft: boolean) => {
+      const columnLeft = stackOnLeft ? 1 : Math.max(1, width - widest - 1);
+      // Right-align the clear-side column so every label's leader leaves from
+      // the same inner edge (a narrow ordinal must not start its leader inside
+      // the column and drag it across the next row).
+      const columnEdge = stackOnLeft ? columnLeft + widest : columnLeft;
+      const rowLeft = stackOnLeft ? widest + 1 + FALLBACK_GAP : 1;
+      const rowLimit = stackOnLeft
+        ? width - 1
+        : Math.max(1, width - widest - 2 - FALLBACK_GAP);
+      const entries: { point: PlottedPoint; left: number; top: number }[] = [];
+      let top = 1;
+      let index = 0;
+      for (; index < ordered.length; index += 1) {
+        const size = labels.get(ordered[index].ordinal);
+        if (!size) continue;
+        if (top + size.height > height - 1) break;
+        entries.push({
+          point: ordered[index],
+          left: stackOnLeft ? columnEdge - size.width : columnLeft,
+          top,
+        });
+        top += size.height + FALLBACK_GAP;
       }
+      let left = rowLeft;
+      let cursor = index;
+      for (; cursor < ordered.length; cursor += 1) {
+        const size = labels.get(ordered[cursor].ordinal);
+        if (!size) continue;
+        if (left + size.width > rowLimit) break;
+        entries.push({ point: ordered[cursor], left, top: 1 });
+        left += size.width + FALLBACK_GAP;
+      }
+      let bottomLeft = rowLeft;
+      let bottom = cursor;
+      for (; bottom < ordered.length; bottom += 1) {
+        const size = labels.get(ordered[bottom].ordinal);
+        if (!size) continue;
+        if (bottomLeft + size.width > rowLimit) return null;
+        entries.push({
+          point: ordered[bottom],
+          left: bottomLeft,
+          top: height - size.height - 1,
+        });
+        bottomLeft += size.width + FALLBACK_GAP;
+      }
+      return build(entries);
+    };
+    const attempt = (): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null => {
+      const candidates = [
+        column(preferredLeft),
+        column(!preferredLeft),
+        columnWithRows(preferredLeft),
+        columnWithRows(!preferredLeft),
+        perimeter(preferredLeft),
+        perimeter(!preferredLeft),
+      ];
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        // Only a fully validated arrangement is ever emitted. A rejected
+        // candidate is never painted just because it was the first one built:
+        // that is exactly how crossing leaders leaked onto the chart.
+        if (denseFallbackIsReadable(candidate.slots, candidate.leaders, points, width, height)) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+    let fallback = attempt();
+    // A coincidence large enough to fill the readable perimeter at the ordinary
+    // type size tightens the type one readable step at a time and retries, so
+    // further valid coincident observations keep a complete association instead
+    // of being dropped at a fixed count.
+    for (const fontSize of [9, 8, 7]) {
+      if (fallback) break;
+      remeasure(fontSize);
+      widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
+      fallback = attempt();
     }
     if (!fallback) return;
     for (const [ordinal, slot] of fallback.slots) slots.set(ordinal, slot);

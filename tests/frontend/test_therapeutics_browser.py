@@ -11982,6 +11982,10 @@ def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
 #: never merged by proximity, so a 0.001 px overlap or near-end contact stays a
 #: measured violation. Only numerical noise from the reconstruction is tolerated.
 E5_CROSSING_ENDPOINT_NOISE = 1e-9
+#: A recorded endpoint that disagrees with its painted point beyond CSS paint
+#: serialization precision has unresolved identity: it is never a shared
+#: endpoint and its recorded coordinate is never substituted for the painted one.
+E5_CROSSING_UNRESOLVED_IDENTITY = "!unresolved"
 
 
 def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
@@ -12039,23 +12043,53 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 const endX = left + matrix.a * width;
                 const endY = top + matrix.b * width;
                 // A recorded anchor identity counts only while it still
-                // describes the painted point. A mutated leader that no longer
-                // passes through its recorded anchor has unresolved identity,
-                // which is never treated as a genuine shared endpoint.
-                const recorded = (raw, x, y) => {
-                    if (!raw) return `${x},${y}`;
-                    const [rawX, rawY] = raw.split(',').map(Number);
-                    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return `${x},${y}`;
-                    return Math.hypot(rawX - x, rawY - y) <= 0.01 ? raw : `${x},${y}`;
+                // describes the painted point. CSS serializes the paint
+                // specification (width, rotation) with limited precision, so
+                // the recorded end is checked against the painted direction
+                // and length, and the recorded start must equal the exact
+                // painted start. A leader whose recorded endpoint disagrees
+                // beyond that reconstruction precision has unresolved
+                // identity, which is never treated as a genuine shared
+                // endpoint and never replaced by the recorded coordinate.
+                const parseRecorded = (raw) => {
+                    if (!raw) return null;
+                    const parts = raw.split(',');
+                    if (parts.length !== 2) return null;
+                    const x = Number(parts[0]);
+                    const y = Number(parts[1]);
+                    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
                 };
+                const from = parseRecorded(node.dataset.leaderFrom);
+                const to = parseRecorded(node.dataset.leaderTo);
+                const paintedStartKey =
+                    from !== null && from.x === left && from.y === top
+                        ? node.dataset.leaderFrom
+                        : '!unresolved';
+                let paintedEndKey = '!unresolved';
+                if (to !== null && from !== null) {
+                    const recordedDX = to.x - from.x;
+                    const recordedDY = to.y - from.y;
+                    const recordedLength = Math.hypot(recordedDX, recordedDY);
+                    if (recordedLength > 1e-9 && width > 1e-9) {
+                        const dot =
+                            (recordedDX * matrix.a + recordedDY * matrix.b) / recordedLength;
+                        const directionError = Math.acos(Math.min(1, Math.max(-1, dot)));
+                        const lengthError = Math.abs(recordedLength - width) / width;
+                        if (directionError <= 0.0001 && lengthError <= 0.001) {
+                            paintedEndKey = node.dataset.leaderTo;
+                        }
+                    }
+                }
                 return {
                     point: node.dataset.point || '',
                     startX: left,
                     startY: top,
                     endX,
                     endY,
-                    startKey: recorded(node.dataset.leaderFrom, left, top),
-                    endKey: recorded(node.dataset.leaderTo, endX, endY),
+                    startKey: paintedStartKey,
+                    endKey: paintedEndKey,
+                    startRaw: node.dataset.leaderFrom || '',
+                    endRaw: node.dataset.leaderTo || '',
                     width,
                     opacity: Number(style.opacity),
                     display: style.display,
@@ -12080,6 +12114,16 @@ def _e5_endpoint_identity(leader: dict[str, Any], end: str) -> tuple[Any, ...]:
     """
     key = leader.get(f"{end}Key")
     if key is not None:
+        if key == E5_CROSSING_UNRESOLVED_IDENTITY:
+            # Unresolved identity never equals another identity - not even
+            # another unresolved one - so it can never be shared.
+            return (
+                "unresolved",
+                leader.get("point", ""),
+                end,
+                leader[f"{end}X"],
+                leader[f"{end}Y"],
+            )
         return ("key", key)
     return ("point", leader[f"{end}X"], leader[f"{end}Y"])
 
@@ -12106,6 +12150,27 @@ def _e5_shared_endpoint_pair(
     return None
 
 
+def _e5_unresolved_shared_endpoint(
+    first: dict[str, Any], second: dict[str, Any]
+) -> tuple[float, float] | None:
+    """A painted point two leaders meet at without one demonstrable identity.
+
+    Only two endpoints that the paint records as the *same* anchor may meet.
+    Two painted endpoints that coincide exactly but carry different or
+    unresolved recorded identities are an unresolved boundary, never a shared
+    endpoint.
+    """
+    for first_end in ("start", "end"):
+        for second_end in ("start", "end"):
+            first_x, first_y = first[f"{first_end}X"], first[f"{first_end}Y"]
+            second_x, second_y = second[f"{second_end}X"], second[f"{second_end}Y"]
+            if math.hypot(first_x - second_x, first_y - second_y) > E5_CROSSING_ENDPOINT_NOISE:
+                continue
+            if _e5_endpoint_identity(first, first_end) != _e5_endpoint_identity(second, second_end):
+                return (first_x, first_y)
+    return None
+
+
 def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | None:
     """One measured contact between two leaders, using recorded endpoint identity.
 
@@ -12119,6 +12184,9 @@ def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[
     """
     identified_first = dict(first)
     identified_second = dict(second)
+    unresolved = _e5_unresolved_shared_endpoint(first, second)
+    if unresolved is not None:
+        return {"kind": "unresolved", "point": unresolved}
     shared = _e5_shared_endpoint_pair(first, second)
     if shared is not None:
         first_end, second_end = shared
@@ -13451,3 +13519,198 @@ def test_e5_comment_316_swapped_identity_is_detected(
             )
     finally:
         page.close()
+
+
+# ---------------------------------------------------------------------------
+# Comment 318: the coincident fallback class from 65 observations up, and a
+# crossing pipeline that never resolves a disagreeing recorded endpoint into a
+# shared one. Both use the real producer through the real browser path.
+# ---------------------------------------------------------------------------
+
+#: 64 is the reviewed passing control; 65-70 are the reported defect class.
+COMMENT_318_COINCIDENT_SIZES: tuple[int, ...] = tuple(range(64, 71))
+
+
+def _e5_legacy_recorded_key(raw: str, x: float, y: float) -> str:
+    """The superseded identity rule: a recorded anchor within 0.01 px wins."""
+    if not raw:
+        return f"{x},{y}"
+    try:
+        raw_x, raw_y = (float(part) for part in raw.split(","))
+    except (ValueError, TypeError):
+        return f"{x},{y}"
+    return raw if math.hypot(raw_x - x, raw_y - y) <= 0.01 else f"{x},{y}"
+
+
+def _e5_crossing_contacts_with_legacy_identity(geometry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The superseded processing: close recorded endpoints replace painted ones."""
+    leaders = [
+        {
+            **leader,
+            "startKey": _e5_legacy_recorded_key(
+                leader["startRaw"], leader["startX"], leader["startY"]
+            ),
+            "endKey": _e5_legacy_recorded_key(leader["endRaw"], leader["endX"], leader["endY"]),
+        }
+        for leader in geometry["leaders"]
+    ]
+    return _e5_crossing_contacts({"leaders": leaders})
+
+
+@pytest.mark.parametrize("size", COMMENT_318_COINCIDENT_SIZES)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_318_coincident_density_keeps_every_association(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 318(1): 64-70 coincident marks each keep a readable association.
+
+    On the reviewed baseline 64 painted every leader with no overlap, while 65
+    painted 65 superimposed labels, zero leaders and 2,080 overlapping pairs;
+    66-70 behaved the same way. The candidate derives the fallback's capacity
+    from the measured label boxes and the live chart geometry, so every count
+    here keeps one distinct label and one crossing-free leader per observation
+    at portrait, after resizing and after returning.
+    """
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        for name, viewport in (
+            ("portrait", {"width": 390, "height": 844}),
+            ("wide", {"width": 844, "height": 390}),
+            ("return", {"width": 390, "height": 844}),
+        ):
+            if name != "portrait":
+                page.set_viewport_size(viewport)
+                _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
+            if viewport["width"] == 390:
+                assert_no_horizontal_scroll(layout(page), f"comment 318 coincident {name}")
+            page.locator("#chart-e5").scroll_into_view_if_needed()
+            _e5_comment_316_assert_coincident_associations(page, size)
+            if name == "portrait":
+                _e5_comment_316_activate_controls(
+                    page,
+                    ((10, 100),) * size,
+                    _comment_301_painted_order(size),
+                    (False, True),
+                )
+    finally:
+        page.close()
+
+
+#: The reviewer's disagreement variants: painted and recorded endpoints differ.
+COMMENT_318_CROSSING_DISAGREEMENT: tuple[
+    tuple[str, tuple[float, float, float, float], str], ...
+] = (
+    ("overlap", (199.999, 0.0, 300.0, 0.0), "leaderFrom"),
+    ("near-end", (199.999, -3.0, 199.999, 0.001), "leaderTo"),
+)
+
+
+@pytest.mark.parametrize(("variant", "second", "mutated"), COMMENT_318_CROSSING_DISAGREEMENT)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_318_disagreeing_painted_endpoint_is_never_shared(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    second: tuple[float, float, float, float],
+    mutated: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 318(2): a recorded endpoint that disagrees is not an identity.
+
+    The reviewer's two injected segments travel through real browser extraction,
+    processing and the final assertion. Against ``(0,0)->(200,0)`` the painted
+    start ``(199.999,0)`` carries a recorded ``(200,0)`` start, and the painted
+    end ``(199.999,0.001)`` carries a recorded ``(200,0)`` end. The superseded
+    proximity rule accepted both as a shared endpoint; the candidate keeps the
+    measured overlap/crossing and never substitutes the recorded coordinate.
+    """
+    base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
+    painted = _e5_segment(second[:2], second[2:], "2")
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, 4)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _inject_e5_leader_segments(page, [base, painted])
+        page.evaluate(
+            """([point, field, value]) => {
+                const node = document.querySelector(
+                    `#chart-e5 .chart-point-leader[data-point="${point}"]`
+                );
+                node.dataset[field] = value;
+            }""",
+            ["2", mutated, "200,0"],
+        )
+        geometry = _e5_crossing_geometry(page)
+        contacts = _e5_crossing_contacts(geometry)
+        assert contacts, (variant, geometry["leaders"])
+        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+            _assert_e5_crossing_geometry_clean(geometry)
+        # The superseded identity rule snapped the painted point onto the close
+        # recorded coordinate and lost the very violation that is painted.
+        assert _e5_crossing_contacts_with_legacy_identity(geometry) == [], variant
+        by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
+        assert E5_CROSSING_UNRESOLVED_IDENTITY in (
+            by_ordinal["2"]["startKey"],
+            by_ordinal["2"]["endKey"],
+        ), by_ordinal["2"]
+
+        # A demonstrably identical recorded endpoint alone stays harmless in
+        # the same injected control, and it excuses no other leader's contact.
+        shared = _e5_segment((200.0, 0.0), (200.0, 20.0), "2")
+        _inject_e5_leader_segments(page, [base, shared])
+        shared_geometry = _e5_crossing_geometry(page)
+        assert _e5_crossing_contacts(shared_geometry) == [], shared_geometry
+        assert _e5_shared_leader_endpoint_pairs(shared_geometry), shared_geometry
+    finally:
+        page.close()
+
+
+def test_e5_comment_318_unresolved_identity_is_never_a_shared_endpoint() -> None:
+    """Comment 318(2): identical painted points need one demonstrable identity."""
+    base = _e5_leader(0.0, 0.0, 200.0, 0.0, "1")
+    base["endKey"] = "200,0"
+    unresolved = _e5_leader(200.0, 0.0, 200.0, 20.0, "2")
+    unresolved["startKey"] = E5_CROSSING_UNRESOLVED_IDENTITY
+    contact = _e5_crossing_contact(base, unresolved)
+    assert contact is not None and contact["kind"] == "unresolved", contact
+
+    resolved = _e5_leader(200.0, 0.0, 200.0, 20.0, "2")
+    resolved["startKey"] = "200,0"
+    assert _e5_crossing_contact(base, resolved) is None
