@@ -11982,6 +11982,13 @@ def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
 #: never merged by proximity, so a 0.001 px overlap or near-end contact stays a
 #: measured violation. Only numerical noise from the reconstruction is tolerated.
 E5_CROSSING_ENDPOINT_NOISE = 1e-9
+#: The CSS paint serializer rounds a rotation to four decimal places and a
+#: painted length to the nearest hundredth of a pixel. Reconstructing the
+#: painted endpoint from those serialized values therefore cannot disagree with
+#: the producer's own recorded endpoint by more than this bound. It is the
+#: paint-serialization bound, not a behavioural tolerance: it can only reject a
+#: stale record, never turn two different records into one shared identity.
+E5_CROSSING_PAINT_RECONSTRUCTION = 1e-3
 #: A recorded endpoint that disagrees with its painted point beyond CSS paint
 #: serialization precision has unresolved identity: it is never a shared
 #: endpoint and its recorded coordinate is never substituted for the painted one.
@@ -12001,7 +12008,7 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
     happen to lie close together.
     """
     return page.evaluate(
-        """() => {
+        r"""(reconstruction) => {
             const host = document.querySelector('#chart-e5');
             const hb = host.getBoundingClientRect();
             const rel = (box) => ({
@@ -12034,23 +12041,32 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
             const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
                 const style = getComputedStyle(node);
                 const inline = node.style;
-                const matrix = inline.transform === 'none'
-                    ? new DOMMatrix()
-                    : new DOMMatrix(inline.transform);
+                // Reconstruct the painted direction from the inline rotation
+                // itself. DOMMatrix re-parses the serialized rotation with its
+                // own quantisation; reading the serialized angle and applying
+                // it here keeps the reconstruction honest to the paint.
+                const parseAngle = (raw) => {
+                    if (!raw || raw === 'none') return 0;
+                    const match = raw.match(/rotate\(([-+0-9.eE]+)(rad|deg)?\)/);
+                    if (!match) return null;
+                    const value = Number(match[1]);
+                    if (!Number.isFinite(value)) return null;
+                    return match[2] === 'deg' ? (value * Math.PI) / 180 : value;
+                };
+                const angle = parseAngle(inline.transform);
                 const left = parseFloat(inline.left);
                 const top = parseFloat(inline.top);
                 const width = parseFloat(inline.width);
-                const endX = left + matrix.a * width;
-                const endY = top + matrix.b * width;
+                const endX = angle === null ? left : left + Math.cos(angle) * width;
+                const endY = angle === null ? top : top + Math.sin(angle) * width;
                 // A recorded anchor identity counts only while it still
-                // describes the painted point. CSS serializes the paint
-                // specification (width, rotation) with limited precision, so
-                // the recorded end is checked against the painted direction
-                // and length, and the recorded start must equal the exact
-                // painted start. A leader whose recorded endpoint disagrees
-                // beyond that reconstruction precision has unresolved
-                // identity, which is never treated as a genuine shared
-                // endpoint and never replaced by the recorded coordinate.
+                // describes the painted point. The recorded start must equal
+                // the exact painted start; the recorded end must agree with the
+                // reconstructed painted end within CSS paint serialization
+                // precision. A leader whose recorded endpoint disagrees beyond
+                // that has unresolved identity, which is never treated as a
+                // genuine shared endpoint and never replaced by the recorded
+                // coordinate.
                 const parseRecorded = (raw) => {
                     if (!raw) return null;
                     const parts = raw.split(',');
@@ -12066,18 +12082,10 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                         ? node.dataset.leaderFrom
                         : '!unresolved';
                 let paintedEndKey = '!unresolved';
-                if (to !== null && from !== null) {
-                    const recordedDX = to.x - from.x;
-                    const recordedDY = to.y - from.y;
-                    const recordedLength = Math.hypot(recordedDX, recordedDY);
-                    if (recordedLength > 1e-9 && width > 1e-9) {
-                        const dot =
-                            (recordedDX * matrix.a + recordedDY * matrix.b) / recordedLength;
-                        const directionError = Math.acos(Math.min(1, Math.max(-1, dot)));
-                        const lengthError = Math.abs(recordedLength - width) / width;
-                        if (directionError <= 0.0001 && lengthError <= 0.001) {
-                            paintedEndKey = node.dataset.leaderTo;
-                        }
+                if (to !== null) {
+                    const disagreement = Math.hypot(endX - to.x, endY - to.y);
+                    if (disagreement <= reconstruction) {
+                        paintedEndKey = node.dataset.leaderTo;
                     }
                 }
                 return {
@@ -12100,7 +12108,8 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 width: hb.width, height: hb.height,
                 markers, labels, leaders,
             };
-        }"""
+        }""",
+        E5_CROSSING_PAINT_RECONSTRUCTION,
     )
 
 
@@ -12175,26 +12184,44 @@ def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[
     """One measured contact between two leaders, using recorded endpoint identity.
 
     Two leaders share an anchor only when the producer recorded the *same*
-    endpoint for both. That identified pair is restored to the exact recorded
-    coordinate before the strict predicate runs, so the reconstruction noise of
-    a genuine coincidence cannot fake a crossing. No endpoint is ever merged by
-    proximity, directly or transitively, and no midpoint is substituted: a
-    distinct 0.001 px overlap or a 0.001 px-from-end contact is not one recorded
-    endpoint of both and stays a measured violation.
+    endpoint for both and both painted endpoints still describe that record.
+    The measured painted segments are never replaced by the recorded coordinate:
+    a stale record cannot erase a crossing or overlap. A contact that merely
+    lands on the recorded shared anchor within CSS paint-serialization precision
+    is that genuine shared endpoint and is exempt; an overlap along a positive
+    length is not exempt even at a shared endpoint. No endpoint is merged by
+    proximity, directly or transitively, and no midpoint is substituted.
     """
-    identified_first = dict(first)
-    identified_second = dict(second)
     unresolved = _e5_unresolved_shared_endpoint(first, second)
     if unresolved is not None:
         return {"kind": "unresolved", "point": unresolved}
+    contact = _e5_leader_contact_with(first, second, E5_CROSSING_ENDPOINT_NOISE)
+    if contact is None:
+        return None
     shared = _e5_shared_endpoint_pair(first, second)
-    if shared is not None:
-        first_end, second_end = shared
-        coordinates = _e5_identity_coordinates(_e5_endpoint_identity(first, first_end))
-        if coordinates is not None:
-            identified_first[f"{first_end}X"], identified_first[f"{first_end}Y"] = coordinates
-            identified_second[f"{second_end}X"], identified_second[f"{second_end}Y"] = coordinates
-    return _e5_leader_contact_with(identified_first, identified_second, E5_CROSSING_ENDPOINT_NOISE)
+    if shared is None:
+        return contact
+    first_end, second_end = shared
+    identity = _e5_endpoint_identity(first, first_end)
+    coordinates = _e5_identity_coordinates(identity)
+    if coordinates is None:
+        return contact
+    if contact.get("kind") == "overlap":
+        return contact
+    for leader, end in ((first, first_end), (second, second_end)):
+        disagreement = math.hypot(
+            leader[f"{end}X"] - coordinates[0],
+            leader[f"{end}Y"] - coordinates[1],
+        )
+        if disagreement > E5_CROSSING_PAINT_RECONSTRUCTION:
+            return contact
+    # Both painted endpoints still describe the one recorded anchor and the
+    # pair is not a positive-length overlap. Two straight segments that share an
+    # anchor can meet nowhere else, so a measured contact between them is that
+    # genuine shared endpoint; reconstruction noise can move the computed
+    # intersection along the near-parallel end without making it a distinct
+    # interior crossing.
+    return None
 
 
 def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -13542,6 +13569,25 @@ def _e5_legacy_recorded_key(raw: str, x: float, y: float) -> str:
     return raw if math.hypot(raw_x - x, raw_y - y) <= 0.01 else f"{x},{y}"
 
 
+def _e5_crossing_contact_with_legacy_identity(
+    first: dict[str, Any], second: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The superseded processing: recorded endpoints replace painted ones."""
+    identified_first = dict(first)
+    identified_second = dict(second)
+    unresolved = _e5_unresolved_shared_endpoint(first, second)
+    if unresolved is not None:
+        return {"kind": "unresolved", "point": unresolved}
+    shared = _e5_shared_endpoint_pair(first, second)
+    if shared is not None:
+        first_end, second_end = shared
+        coordinates = _e5_identity_coordinates(_e5_endpoint_identity(first, first_end))
+        if coordinates is not None:
+            identified_first[f"{first_end}X"], identified_first[f"{first_end}Y"] = coordinates
+            identified_second[f"{second_end}X"], identified_second[f"{second_end}Y"] = coordinates
+    return _e5_leader_contact_with(identified_first, identified_second, E5_CROSSING_ENDPOINT_NOISE)
+
+
 def _e5_crossing_contacts_with_legacy_identity(geometry: dict[str, Any]) -> list[dict[str, Any]]:
     """The superseded processing: close recorded endpoints replace painted ones."""
     leaders = [
@@ -13554,7 +13600,13 @@ def _e5_crossing_contacts_with_legacy_identity(geometry: dict[str, Any]) -> list
         }
         for leader in geometry["leaders"]
     ]
-    return _e5_crossing_contacts({"leaders": leaders})
+    crossings: list[dict[str, Any]] = []
+    for index, first in enumerate(leaders):
+        for second in leaders[index + 1 :]:
+            contact = _e5_crossing_contact_with_legacy_identity(first, second)
+            if contact is not None:
+                crossings.append({"first": first["point"], "second": second["point"], **contact})
+    return crossings
 
 
 @pytest.mark.parametrize("size", COMMENT_318_COINCIDENT_SIZES)
@@ -13714,3 +13766,184 @@ def test_e5_comment_318_unresolved_identity_is_never_a_shared_endpoint() -> None
     resolved = _e5_leader(200.0, 0.0, 200.0, 20.0, "2")
     resolved["startKey"] = "200,0"
     assert _e5_crossing_contact(base, resolved) is None
+
+
+# ---------------------------------------------------------------------------
+# Comment 320: coincident fallback exhaustion. The reviewed head shrinks the
+# contextual labels to 8 / 7 CSS px at 90 / 100 and returns with zero leaders
+# and superimposed ordinals at 120 / 140. The approved contextual-label token
+# is 11-13 px, so the candidate must keep every observation readable without
+# smaller type, a density cutoff, an omitted association or an unpositioned
+# return.
+# ---------------------------------------------------------------------------
+
+COMMENT_320_COINCIDENT_SIZES = (90, 100, 120, 140)
+
+
+def _e5_comment_320_assert_exhausted_associations(page: Any, size: int) -> dict[str, Any]:
+    """Every coincident observation keeps a readable, distinct pointer.
+
+    The baseline at these counts either shrank the labels below the approved
+    contextual token (90 / 100) or painted superimposed labels with no leaders
+    (120 / 140). Here every ordinal is a distinct, non-overlapping label inside
+    the chart at 11 px or larger, with a painted leader attached to its own
+    label and aimed at its own observation, and no leader interior crosses or
+    positively overlaps another.
+    """
+    geometry = _e5_comment_299_geometry(page)
+    labels = geometry["labels"]
+    markers = geometry["markers"]
+    assert len(labels) == size, (len(labels), size)
+    assert sorted(int(label["text"]) for label in labels) == list(range(1, size + 1)), labels
+    assert len(markers) == size, (len(markers), size)
+    for label in labels:
+        assert label["display"] != "none" and label["visibility"] != "hidden", label
+        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
+        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
+    for index, first in enumerate(labels):
+        for second in labels[index + 1 :]:
+            assert not _point_box_overlaps(first, second), (first, second)
+    for label in labels:
+        for marker in markers:
+            assert not _point_box_overlaps(label, marker), (label, marker)
+    fonts = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-e5 .chart-point-label')]
+            .map((node) => parseFloat(getComputedStyle(node).fontSize))"""
+    )
+    assert len(fonts) == size and min(fonts) >= 11, fonts
+
+    centres = {(round(marker["centerX"], 2), round(marker["centerY"], 2)) for marker in markers}
+    assert len(centres) == 1, markers
+
+    crossing = _e5_crossing_geometry(page)
+    leaders = {int(leader["point"]): leader for leader in crossing["leaders"]}
+    assert sorted(leaders) == list(range(1, size + 1)), leaders
+    centre_x, centre_y = next(iter(centres))
+    for ordinal, label in enumerate(labels, start=1):
+        leader = leaders[ordinal]
+        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
+        reach = math.hypot(
+            max(label["left"] - leader["startX"], 0, leader["startX"] - label["right"]),
+            max(label["top"] - leader["startY"], 0, leader["startY"] - label["bottom"]),
+        )
+        assert reach <= 2.0, (ordinal, leader, label)
+        toward = (centre_x - leader["startX"], centre_y - leader["startY"])
+        painted = (leader["endX"] - leader["startX"], leader["endY"] - leader["startY"])
+        assert painted[0] * toward[0] + painted[1] * toward[1] > 0.0, (
+            ordinal,
+            leader,
+            centre_x,
+            centre_y,
+        )
+    crossings = _e5_crossing_contacts(crossing)
+    assert not crossings, crossings
+    return geometry
+
+
+def _e5_comment_320_wait_for_reflow(page: Any, size: int) -> None:
+    """Wait for the densely labelled chart to follow the new container.
+
+    The dedicated regression packs up to 140 labels and remeasures each on a
+    real orientation change, so it uses the same readiness property as the
+    shared helper with a larger test-local budget instead of changing that
+    protected helper.
+    """
+    page.wait_for_function(
+        """([selector, labels, count]) => {
+            const host = document.querySelector(selector);
+            if (!host) return false;
+            const box = host.getBoundingClientRect();
+            const painted = [...host.querySelectorAll(labels)];
+            if (painted.length !== count) return false;
+            if (box.width <= 0 || box.right > innerWidth + 0.5) return false;
+            if (host.scrollWidth > host.clientWidth + 1) return false;
+            const svg = host.querySelector('svg');
+            if (svg && Math.abs(svg.getBoundingClientRect().width - box.width) > 2) return false;
+            return painted.every((node) => {
+                const rect = node.getBoundingClientRect();
+                return rect.width > 0
+                    && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5
+                    && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+            });
+        }""",
+        arg=["#chart-e5", ".chart-point-label", size],
+        timeout=30000,
+    )
+
+
+@pytest.mark.parametrize(
+    ("size", "case"),
+    tuple((size, f"coincident-{size}") for size in COMMENT_320_COINCIDENT_SIZES),
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_320_coincident_exhaustion_stays_readable(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    case: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 320(1): 90-140 coincident observations stay readable at 11 px.
+
+    The pinned baseline shrank the labels to 8 / 7 CSS px at 90 / 100 and
+    returned with zero leaders and superimposed ordinals at 120 / 140 on the
+    real producer at Pixel/Chromium 390x844 light. The candidate keeps every
+    observation's label and pointer readable at portrait, after resizing to
+    844x390 and on returning, and every named control stays operable by
+    keyboard and touch.
+    """
+    del case
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
+    counts = ((10, 100),) * size
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        page.set_viewport_size({"width": 844, "height": 390})
+        _e5_comment_320_wait_for_reflow(page, size)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _e5_comment_320_wait_for_reflow(page, size)
+        assert_no_horizontal_scroll(
+            layout(page), f"comment 320 coincident {size} reflow at 390 CSS px"
+        )
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        # Every observation has its own named, focusable control. The full
+        # keyboard and touch activation sweep for the same coincident class is
+        # exercised by the 64-70 controls; a first/middle/last sample here keeps
+        # an independent end-to-end check without a 280-activation sweep.
+        names = [f"Details point {ordinal}:" for ordinal in range(1, size + 1)]
+        assert page.locator("#chart-selectors button[data-chart-details]").count() >= size, names
+        for painted in (1, size // 2, size):
+            raw = _comment_301_painted_order(size)[painted - 1]
+            positive, analyzed = counts[raw - 1]
+            for touch in (False, True):
+                _activate_chart_button(page, f"Details point {painted}:", touch)
+                pairs = _detail_pairs_by_label(page)
+                assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
+                assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
+                _close_chart_detail(page, touch)
+    finally:
+        page.close()

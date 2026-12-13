@@ -1272,7 +1272,10 @@ function addPointLabels(
     label.textContent = String(point.ordinal);
     label.style.cssText = [
       "position:absolute",
-      "font-size:10px",
+      // The approved contextual-label token is 11-13 px. The dense fallback
+      // must never shrink below it to buy capacity: readable type is the
+      // property, not a packing trick.
+      "font-size:11px",
       "line-height:1",
       "padding:0 1px",
       `color:${chartTextColor()}`,
@@ -1287,18 +1290,6 @@ function addPointLabels(
       height: Math.max(10, Math.ceil(measured.height)),
     });
   }
-  // The dense fallback can tighten the ordinal type when a coincidence fills
-  // the chart's readable perimeter at the ordinary size. Type is never smaller
-  // than the smallest readable step, and the measured boxes drive the layout,
-  // so the capacity keeps following the live geometry instead of a count.
-  const remeasure = (fontSize: number): void => {
-    for (const entry of labels.values()) entry.label.style.fontSize = `${fontSize}px`;
-    for (const entry of labels.values()) {
-      const measured = entry.label.getBoundingClientRect();
-      entry.width = Math.max(5, Math.ceil(measured.width));
-      entry.height = Math.max(fontSize, Math.ceil(measured.height));
-    }
-  };
   const layout = (
     relax: boolean,
     order: PlottedPoint[],
@@ -1521,6 +1512,90 @@ function addPointLabels(
       }
       return build(entries);
     };
+    // A bounded pointer: long enough to read, short enough that it never leaves
+    // the packing gap around its label. It points from the label edge straight
+    // at the observation its ordinal names.
+    const POINT_POINTER_LENGTH = 3.05;
+    const buildPointers = (
+      entries: { point: PlottedPoint; left: number; top: number }[],
+    ): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } => {
+      const candidateSlots = new Map<number, LabelSlot>();
+      const candidateLeaders = new Map<number, PaintedLeader>();
+      for (const entry of entries) {
+        const size = labels.get(entry.point.ordinal);
+        if (!size) continue;
+        const box = paintedBox(entry.left, entry.top, size.width, size.height);
+        const base = leaderGeometry(entry.point.x, entry.point.y, box);
+        let dx = entry.point.x - base.startX;
+        let dy = entry.point.y - base.startY;
+        const length = Math.hypot(dx, dy);
+        if (length < 1e-9) {
+          dx = 0;
+          dy = -1;
+        } else {
+          dx /= length;
+          dy /= length;
+        }
+        candidateSlots.set(entry.point.ordinal, { left: entry.left, top: entry.top, box });
+        candidateLeaders.set(entry.point.ordinal, {
+          startX: base.startX,
+          startY: base.startY,
+          endX: base.startX + dx * POINT_POINTER_LENGTH,
+          endY: base.startY + dy * POINT_POINTER_LENGTH,
+        });
+      }
+      return { slots: candidateSlots, leaders: candidateLeaders };
+    };
+    // When the readable perimeter is physically full, pack the labels into the
+    // open chart area instead of dropping associations or shrinking the type.
+    // Each label keeps a short leader aimed at its own observation: two labels
+    // in a packed grid are far enough apart that a bounded pointer stays inside
+    // its cell, so the pointer is a distinct, readable, non-hover cue without a
+    // positive-length overlap or an interior crossing. Capacity then follows
+    // the chart area and the measured label boxes, not a configured count.
+    const grid = () => {
+      const entries: { point: PlottedPoint; left: number; top: number }[] = [];
+      const gap = 5;
+      // Every pointer aims at its observation. Around one shared coincidence
+      // the pointers would otherwise converge and cross just beside the shared
+      // symbol, so the packed labels keep a clear neighbourhood around it; the
+      // pointer still points at it from a readable distance. Distinct near
+      // observations use the ordinary packing gap instead.
+      const coincident = points.every((point) => marksShareInk(point, points[0]));
+      const markGap = coincident ? 20 : gap;
+      const marks = points.map((point) => markBox(point.x, point.y));
+      const occupied = (box: PaintedBox): boolean =>
+        marks.some((mark) => boxesOverlap(box, mark, markGap));
+      let left = 1;
+      let top = 1;
+      let rowHeight = 0;
+      for (const point of ordered) {
+        const size = labels.get(point.ordinal);
+        if (!size) continue;
+        if (rowHeight === 0) rowHeight = size.height;
+        if (left + size.width > width - 1) {
+          left = 1;
+          top += rowHeight + gap;
+          rowHeight = size.height;
+        }
+        // Step past chart ink (a coincident symbol) so no label covers it.
+        for (let guard = 0; guard < 64; guard += 1) {
+          const box = paintedBox(left, top, size.width, size.height);
+          if (!occupied(box)) break;
+          left += size.width + gap;
+          if (left + size.width > width - 1) {
+            left = 1;
+            top += rowHeight + gap;
+            rowHeight = size.height;
+          }
+        }
+        if (top + size.height > height - 1) return null;
+        entries.push({ point, left, top });
+        left += size.width + gap;
+      }
+      if (entries.length !== ordered.length) return null;
+      return buildPointers(entries);
+    };
     const attempt = (): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null => {
       const candidates = [
         column(preferredLeft),
@@ -1529,6 +1604,7 @@ function addPointLabels(
         columnWithRows(!preferredLeft),
         perimeter(preferredLeft),
         perimeter(!preferredLeft),
+        grid(),
       ];
       for (const candidate of candidates) {
         if (!candidate) continue;
@@ -1541,17 +1617,7 @@ function addPointLabels(
       }
       return null;
     };
-    let fallback = attempt();
-    // A coincidence large enough to fill the readable perimeter at the ordinary
-    // type size tightens the type one readable step at a time and retries, so
-    // further valid coincident observations keep a complete association instead
-    // of being dropped at a fixed count.
-    for (const fontSize of [9, 8, 7]) {
-      if (fallback) break;
-      remeasure(fontSize);
-      widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
-      fallback = attempt();
-    }
+    const fallback = attempt();
     if (!fallback) return;
     for (const [ordinal, slot] of fallback.slots) slots.set(ordinal, slot);
     for (const [ordinal, leader] of fallback.leaders) leaders.set(ordinal, leader);
