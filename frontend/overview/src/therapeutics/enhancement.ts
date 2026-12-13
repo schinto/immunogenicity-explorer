@@ -1284,10 +1284,21 @@ function addPointLabels(
     ].join(";");
     host.append(label);
     const measured = label.getBoundingClientRect();
+    const labelWidth = Math.max(5, Math.ceil(measured.width));
+    const labelHeight = Math.max(10, Math.ceil(measured.height));
+    // Pin the painted box to the size that drives the layout. The label is
+    // measured synchronously, before a web font may swap in; without a fixed
+    // border-box that swap shrinks the rendered label below its slot, so the
+    // leader start (clamped to the slot box) floats a couple of pixels off the
+    // visible edge. The pinned box keeps the label edge and the leader start
+    // coincident through font load while the packing keeps using the same size.
+    label.style.boxSizing = "border-box";
+    label.style.width = `${labelWidth}px`;
+    label.style.height = `${labelHeight}px`;
     labels.set(point.ordinal, {
       label,
-      width: Math.max(5, Math.ceil(measured.width)),
-      height: Math.max(10, Math.ceil(measured.height)),
+      width: labelWidth,
+      height: labelHeight,
     });
   }
   const layout = (
