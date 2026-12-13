@@ -601,6 +601,11 @@ const PAINT_GAP = 2.5;
 //: capacity therefore follows the measured label boxes and the live chart size
 //: rather than a configured observation count.
 const FALLBACK_GAP = 1;
+//: Measured label boxes by ordinal text. Every ordinal label uses the one fixed
+//: 11 px font, so a text's box is stable across decorations; caching the measure
+//: keeps a several-hundred-observation re-decorate from forcing a layout per
+//: label on an already dense detail page.
+const labelSizeCache = new Map<string, { width: number; height: number }>();
 
 function boxesOverlap(first: PaintedBox, second: PaintedBox, gap = PAINT_GAP): boolean {
   return (
@@ -1244,8 +1249,8 @@ function addPointLabels(
   for (const stale of host.querySelectorAll(".chart-point-label, .chart-point-leader")) {
     stale.remove();
   }
-  const width = chart.getWidth();
-  const height = chart.getHeight();
+  let width = chart.getWidth();
+  let height = chart.getHeight();
   if (width <= 0 || height <= 0) return;
   // Resolve every plotted pixel first: a label may not cover any symbol and its
   // painted leader may not cross another symbol, so placement needs the whole
@@ -1264,6 +1269,12 @@ function addPointLabels(
   // Measure every ordinal first: the layout needs the full set of label sizes,
   // placed slots and painted leaders before it can pick a readable association.
   const labels = new Map<number, { label: HTMLElement; width: number; height: number }>();
+  // Create and attach every label before reading any of their boxes. Reading
+  // after each append forces a full-page layout per label, which is
+  // quadratic-ish on a dense detail page; batching turns it into one layout and
+  // keeps a several-hundred-observation cluster tractable without changing the
+  // measured size or the approved 11 px token.
+  const created: { point: PlottedPoint; label: HTMLElement }[] = [];
   for (const point of points) {
     const label = document.createElement("span");
     label.className = "chart-point-label";
@@ -1283,9 +1294,27 @@ function addPointLabels(
       "white-space:nowrap",
     ].join(";");
     host.append(label);
-    const measured = label.getBoundingClientRect();
-    const labelWidth = Math.max(5, Math.ceil(measured.width));
-    const labelHeight = Math.max(10, Math.ceil(measured.height));
+    created.push({ point, label });
+  }
+  // Read every uncached box before writing any pinned size, so the dense
+  // first render forces one layout rather than one per label.
+  const pending: { label: HTMLElement; text: string }[] = [];
+  for (const { label } of created) {
+    const text = label.textContent ?? "";
+    if (!labelSizeCache.has(text)) pending.push({ label, text });
+  }
+  const pendingRects = pending.map((item) => item.label.getBoundingClientRect());
+  pending.forEach((item, index) => {
+    const measured = pendingRects[index];
+    labelSizeCache.set(item.text, {
+      width: Math.max(5, Math.ceil(measured.width)),
+      height: Math.max(10, Math.ceil(measured.height)),
+    });
+  });
+  for (const { point, label } of created) {
+    const text = label.textContent ?? "";
+    const size = labelSizeCache.get(text);
+    if (!size) continue;
     // Pin the painted box to the size that drives the layout. The label is
     // measured synchronously, before a web font may swap in; without a fixed
     // border-box that swap shrinks the rendered label below its slot, so the
@@ -1293,12 +1322,12 @@ function addPointLabels(
     // visible edge. The pinned box keeps the label edge and the leader start
     // coincident through font load while the packing keeps using the same size.
     label.style.boxSizing = "border-box";
-    label.style.width = `${labelWidth}px`;
-    label.style.height = `${labelHeight}px`;
+    label.style.width = `${size.width}px`;
+    label.style.height = `${size.height}px`;
     labels.set(point.ordinal, {
       label,
-      width: labelWidth,
-      height: labelHeight,
+      width: size.width,
+      height: size.height,
     });
   }
   const layout = (
@@ -1381,7 +1410,7 @@ function addPointLabels(
     // kept only when the complete painted result passes
     // `denseFallbackIsReadable`, so the fallback cannot repaint overlapping
     // ordinals, coincident leader segments or labels over a symbol.
-    const ordered = [...points].sort(
+    let ordered = [...points].sort(
       (first, second) => first.y - second.y || first.x - second.x || first.ordinal - second.ordinal,
     );
     let widest = Math.max(...ordered.map((point) => labels.get(point.ordinal)?.width ?? 5));
@@ -1564,7 +1593,10 @@ function addPointLabels(
     // its cell, so the pointer is a distinct, readable, non-hover cue without a
     // positive-length overlap or an interior crossing. Capacity then follows
     // the chart area and the measured label boxes, not a configured count.
-    const grid = () => {
+    const gridEntries = (): {
+      entries: { point: PlottedPoint; left: number; top: number }[];
+      bottom: number;
+    } | null => {
       const entries: { point: PlottedPoint; left: number; top: number }[] = [];
       const gap = 5;
       // Every pointer aims at its observation. Around one shared coincidence
@@ -1574,12 +1606,23 @@ function addPointLabels(
       // observations use the ordinary packing gap instead.
       const coincident = points.every((point) => marksShareInk(point, points[0]));
       const markGap = coincident ? 20 : gap;
-      const marks = points.map((point) => markBox(point.x, point.y));
+      // One box per distinct painted symbol: every member of a coincidence
+      // shares the same ink, so scanning it once keeps the pack tractable for
+      // clusters of hundreds of observations.
+      const marks: PaintedBox[] = [];
+      const seenMarks = new Set<string>();
+      for (const point of points) {
+        const key = `${Math.round(point.x)},${Math.round(point.y)}`;
+        if (seenMarks.has(key)) continue;
+        seenMarks.add(key);
+        marks.push(markBox(point.x, point.y));
+      }
       const occupied = (box: PaintedBox): boolean =>
         marks.some((mark) => boxesOverlap(box, mark, markGap));
       let left = 1;
       let top = 1;
       let rowHeight = 0;
+      let bottom = 1;
       for (const point of ordered) {
         const size = labels.get(point.ordinal);
         if (!size) continue;
@@ -1600,12 +1643,21 @@ function addPointLabels(
             rowHeight = size.height;
           }
         }
-        if (top + size.height > height - 1) return null;
         entries.push({ point, left, top });
+        bottom = Math.max(bottom, top + size.height);
         left += size.width + gap;
       }
       if (entries.length !== ordered.length) return null;
-      return buildPointers(entries);
+      return { entries, bottom };
+    };
+    // The packed grid is the last, unbounded fallback: its capacity is the rows
+    // its chart can hold, so a cluster that needs more space than the current
+    // chart simply grows the chart (see the exhaustion loop below) instead of
+    // dropping an association. There is no configured count that turns it off.
+    const grid = () => {
+      const packed = gridEntries();
+      if (!packed || packed.bottom > height - 1) return null;
+      return buildPointers(packed.entries);
     };
     const attempt = (): { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null => {
       const candidates = [
@@ -1628,7 +1680,71 @@ function addPointLabels(
       }
       return null;
     };
-    const fallback = attempt();
+    let fallback = attempt();
+    if (!fallback && crowdedCoincidence) {
+      // The association space grows when the fixed chart runs out. The packed
+      // grid's capacity is the chart's own area, so extend the chart until it
+      // holds every observation: no configured ceiling, no smaller type, no
+      // omitted association and no unpositioned return. A later exhaustion
+      // grows it again by exactly the rows it still needs.
+      //
+      // The projected mark position is resolved in memory before the chart is
+      // touched: the value axis maps linearly onto the grid, so a taller chart
+      // moves a coincident symbol down by a known fraction of the extra height.
+      // Growing the DOM repeatedly to discover that would leave the page in a
+      // resize/decorate loop; simulating it first means one resize is enough
+      // and the final grid is already validated against the mark it will paint.
+      const projectY = (point: PlottedPoint, target: number): number => {
+        if (height <= 16) return point.y;
+        const fraction = (point.y - 8) / (height - 16);
+        return 8 + fraction * (target - 16);
+      };
+      let required = height;
+      for (let grow = 0; grow < 40; grow += 1) {
+        const savedY = points.map((point) => point.y);
+        for (const point of points) point.y = projectY(point, required);
+        const packed = gridEntries();
+        for (let index = 0; index < points.length; index += 1) {
+          points[index].y = savedY[index];
+        }
+        if (!packed) break;
+        const next = Math.ceil(packed.bottom + 1);
+        if (next <= required) break;
+        required = next;
+      }
+      if (required > height) {
+        host.style.height = `${required}px`;
+        chart.resize();
+        try {
+          chart.getZr().flush();
+        } catch {
+          // An older renderer without an eager flush repaints on its own.
+        }
+        width = chart.getWidth();
+        height = chart.getHeight();
+        // Re-resolve the plotted pixels against the taller chart so the
+        // pointers and the ink they avoid describe the marks that are on
+        // screen, not the superseded mapping.
+        const byOrdinal = new Map(points.map((point) => [point.ordinal, point]));
+        let nextOrdinal = 0;
+        series.forEach((entry, seriesIndex) => {
+          entry.values.forEach((value) => {
+            nextOrdinal += 1;
+            const target = byOrdinal.get(nextOrdinal);
+            if (!target) return;
+            const pixel = chart.convertToPixel({ seriesIndex }, value) as number[] | undefined;
+            if (!pixel || !Number.isFinite(pixel[0]) || !Number.isFinite(pixel[1])) return;
+            target.x = pixel[0];
+            target.y = pixel[1];
+          });
+        });
+        ordered = [...points].sort(
+          (first, second) =>
+            first.y - second.y || first.x - second.x || first.ordinal - second.ordinal,
+        );
+        fallback = attempt();
+      }
+    }
     if (!fallback) return;
     for (const [ordinal, slot] of fallback.slots) slots.set(ordinal, slot);
     for (const [ordinal, leader] of fallback.leaders) leaders.set(ordinal, leader);

@@ -11993,6 +11993,16 @@ E5_CROSSING_ENDPOINT_NOISE = 1e-9
 #: itself is still only ever the identical recorded endpoint of two leaders.
 E5_CROSSING_ANGLE_QUANTUM_DEGREES = 5e-5
 E5_CROSSING_LENGTH_QUANTUM = 0.02
+#: CSS paint serialization writes the inline `left`/`top`/`width` positions and
+#: the rotation with a bounded number of decimals, so a reconstructed painted
+#: endpoint differs from the exact producer record by up to this much in CSS px.
+#: Measured real-leader reconstruction error is under 6e-4 px (a 406 px leader is
+#: 5.2e-4 px off); Chromium's 3-decimal CSSOM is the coarsest engine, so this
+#: bound cannot disguise a stale record. A recorded endpoint beyond it (the
+#: review-84 variants disagree by 1e-2 px; the comment-318 subpixel variants by
+#: 1.4e-3 px) is unresolved identity, never a shared endpoint and never
+#: substituted by the recorded coordinate.
+E5_CROSSING_ENDPOINT_QUANTUM = 0.001
 #: A recorded endpoint that disagrees with its painted point beyond CSS paint
 #: serialization precision has unresolved identity: it is never a shared
 #: endpoint and its recorded coordinate is never substituted for the painted one.
@@ -12012,7 +12022,7 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
     happen to lie close together.
     """
     return page.evaluate(
-        r"""([angleQuantum, lengthQuantum]) => {
+        r"""([angleQuantum, lengthQuantum, endpointQuantum]) => {
             const host = document.querySelector('#chart-e5');
             const hb = host.getBoundingClientRect();
             const rel = (box) => ({
@@ -12065,12 +12075,11 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 const endX = angle === null ? left : left + Math.cos(angle) * width;
                 const endY = angle === null ? top : top + Math.sin(angle) * width;
                 // A recorded anchor identity counts only while it still
-                // describes the painted point. The recorded start must equal
-                // the exact painted start; the recorded end must agree with the
-                // reconstructed painted end within CSS paint serialization
-                // precision. A leader whose recorded endpoint disagrees beyond
-                // that has unresolved identity, which is never treated as a
-                // genuine shared endpoint and never replaced by the recorded
+                // describes the painted point, within CSS paint serialization
+                // precision. A start that does not describe the paint cannot
+                // establish a shared painted end; an end that disagrees is
+                // unresolved identity, which is never treated as a genuine
+                // shared endpoint and never replaced by the recorded
                 // coordinate.
                 const parseRecorded = (raw) => {
                     if (!raw) return null;
@@ -12080,14 +12089,21 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                     const y = Number(parts[1]);
                     return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
                 };
+                const describes = (recorded, px, py) =>
+                    recorded !== null &&
+                    Math.hypot(recorded.x - px, recorded.y - py) <= endpointQuantum;
                 const from = parseRecorded(node.dataset.leaderFrom);
                 const to = parseRecorded(node.dataset.leaderTo);
-                const paintedStartKey =
-                    from !== null && from.x === left && from.y === top
-                        ? node.dataset.leaderFrom
-                        : '!unresolved';
+                const paintedStartKey = describes(from, left, top)
+                    ? node.dataset.leaderFrom
+                    : '!unresolved';
                 let paintedEndKey = '!unresolved';
-                if (to !== null && from !== null && paintedDegrees !== null) {
+                if (
+                    to !== null &&
+                    from !== null &&
+                    paintedDegrees !== null &&
+                    paintedStartKey !== '!unresolved'
+                ) {
                     const recordedDX = to.x - from.x;
                     const recordedDY = to.y - from.y;
                     const recordedLength = Math.hypot(recordedDX, recordedDY);
@@ -12099,7 +12115,8 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                         );
                         if (
                             difference <= angleQuantum &&
-                            Math.abs(recordedLength - width) <= lengthQuantum
+                            Math.abs(recordedLength - width) <= lengthQuantum &&
+                            describes(to, endX, endY)
                         ) {
                             paintedEndKey = node.dataset.leaderTo;
                         }
@@ -12126,7 +12143,11 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 markers, labels, leaders,
             };
         }""",
-        [E5_CROSSING_ANGLE_QUANTUM_DEGREES, E5_CROSSING_LENGTH_QUANTUM],
+        [
+            E5_CROSSING_ANGLE_QUANTUM_DEGREES,
+            E5_CROSSING_LENGTH_QUANTUM,
+            E5_CROSSING_ENDPOINT_QUANTUM,
+        ],
     )
 
 
@@ -13955,5 +13976,257 @@ def test_e5_comment_320_coincident_exhaustion_stays_readable(
                 assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
                 assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
                 _close_chart_detail(page, touch)
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Comment 322: the association space grows when the fixed coincident fallback
+# is exhausted, and exhaustive per-control identity is proven for 90-140.
+# ---------------------------------------------------------------------------
+
+#: Counts where the pinned head exhausts its fixed chart and paints every
+#: ordinal on one spot with zero leaders. 140/200/250 stay as controls inside the
+#: comment-320 test; these are the measured regressions, not a supported maximum.
+COMMENT_322_CAPACITY_SIZES = (300, 400)
+#: Coincident counts whose complete ordinal-to-cohort mapping is proven below.
+COMMENT_322_IDENTITY_SIZES = (90, 100, 120, 140)
+
+
+def _e5_comment_322_wait_for_associations(page: Any, size: int) -> None:
+    """Wait until the grown chart has painted every label, pointer and mark.
+
+    Growth resizes the chart once after it measures the labels, so the first
+    render frame can still be pre-growth. This test-local readiness wait observes
+    the settled chart instead of scrolling a box that is still moving.
+    """
+    page.wait_for_function(
+        """([selector, count]) => {
+            const host = document.querySelector(selector);
+            if (!host) return false;
+            const box = host.getBoundingClientRect();
+            if (box.width <= 0 || box.height <= 0) return false;
+            if (!host.querySelector('svg')) return false;
+            return host.querySelectorAll('.chart-point-label').length === count
+                && host.querySelectorAll('.chart-point-leader').length === count;
+        }""",
+        arg=["#chart-e5", size],
+        timeout=30000,
+    )
+
+
+@pytest.mark.parametrize(
+    ("size", "case"),
+    tuple((size, f"coincident-{size}") for size in COMMENT_322_CAPACITY_SIZES),
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_322_capacity_grows_to_keep_every_coincident_association(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    case: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 322(1): 300 and 400 coincident observations stay associated.
+
+    On the pinned head these counts paint every ordinal on one spot with zero
+    leaders, so this same public assertion fails there for missing readable
+    associations. The candidate grows the chart's readable area to hold the
+    packed grid, so every observation keeps a distinct 11 px label and a pointer
+    to the shared mark, with no crossing or positive overlap at portrait, after
+    resizing to 844x390 and on returning.
+    """
+    del case
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        _e5_comment_322_wait_for_associations(page, size)
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        page.set_viewport_size({"width": 844, "height": 390})
+        _e5_comment_320_wait_for_reflow(page, size)
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _e5_comment_320_wait_for_reflow(page, size)
+        assert_no_horizontal_scroll(
+            layout(page), f"comment 322 coincident {size} reflow at 390 CSS px"
+        )
+        _e5_comment_320_assert_exhausted_associations(page, size)
+
+        assert page.locator("#chart-selectors button[data-chart-details]").count() >= size
+    finally:
+        page.close()
+
+
+def _e5_comment_322_assert_every_control(page: Any, size: int, touch: bool) -> None:
+    """Activate every observation's own named control and check its cohort.
+
+    The expected ordinal-to-row mapping is derived from the fixture inputs: the
+    real producer paints raw rows 1, 2, 3, 5, ... then the second-category row 4
+    last, independent of any rendered assignment or leader payload. Each painted
+    ordinal must open exactly the cohort at its row through real keyboard or
+    touchscreen activation, not a click proxy.
+    """
+    order = _comment_301_painted_order(size)
+    assert sorted(order) == list(range(1, size + 1)), order
+    for painted, raw in enumerate(order, start=1):
+        _activate_chart_button(page, f"Details point {painted}:", touch)
+        pairs = _detail_pairs_by_label(page)
+        assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
+        assert pairs["ADA x / n"] == "10 / 100", (painted, raw, pairs)
+        assert pairs["ADA frequency at a timepoint"] == "10.00%", (painted, raw, pairs)
+        assert pairs["Indication"] == _coincidence_category(raw), (painted, raw, pairs)
+        _close_chart_detail(page, touch)
+
+
+@pytest.mark.parametrize(
+    ("size", "case"),
+    tuple((size, f"coincident-{size}") for size in COMMENT_322_IDENTITY_SIZES),
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_322_exhaustive_identity_and_activation(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    case: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 322(2): the complete ordinal-to-cohort mapping, per control.
+
+    Coverage is every count 90 / 100 / 120 / 140, every painted ordinal, both
+    input paths (keyboard and touchscreen), at portrait, after resizing to
+    844x390 and on returning to 390x844. Identity is derived from the fixture
+    row order, so a swapped control fails even though it is one-to-one with a
+    mark.
+    """
+    del case
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        _e5_comment_322_wait_for_associations(page, size)
+        for touch in (False, True):
+            _e5_comment_322_assert_every_control(page, size, touch)
+
+        page.set_viewport_size({"width": 844, "height": 390})
+        _e5_comment_320_wait_for_reflow(page, size)
+        for touch in (False, True):
+            _e5_comment_322_assert_every_control(page, size, touch)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        _e5_comment_320_wait_for_reflow(page, size)
+        for touch in (False, True):
+            _e5_comment_322_assert_every_control(page, size, touch)
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Comment 322(3): a recorded start that does not describe the paint cannot
+# establish a shared painted end. Each raw crossing in the review-84 family is
+# kept end to end through real browser extraction, processing and the final
+# assertion, while the genuinely shared pair in the injected control survives.
+# ---------------------------------------------------------------------------
+
+COMMENT_322_CROSSING_STARTS = (200.00035, 200.00036, 200.00037, 200.00038)
+
+
+@pytest.mark.parametrize("start_x", COMMENT_322_CROSSING_STARTS)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_322_unverified_record_cannot_establish_shared_endpoint(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start_x: float,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 322(3): the review-84 sub-serialization crossing stays detected.
+
+    Against ``(0,0)->(200,0)`` the variant paints ``(200,-100)->(199.9996,0.01)``
+    while recording the end ``200,0``; its recorded start rounds to the painted
+    start and its direction/length match, so the old extraction accepted the
+    recorded end and exempted a real interior crossing. The candidate resolves
+    the recorded end only when it still describes the painted point, so the
+    crossing is kept or rejected as unresolved for that reason.
+    """
+    base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
+    variant = _e5_segment((start_x, -100.0), (199.99999, 0.01), "2")
+    shared_first = _e5_segment((250.0, 150.0), (300.0, 150.0), "3")
+    shared_second = _e5_segment((300.0, 150.0), (300.0, 200.0), "4")
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, 4)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        _e5_comment_322_wait_for_associations(page, 4)
+        _inject_e5_leader_segments(page, [base, variant, shared_first, shared_second])
+        page.evaluate(
+            "() => { document.querySelector('[data-point=\"2\"].chart-point-leader')"
+            ".dataset.leaderTo = '200,0'; }"
+        )
+        geometry = _e5_crossing_geometry(page)
+        by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
+        # The recorded end no longer describes the painted point, so the end
+        # identity is unresolved rather than the shared anchor ``200,0``.
+        assert by_ordinal["2"]["endKey"] == E5_CROSSING_UNRESOLVED_IDENTITY, by_ordinal["2"]
+        assert by_ordinal["1"]["endKey"] != E5_CROSSING_UNRESOLVED_IDENTITY, by_ordinal["1"]
+        # The raw measured crossing the old extraction exempted is still there.
+        raw = _e5_leader_contact_with(by_ordinal["1"], by_ordinal["2"], E5_CROSSING_ENDPOINT_NOISE)
+        assert raw is not None, by_ordinal
+        contacts = _e5_crossing_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]) for contact in contacts}
+        assert ("1", "2") in pairs, contacts
+        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+            _assert_e5_crossing_geometry_clean(geometry)
+        # The genuinely unaffected shared pair in the same control is preserved.
+        assert ("3", "4") in _e5_shared_leader_endpoint_pairs(geometry), geometry
+        assert ("1", "2") not in _e5_shared_leader_endpoint_pairs(geometry), geometry
     finally:
         page.close()
