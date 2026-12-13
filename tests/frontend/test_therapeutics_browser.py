@@ -12197,6 +12197,52 @@ def _e5_shared_endpoint_pair(
     return None
 
 
+def _e5_painted_endpoints_identical(
+    first: dict[str, Any],
+    first_end: str,
+    second: dict[str, Any],
+    second_end: str,
+) -> bool:
+    """True only when the two *painted* endpoints are the same point.
+
+    The only allowance is the ``E5_CROSSING_ENDPOINT_NOISE`` roundoff of the
+    subtraction itself, never a CSS-pixel distance.
+    """
+    return (
+        math.hypot(
+            first[f"{first_end}X"] - second[f"{second_end}X"],
+            first[f"{first_end}Y"] - second[f"{second_end}Y"],
+        )
+        <= E5_CROSSING_ENDPOINT_NOISE
+    )
+
+
+def _e5_shared_endpoint_is_painted(
+    first: dict[str, Any],
+    first_end: str,
+    second: dict[str, Any],
+    second_end: str,
+) -> bool:
+    """Whether the paint itself demonstrates the anchor the records share.
+
+    A painted *start* is the serialized inline position of the recorded anchor
+    itself, with no reconstruction: the producer paints a genuine share with the
+    identical inline position, so two painted starts that differ are two
+    different painted points, never paint roundoff. A matching record over a
+    nonidentical painted start is therefore no proof of sharing and cannot hide
+    a measured interior crossing.
+
+    A painted *end* is only known to paint-serialization precision, because it
+    is reconstructed from the serialized left/top/width/rotation. Two ends are
+    exempted on the identical record that the extraction accepted as describing
+    each painted end within that serialization precision; only numerical
+    roundoff is ever allowed there.
+    """
+    if "start" in (first_end, second_end):
+        return _e5_painted_endpoints_identical(first, first_end, second, second_end)
+    return True
+
+
 def _e5_unresolved_shared_endpoint(
     first: dict[str, Any], second: dict[str, Any]
 ) -> tuple[float, float] | None:
@@ -12222,13 +12268,16 @@ def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[
     """One measured contact between two leaders, using recorded endpoint identity.
 
     Two leaders share an anchor only when the producer recorded the *same*
-    endpoint for both and both painted endpoints still describe that record.
-    The measured painted segments are never replaced by the recorded coordinate:
-    a stale record cannot erase a crossing or overlap. A contact that merely
-    lands on the recorded shared anchor within CSS paint-serialization precision
-    is that genuine shared endpoint and is exempt; an overlap along a positive
-    length is not exempt even at a shared endpoint. No endpoint is merged by
-    proximity, directly or transitively, and no midpoint is substituted.
+    endpoint for both, both painted endpoints still describe that record, and
+    every painted start involved is the identical painted point. A matching
+    record is a claim about the paint, never proof on its own: a nonidentical
+    painted start cannot establish a shared endpoint, so it cannot hide an
+    interior crossing. The measured painted segments are never replaced by the
+    recorded coordinate: a stale record cannot erase a crossing or overlap. A
+    contact that lands on a genuinely shared painted anchor is that endpoint and
+    is exempt; an overlap along a positive length is not exempt even at a shared
+    endpoint. No endpoint is merged by proximity, directly or transitively, and
+    no midpoint is substituted.
     """
     unresolved = _e5_unresolved_shared_endpoint(first, second)
     if unresolved is not None:
@@ -12240,18 +12289,11 @@ def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[
     if shared is None:
         return contact
     first_end, second_end = shared
-    identity = _e5_endpoint_identity(first, first_end)
-    coordinates = _e5_identity_coordinates(identity)
-    if coordinates is None:
-        return contact
     if contact.get("kind") == "overlap":
         return contact
-    # The reader established each painted endpoint from its own serialized paint
-    # and only kept the shared identity while both still describe it. Two
-    # straight segments that genuinely share an anchor cannot meet elsewhere, so
-    # a non-overlap measured contact between them is that shared endpoint;
-    # reconstruction noise moves the computed intersection along the near-
-    # parallel end without turning it into a distinct interior crossing.
+    if not _e5_shared_endpoint_is_painted(first, first_end, second, second_end):
+        # Matching records over different painted points are no shared anchor.
+        return contact
     return None
 
 
@@ -14228,5 +14270,131 @@ def test_e5_comment_322_unverified_record_cannot_establish_shared_endpoint(
         # The genuinely unaffected shared pair in the same control is preserved.
         assert ("3", "4") in _e5_shared_leader_endpoint_pairs(geometry), geometry
         assert ("1", "2") not in _e5_shared_leader_endpoint_pairs(geometry), geometry
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Comment 324: a matching recorded start is not proof of a shared painted
+# endpoint. Against ``(0,0)->(200,0)`` the reviewed head reads the raw interior
+# crossing near x=0.0999 or 199.9 and then exempts it because both endpoints
+# carry the same recorded key, although the painted starts differ by 0.001 CSS
+# px. The candidate exempts a shared anchor only where the paint itself shares
+# it, so the measured crossing is kept end to end through browser extraction,
+# processing and the final assertion.
+# ---------------------------------------------------------------------------
+
+#: Painter start/end, recorded start, and the interior-crossing x of the pair.
+COMMENT_324_CROSSING_START_VARIANTS: tuple[
+    tuple[str, tuple[float, float, float, float], str, float], ...
+] = (
+    ("start-start-below", (0.0, -0.001, 100.0, 1.0), "0,0", 0.09990076),
+    ("start-start-above", (0.0, 0.001, 100.0, -1.0), "0,0", 0.09990076),
+    ("end-start-below", (200.0, -0.001, 100.0, 1.0), "200,0", 199.90012971),
+    ("end-start-above", (200.0, 0.001, 100.0, -1.0), "200,0", 199.90012971),
+)
+
+
+@pytest.mark.parametrize(
+    ("variant", "second", "recorded_start", "crossing_x"),
+    COMMENT_324_CROSSING_START_VARIANTS,
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_324_nonidentical_painted_start_is_never_shared(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    second: tuple[float, float, float, float],
+    recorded_start: str,
+    crossing_x: float,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 324: matching recorded keys over different painted starts hide nothing.
+
+    The injected segments are test-local mutation evidence for the assertion,
+    not a claim that the product paints them: the painted start of leader 2 is
+    moved by 0.001 CSS px while its record still names the base start ``0,0``
+    (start-start pairing) or the base end ``200,0`` (end-start pairing). The
+    reviewed head lets that matching key exempt the measured interior crossing;
+    the candidate keeps it, while the untouched genuinely shared pairs in the
+    same injected geometry stay exempt for both pairing types.
+    """
+    base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
+    painted = _e5_segment(second[:2], second[2:], "2")
+    # Shared end(3)->start(4): the end-start pairing type.
+    shared_end = _e5_segment((250.0, 150.0), (300.0, 150.0), "3")
+    shared_start = _e5_segment((300.0, 150.0), (300.0, 200.0), "4")
+    # Shared start(5)->start(6): the start-start pairing type.
+    shared_start_a = _e5_segment((0.0, 0.0), (-60.0, -60.0), "5")
+    shared_start_b = _e5_segment((0.0, 0.0), (-60.0, 60.0), "6")
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, 6)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _inject_e5_leader_segments(
+            page,
+            [base, painted, shared_end, shared_start, shared_start_a, shared_start_b],
+        )
+        page.evaluate(
+            """([point, value]) => {
+                const node = document.querySelector(
+                    `#chart-e5 .chart-point-leader[data-point="${point}"]`
+                );
+                node.dataset.leaderFrom = value;
+            }""",
+            ["2", recorded_start],
+        )
+        geometry = _e5_crossing_geometry(page)
+        by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
+        first, affected = by_ordinal["1"], by_ordinal["2"]
+        # The records match the counterpart anchor exactly, as the reviewed head
+        # read them: leader 2 names (0,0) or (200,0), the very start or end of
+        # leader 1. The paint does not: the painted starts are 0.001 px apart.
+        counterpart = "start" if recorded_start == "0,0" else "end"
+        assert affected["startRaw"] == recorded_start, affected
+        assert recorded_start == first[f"{counterpart}Raw"], (affected, first)
+        painted_gap = math.hypot(
+            affected["startX"] - first[f"{counterpart}X"],
+            affected["startY"] - first[f"{counterpart}Y"],
+        )
+        assert painted_gap > E5_CROSSING_ENDPOINT_NOISE, (variant, painted_gap)
+        # Real browser extraction measures the interior crossing near x.
+        raw = _e5_leader_contact_with(first, affected, E5_CROSSING_ENDPOINT_NOISE)
+        assert raw is not None, (variant, first, affected)
+        assert abs(raw["point"][0] - crossing_x) <= 1e-3, (variant, raw)
+        # Processing keeps it: the matching recorded key is not proof of a
+        # shared painted endpoint and excuses the crossing.
+        contacts = _e5_crossing_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]) for contact in contacts}
+        assert pairs == {("1", "2")}, (variant, contacts)
+        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+            _assert_e5_crossing_geometry_clean(geometry)
+        # The untouched genuinely shared pairs keep both pairing types exempt.
+        for pair in (("3", "4"), ("5", "6")):
+            assert pair in _e5_shared_leader_endpoint_pairs(geometry), (
+                variant,
+                pair,
+                geometry["leaders"],
+            )
+            assert _e5_crossing_contact(by_ordinal[pair[0]], by_ordinal[pair[1]]) is None, (
+                variant,
+                pair,
+            )
     finally:
         page.close()
