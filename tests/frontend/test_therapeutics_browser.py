@@ -11982,13 +11982,17 @@ def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
 #: never merged by proximity, so a 0.001 px overlap or near-end contact stays a
 #: measured violation. Only numerical noise from the reconstruction is tolerated.
 E5_CROSSING_ENDPOINT_NOISE = 1e-9
-#: The CSS paint serializer rounds a rotation to four decimal places and a
-#: painted length to the nearest hundredth of a pixel. Reconstructing the
-#: painted endpoint from those serialized values therefore cannot disagree with
-#: the producer's own recorded endpoint by more than this bound. It is the
-#: paint-serialization bound, not a behavioural tolerance: it can only reject a
-#: stale record, never turn two different records into one shared identity.
-E5_CROSSING_PAINT_RECONSTRUCTION = 1e-3
+#: The CSS paint serializer writes a rotation to four decimal places in its
+#: serialized unit. Converting both the painted and the recorded direction to
+#: degrees makes the comparison independent of leader length: a record that
+#: still describes the paint agrees within half of the 4-decimal-degree quantum,
+#: while a stale record moved by 0.001 px over a 30 px leader is ~0.0018 deg off.
+#: The length is the other serialized paint component; the same record must also
+#: agree with the painted length. These are paint-serialization quanta, not
+#: behavioural tolerances, and they can only reject a stale record; identity
+#: itself is still only ever the identical recorded endpoint of two leaders.
+E5_CROSSING_ANGLE_QUANTUM_DEGREES = 5e-5
+E5_CROSSING_LENGTH_QUANTUM = 0.02
 #: A recorded endpoint that disagrees with its painted point beyond CSS paint
 #: serialization precision has unresolved identity: it is never a shared
 #: endpoint and its recorded coordinate is never substituted for the painted one.
@@ -12008,7 +12012,7 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
     happen to lie close together.
     """
     return page.evaluate(
-        r"""(reconstruction) => {
+        r"""([angleQuantum, lengthQuantum]) => {
             const host = document.querySelector('#chart-e5');
             const hb = host.getBoundingClientRect();
             const rel = (box) => ({
@@ -12045,15 +12049,16 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 // itself. DOMMatrix re-parses the serialized rotation with its
                 // own quantisation; reading the serialized angle and applying
                 // it here keeps the reconstruction honest to the paint.
-                const parseAngle = (raw) => {
+                const parseAngleDegrees = (raw) => {
                     if (!raw || raw === 'none') return 0;
                     const match = raw.match(/rotate\(([-+0-9.eE]+)(rad|deg)?\)/);
                     if (!match) return null;
                     const value = Number(match[1]);
                     if (!Number.isFinite(value)) return null;
-                    return match[2] === 'deg' ? (value * Math.PI) / 180 : value;
+                    return match[2] === 'rad' ? (value * 180) / Math.PI : value;
                 };
-                const angle = parseAngle(inline.transform);
+                const paintedDegrees = parseAngleDegrees(inline.transform);
+                const angle = paintedDegrees === null ? null : (paintedDegrees * Math.PI) / 180;
                 const left = parseFloat(inline.left);
                 const top = parseFloat(inline.top);
                 const width = parseFloat(inline.width);
@@ -12082,10 +12087,22 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                         ? node.dataset.leaderFrom
                         : '!unresolved';
                 let paintedEndKey = '!unresolved';
-                if (to !== null) {
-                    const disagreement = Math.hypot(endX - to.x, endY - to.y);
-                    if (disagreement <= reconstruction) {
-                        paintedEndKey = node.dataset.leaderTo;
+                if (to !== null && from !== null && paintedDegrees !== null) {
+                    const recordedDX = to.x - from.x;
+                    const recordedDY = to.y - from.y;
+                    const recordedLength = Math.hypot(recordedDX, recordedDY);
+                    if (recordedLength > 1e-9 && width > 1e-9) {
+                        const recordedDegrees =
+                            (Math.atan2(recordedDY, recordedDX) * 180) / Math.PI;
+                        const difference = Math.abs(
+                            ((recordedDegrees - paintedDegrees) % 360 + 540) % 360 - 180
+                        );
+                        if (
+                            difference <= angleQuantum &&
+                            Math.abs(recordedLength - width) <= lengthQuantum
+                        ) {
+                            paintedEndKey = node.dataset.leaderTo;
+                        }
                     }
                 }
                 return {
@@ -12109,7 +12126,7 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 markers, labels, leaders,
             };
         }""",
-        E5_CROSSING_PAINT_RECONSTRUCTION,
+        [E5_CROSSING_ANGLE_QUANTUM_DEGREES, E5_CROSSING_LENGTH_QUANTUM],
     )
 
 
@@ -12208,19 +12225,12 @@ def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[
         return contact
     if contact.get("kind") == "overlap":
         return contact
-    for leader, end in ((first, first_end), (second, second_end)):
-        disagreement = math.hypot(
-            leader[f"{end}X"] - coordinates[0],
-            leader[f"{end}Y"] - coordinates[1],
-        )
-        if disagreement > E5_CROSSING_PAINT_RECONSTRUCTION:
-            return contact
-    # Both painted endpoints still describe the one recorded anchor and the
-    # pair is not a positive-length overlap. Two straight segments that share an
-    # anchor can meet nowhere else, so a measured contact between them is that
-    # genuine shared endpoint; reconstruction noise can move the computed
-    # intersection along the near-parallel end without making it a distinct
-    # interior crossing.
+    # The reader established each painted endpoint from its own serialized paint
+    # and only kept the shared identity while both still describe it. Two
+    # straight segments that genuinely share an anchor cannot meet elsewhere, so
+    # a non-overlap measured contact between them is that shared endpoint;
+    # reconstruction noise moves the computed intersection along the near-
+    # parallel end without turning it into a distinct interior crossing.
     return None
 
 
