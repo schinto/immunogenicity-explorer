@@ -1408,10 +1408,12 @@ function addPointLabels(
       return build(entries);
     };
     // The edge column continues along the bottom edge when the column alone
-    // cannot hold every label. Every column leader starts to the clear side of
-    // its own box and stays above the bottom row, and every bottom-row leader
-    // starts past the column, so the two groups cannot cross each other.
-    const columnWithBottomRow = (stackOnLeft: boolean) => {
+    // cannot hold every label, and then along the top edge when even the
+    // bottom row is full. Every column leader starts to the clear side of its
+    // own box and stays between the rows, every bottom-row leader starts past
+    // the column, and every top-row leader runs past both the column and the
+    // bottom row, so the three groups cannot cross each other.
+    const columnWithRows = (stackOnLeft: boolean) => {
       const x = stackOnLeft ? 1 : Math.max(1, width - widest - 1);
       const entries: { point: PlottedPoint; left: number; top: number }[] = [];
       const bottom = Math.max(1, height - 11);
@@ -1428,11 +1430,18 @@ function addPointLabels(
       }
       let left = stackOnLeft ? widest + 4 : 1;
       const limit = stackOnLeft ? width - 1 : width - widest - 3;
+      let row = bottom;
       for (; index < ordered.length; index += 1) {
         const size = labels.get(ordered[index].ordinal);
         if (!size) continue;
+        // A full bottom row spills into a second row along the top edge, which
+        // the column and the bottom row both leave clear.
+        if (row === bottom && left + size.width > limit) {
+          row = 1;
+          left = stackOnLeft ? widest + 4 : 1;
+        }
         if (left + size.width > limit) return null;
-        entries.push({ point: ordered[index], left, top: bottom });
+        entries.push({ point: ordered[index], left, top: row });
         left += size.width + 3;
       }
       return build(entries);
@@ -1440,8 +1449,8 @@ function addPointLabels(
     const candidates = [
       column(preferredLeft),
       column(!preferredLeft),
-      columnWithBottomRow(preferredLeft),
-      columnWithBottomRow(!preferredLeft),
+      columnWithRows(preferredLeft),
+      columnWithRows(!preferredLeft),
     ];
     let fallback: { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null = null;
     for (const candidate of candidates) {

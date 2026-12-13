@@ -11934,22 +11934,13 @@ def _e5_leader_contact_with(
     }
 
 
-def _e5_shared_leader_endpoint_pairs(
-    geometry: dict[str, Any], tolerance: float = COMMENT_307_EPSILON
-) -> list[tuple[str, str]]:
-    """Pairs of painted leaders that genuinely meet at one shared endpoint."""
+def _e5_shared_leader_endpoint_pairs(geometry: dict[str, Any]) -> list[tuple[str, str]]:
+    """Pairs of painted leaders that genuinely meet at one recorded endpoint."""
     leaders = geometry["leaders"]
     pairs: list[tuple[str, str]] = []
     for index, first in enumerate(leaders):
-        first_ends = [(first["startX"], first["startY"]), (first["endX"], first["endY"])]
         for second in leaders[index + 1 :]:
-            second_ends = [
-                (second["startX"], second["startY"]),
-                (second["endX"], second["endY"]),
-            ]
-            if any(
-                math.hypot(x - u, y - v) <= tolerance for x, y in first_ends for u, v in second_ends
-            ):
+            if _e5_shared_endpoint_pair(first, second) is not None:
                 pairs.append((first["point"], second["point"]))
     return pairs
 
@@ -11986,15 +11977,11 @@ def _assert_e5_leaders_do_not_cross(geometry: dict[str, Any]) -> None:
     assert not crossings, f"E5 leader interiors cross: {crossings}"
 
 
-#: Measurement uncertainty of a page-read leader endpoint, in CSS px. The
-#: painted offset, width and rotation serialise to 1e-4 px, so one genuine
-#: painted anchor reconstructs within this bound on every leader that meets it.
-#: This describes the *measurement*, not a behavioural tolerance: it is never
-#: used to merge two endpoints, directly or transitively. It only lets the
-#: crossing-local predicate recognise an intersection that is one exact
-#: endpoint of both segments. A measured intersection near one end but interior
-#: to the other, or a positive-length overlap, stays a violation.
-E5_CROSSING_MEASUREMENT = 0.002
+#: Exact endpoint identity. Two painted leaders share an anchor only when the
+#: producer recorded the *same* endpoint for both; reconstructed coordinates are
+#: never merged by proximity, so a 0.001 px overlap or near-end contact stays a
+#: measured violation. Only numerical noise from the reconstruction is tolerated.
+E5_CROSSING_ENDPOINT_NOISE = 1e-9
 
 
 def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
@@ -12003,9 +11990,11 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
     The shared geometry reader reconstructs leader endpoints from the 1/64 px
     rounded used value and has no business being changed for this check. Here
     the painted leaders are reconstructed from their inline paint specification
-    instead, and no endpoint is snapped, merged or discarded. Distinct
-    endpoints therefore stay distinct even when they are 0.02 px apart, while a
-    genuine shared anchor reconstructs to within `E5_CROSSING_MEASUREMENT`.
+    instead, and no endpoint is snapped, merged or discarded. Each endpoint also
+    carries the exact anchor identity the producer recorded (`leaderFrom` /
+    `leaderTo`), so two leaders only count as sharing an anchor when those
+    recorded endpoints are identical - never because the reconstructed points
+    happen to lie close together.
     """
     return page.evaluate(
         """() => {
@@ -12047,12 +12036,26 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                 const left = parseFloat(inline.left);
                 const top = parseFloat(inline.top);
                 const width = parseFloat(inline.width);
+                const endX = left + matrix.a * width;
+                const endY = top + matrix.b * width;
+                // A recorded anchor identity counts only while it still
+                // describes the painted point. A mutated leader that no longer
+                // passes through its recorded anchor has unresolved identity,
+                // which is never treated as a genuine shared endpoint.
+                const recorded = (raw, x, y) => {
+                    if (!raw) return `${x},${y}`;
+                    const [rawX, rawY] = raw.split(',').map(Number);
+                    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return `${x},${y}`;
+                    return Math.hypot(rawX - x, rawY - y) <= 0.01 ? raw : `${x},${y}`;
+                };
                 return {
                     point: node.dataset.point || '',
                     startX: left,
                     startY: top,
-                    endX: left + matrix.a * width,
-                    endY: top + matrix.b * width,
+                    endX,
+                    endY,
+                    startKey: recorded(node.dataset.leaderFrom, left, top),
+                    endKey: recorded(node.dataset.leaderTo, endX, endY),
                     width,
                     opacity: Number(style.opacity),
                     display: style.display,
@@ -12067,49 +12070,73 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
     )
 
 
-def _e5_crossing_contact(
-    first: dict[str, Any], second: dict[str, Any], measurement: float
-) -> dict[str, Any] | None:
-    """One measured contact between two leaders, using endpoint identity.
+def _e5_endpoint_identity(leader: dict[str, Any], end: str) -> tuple[Any, ...]:
+    """Exact recorded identity of one painted endpoint.
 
-    Two reconstructed endpoints are the *same* painted anchor only when they lie
-    directly within `measurement` of each other for this one pair of segments.
-    That identity is applied to the single closest endpoint pair and never
-    transitively, so a distinct 0.02 px overlap or a 0.014 px separation is
-    never merged into a shared endpoint. The exact contact predicate then runs
-    on the identified pair with only numerical noise; an intersection that is
-    not one identified endpoint of both stays a measured violation.
+    The producer records the anchor coordinate of each painted end in
+    `leaderFrom` / `leaderTo`. Two leaders share an endpoint only when that
+    recorded identity is identical; reconstruction noise never creates one.
+    Synthetic segments without recorded identities use their exact coordinates.
     """
-    merged_first = dict(first)
-    merged_second = dict(second)
-    closest: tuple[float, str, str] | None = None
+    key = leader.get(f"{end}Key")
+    if key is not None:
+        return ("key", key)
+    return ("point", leader[f"{end}X"], leader[f"{end}Y"])
+
+
+def _e5_identity_coordinates(identity: tuple[Any, ...]) -> tuple[float, float] | None:
+    """The exact coordinate an endpoint identity names, when it names one."""
+    if identity[0] == "point":
+        return (float(identity[1]), float(identity[2]))
+    try:
+        x_text, y_text = str(identity[1]).split(",")
+        return (float(x_text), float(y_text))
+    except (ValueError, TypeError):
+        return None
+
+
+def _e5_shared_endpoint_pair(
+    first: dict[str, Any], second: dict[str, Any]
+) -> tuple[str, str] | None:
+    """The one endpoint pair the producer recorded as the same anchor, if any."""
     for first_end in ("start", "end"):
         for second_end in ("start", "end"):
-            distance = math.hypot(
-                first[f"{first_end}X"] - second[f"{second_end}X"],
-                first[f"{first_end}Y"] - second[f"{second_end}Y"],
-            )
-            if closest is None or distance < closest[0]:
-                closest = (distance, first_end, second_end)
-    if closest is not None and closest[0] <= measurement:
-        _, first_end, second_end = closest
-        mid_x = (first[f"{first_end}X"] + second[f"{second_end}X"]) / 2
-        mid_y = (first[f"{first_end}Y"] + second[f"{second_end}Y"]) / 2
-        merged_first[f"{first_end}X"] = mid_x
-        merged_first[f"{first_end}Y"] = mid_y
-        merged_second[f"{second_end}X"] = mid_x
-        merged_second[f"{second_end}Y"] = mid_y
-    return _e5_leader_contact_with(merged_first, merged_second, COMMENT_307_EPSILON)
+            if _e5_endpoint_identity(first, first_end) == _e5_endpoint_identity(second, second_end):
+                return (first_end, second_end)
+    return None
+
+
+def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | None:
+    """One measured contact between two leaders, using recorded endpoint identity.
+
+    Two leaders share an anchor only when the producer recorded the *same*
+    endpoint for both. That identified pair is restored to the exact recorded
+    coordinate before the strict predicate runs, so the reconstruction noise of
+    a genuine coincidence cannot fake a crossing. No endpoint is ever merged by
+    proximity, directly or transitively, and no midpoint is substituted: a
+    distinct 0.001 px overlap or a 0.001 px-from-end contact is not one recorded
+    endpoint of both and stays a measured violation.
+    """
+    identified_first = dict(first)
+    identified_second = dict(second)
+    shared = _e5_shared_endpoint_pair(first, second)
+    if shared is not None:
+        first_end, second_end = shared
+        coordinates = _e5_identity_coordinates(_e5_endpoint_identity(first, first_end))
+        if coordinates is not None:
+            identified_first[f"{first_end}X"], identified_first[f"{first_end}Y"] = coordinates
+            identified_second[f"{second_end}X"], identified_second[f"{second_end}Y"] = coordinates
+    return _e5_leader_contact_with(identified_first, identified_second, E5_CROSSING_ENDPOINT_NOISE)
 
 
 def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
     """Every measured leader contact that is not one exact shared endpoint.
 
     This is the processing and final predicate the browser crossing regressions
-    use, applied to the raw measured segments with only the measurement
-    uncertainty of a reconstructed endpoint. Neither synthetic nor painted
-    endpoints are merged by proximity or transitively: a distinct overlap or a
-    crossing that is not one endpoint of both leaders is kept as a violation.
+    use, applied to the raw measured segments. Endpoints are identified by the
+    exact anchor the producer recorded, never by proximity; a distinct overlap
+    or a crossing that is not one recorded endpoint of both leaders is kept as
+    a violation.
     """
     leaders = geometry["leaders"]
     assert sorted((leader["point"] for leader in leaders), key=int) == [
@@ -12122,7 +12149,7 @@ def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
     crossings: list[dict[str, Any]] = []
     for index, first in enumerate(leaders):
         for second in leaders[index + 1 :]:
-            contact = _e5_crossing_contact(first, second, E5_CROSSING_MEASUREMENT)
+            contact = _e5_crossing_contact(first, second)
             if contact is not None:
                 crossings.append({"first": first["point"], "second": second["point"], **contact})
     return crossings
@@ -12450,10 +12477,7 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
 
         geometry = _e5_crossing_geometry(page)
         _assert_e5_crossing_geometry_clean(geometry)
-        shared = {
-            frozenset(pair)
-            for pair in _e5_shared_leader_endpoint_pairs(geometry, E5_CROSSING_MEASUREMENT)
-        }
+        shared = {frozenset(pair) for pair in _e5_shared_leader_endpoint_pairs(geometry)}
         # Coincident observations must genuinely meet: the harmless shared
         # endpoints are painted, not asserted into existence.
         assert len(shared) >= 2, (shared, geometry["leaders"])
@@ -12464,10 +12488,7 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
         # The injected crossing control must prove that an actual unaffected
         # shared pair exists and remains shared after the redirect - proving the
         # crossing is detected, not that every shared endpoint vanished.
-        shared_after = {
-            frozenset(pair)
-            for pair in _e5_shared_leader_endpoint_pairs(mutated, E5_CROSSING_MEASUREMENT)
-        }
+        shared_after = {frozenset(pair) for pair in _e5_shared_leader_endpoint_pairs(mutated)}
         surviving = {pair for pair in shared_after if not pair & {"1", "2"}}
         assert surviving, (shared, shared_after)
         assert surviving <= shared, (surviving, shared)
@@ -12903,3 +12924,530 @@ def test_e5_comment_312_snapping_joins_only_reconstructed_anchors() -> None:
     assert snapped[0]["endY"] == snapped[1]["endY"]
     # 0.264 px apart is a distinct plotted point, not one reconstructed anchor.
     assert snapped[2]["endY"] != snapped[0]["endY"]
+
+
+# ---------------------------------------------------------------------------
+# Comment 316: 45 coincident observations, a crossing assertion that uses real
+# browser extraction end to end, and exact near-point identity evidence. The
+# clusters are produced by the real producer from raw rows; expected positions
+# below are derived from the fixture counts and the chart's own numeric scale.
+# ---------------------------------------------------------------------------
+
+#: 45 distinct cohorts that all report the same 10 / 100 result.
+COMMENT_316_COINCIDENT_COUNT = 45
+
+
+def _e5_comment_316_coincident_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
+) -> Snapshot:
+    """Serve `size` real-producer rows that all plot on one E5 pixel."""
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, size + 1)),
+    )
+    raw_row = _raw_clinical_row
+
+    def valid_date_row(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["start"] = "2020-01-15"
+        return raw_row(*args, **kwargs)
+
+    monkeypatch.setattr(f"{__name__}._raw_clinical_row", valid_date_row)
+    return _e5_comment_312_source(tmp_path, monkeypatch, ((10, 100),) * size)
+
+
+def _e5_comment_316_assert_coincident_associations(page: Any, size: int) -> None:
+    """Every coincident observation keeps a readable, distinct, non-hover link."""
+    geometry = _e5_comment_299_geometry(page)
+    labels = geometry["labels"]
+    markers = geometry["markers"]
+    assert len(labels) == size, labels
+    assert sorted(int(label["text"]) for label in labels) == list(range(1, size + 1)), labels
+    for index, label in enumerate(labels, start=1):
+        assert label["text"] == str(index), (index, label)
+        assert label["display"] != "none" and label["visibility"] != "hidden", label
+        assert label["left"] >= -0.5 and label["top"] >= -0.5, label
+        assert label["right"] <= geometry["width"] + 0.5, label
+        assert label["bottom"] <= geometry["height"] + 0.5, label
+        for marker in markers:
+            assert not _point_box_overlaps(label, marker), (label, marker)
+    for index, first in enumerate(labels):
+        for second in labels[index + 1 :]:
+            assert not _point_box_overlaps(first, second), (first, second)
+    assert len(markers) == size, markers
+
+    crossing = _e5_crossing_geometry(page)
+    leaders = crossing["leaders"]
+    assert len(leaders) == size, leaders
+    # The geometry and final assertion path: no interior crossing or overlap.
+    _assert_e5_crossing_geometry_clean(crossing)
+    by_ordinal = {int(leader["point"]): leader for leader in leaders}
+    assert sorted(by_ordinal) == list(range(1, size + 1)), by_ordinal
+    # Coincident observations genuinely share one recorded anchor; the anchors
+    # are identical because the producer recorded the same endpoint, not because
+    # two nearby reconstructions were merged.
+    assert len({leader["endKey"] for leader in leaders}) == 1, leaders
+    shared_anchor = next(iter({leader["endKey"] for leader in leaders}))
+    anchor_x, anchor_y = (float(part) for part in shared_anchor.split(","))
+    for ordinal, leader in sorted(by_ordinal.items()):
+        label = labels[ordinal - 1]
+        reach = math.hypot(
+            max(label["left"] - leader["startX"], 0, leader["startX"] - label["right"]),
+            max(label["top"] - leader["startY"], 0, leader["startY"] - label["bottom"]),
+        )
+        assert reach <= 2.0, (ordinal, leader, label)
+        nearest = min(
+            math.hypot(anchor_x - marker["centerX"], anchor_y - marker["centerY"])
+            for marker in markers
+        )
+        assert nearest <= 0.6, (ordinal, shared_anchor, markers)
+
+
+def _e5_comment_316_activate_controls(
+    page: Any,
+    counts: tuple[tuple[int, int], ...],
+    order: list[int],
+    modes: tuple[bool, ...],
+) -> None:
+    """Activate every ordinal's named control and check its own cohort row."""
+    assert sorted(order) == list(range(1, len(counts) + 1)), order
+    for painted, raw in enumerate(order, start=1):
+        positive, analyzed = counts[raw - 1]
+        for touch in modes:
+            _activate_chart_button(page, f"Details point {painted}:", touch)
+            pairs = _detail_pairs_by_label(page)
+            assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
+            assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
+            _close_chart_detail(page, touch)
+
+
+def _e5_comment_316_value_pixels(
+    page: Any, counts: tuple[tuple[int, int], ...]
+) -> tuple[list[tuple[float, float]], float, float]:
+    """Fixture counts through the chart's own numeric scale, in chart pixels."""
+    values = [[analyzed, 100 * positive / analyzed] for positive, analyzed in counts]
+    measured = page.evaluate(
+        """(values) => {
+            const chart = window.__idaE5Chart;
+            const host = document.querySelector('#chart-e5');
+            const hb = host.getBoundingClientRect();
+            const svg = host.querySelector('svg').getBoundingClientRect();
+            return {
+                originX: svg.left - hb.left,
+                originY: svg.top - hb.top,
+                pixels: values.map((value) => chart.convertToPixel({seriesIndex: 0}, value)),
+            };
+        }""",
+        values,
+    )
+    return (
+        [(x + measured["originX"], y + measured["originY"]) for x, y in measured["pixels"]],
+        measured["originX"],
+        measured["originY"],
+    )
+
+
+def _e5_comment_316_assert_exact_identity(
+    page: Any, counts: tuple[tuple[int, int], ...], tolerance: float = 0.1
+) -> dict[str, Any]:
+    """Every painted ordinal sits on its own fixture-derived plotted position.
+
+    The expected position of each raw row comes from its raw analysed count and
+    ADA rate through the chart's actual numeric scale; the painted ordinal for
+    that row comes from the fixture's category order. A nearest-marker
+    permutation is not enough: the expected y of adjacent rows differs by about
+    0.26 px, so a swap is rejected while reconstruction noise stays allowed.
+    """
+    geometry = _e5_comment_299_geometry(page)
+    crossing = _e5_crossing_geometry(page)
+    leaders = {int(leader["point"]): leader for leader in crossing["leaders"]}
+    assert sorted(leaders) == list(range(1, len(crossing["leaders"]) + 1)), leaders
+    # Keep the measured end coordinates and the recorded endpoint identity
+    # together: the crossing reader has both, the shared reader only the box.
+    geometry["leaders"] = [
+        {
+            **label_leader,
+            "endX": leaders[int(label_leader["point"])]["endX"],
+            "endY": leaders[int(label_leader["point"])]["endY"],
+            "endKey": leaders[int(label_leader["point"])]["endKey"],
+        }
+        for label_leader in geometry["leaders"]
+    ]
+    leaders = {int(leader["point"]): leader for leader in geometry["leaders"]}
+    markers = geometry["markers"]
+    expected, _, _ = _e5_comment_316_value_pixels(page, counts)
+    order = _comment_301_painted_order(len(counts))
+    assert sorted(order) == list(range(1, len(counts) + 1)), order
+    assert sorted(leaders) == list(range(1, len(counts) + 1)), leaders
+    assert len({leader["endKey"] for leader in leaders.values()}) == len(counts), leaders
+    claimed: set[int] = set()
+    for painted, raw in enumerate(order, start=1):
+        expected_x, expected_y = expected[raw - 1]
+        leader = leaders[painted]
+        assert abs(leader["endY"] - expected_y) <= tolerance, (
+            painted,
+            raw,
+            leader["endY"],
+            expected_y,
+        )
+        assert abs(leader["endX"] - expected_x) <= 0.6, (
+            painted,
+            raw,
+            leader["endX"],
+            expected_x,
+        )
+        distances = sorted(
+            (
+                math.hypot(expected_x - marker["centerX"], expected_y - marker["centerY"]),
+                index,
+            )
+            for index, marker in enumerate(markers)
+        )
+        distance, index = distances[0]
+        assert distance <= tolerance, (painted, raw, distance)
+        assert index not in claimed, (painted, raw, claimed, distances[:2])
+        claimed.add(index)
+    assert len(claimed) == len(counts), claimed
+    return geometry
+
+
+@pytest.mark.parametrize(
+    ("size", "case"),
+    ((41, "coincident-41-control"), (45, "coincident-45-defect")),
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_316_45_coincident_observations_stay_readable(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    size: int,
+    case: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 316(1): 45 coincident marks keep complete readable associations.
+
+    On the reviewed baseline the same real-producer rows at 45 painted 45
+    superimposed labels, no leaders and 990 overlapping label pairs at 390x844;
+    41 was already a passing control and stays one. Every emitted arrangement -
+    the dense fallback included - must give every observation a readable label
+    and a leader to its own named control, at portrait, after resizing and after
+    returning.
+    """
+    del case
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        for name, viewport in (
+            ("portrait", {"width": 390, "height": 844}),
+            ("wide", {"width": 844, "height": 390}),
+            ("return", {"width": 390, "height": 844}),
+        ):
+            if name != "portrait":
+                page.set_viewport_size(viewport)
+                _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
+            if viewport["width"] == 390:
+                assert_no_horizontal_scroll(layout(page), f"comment 316 coincident {name}")
+            page.locator("#chart-e5").scroll_into_view_if_needed()
+            _e5_comment_316_assert_coincident_associations(page, size)
+            if name == "portrait":
+                _e5_comment_316_activate_controls(
+                    page,
+                    ((10, 100),) * size,
+                    _comment_301_painted_order(size),
+                    (False, True),
+                )
+    finally:
+        page.close()
+
+
+#: The reviewer's original negatives and the reported sub-0.002 px variants.
+COMMENT_316_CROSSING_VARIANTS: tuple[
+    tuple[str, tuple[float, float, float, float], tuple[float, float, float, float], bool], ...
+] = (
+    ("original-overlap", (0.0, 0.0, 200.0, 0.0), (199.98, 0.0, 300.0, 0.0), False),
+    ("original-near-end", (0.0, 0.0, 200.0, 0.0), (199.99, -3.0, 199.99, 0.01), False),
+    ("subpixel-overlap", (0.0, 0.0, 200.0, 0.0), (199.999, 0.0, 300.0, 0.0), True),
+    ("subpixel-near-end", (0.0, 0.0, 200.0, 0.0), (199.999, -3.0, 199.999, 0.001), True),
+)
+
+
+def _inject_e5_leader_segments(page: Any, segments: list[dict[str, Any]]) -> None:
+    """Replace the painted leaders with exact test-local segments."""
+    page.evaluate(
+        """(segments) => {
+            const host = document.querySelector('#chart-e5');
+            host.querySelectorAll('.chart-point-leader').forEach((node) => node.remove());
+            for (const segment of segments) {
+                const dx = segment.endX - segment.startX;
+                const dy = segment.endY - segment.startY;
+                const length = Math.hypot(dx, dy);
+                const angle = Math.atan2(dy, dx);
+                const node = document.createElement('span');
+                node.className = 'chart-point-leader';
+                node.dataset.point = String(segment.point);
+                node.dataset.leaderFrom = `${segment.startX},${segment.startY}`;
+                node.dataset.leaderTo = `${segment.endX},${segment.endY}`;
+                node.style.left = `${segment.startX}px`;
+                node.style.top = `${segment.startY}px`;
+                node.style.width = `${length}px`;
+                node.style.height = '1px';
+                node.style.transform = `rotate(${angle}rad)`;
+                node.style.opacity = '1';
+                host.append(node);
+            }
+        }""",
+        segments,
+    )
+
+
+def _e5_segment(start: tuple[float, ...], end: tuple[float, ...], point: str) -> dict[str, Any]:
+    return {
+        "point": point,
+        "startX": start[0],
+        "startY": start[1],
+        "endX": end[0],
+        "endY": end[1],
+    }
+
+
+def _e5_crossing_contact_by_proximity(
+    first: dict[str, Any], second: dict[str, Any], measurement: float = 0.002
+) -> dict[str, Any] | None:
+    """The superseded processing: merge the closest endpoints within tolerance."""
+    merged_first = dict(first)
+    merged_second = dict(second)
+    closest: tuple[float, str, str] | None = None
+    for first_end in ("start", "end"):
+        for second_end in ("start", "end"):
+            distance = math.hypot(
+                first[f"{first_end}X"] - second[f"{second_end}X"],
+                first[f"{first_end}Y"] - second[f"{second_end}Y"],
+            )
+            if closest is None or distance < closest[0]:
+                closest = (distance, first_end, second_end)
+    if closest is not None and closest[0] <= measurement:
+        _, first_end, second_end = closest
+        mid_x = (first[f"{first_end}X"] + second[f"{second_end}X"]) / 2
+        mid_y = (first[f"{first_end}Y"] + second[f"{second_end}Y"]) / 2
+        merged_first[f"{first_end}X"] = mid_x
+        merged_first[f"{first_end}Y"] = mid_y
+        merged_second[f"{second_end}X"] = mid_x
+        merged_second[f"{second_end}Y"] = mid_y
+    return _e5_leader_contact_with(merged_first, merged_second, COMMENT_307_EPSILON)
+
+
+def _e5_crossing_contacts_by_proximity(geometry: dict[str, Any]) -> list[dict[str, Any]]:
+    leaders = geometry["leaders"]
+    contacts: list[dict[str, Any]] = []
+    for index, first in enumerate(leaders):
+        for second in leaders[index + 1 :]:
+            contact = _e5_crossing_contact_by_proximity(first, second)
+            if contact is not None:
+                contacts.append({"first": first["point"], "second": second["point"], **contact})
+    return contacts
+
+
+@pytest.mark.parametrize(
+    ("variant", "base", "second", "subpixel"),
+    COMMENT_316_CROSSING_VARIANTS,
+)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_316_browser_crossing_path_rejects_all_violations(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    e5_variant_source: Any,
+    variant: str,
+    base: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+    subpixel: bool,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 316(2): the real extraction path keeps every exact violation.
+
+    The same leaders the browser paints are read back through
+    `_e5_crossing_geometry` and asserted; the superseded proximity processing is
+    shown to discard the sub-0.002 px variants from that exact extracted
+    geometry, while a demonstrably identical recorded endpoint stays allowed.
+    """
+    e5_variant_source(COMMENT_307_SHARED_ENDPOINT_CONTROL)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _inject_e5_leader_segments(
+            page,
+            [_e5_segment(base[:2], base[2:], "1"), _e5_segment(second[:2], second[2:], "2")],
+        )
+        geometry = _e5_crossing_geometry(page)
+        crossings = _e5_crossing_contacts(geometry)
+        assert crossings, variant
+        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+            _assert_e5_crossing_geometry_clean(geometry)
+        old = _e5_crossing_contacts_by_proximity(geometry)
+        assert bool(old) is not subpixel, (variant, subpixel, old)
+        if subpixel:
+            assert old == [], (variant, old)
+
+        # A demonstrably identical recorded endpoint alone stays harmless.
+        shared = _e5_segment((200.0, 0.0), (200.0, 20.0), "2")
+        _inject_e5_leader_segments(
+            page,
+            [_e5_segment(base[:2], base[2:], "1"), shared],
+        )
+        shared_geometry = _e5_crossing_geometry(page)
+        assert _e5_crossing_contacts(shared_geometry) == [], shared_geometry
+        assert _e5_shared_leader_endpoint_pairs(shared_geometry), shared_geometry
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(("variant", "counts"), COMMENT_314_NEAR_SIZES)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_comment_316_near_identity_matches_the_fixture(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    counts: tuple[tuple[int, int], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Comment 316(3): 11 and 21 near observations keep exact identity.
+
+    Expected plotted positions come from the raw counts and the chart's own
+    numeric scale. Every painted ordinal is tied to its fixture row and its
+    named control, on keyboard and touch, before, after and on return.
+    """
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
+    )
+    _e5_comment_312_source(tmp_path, monkeypatch, counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    _serve_e5_scale_entry(page, therapeutics_entry_url(), {"tenfold": False})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        assert _tag_chart_marks(page, "#chart-e5") == len(counts)
+        for name, viewport in (
+            ("portrait", {"width": 390, "height": 844}),
+            ("wide", {"width": 844, "height": 390}),
+            ("return", {"width": 390, "height": 844}),
+        ):
+            if name != "portrait":
+                page.set_viewport_size(viewport)
+                _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", len(counts))
+            page.locator("#chart-e5").scroll_into_view_if_needed()
+            _e5_comment_314_assert_dense_associations(page, counts)
+            _e5_comment_316_assert_exact_identity(page, counts)
+            if name in ("portrait", "return"):
+                _e5_comment_316_activate_controls(
+                    page, counts, _comment_301_painted_order(len(counts)), (False, True)
+                )
+    finally:
+        page.close()
+
+
+def test_e5_comment_316_swapped_identity_is_detected(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comment 316(3): a control permutation fails the new assertion only.
+
+    Swapping two named detail controls leaves every label, marker and leader in
+    place, so the former one-to-one geometry check still passes. The exact
+    fixture-derived identity check activates "Details point 4:" and sees the
+    cohort of another row, so it fails for the intended reason.
+    """
+    counts = tuple((x, 1000) for x in range(100, 111))
+    monkeypatch.setattr(
+        f"{__name__}.COINCIDENCE_TRIALS",
+        tuple(f"CT{index:04d}" for index in range(1, len(counts) + 1)),
+    )
+    _e5_comment_312_source(tmp_path, monkeypatch, counts)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        "pixel7-chromium",
+        "light",
+        viewport={"width": 390, "height": 844},
+    )
+    _serve_e5_scale_entry(page, therapeutics_entry_url(), {"tenfold": False})
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        # The former check only proves a one-to-one label/leader/marker mapping.
+        _e5_comment_314_assert_dense_associations(page, counts)
+        assert _e5_comment_316_assert_exact_identity(page, counts)
+        page.evaluate(
+            """() => {
+                const buttons = [...document.querySelectorAll(
+                    '#chart-selectors button[data-chart-details]'
+                )];
+                const first = buttons.find((node) =>
+                    node.textContent.startsWith('Details point 4:')
+                );
+                const second = buttons.find((node) =>
+                    node.textContent.startsWith('Details point 11:')
+                );
+                const swap = first.textContent;
+                first.textContent = second.textContent;
+                second.textContent = swap;
+            }"""
+        )
+        # The geometry check is unaffected by the swapped named controls.
+        _e5_comment_314_assert_dense_associations(page, counts)
+        with pytest.raises(AssertionError):
+            _e5_comment_316_activate_controls(
+                page, counts, _comment_301_painted_order(len(counts)), (False,)
+            )
+    finally:
+        page.close()
