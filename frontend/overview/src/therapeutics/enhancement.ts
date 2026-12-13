@@ -1199,7 +1199,11 @@ function denseFallbackIsReadable(
     if (labelReach(slot.box, leader.endX, leader.endY) < 3) return false;
     for (const other of points) {
       if (other.ordinal === ordinal) continue;
-      if (samePlottedPoint(other, point)) continue;
+      // Overlapping symbols share one visible ink blob; no straight leader can
+      // reach one of them without passing over ink the other also paints. Only
+      // that shared ink is exempt - a distinct symbol the leader does not
+      // share ink with is still a violation.
+      if (marksShareInk(other, point)) continue;
       if (segmentCrossesBox(leader.startX, leader.startY, leader.endX, leader.endY, markBox(other.x, other.y))) {
         return false;
       }
@@ -1378,7 +1382,13 @@ function addPointLabels(
         const top = clampInto(entry.top, 1, Math.max(1, height - size.height - 1));
         const slot = { left, top, box: paintedBox(left, top, size.width, size.height) };
         candidateSlots.set(entry.point.ordinal, slot);
-        const anchor = anchors.get(entry.point.ordinal) ?? { x: entry.point.x, y: entry.point.y };
+        // The fallback meets each observation at its own plotted centre. Only
+        // the exact plotted coordinate identifies the observation; displacing
+        // merely-near meeting points onto symbol rims would break the reading
+        // order a stacked column relies on and make straight leaders cross.
+        // Genuinely coincident observations map onto one exact coordinate, so
+        // they still share one genuine painted endpoint.
+        const anchor = { x: entry.point.x, y: entry.point.y };
         candidateLeaders.set(entry.point.ordinal, leaderGeometry(anchor.x, anchor.y, slot.box));
       }
       return { slots: candidateSlots, leaders: candidateLeaders };
@@ -1436,7 +1446,9 @@ function addPointLabels(
     let fallback: { slots: Map<number, LabelSlot>; leaders: Map<number, PaintedLeader> } | null = null;
     for (const candidate of candidates) {
       if (!candidate) continue;
-      if (!fallback) fallback = candidate;
+      // Only a fully validated arrangement is ever emitted. A rejected
+      // candidate is never painted just because it was the first one built:
+      // that is exactly how crossing leaders leaked onto the chart.
       if (denseFallbackIsReadable(candidate.slots, candidate.leaders, points, width, height)) {
         fallback = candidate;
         break;
