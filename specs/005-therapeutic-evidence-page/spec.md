@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 4 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-14 |
 
 Revision 4 changes only enhanced E5 point-to-cohort association geometry and density evidence in AC7 and AC9 relative to [frozen revision 3](https://github.com/schinto/immunogenicity-explorer/blob/e5960aaad601c288040c82f8725c37a472c3f184/specs/005-therapeutic-evidence-page/spec.md). It responds to [Slice 6c comment 329](https://github.com/schinto/immunogenicity-explorer/pull/76#issuecomment-7678412126), which found a test false pass in a controlled browser mutation, not an observed defect in the unchanged chart. Revision 3's producer/browser response boundary, scientific values and coordinates, native views, schemas, other panels and release gates carry forward unchanged.
 
