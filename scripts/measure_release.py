@@ -91,9 +91,16 @@ complete pinned IDC data; those are declared with ``--memory-mb`` and
 writable browser temp directory, because Chromium cannot start inside a
 completely read-only container without one.
 
-The runner reports the Playwright version it actually imported.  The repository
-CI browser matrix uses Playwright 1.58.0 while the acceptance runner bundles
-1.48.0; the report records that pin discrepancy instead of claiming equivalence.
+The runner reports the Playwright version it actually imported.  Spec 004's
+acceptance runner bundles 1.48.0 while CI uses 1.58.0 and records that pin
+discrepancy.  The ``--spec-005`` mode instead inherits the frozen Spec 003
+runner: it requires Playwright 1.58.0 and Chromium 145.0.7632.6 from
+``mcr.microsoft.com/playwright/python:v1.58.0-noble`` and marks the run
+incomplete for any absent or mismatching identity.  Spec 005 also requires
+independently obtained app-container limit evidence
+(``--app-bounds-evidence``) tied to the target image and commit, a declared
+cold instance, complete Jinja-only first-view series and the runner host
+identity; none of those are inferred from the tester's own cgroup.
 
 Exit codes: ``0`` all gates pass, ``1`` at least one gate fails, ``2`` evidence
 is incomplete (including an unavailable browser runner, a partial coverage
@@ -2542,6 +2549,76 @@ def host_bounds_evidence(
     }
 
 
+def host_identity() -> dict[str, Any]:
+    """Record the runner host identity required by the Spec 005 handoff."""
+    uname = platform.uname()
+    return {
+        "hostname": platform.node(),
+        "system": uname.system,
+        "release": uname.release,
+        "version": uname.version,
+        "machine": uname.machine,
+        "platform": platform.platform(),
+    }
+
+
+def host_identity_errors(host: Mapping[str, Any]) -> list[str]:
+    """Return the missing host fields; an empty host cannot identify a run."""
+    required = ("hostname", "system", "release", "machine")
+    return [f"host-identity-missing:{name}" for name in required if not host.get(name)]
+
+
+def app_bounds_evidence(
+    path: str | None, *, image: str | None, commit: str | None
+) -> dict[str, Any]:
+    """Validate independently obtained app-container limit evidence.
+
+    The tester cannot measure another container's cgroup from inside itself, so
+    Spec 005 requires the operator to supply a JSON document obtained from the
+    host (for example ``docker inspect``) and ties it to the target image and
+    commit.  The declared CLI limits are not evidence; this document is.
+    """
+    evidence: dict[str, Any] = {
+        "source": "independent operator-supplied host/container limit evidence",
+        "path": path,
+        "available": False,
+        "verified": False,
+        "target": {"image": image, "commit": commit},
+        "limits": None,
+        "errors": [],
+    }
+    if not path:
+        evidence["errors"].append("missing-app-bounds-evidence")
+        return evidence
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        evidence["errors"].append(f"unreadable-app-bounds-evidence:{type(error).__name__}")
+        return evidence
+    evidence["available"] = True
+    if not isinstance(document, Mapping):
+        evidence["errors"].append("invalid-app-bounds-evidence")
+        return evidence
+    target_image = document.get("image")
+    target_commit = document.get("commit")
+    memory_bytes = document.get("memory_bytes")
+    cpus = document.get("cpus")
+    evidence["target"] = {"image": target_image, "commit": target_commit}
+    evidence["limits"] = {"memory_bytes": memory_bytes, "cpus": cpus}
+    if not image or target_image != image:
+        evidence["errors"].append("app-bounds-image-mismatch")
+    if not commit or target_commit != commit:
+        evidence["errors"].append("app-bounds-commit-mismatch")
+    if memory_bytes != SPEC_005_APP_MEMORY_BYTES:
+        evidence["errors"].append(
+            f"app-bounds-memory-mismatch:{memory_bytes}!={SPEC_005_APP_MEMORY_BYTES}"
+        )
+    if cpus != SPEC_005_APP_CPUS:
+        evidence["errors"].append(f"app-bounds-cpus-mismatch:{cpus}!={SPEC_005_APP_CPUS}")
+    evidence["verified"] = not evidence["errors"]
+    return evidence
+
+
 def runtime_evidence(args: argparse.Namespace) -> dict[str, Any]:
     """Document the operator invocation, app vs tester limits and smoke state."""
     smoke = (
@@ -2853,6 +2930,16 @@ SPEC_005_PARAM_ORDER: tuple[str, ...] = (
 )
 SPEC_005_MARK = "therapeutics-first-meaningful-view"
 SPEC_005_BROWSER_PROFILES: tuple[str, ...] = ("desktop-chromium", "android-chromium")
+#: Frozen Spec 003 pinned browser runner (inherited by Spec 005's protocol).
+SPEC_005_EXPECTED_PLAYWRIGHT = "1.58.0"
+SPEC_005_EXPECTED_CHROMIUM = "145.0.7632.6"
+SPEC_005_EXPECTED_RUNNER_IMAGE = (
+    "mcr.microsoft.com/playwright/python:v1.58.0-noble"
+    "@sha256:cd8493e380df200a471821e2690b710eab8d793dde3c0946fd0a39a961022914"
+)
+#: Exact Hard limits have no tolerance: compare the unrounded nearest-rank p95.
+SPEC_005_APP_MEMORY_BYTES = 512 * 1024 * 1024
+SPEC_005_APP_CPUS = 0.5
 
 
 def spec_005_detail_query(params: Mapping[str, str]) -> dict[str, str]:
@@ -3086,16 +3173,21 @@ def _spec_005_chart_ok(snapshot: Mapping[str, Any], expected: Mapping[str, Any])
 def spec_005_readiness_errors(snapshot: object, expected: Mapping[str, Any]) -> list[str]:
     """Return the first failing clause of the first-meaningful-view predicate.
 
-    The KPI values must be the populated projection values, and the
-    distribution must be exposed either as the visible accessible E3 summary
-    (exact cohort count and exact selected rows) or as a visible populated
-    distribution chart. Hidden containers and the hidden chart region never
-    count as evidence.
+    The KPI values must be the populated projection values, the enhanced path
+    must have completed its data request and render, and the distribution must
+    be exposed either as the visible accessible E3 summary (exact cohort count
+    and exact selected rows) or as a visible populated distribution chart.
+    Hidden containers and the hidden chart region never count as evidence.  The
+    native Jinja page alone is deliberately not readiness: it renders the same
+    KPI and summary before the enhanced fetch, so accepting it would time the
+    native fallback.  Jinja-only first view is measured separately.
     """
     if not isinstance(snapshot, Mapping):
         return ["visible-content"]
     if snapshot.get("kpis") != dict(expected.get("kpis") or {}):
         return ["kpi-values"]
+    if not snapshot.get("enhancedReady"):
+        return ["enhanced-not-ready"]
     summary_visible = bool(snapshot.get("summaryVisible"))
     if summary_visible:
         if str(snapshot.get("summaryCohorts")) != str(expected.get("cohorts")):
@@ -3194,7 +3286,11 @@ _SPEC_005_READY_SCRIPT = """
     const summary = document.getElementById("e3-exposed-summary");
     const charts = document.getElementById("therapeutic-charts");
     const chart = document.getElementById("chart-e3");
+    const status = document.getElementById("charts-status");
     const rows = Array.from(document.querySelectorAll("#e3-exposed-marks tbody tr.e3-row"));
+    const enhancedAttribute =
+      document.documentElement.getAttribute("data-therapeutics-enhanced") === "true";
+    const enhancedStatus = status ? status.textContent.trim() : "";
     return {
       kpis: {
         trials: kpiValue("kpi-trials"),
@@ -3208,6 +3304,13 @@ _SPEC_005_READY_SCRIPT = """
       chartExposed: visible(charts),
       chartVisible: visible(chart),
       chartMarks: chart ? chart.querySelectorAll("svg path, svg rect").length : 0,
+      enhancedAttribute: enhancedAttribute,
+      enhancedStatus: enhancedStatus,
+      // The enhanced entry writes this status only after its /data response was
+      // accepted and the charts were rendered. The native Jinja page never
+      // writes it, so the same KPI and summary alone cannot satisfy readiness.
+      enhancedReady: enhancedAttribute && visible(charts) &&
+        enhancedStatus.indexOf("Enhanced charts are ready") === 0,
       path: window.location.pathname,
       readyState: document.readyState,
     };
@@ -3217,6 +3320,7 @@ _SPEC_005_READY_SCRIPT = """
     if (state.kpis.trials !== kpis.trials ||
         state.kpis.exposed_cohorts !== kpis.exposed_cohorts ||
         state.kpis.patients_analyzed !== kpis.patients_analyzed) return false;
+    if (!state.enhancedReady) return false;
     const refs = expected.refs;
     const summaryOk = state.summaryVisible &&
       String(state.summaryCohorts) === String(expected.cohorts) &&
@@ -3355,11 +3459,15 @@ def measure_spec_005_browser_sample(
     failure = spec_005_trace_failure(trace, expected)
     if failure is None and external:
         failure = "cross-origin-request"
+    if failure is None and not data_resources:
+        failure = "enhanced-data-request-missing"
+    exact_ms = float(mark_start) if isinstance(mark_start, (int, float)) else None
     return {
         "profile": profile,
         "viewport": BROWSER_PROFILES[profile]["viewport"],
         "path": path,
-        "first_view_ms": (round(float(mark_start), 3) if _is_number(mark_start) else None),
+        "first_view_ms": (round(exact_ms, 3) if exact_ms is not None else None),
+        "first_view_ms_exact": exact_ms,
         "mark": trace.get("mark"),
         "mark_start": trace.get("mark_start"),
         "failure": failure,
@@ -3378,6 +3486,7 @@ def _failed_spec_005_sample(path: str, profile: str, error: Exception) -> dict[s
         "viewport": BROWSER_PROFILES[profile]["viewport"],
         "path": path,
         "first_view_ms": None,
+        "first_view_ms_exact": None,
         "mark": None,
         "mark_start": None,
         "failure": f"browser-error:{type(error).__name__}",
@@ -3465,6 +3574,7 @@ def measure_jinja_only_sample(
         "viewport": BROWSER_PROFILES[profile]["viewport"],
         "path": path,
         "first_view_ms": round(elapsed, 3),
+        "first_view_ms_exact": elapsed,
         "method": (
             "python wall clock from before navigation to the rendered HTML carrying "
             "the populated KPI line and accessible E3 summary; page scripts disabled"
@@ -3494,6 +3604,7 @@ def _jinja_only_sample_safe(
             "viewport": BROWSER_PROFILES[profile]["viewport"],
             "path": path,
             "first_view_ms": None,
+            "first_view_ms_exact": None,
             "failure": f"browser-error:{type(error).__name__}",
             "errors": [f"browser-error:{type(error).__name__}"],
             "ok": False,
@@ -3533,9 +3644,13 @@ def run_spec_005_browser_series(
     result: dict[str, Any] = {
         "status": "incomplete",
         "gate_ms": SPEC_005_FIRST_VIEW_GATE_MS,
-        "expected_runner": EXPECTED_PLAYWRIGHT,
-        "ci_matrix": CI_PLAYWRIGHT,
+        "expected_runner": {
+            "image": SPEC_005_EXPECTED_RUNNER_IMAGE,
+            "playwright": SPEC_005_EXPECTED_PLAYWRIGHT,
+            "chromium": SPEC_005_EXPECTED_CHROMIUM,
+        },
         "runner": {},
+        "runner_errors": [],
         "pin_discrepancy": False,
         "path": path,
         "profiles": {},
@@ -3558,7 +3673,9 @@ def run_spec_005_browser_series(
                 try:
                     from importlib import metadata
 
-                    playwright_version = metadata.version("playwright")
+                    playwright_version = getattr(
+                        playwright_module, "playwright_version", None
+                    ) or metadata.version("playwright")
                 except Exception:  # noqa: BLE001 - version is evidence only
                     playwright_version = "unknown"
                 result["runner"] = {
@@ -3566,7 +3683,18 @@ def run_spec_005_browser_series(
                     "chromium": browser.version,
                     "recorded_source": "measured from the imported runner",
                 }
-                result["pin_discrepancy"] = playwright_version != EXPECTED_PLAYWRIGHT
+                runner_errors: list[str] = []
+                if playwright_version != SPEC_005_EXPECTED_PLAYWRIGHT:
+                    runner_errors.append(
+                        "runner-version-mismatch:"
+                        f"{playwright_version}!={SPEC_005_EXPECTED_PLAYWRIGHT}"
+                    )
+                if browser.version != SPEC_005_EXPECTED_CHROMIUM:
+                    runner_errors.append(
+                        f"browser-version-mismatch:{browser.version}!={SPEC_005_EXPECTED_CHROMIUM}"
+                    )
+                result["runner_errors"] = runner_errors
+                result["pin_discrepancy"] = bool(runner_errors)
                 for profile in profiles:
                     warmup = _measure_spec_005_sample_safe(
                         browser, playwright, base_url, path, expected, profile
@@ -3578,9 +3706,9 @@ def run_spec_005_browser_series(
                         for _ in range(max(0, samples))
                     ]
                     durations = [
-                        sample["first_view_ms"]
+                        sample["first_view_ms_exact"]
                         for sample in measured
-                        if _is_number(sample["first_view_ms"])
+                        if _is_number(sample.get("first_view_ms_exact"))
                     ]
                     p95 = nearest_rank_p95(durations) if durations else None
                     status, errors = _spec_005_series_status(
@@ -3608,6 +3736,7 @@ def run_spec_005_browser_series(
                         "failures": [sample for sample in measured if not sample.get("ok")],
                         "errors": errors,
                         "p95_ms": round(p95, 3) if p95 is not None else None,
+                        "p95_exact_ms": p95,
                         "max_ms": round(max(durations), 3) if durations else None,
                         "status": status,
                     }
@@ -3622,9 +3751,9 @@ def run_spec_005_browser_series(
                         for _ in range(max(0, samples))
                     ]
                     durations = [
-                        sample["first_view_ms"]
+                        sample["first_view_ms_exact"]
                         for sample in measured
-                        if _is_number(sample.get("first_view_ms"))
+                        if _is_number(sample.get("first_view_ms_exact"))
                     ]
                     p95 = nearest_rank_p95(durations) if durations else None
                     result["jinja_only"][profile] = {
@@ -3636,6 +3765,7 @@ def run_spec_005_browser_series(
                         "fresh_contexts": len(measured) + 1,
                         "failures": [sample for sample in measured if not sample.get("ok")],
                         "p95_ms": round(p95, 3) if p95 is not None else None,
+                        "p95_exact_ms": p95,
                         "max_ms": round(max(durations), 3) if durations else None,
                         "status": (
                             "measured"
@@ -3651,7 +3781,7 @@ def run_spec_005_browser_series(
     except Exception as error:  # noqa: BLE001 - recorded as an evidence blocker
         result["errors"].append(f"browser-run:{type(error).__name__}")
         return result
-    if samples != SAMPLES:
+    if samples != SAMPLES or result["runner_errors"]:
         result["status"] = "incomplete"
     elif any(profile["status"] == "fail" for profile in result["profiles"].values()):
         result["status"] = "fail"
@@ -3729,6 +3859,7 @@ def spec_005_detail_sample(
     record: dict[str, Any] = {
         "path": path,
         "elapsed_ms": round(result.elapsed_ms, 3),
+        "elapsed_ms_exact": result.elapsed_ms,
         "status": result.status,
         "bytes": len(result.body),
         "content_encoding": observed_encoding(result.headers),
@@ -3805,12 +3936,15 @@ def run_spec_005_detail_series(
         series["samples"].append(record)
         if not record["ok"]:
             series["failures"].append(record)
-    durations = [record["elapsed_ms"] for record in series["samples"]]
+    durations = [record["elapsed_ms_exact"] for record in series["samples"]]
     if durations:
-        series["p95_ms"] = round(nearest_rank_p95(durations), 3)
+        p95_exact = nearest_rank_p95(durations)
+        series["p95_ms"] = round(p95_exact, 3)
+        series["p95_exact_ms"] = p95_exact
         series["max_ms"] = round(max(durations), 3)
     else:
         series["p95_ms"] = None
+        series["p95_exact_ms"] = None
         series["max_ms"] = None
     series["sample_count"] = len(series["samples"])
     if samples != SAMPLES:
@@ -3819,11 +3953,12 @@ def run_spec_005_detail_series(
         series["errors"].append(f"unexpected-warmups:{warmups}!={WARMUPS}")
     if any(not warmup["ok"] for warmup in series["warmups"]):
         series["errors"].append("warmup-failed")
-    if series["p95_ms"] is None:
+    p95_exact = series["p95_exact_ms"]
+    if p95_exact is None:
         series["errors"].append("no-samples")
     if "warmup-failed" in series["errors"] or samples != SAMPLES:
         series["status"] = "incomplete"
-    elif series["failures"] or series["p95_ms"] > gate_ms:
+    elif series["failures"] or (p95_exact is not None and p95_exact > gate_ms):
         series["status"] = "fail"
     else:
         series["status"] = "pass"
@@ -4121,6 +4256,14 @@ def build_spec_005_report(
                 "declared": bool(args.cold_instance),
                 "source": "operator declaration" if args.cold_instance else "not declared",
             },
+            "app_bounds_evidence": {
+                "path": args.app_bounds_evidence,
+                "source": (
+                    "independent host/container evidence supplied by the operator"
+                    if args.app_bounds_evidence
+                    else "not supplied"
+                ),
+            },
         },
         "checks": [],
         "api": {},
@@ -4164,8 +4307,28 @@ def build_spec_005_report(
 
     timeout = args.timeout
     report["runtime"] = runtime_evidence(args)
+    report["runtime"]["host"] = host_identity()
     report["inputs"]["host_bounds"] = host_bounds_evidence(
         args.memory_mb, args.cpus, args.tester_memory_mb, args.tester_cpus
+    )
+    bounds_evidence = app_bounds_evidence(
+        args.app_bounds_evidence, image=args.image, commit=args.commit
+    )
+    report["runtime"]["app_bounds"]["external_evidence"] = bounds_evidence
+    report["runtime"]["app_bounds"]["verified_external"] = bounds_evidence["verified"]
+    report["runtime"]["required_runner"] = {
+        "image": SPEC_005_EXPECTED_RUNNER_IMAGE,
+        "playwright": SPEC_005_EXPECTED_PLAYWRIGHT,
+        "chromium": SPEC_005_EXPECTED_CHROMIUM,
+    }
+    host_errors = host_identity_errors(report["runtime"].get("host") or {})
+    report["checks"].append(
+        _check(
+            "host-identity",
+            "incomplete" if host_errors else "pass",
+            host=report["runtime"].get("host"),
+            errors=host_errors,
+        )
     )
     report["checks"].append(
         _check(
@@ -4238,8 +4401,9 @@ def build_spec_005_report(
         report["checks"].append(
             _check(
                 "cold-observation",
-                "pass",
+                "incomplete",
                 available=False,
+                errors=["cold-instance-not-declared"],
                 detail=report["spec_005"]["cold"]["reason"],
             )
         )
@@ -4452,8 +4616,19 @@ def build_spec_005_report(
             "therapeutic-first-view",
             browser["status"],
             runner=browser.get("runner"),
+            expected_runner=browser.get("expected_runner"),
+            runner_errors=browser.get("runner_errors", []),
             pin_discrepancy=browser.get("pin_discrepancy"),
             errors=browser.get("errors", []),
+        )
+    )
+    report["checks"].append(
+        _check(
+            "runner-identity",
+            "incomplete" if browser.get("runner_errors") else "pass",
+            expected_runner=browser.get("expected_runner"),
+            actual_runner=browser.get("runner"),
+            errors=browser.get("runner_errors", []),
         )
     )
     for profile, evidence in browser.get("profiles", {}).items():
@@ -4462,14 +4637,39 @@ def build_spec_005_report(
                 f"therapeutic-first-view:{profile}",
                 evidence["status"],
                 p95_ms=evidence["p95_ms"],
+                p95_exact_ms=evidence.get("p95_exact_ms"),
                 gate_ms=SPEC_005_FIRST_VIEW_GATE_MS,
                 samples=evidence["sample_count"],
                 failures=len(evidence["failures"]),
                 errors=evidence.get("errors", []),
             )
         )
+    jinja_errors: list[str] = []
+    for profile in SPEC_005_BROWSER_PROFILES:
+        series = (browser.get("jinja_only") or {}).get(profile)
+        if not series:
+            jinja_errors.append(f"missing-jinja-only-series:{profile}")
+        elif series.get("status") != "measured":
+            jinja_errors.append(f"jinja-only-series-not-ready:{profile}")
+    report["checks"].append(
+        _check(
+            "jinja-only-evidence",
+            "incomplete" if jinja_errors else "pass",
+            profiles={
+                profile: series.get("status")
+                for profile, series in (browser.get("jinja_only") or {}).items()
+            },
+            note=(
+                "separate Jinja-only first-view evidence; completeness is required, "
+                "but there is no Jinja performance threshold"
+            ),
+            errors=jinja_errors,
+        )
+    )
 
     runtime_errors = runtime_conformance(report["runtime"])
+    if not bounds_evidence["verified"]:
+        runtime_errors.extend(bounds_evidence["errors"] or ["app-bounds-unverified"])
     report["checks"].append(
         _check(
             "runtime-provenance",
@@ -5079,11 +5279,20 @@ SPEC_005_INVOCATION_EXAMPLE = (
     "  --tmpfs /tmp:rw,exec,size=1g -e TMPDIR=/tmp \\\n"
     '  -v "$PWD/release-evidence:/report:rw" --memory 2g --cpus 2 \\\n'
     '  -v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro" \\\n'
-    "  sf-accept-tester:2 python /measure/measure_release.py \\\n"
+    "  " + SPEC_005_EXPECTED_RUNNER_IMAGE + " python /measure/measure_release.py \\\n"
     "    --base-url http://app:8000 --output /report/spec-005-evidence.json \\\n"
     "    --image immunogenicity-explorer:release \\\n"
     "    --commit 0123456789abcdef0123456789abcdef01234567 --cold-instance \\\n"
-    "    --spec-005"
+    "    --app-bounds-evidence /report/app-bounds.json --spec-005"
+)
+SPEC_005_RUNNER_NOTE = (
+    "Spec 005 requires the frozen Spec 003 runner: "
+    f"{SPEC_005_EXPECTED_RUNNER_IMAGE} with Playwright {SPEC_005_EXPECTED_PLAYWRIGHT} "
+    f"and Chromium {SPEC_005_EXPECTED_CHROMIUM}. Any absent or mismatching runner or "
+    "browser version makes the Spec 005 evidence incomplete. The "
+    "--app-bounds-evidence JSON is independently obtained from the target host "
+    "(for example docker inspect) and must carry image, commit, memory_bytes "
+    f"({SPEC_005_APP_MEMORY_BYTES}) and cpus ({SPEC_005_APP_CPUS})."
 )
 
 
@@ -5102,6 +5311,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"{INVOCATION_EXAMPLE}\n\n"
             "Spec 005 mode (three Therapeutic Evidence gates; same image and protocol):\n\n"
             f"{SPEC_005_INVOCATION_EXAMPLE}\n\n"
+            f"{SPEC_005_RUNNER_NOTE}\n\n"
             "Exit 0 = all gates pass, 1 = a gate fails, 2 = evidence is incomplete."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -5170,6 +5380,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--build-gzip-evidence",
         default=None,
         help="optional operator-supplied path to the separate build-gzip evidence",
+    )
+    parser.add_argument(
+        "--app-bounds-evidence",
+        default=None,
+        help=(
+            "Spec 005: path to independently obtained JSON evidence of the app "
+            "container limits, carrying image, commit, memory_bytes (536870912) and "
+            "cpus (0.5); without it Spec 005 runtime provenance is incomplete"
+        ),
     )
     parser.add_argument(
         "--runtime-smoke-image",
