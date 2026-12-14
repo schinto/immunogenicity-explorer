@@ -262,7 +262,8 @@
 <select id="focus-value-{{ kind }}" name="focus_value">
 {% for entry in kind_entries %}
 {% if not (kind == 'product' and entry.value == '') %}
-<option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value.startswith(entry.value) %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
+{% set option_value = entry.value ~ '..' ~ entry.value if kind == 'year' else entry.value %}
+<option value="{{ option_value }}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value == option_value %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
 {% endif %}
 {% endfor %}
 {% if kind == 'year' %}
