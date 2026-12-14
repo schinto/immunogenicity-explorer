@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | **Frozen** |
 | Revision | 5 |
 | Risk | medium |
-| Frozen on | — |
+| Frozen on | 2026-12-14 |
 
 Revision 5 changes only the native linked-focus form transport and its AC7 verification relative to [frozen revision 4](https://github.com/schinto/immunogenicity-explorer/blob/2958068d0fbb80fc636095ed2a6979db3cf1235d/specs/005-therapeutic-evidence-page/spec.md), matching the implementation on `4d79120`. Direct GET query semantics and all other requirements carry forward unchanged.
 
