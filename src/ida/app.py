@@ -437,7 +437,17 @@ def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]
             "Back to the therapeutic directory",
             404,
         )
-    state_pairs = [(key, value) for key, value in pairs if key not in FORM_STATE_PARAMS]
+    # The POST transport fields describe the state the form was rendered from.
+    # A POST always strips them (they are never canonical filters); a GET must
+    # keep them so the frozen public grammar sees them as the unknown keys they
+    # are, exactly like the range helpers below. Stripping them on GET would let
+    # a shared link bypass validation, or even clear focus, on the HTML route
+    # while the JSON route rejects the identical query.
+    state_pairs = [
+        (key, value)
+        for key, value in pairs
+        if request.method != "POST" or key not in FORM_STATE_PARAMS
+    ]
     # The general year-range helper is POST transport only: a GET carrying one
     # keeps the frozen public grammar, where the key is unknown and rejected by
     # `parse_detail_query` like any other unaccepted query field.

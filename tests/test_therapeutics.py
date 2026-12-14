@@ -6527,3 +6527,76 @@ def test_combined_repeated_focus_and_range_helper_query_is_422_on_json() -> None
     assert "2015..2025" not in response.text
     assert "2020..2020" not in response.text
     assert "2015" not in response.text and "2025" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Slice 6 AC8 additions-only evidence (owner work order, comment 342): the
+# native POST transport names are unknown keys on both public GET routes.
+# The frozen public grammar and the JSON route already reject them; the HTML
+# route must reject them identically, without redirecting or clearing focus.
+# Existing tests above are read-only controls and are not modified.
+# ---------------------------------------------------------------------------
+
+_TRANSPORT_GET_SCENARIOS = (
+    # (query, offending field names, raw values that must never be echoed)
+    ("unknown=value", ["unknown"], ["value"]),
+    ("applied=value", ["applied"], ["value"]),
+    ("focus_applied_kind=trial", ["focus_applied_kind"], ["trial"]),
+    ("focus_applied_value=CT0001", ["focus_applied_value"], ["CT0001"]),
+    ("applied=&applied=again", ["applied"], ["again"]),
+    (
+        "focus_kind=trial&focus_value=CT0001&focus_applied_kind=trial&focus_applied_value=CT0001",
+        ["focus_applied_kind", "focus_applied_value"],
+        ["trial", "CT0001"],
+    ),
+)
+
+_HTML_INVALID_FIELD = re.compile(r'data-invalid-field="([^"]+)"')
+
+
+@pytest.mark.parametrize(("query", "fields", "raw_values"), _TRANSPORT_GET_SCENARIOS)
+def test_transport_query_keys_are_unknown_on_both_native_get_routes(
+    query: str, fields: list[str], raw_values: list[str]
+) -> None:
+    """A GET carrying a POST transport name is the named-field 422 on both routes."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        html = controlled.get(f"/therapeutics/adalimumab?{query}", follow_redirects=False)
+        data = controlled.get(f"/therapeutics/adalimumab/data?{query}", follow_redirects=False)
+    # HTML: the recovery page, never a rendered detail page and never a redirect.
+    assert html.status_code == 422, query
+    assert html.history == [], query
+    assert "location" not in html.headers, query
+    assert 'id="therapeutic-reset"' in html.text, query
+    assert 'href="/therapeutics/adalimumab"' in html.text, query
+    assert sorted(_HTML_INVALID_FIELD.findall(html.text)) == sorted(fields), query
+    # JSON: the unchanged typed error body.
+    assert data.status_code == 422, query
+    assert data.history == [], query
+    assert data.json() == {"error": "invalid_filters", "fields": fields}, query
+    # Neither route echoes a raw submitted value.
+    for raw in raw_values:
+        assert raw not in html.text, (query, raw)
+        assert raw not in data.text, (query, raw)
+
+
+def test_absent_transport_keys_keep_the_native_get_baseline() -> None:
+    """An empty query and a valid linked-focus pair still render both GET routes."""
+    with served(make_snapshot(catalogue_rows())) as controlled:
+        empty_html = controlled.get("/therapeutics/adalimumab", follow_redirects=False)
+        empty_data = controlled.get("/therapeutics/adalimumab/data", follow_redirects=False)
+        focus_html = controlled.get(
+            "/therapeutics/adalimumab?focus_kind=trial&focus_value=CT0001",
+            follow_redirects=False,
+        )
+        focus_data = controlled.get(
+            "/therapeutics/adalimumab/data?focus_kind=trial&focus_value=CT0001",
+            follow_redirects=False,
+        )
+    assert empty_html.status_code == 200 and "location" not in empty_html.headers
+    assert empty_data.status_code == 200
+    assert empty_data.json()["focus"]["selected"] is None
+    assert focus_html.status_code == 200 and "location" not in focus_html.headers
+    assert "Focus: trial = CT0001" in focus_html.text
+    assert 'name="focus_applied_kind" value="trial"' in focus_html.text
+    assert focus_data.status_code == 200
+    assert focus_data.json()["focus"]["selected"] == {"kind": "trial", "value": "CT0001"}
