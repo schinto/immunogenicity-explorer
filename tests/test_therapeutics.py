@@ -5317,6 +5317,70 @@ def test_native_focus_offers_and_marks_an_actual_multi_year_range(
     assert 'data-therapeutics-focus-match="true"' in page.text
 
 
+def test_native_focus_selects_only_the_exact_product_and_year_option_token() -> None:
+    """Two genuine selectable products never share a prefix-based selection.
+
+    `PR_1` and `PR_10` coexist for one assessed INN; a `PR_10` focus must mark
+    exactly that option and never `PR_1`. Year focus keeps the existing
+    `YYYY..YYYY` option tokens, so a single year and a distinct range each mark
+    only their own exact option.
+    """
+    rows = [
+        make_row(1, "Adalimumab", "PR_1", "HUMIRA", start_date="2019-01-01"),
+        make_row(2, "Adalimumab", "PR_10", "Hyrimoz", start_date="2021-01-01"),
+    ]
+
+    def option_selection(html: str, select_id: str) -> dict[str, bool]:
+        select = re.search(rf'<select id="{select_id}"[^>]*>(.*?)</select>', html, re.S)
+        assert select is not None
+        options = re.findall(r'<option value="([^"]*)"([^>]*)>', select.group(1))
+        return {value: " selected" in attributes for value, attributes in options}
+
+    with served(make_snapshot(rows)) as controlled:
+        baseline = controlled.get("/therapeutics/adalimumab")
+        pr_10 = controlled.get("/therapeutics/adalimumab?focus_kind=product&focus_value=PR_10")
+        pr_1 = controlled.get("/therapeutics/adalimumab?focus_kind=product&focus_value=PR_1")
+        single_year = controlled.get(
+            "/therapeutics/adalimumab?focus_kind=year&focus_value=2019..2019"
+        )
+        year_range = controlled.get(
+            "/therapeutics/adalimumab?focus_kind=year&focus_value=2019..2021"
+        )
+
+    assert baseline.status_code == 200
+    assert pr_10.status_code == 200
+    assert pr_1.status_code == 200
+    assert single_year.status_code == 200
+    assert year_range.status_code == 200
+
+    # Both products are genuine selectable options before any focus is applied.
+    baseline_product = option_selection(baseline.text, "focus-value-product")
+    assert {"PR_1", "PR_10"} <= set(baseline_product)
+    assert not any(baseline_product.values())
+
+    # The exact product token is marked, and only it; a second selected
+    # attribute would let the browser silently choose the wrong product.
+    focused_product = option_selection(pr_10.text, "focus-value-product")
+    assert {"PR_1", "PR_10"} <= set(focused_product)
+    assert [value for value, selected in focused_product.items() if selected] == ["PR_10"]
+    assert focused_product["PR_1"] is False
+
+    complementary = option_selection(pr_1.text, "focus-value-product")
+    assert [value for value, selected in complementary.items() if selected] == ["PR_1"]
+    assert complementary["PR_10"] is False
+
+    # Year focus compares the encoded option value, not a prefix of it.
+    single_year_options = option_selection(single_year.text, "focus-value-year")
+    assert single_year_options.get("2019..2019") is True
+    assert single_year_options.get("2021..2021") is False
+    assert single_year_options.get("2019..2021") is False
+
+    range_options = option_selection(year_range.text, "focus-value-year")
+    assert range_options.get("2019..2021") is True
+    assert range_options.get("2019..2019") is False
+    assert range_options.get("2021..2021") is False
+
+
 def test_native_focus_marks_e4_arms_and_e6_contrast_constituents() -> None:
     """Every composite mark is judged by its own constituent references, no JS.
 
