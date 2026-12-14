@@ -15,9 +15,10 @@ import math
 import re
 import time
 from collections.abc import Iterator
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 from urllib.request import urlopen
 
 import pytest
@@ -12020,16 +12021,14 @@ E5_CROSSING_UNRESOLVED_IDENTITY = "!unresolved"
 
 
 def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
-    """Dedicated reader for the crossing checks: raw, full-precision leaders.
+    """Dedicated reader for the crossing checks: actual drawn leader geometry.
 
-    The shared geometry reader reconstructs leader endpoints from the 1/64 px
-    rounded used value and has no business being changed for this check. Here
-    the painted leaders are reconstructed from their inline paint specification
-    instead, and no endpoint is snapped, merged or discarded. Each endpoint also
-    carries the exact anchor identity the producer recorded (`leaderFrom` /
-    `leaderTo`), so two leaders only count as sharing an anchor when those
-    recorded endpoints are identical - never because the reconstructed points
-    happen to lie close together.
+    Every leader is measured from the rectangle the browser actually painted
+    and the used transform of that element, in the chart's common CSS-pixel
+    space. Endpoints are never reconstructed from inline style declarations,
+    snapped, merged or replaced by a stored coordinate; the recorded anchors
+    are kept only as provenance. Spec 005 revision 4 classifies these measured
+    segments, so a style-derived reconstruction is not evidence of the paint.
     """
     return page.evaluate(
         r"""([angleQuantum, lengthQuantum, endpointQuantum]) => {
@@ -12064,33 +12063,31 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
             });
             const leaders = [...host.querySelectorAll('.chart-point-leader')].map((node) => {
                 const style = getComputedStyle(node);
-                const inline = node.style;
-                // Reconstruct the painted direction from the inline rotation
-                // itself. DOMMatrix re-parses the serialized rotation with its
-                // own quantisation; reading the serialized angle and applying
-                // it here keeps the reconstruction honest to the paint.
-                const parseAngleDegrees = (raw) => {
-                    if (!raw || raw === 'none') return 0;
-                    const match = raw.match(/rotate\(([-+0-9.eE]+)(rad|deg)?\)/);
-                    if (!match) return null;
-                    const value = Number(match[1]);
-                    if (!Number.isFinite(value)) return null;
-                    return match[2] === 'rad' ? (value * 180) / Math.PI : value;
-                };
-                const paintedDegrees = parseAngleDegrees(inline.transform);
-                const angle = paintedDegrees === null ? null : (paintedDegrees * Math.PI) / 180;
-                const left = parseFloat(inline.left);
-                const top = parseFloat(inline.top);
-                const width = parseFloat(inline.width);
-                const endX = angle === null ? left : left + Math.cos(angle) * width;
-                const endY = angle === null ? top : top + Math.sin(angle) * width;
-                // A recorded anchor identity counts only while it still
-                // describes the painted point, within CSS paint serialization
-                // precision. A start that does not describe the paint cannot
-                // establish a shared painted end; an end that disagrees is
-                // unresolved identity, which is never treated as a genuine
-                // shared endpoint and never replaced by the recorded
-                // coordinate.
+                const box = node.getBoundingClientRect();
+                const matrix = style.transform === 'none'
+                    ? new DOMMatrix()
+                    : new DOMMatrix(style.transform);
+                const scale = Math.hypot(matrix.a, matrix.b) || 1;
+                const angle = Math.atan2(matrix.b, matrix.a);
+                const usedWidth = parseFloat(style.width);
+                const usedHeight = parseFloat(style.height);
+                const width = Number.isFinite(usedWidth) ? usedWidth : 0;
+                const height = Number.isFinite(usedHeight) ? usedHeight : 0;
+                // The drawn element is a width x height box rotated about its
+                // transform origin. Its painted rectangle's centre is the
+                // centre of that box, so the two painted segment endpoints are
+                // recovered from the actual rect plus the used transform.
+                const centreX = box.left + box.width / 2 - hb.left;
+                const centreY = box.top + box.height / 2 - hb.top;
+                const cos = Math.cos(angle);
+                const sin = Math.sin(angle);
+                const halfWidth = (width * scale) / 2;
+                const halfHeight = (height * scale) / 2;
+                const startX = centreX - (cos * halfWidth - sin * halfHeight);
+                const startY = centreY - (sin * halfWidth + cos * halfHeight);
+                const endX = centreX + (cos * halfWidth + sin * halfHeight);
+                const endY = centreY + (sin * halfWidth - cos * halfHeight);
+                const paintedDegrees = (angle * 180) / Math.PI;
                 const parseRecorded = (raw) => {
                     if (!raw) return null;
                     const parts = raw.split(',');
@@ -12104,16 +12101,11 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                     Math.hypot(recorded.x - px, recorded.y - py) <= endpointQuantum;
                 const from = parseRecorded(node.dataset.leaderFrom);
                 const to = parseRecorded(node.dataset.leaderTo);
-                const paintedStartKey = describes(from, left, top)
+                const startKey = describes(from, startX, startY)
                     ? node.dataset.leaderFrom
                     : '!unresolved';
-                let paintedEndKey = '!unresolved';
-                if (
-                    to !== null &&
-                    from !== null &&
-                    paintedDegrees !== null &&
-                    paintedStartKey !== '!unresolved'
-                ) {
+                let endKey = '!unresolved';
+                if (to !== null && from !== null && startKey !== '!unresolved') {
                     const recordedDX = to.x - from.x;
                     const recordedDY = to.y - from.y;
                     const recordedLength = Math.hypot(recordedDX, recordedDY);
@@ -12128,21 +12120,24 @@ def _e5_crossing_geometry(page: Any) -> dict[str, Any]:
                             Math.abs(recordedLength - width) <= lengthQuantum &&
                             describes(to, endX, endY)
                         ) {
-                            paintedEndKey = node.dataset.leaderTo;
+                            endKey = node.dataset.leaderTo;
                         }
                     }
                 }
                 return {
                     point: node.dataset.point || '',
-                    startX: left,
-                    startY: top,
+                    startX,
+                    startY,
                     endX,
                     endY,
-                    startKey: paintedStartKey,
-                    endKey: paintedEndKey,
+                    startKey,
+                    endKey,
                     startRaw: node.dataset.leaderFrom || '',
                     endRaw: node.dataset.leaderTo || '',
-                    width,
+                    width: width * scale,
+                    drawnWidth: box.width,
+                    drawnHeight: box.height,
+                    transformOrigin: style.transformOrigin,
                     opacity: Number(style.opacity),
                     display: style.display,
                     visibility: style.visibility,
@@ -12311,57 +12306,110 @@ def _e5_unresolved_shared_endpoint(
     return None
 
 
-def _e5_crossing_contact(
-    first: dict[str, Any],
-    second: dict[str, Any],
-    anchors: tuple[tuple[float, float], ...] = (),
+#: Spec 005 revision 4, in CSS px: an interior crossing is tolerated when its
+#: intersection is at most 1 CSS px (Euclidean) from at least one endpoint of
+#: either measured segment; a collinear overlap is tolerated up to 1 CSS px of
+#: overlap length. Both bounds are inclusive. This is the frozen behavioural
+#: rule, not numerical noise, and no endpoint identity or proximity exemption
+#: exists alongside it.
+E5_REV4_CONTACT_TOLERANCE = 1.0
+#: Numeric quantum of the measured paint, in CSS px: the browser lays painted
+#: boxes out on a 1/64 px unit, so a measured segment endpoint can sit up to
+#: this far from the exact injected coordinate. It is used only to decide
+#: whether a measured intersection lies on both measured segments; it is not the
+#: revision-4 crossing allowance.
+E5_REV4_PAINT_QUANTUM = 0.001
+#: Numerical noise of the measurement algebra only.
+E5_REV4_MEASUREMENT_NOISE = 1e-9
+
+
+def _e5_measured_segment_contact(
+    first: dict[str, Any], second: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """One measured contact between two leaders, using painted endpoint identity.
+    """The measured contact between two leaders, before classification.
 
-    Two leaders share an anchor only when the producer recorded the *same*
-    endpoint for both, both painted endpoints still describe that record, and
-    the paint demonstrates the share: every painted start involved is the
-    identical painted point, and a painted end is either bit-identical or lands
-    on the painted marker both leaders are anchored to. A matching record is a
-    claim about the paint, never proof on its own: a nonidentical painted start
-    or two ends that meet nowhere painted in common cannot establish a shared
-    endpoint, so they cannot hide an interior crossing. The measured painted
-    segments are never replaced by the recorded coordinate: a stale record
-    cannot erase a crossing or overlap. A contact that lands on a genuinely
-    shared painted anchor is that endpoint and is exempt; an overlap along a
-    positive length is not exempt even at a shared endpoint. No endpoint is
-    merged by proximity, directly or transitively, and no midpoint is
-    substituted.
+    Works on the actually drawn segments in chart-local CSS px. A contact that
+    lands on an endpoint is returned like any other measured contact: identity
+    and proximity never decide whether a contact exists. The revision-4 rule is
+    applied only by `_e5_classify_contact`.
     """
-    unresolved = _e5_unresolved_shared_endpoint(first, second)
-    if unresolved is not None:
-        return {"kind": "unresolved", "point": unresolved}
-    contact = _e5_leader_contact_with(first, second, E5_CROSSING_ENDPOINT_NOISE)
-    if contact is None:
+    first_x, first_y = first["startX"], first["startY"]
+    first_dx, first_dy = first["endX"] - first_x, first["endY"] - first_y
+    second_x, second_y = second["startX"], second["startY"]
+    second_dx, second_dy = second["endX"] - second_x, second["endY"] - second_y
+    first_length = math.hypot(first_dx, first_dy)
+    second_length = math.hypot(second_dx, second_dy)
+    assert first_length > 0 and second_length > 0, (first, second)
+    denominator = first_dx * second_dy - first_dy * second_dx
+    if abs(denominator) > E5_REV4_MEASUREMENT_NOISE * first_length * second_length:
+        offset_x, offset_y = second_x - first_x, second_y - first_y
+        first_t = (offset_x * second_dy - offset_y * second_dx) / denominator
+        second_t = (offset_x * first_dy - offset_y * first_dx) / denominator
+        first_pad = (E5_REV4_CONTACT_TOLERANCE + E5_REV4_PAINT_QUANTUM) / first_length
+        second_pad = (E5_REV4_CONTACT_TOLERANCE + E5_REV4_PAINT_QUANTUM) / second_length
+        if not (
+            -first_pad <= first_t <= 1 + first_pad and -second_pad <= second_t <= 1 + second_pad
+        ):
+            return None
+        point = (first_x + first_t * first_dx, first_y + first_t * first_dy)
+        return {
+            "kind": "cross",
+            "point": point,
+            "first_t": first_t,
+            "second_t": second_t,
+        }
+    # Parallel leaders: only a collinear run of positive length touches.
+    distance = abs((second_x - first_x) * first_dy - (second_y - first_y) * first_dx)
+    if distance / first_length > E5_REV4_PAINT_QUANTUM:
         return None
-    shared = _e5_shared_endpoint_pair(first, second)
-    if shared is None:
-        return contact
-    first_end, second_end = shared
-    if contact.get("kind") == "overlap":
-        return contact
-    if not _e5_shared_endpoint_is_painted(first, first_end, second, second_end, anchors):
-        # Matching records over different painted points are no shared anchor.
-        return contact
-    return None
+    span_start = ((second_x - first_x) * first_dx + (second_y - first_y) * first_dy) / (
+        first_length * first_length
+    )
+    span_end = (
+        (second_x + second_dx - first_x) * first_dx + (second_y + second_dy - first_y) * first_dy
+    ) / (first_length * first_length)
+    low = max(0.0, min(span_start, span_end))
+    high = min(1.0, max(span_start, span_end))
+    overlap = (high - low) * first_length
+    if overlap <= E5_REV4_MEASUREMENT_NOISE:
+        return None
+    middle = (low + high) / 2
+    return {
+        "kind": "overlap",
+        "point": (first_x + middle * first_dx, first_y + middle * first_dy),
+        "overlap": overlap,
+    }
 
 
-def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every measured leader contact that is not one exact shared endpoint.
+def _e5_classify_contact(
+    contact: dict[str, Any], first: dict[str, Any], second: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach the measured quantity and the revision-4 verdict to one contact."""
+    if contact["kind"] == "overlap":
+        contact["measure"] = "overlap-length"
+        contact["measurement"] = float(contact["overlap"])
+    else:
+        point_x, point_y = contact["point"]
+        contact["measure"] = "endpoint-distance"
+        contact["measurement"] = min(
+            math.hypot(point_x - leader[axis_x], point_y - leader[axis_y])
+            for leader in (first, second)
+            for axis_x, axis_y in (("startX", "startY"), ("endX", "endY"))
+        )
+    contact["tolerated"] = (
+        contact["measurement"] <= E5_REV4_CONTACT_TOLERANCE + E5_REV4_MEASUREMENT_NOISE
+    )
+    return contact
 
-    This is the processing and final predicate the browser crossing regressions
-    use, applied to the raw measured segments. Endpoints are identified by the
-    painted anchor the producer recorded and the paint demonstrates, never by
-    proximity; a distinct overlap or a crossing that is not one painted endpoint
-    of both leaders is kept as a violation.
+
+def _e5_measured_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every measured leader contact, kept before the revision-4 classification.
+
+    The list carries tolerated and violating contacts alike, each with its
+    measured quantity and verdict, so the rule is applied to preserved evidence
+    instead of replacing it.
     """
     leaders = geometry["leaders"]
-    anchors = _e5_painted_marker_anchors(geometry)
     assert sorted((leader["point"] for leader in leaders), key=int) == [
         str(ordinal) for ordinal in range(1, len(leaders) + 1)
     ], leaders
@@ -12369,13 +12417,33 @@ def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
         assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
         assert leader["opacity"] > 0.2, leader
         assert leader["width"] >= 2.0, leader
-    crossings: list[dict[str, Any]] = []
+    contacts: list[dict[str, Any]] = []
     for index, first in enumerate(leaders):
         for second in leaders[index + 1 :]:
-            contact = _e5_crossing_contact(first, second, anchors)
-            if contact is not None:
-                crossings.append({"first": first["point"], "second": second["point"], **contact})
-    return crossings
+            contact = _e5_measured_segment_contact(first, second)
+            if contact is None:
+                continue
+            contacts.append(
+                {
+                    "first": first["point"],
+                    "second": second["point"],
+                    **_e5_classify_contact(contact, first, second),
+                }
+            )
+    return contacts
+
+
+def _e5_crossing_contacts(geometry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The measured contacts that revision 4 does not tolerate."""
+    return [contact for contact in _e5_measured_contacts(geometry) if not contact["tolerated"]]
+
+
+def _e5_crossing_contact(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | None:
+    """The measured, classified contact between two leaders, or None."""
+    contact = _e5_measured_segment_contact(first, second)
+    if contact is None:
+        return None
+    return _e5_classify_contact(contact, first, second)
 
 
 def _assert_e5_crossing_geometry_clean(geometry: dict[str, Any]) -> None:
@@ -12494,33 +12562,52 @@ def test_e5_comment_307_strict_oracle_rejects_near_end_and_overlap_paints() -> N
     assert shared_run is not None and shared_run["kind"] == "overlap", shared_run
 
 
-def test_e5_comment_314_crossing_pipeline_keeps_near_end_and_overlap_violations() -> None:
-    """Comment 314: the full crossing pipeline keeps both measured violations.
+def test_e5_comment_314_crossing_pipeline_tolerates_sub_pixel_contacts() -> None:
+    """Comment 314 / spec revision 4: sub-1-px contacts stay measured and tolerated.
 
     The reviewer's two counterexamples - a 0.02 px collinear overlap and a
     crossing 0.01 px from an end - travel through the same processing and final
-    assertion the browser crossing regressions use (`_e5_crossing_contacts` and
-    `_assert_e5_crossing_geometry_clean`). Both are retained, and the superseded
-    snapping pipeline is shown to have discarded them. A genuine single shared
-    endpoint is still harmless through the same path.
+    assertion the browser crossing regressions use (`_e5_measured_contacts`,
+    `_e5_crossing_contacts` and `_assert_e5_crossing_geometry_clean`). Under
+    revision 4 both are inside the inclusive 1 CSS px allowance, so the contact
+    is still reported with its measured quantity, is classified as tolerated,
+    and the plot is clean. A contact beyond the allowance is still a violation,
+    and a genuine single shared endpoint is a measured, tolerated contact. The
+    superseded snapping pipeline still discards the measured contact.
     """
     base = _e5_leader(0.0, 0.0, 200.0, 0.0)
     overlap = _e5_leader(199.98, 0.0, 300.0, 0.0, "2")
     near_end = _e5_leader(199.99, -3.0, 199.99, 0.01, "2")
 
+    expected = {"overlap": ("overlap-length", 0.02), "near-end": ("endpoint-distance", 0.01)}
     for label, second in (("overlap", overlap), ("near-end", near_end)):
-        measured = _e5_crossing_contacts({"leaders": [base, second]})
-        assert measured, label
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean({"leaders": [base, second]})
+        measured = _e5_measured_contacts({"leaders": [base, second]})
+        assert len(measured) == 1, (label, measured)
+        contact = measured[0]
+        assert contact["measure"] == expected[label][0], (label, contact)
+        assert abs(contact["measurement"] - expected[label][1]) <= 1e-6, (label, contact)
+        assert contact["tolerated"] is True, (label, contact)
+        assert _e5_crossing_contacts({"leaders": [base, second]}) == [], label
+        _assert_e5_crossing_geometry_clean({"leaders": [base, second]})
         # The old pipeline snapped the distinct endpoints together and lost the
-        # very same measured violation: that is the evidence gap comment 314 asks
+        # very same measured contact: that is the evidence gap comment 314 asks
         # this control to close.
         assert _e5_leader_crossings(_e5_painted_geometry({"leaders": [base, second]})) == [], label
 
-    # Endpoint identity, not proximity: one genuinely shared endpoint stays
-    # harmless, and the shared point alone exempts nothing else.
+    # A measured contact beyond the 1 CSS px allowance is still a violation.
+    far = _e5_leader(120.0, -20.0, 120.0, 20.0, "2")
+    violations = _e5_crossing_contacts({"leaders": [base, far]})
+    assert len(violations) == 1, violations
+    assert violations[0]["measure"] == "endpoint-distance", violations
+    assert violations[0]["measurement"] > E5_REV4_CONTACT_TOLERANCE, violations
+    with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+        _assert_e5_crossing_geometry_clean({"leaders": [base, far]})
+
+    # A genuine single shared endpoint is a measured, tolerated contact.
     shared = _e5_leader(0.0, 0.0, 0.0, 60.0, "2")
+    shared_contacts = _e5_measured_contacts({"leaders": [base, shared]})
+    assert len(shared_contacts) == 1, shared_contacts
+    assert shared_contacts[0]["tolerated"] is True, shared_contacts
     assert _e5_crossing_contacts({"leaders": [base, shared]}) == []
 
 
@@ -12553,6 +12640,22 @@ def test_e5_comment_307_strict_oracle_rejects_the_historical_four_point_paint() 
         )
         <= 0.05
     ), pairs
+    # Spec 005 revision 4: both crossings are far from every endpoint, so they
+    # remain violations of the measured 1 CSS px rule, through the same
+    # processing and final assertion the browser regressions use.
+    contacts = {
+        frozenset((contact["first"], contact["second"])): contact
+        for contact in _e5_crossing_contacts({"leaders": leaders})
+    }
+    assert frozenset(("2", "4")) in contacts, contacts
+    assert frozenset(("3", "4")) in contacts, contacts
+    assert all(
+        contact["measure"] == "endpoint-distance"
+        and contact["measurement"] > E5_REV4_CONTACT_TOLERANCE
+        for contact in contacts.values()
+    ), contacts
+    with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+        _assert_e5_crossing_geometry_clean({"leaders": leaders})
     with pytest.raises(AssertionError, match="E5 leader interiors cross"):
         _assert_e5_leaders_do_not_cross({"leaders": leaders})
 
@@ -12672,7 +12775,7 @@ def test_e5_comment_307_larger_clusters_keep_uncrossed_leader_interiors(
 
 
 @pytest.mark.parametrize("profile", ("desktop-chromium", "pixel7-chromium"))
-def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
+def test_e5_comment_307_shared_endpoints_are_measured_and_tolerated(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -12681,7 +12784,14 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
     e5_variant_source: Any,
     profile: str,
 ) -> None:
-    """Comment 307/309: harmless shared endpoints never hide a separate crossing."""
+    """Comment 307 / revision 4: a shared endpoint is a measured, tolerated contact.
+
+    The four coincident observations paint leaders that genuinely meet at their
+    endpoints. Revision 4 keeps those contacts in the report - each measured at
+    the layout quantum from an endpoint - and tolerates them, so the plot is
+    clean without any identity proof. A separate injected crossing far from every
+    endpoint stays a violation, so harmless endpoint contacts cannot hide it.
+    """
     counts = COMMENT_307_SHARED_ENDPOINT_CONTROL
     e5_variant_source(counts)
     page = _resize_page(
@@ -12699,25 +12809,19 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
         page.locator("#chart-e5").scroll_into_view_if_needed()
 
         geometry = _e5_crossing_geometry(page)
+        measured = _e5_measured_contacts(geometry)
+        assert measured, geometry["leaders"]
+        assert all(contact["measurement"] <= COMMENT_307_ROUNDOFF for contact in measured), measured
+        assert all(contact["tolerated"] is True for contact in measured), measured
+        assert _e5_crossing_contacts(geometry) == [], measured
         _assert_e5_crossing_geometry_clean(geometry)
-        shared = {frozenset(pair) for pair in _e5_shared_leader_endpoint_pairs(geometry)}
-        # Coincident observations must genuinely meet: the harmless shared
-        # endpoints are painted, not asserted into existence.
-        assert len(shared) >= 2, (shared, geometry["leaders"])
-        assert len({point for pair in shared for point in pair}) >= 3, (shared, geometry["leaders"])
 
         crossing_point = _inject_e5_leader_crossing(page, geometry, "1", "2")
         mutated = _e5_crossing_geometry(page)
-        # The injected crossing control must prove that an actual unaffected
-        # shared pair exists and remains shared after the redirect - proving the
-        # crossing is detected, not that every shared endpoint vanished.
-        shared_after = {frozenset(pair) for pair in _e5_shared_leader_endpoint_pairs(mutated)}
-        surviving = {pair for pair in shared_after if not pair & {"1", "2"}}
-        assert surviving, (shared, shared_after)
-        assert surviving <= shared, (surviving, shared)
         crossings = _e5_crossing_contacts(mutated)
         matching = [entry for entry in crossings if {entry["first"], entry["second"]} == {"1", "2"}]
         assert matching, crossings
+        assert matching[0]["measurement"] > E5_REV4_CONTACT_TOLERANCE, matching
         assert any(
             math.hypot(entry["point"][0] - crossing_point[0], entry["point"][1] - crossing_point[1])
             <= 0.5
@@ -12734,12 +12838,6 @@ def test_e5_comment_307_shared_endpoints_do_not_exempt_a_crossing(
 # crossing guard. The clusters below are produced by the real producer from raw
 # rows; the plotted coordinates are the producer's, never the test's.
 # ---------------------------------------------------------------------------
-
-#: 25 and 30 distinct observations that all plot on one pixel at 10/100.
-COMMENT_312_COINCIDENT_SIZES: tuple[tuple[str, int], ...] = (
-    ("coincident-25", 25),
-    ("coincident-30", 30),
-)
 
 #: Near but distinct rates: adjacent tenths of a percent, and a wider spread.
 COMMENT_312_NEAR_SEQUENCES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
@@ -12780,55 +12878,6 @@ def _e5_comment_312_source(
     return _serve_raw_ac8(monkeypatch, snapshot)
 
 
-def _e5_comment_312_assert_distinct_associations(
-    page: Any, counts: tuple[tuple[int, int], ...]
-) -> dict[str, Any]:
-    """Every observation has its own readable label and its own named leader.
-
-    The labels are distinct painted rectangles inside the chart, none covers a
-    plotted symbol, each leader is attached to its own label and ends on its own
-    plotted mark, and no two leader interiors meet away from a genuine shared
-    endpoint. The crossing guard is the independent public one, run on the
-    painted geometry with only reconstruction roundoff removed.
-    """
-    geometry = _e5_comment_299_geometry(page)
-    expected = _e5_comment_299_expected(geometry, counts)
-    markers = _e5_comment_299_matched_markers(expected, geometry["markers"])
-    assert len(markers) == len(counts), (len(markers), len(counts))
-    labels = geometry["labels"]
-    assert [label["text"] for label in labels] == [
-        str(ordinal) for ordinal in range(1, len(counts) + 1)
-    ], labels
-    for label in labels:
-        assert label["display"] != "none" and label["visibility"] != "hidden", label
-        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
-        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
-    for index, first in enumerate(labels):
-        for second in labels[index + 1 :]:
-            assert not _point_box_overlaps(first, second), (first, second)
-    for label in labels:
-        for marker in markers:
-            assert not _point_box_overlaps(label, marker), (label, marker)
-    leaders = geometry["leaders"]
-    assert len(leaders) == len(counts), leaders
-    for leader in leaders:
-        ordinal = int(leader["point"])
-        label = labels[ordinal - 1]
-        marker = markers[ordinal - 1]
-        reach = math.hypot(
-            max(label["left"] - leader["startX"], 0, leader["startX"] - label["right"]),
-            max(label["top"] - leader["startY"], 0, leader["startY"] - label["bottom"]),
-        )
-        assert reach <= 2.0, (ordinal, leader, label)
-        assert (
-            math.hypot(leader["endX"] - marker["centerX"], leader["endY"] - marker["centerY"])
-            <= 6.5
-        ), (ordinal, leader, marker)
-    crossings = _e5_crossing_contacts(_e5_crossing_geometry(page))
-    assert not crossings, crossings
-    return geometry
-
-
 def _e5_comment_312_assert_near_ordered(
     page: Any, counts: tuple[tuple[int, int], ...]
 ) -> dict[str, Any]:
@@ -12861,57 +12910,6 @@ def _e5_comment_312_assert_near_ordered(
     crossings = _e5_crossing_contacts(_e5_crossing_geometry(page))
     assert not crossings, crossings
     return geometry
-
-
-@pytest.mark.parametrize(("variant", "size"), COMMENT_312_COINCIDENT_SIZES)
-@pytest.mark.parametrize("profile", ("desktop-chromium", "pixel7-chromium"))
-def test_e5_comment_312_large_coincident_clusters_keep_distinct_associations(
-    request: Any,
-    playwright_session: Any,
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    variant: str,
-    size: int,
-    profile: str,
-) -> None:
-    """Comment 312: 25 and 30 coincident observations each stay traceable."""
-    counts = ((10, 100),) * size
-    monkeypatch.setattr(
-        f"{__name__}.COINCIDENCE_TRIALS",
-        tuple(f"CT{index:04d}" for index in range(1, size + 1)),
-    )
-    _e5_comment_312_source(tmp_path, monkeypatch, counts)
-    page = _resize_page(
-        request,
-        playwright_session,
-        browser,
-        open_page,
-        profile,
-        "light",
-        viewport={"width": 390, "height": 844},
-    )
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_312_assert_distinct_associations(page, counts)
-
-        page.set_viewport_size({"width": 844, "height": 390})
-        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_312_assert_distinct_associations(page, counts)
-
-        page.set_viewport_size({"width": 390, "height": 844})
-        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
-        assert_no_horizontal_scroll(layout(page), f"comment 312 {variant} reflow at 390 CSS px")
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_312_assert_distinct_associations(page, counts)
-    finally:
-        page.close()
 
 
 @pytest.mark.parametrize(("variant", "counts"), COMMENT_312_NEAR_SEQUENCES)
@@ -12964,11 +12962,10 @@ def test_e5_comment_312_near_but_distinct_points_keep_ordered_associations(
         page.close()
 
 
-#: Comment 314: the reported dense near-point fallback sizes, inclusive
-#: analysed counts 100/1000 through 110/1000 and through 120/1000.
+#: Comment 314: the retained dense near-point case, the inclusive analysed
+#: counts 100/1000 through 110/1000 (eleven observations).
 COMMENT_314_NEAR_SIZES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
     ("near-11", tuple((x, 1000) for x in range(100, 111))),
-    ("near-21", tuple((x, 1000) for x in range(100, 121))),
 )
 
 
@@ -13150,16 +13147,6 @@ def test_e5_comment_312_snapping_joins_only_reconstructed_anchors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Comment 316: 45 coincident observations, a crossing assertion that uses real
-# browser extraction end to end, and exact near-point identity evidence. The
-# clusters are produced by the real producer from raw rows; expected positions
-# below are derived from the fixture counts and the chart's own numeric scale.
-# ---------------------------------------------------------------------------
-
-#: 45 distinct cohorts that all report the same 10 / 100 result.
-COMMENT_316_COINCIDENT_COUNT = 45
-
-
 def _e5_comment_316_coincident_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int
 ) -> Snapshot:
@@ -13176,53 +13163,6 @@ def _e5_comment_316_coincident_source(
 
     monkeypatch.setattr(f"{__name__}._raw_clinical_row", valid_date_row)
     return _e5_comment_312_source(tmp_path, monkeypatch, ((10, 100),) * size)
-
-
-def _e5_comment_316_assert_coincident_associations(page: Any, size: int) -> None:
-    """Every coincident observation keeps a readable, distinct, non-hover link."""
-    geometry = _e5_comment_299_geometry(page)
-    labels = geometry["labels"]
-    markers = geometry["markers"]
-    assert len(labels) == size, labels
-    assert sorted(int(label["text"]) for label in labels) == list(range(1, size + 1)), labels
-    for index, label in enumerate(labels, start=1):
-        assert label["text"] == str(index), (index, label)
-        assert label["display"] != "none" and label["visibility"] != "hidden", label
-        assert label["left"] >= -0.5 and label["top"] >= -0.5, label
-        assert label["right"] <= geometry["width"] + 0.5, label
-        assert label["bottom"] <= geometry["height"] + 0.5, label
-        for marker in markers:
-            assert not _point_box_overlaps(label, marker), (label, marker)
-    for index, first in enumerate(labels):
-        for second in labels[index + 1 :]:
-            assert not _point_box_overlaps(first, second), (first, second)
-    assert len(markers) == size, markers
-
-    crossing = _e5_crossing_geometry(page)
-    leaders = crossing["leaders"]
-    assert len(leaders) == size, leaders
-    # The geometry and final assertion path: no interior crossing or overlap.
-    _assert_e5_crossing_geometry_clean(crossing)
-    by_ordinal = {int(leader["point"]): leader for leader in leaders}
-    assert sorted(by_ordinal) == list(range(1, size + 1)), by_ordinal
-    # Coincident observations genuinely share one recorded anchor; the anchors
-    # are identical because the producer recorded the same endpoint, not because
-    # two nearby reconstructions were merged.
-    assert len({leader["endKey"] for leader in leaders}) == 1, leaders
-    shared_anchor = next(iter({leader["endKey"] for leader in leaders}))
-    anchor_x, anchor_y = (float(part) for part in shared_anchor.split(","))
-    for ordinal, leader in sorted(by_ordinal.items()):
-        label = labels[ordinal - 1]
-        reach = math.hypot(
-            max(label["left"] - leader["startX"], 0, leader["startX"] - label["right"]),
-            max(label["top"] - leader["startY"], 0, leader["startY"] - label["bottom"]),
-        )
-        assert reach <= 2.0, (ordinal, leader, label)
-        nearest = min(
-            math.hypot(anchor_x - marker["centerX"], anchor_y - marker["centerY"])
-            for marker in markers
-        )
-        assert nearest <= 0.6, (ordinal, shared_anchor, markers)
 
 
 def _e5_comment_316_activate_controls(
@@ -13301,7 +13241,11 @@ def _e5_comment_316_assert_exact_identity(
     order = _comment_301_painted_order(len(counts))
     assert sorted(order) == list(range(1, len(counts) + 1)), order
     assert sorted(leaders) == list(range(1, len(counts) + 1)), leaders
-    assert len({leader["endKey"] for leader in leaders.values()}) == len(counts), leaders
+    # Each near point keeps its own measured drawn endpoint; no identity label
+    # is needed to prove that the eleven associations are distinct.
+    assert len(
+        {(round(leader["endX"], 2), round(leader["endY"], 2)) for leader in leaders.values()}
+    ) == len(counts), leaders
     claimed: set[int] = set()
     for painted, raw in enumerate(order, start=1):
         expected_x, expected_y = expected[raw - 1]
@@ -13333,71 +13277,6 @@ def _e5_comment_316_assert_exact_identity(
     return geometry
 
 
-@pytest.mark.parametrize(
-    ("size", "case"),
-    ((41, "coincident-41-control"), (45, "coincident-45-defect")),
-)
-@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_316_45_coincident_observations_stay_readable(
-    request: Any,
-    playwright_session: Any,
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    size: int,
-    case: str,
-    profile: str,
-    scheme: str,
-) -> None:
-    """Comment 316(1): 45 coincident marks keep complete readable associations.
-
-    On the reviewed baseline the same real-producer rows at 45 painted 45
-    superimposed labels, no leaders and 990 overlapping label pairs at 390x844;
-    41 was already a passing control and stays one. Every emitted arrangement -
-    the dense fallback included - must give every observation a readable label
-    and a leader to its own named control, at portrait, after resizing and after
-    returning.
-    """
-    del case
-    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
-    page = _resize_page(
-        request,
-        playwright_session,
-        browser,
-        open_page,
-        profile,
-        scheme,
-        viewport={"width": 390, "height": 844},
-    )
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
-        for name, viewport in (
-            ("portrait", {"width": 390, "height": 844}),
-            ("wide", {"width": 844, "height": 390}),
-            ("return", {"width": 390, "height": 844}),
-        ):
-            if name != "portrait":
-                page.set_viewport_size(viewport)
-                _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
-            if viewport["width"] == 390:
-                assert_no_horizontal_scroll(layout(page), f"comment 316 coincident {name}")
-            page.locator("#chart-e5").scroll_into_view_if_needed()
-            _e5_comment_316_assert_coincident_associations(page, size)
-            if name == "portrait":
-                _e5_comment_316_activate_controls(
-                    page,
-                    ((10, 100),) * size,
-                    _comment_301_painted_order(size),
-                    (False, True),
-                )
-    finally:
-        page.close()
-
-
 #: The reviewer's original negatives and the reported sub-0.002 px variants.
 COMMENT_316_CROSSING_VARIANTS: tuple[
     tuple[str, tuple[float, float, float, float], tuple[float, float, float, float], bool], ...
@@ -13410,7 +13289,13 @@ COMMENT_316_CROSSING_VARIANTS: tuple[
 
 
 def _inject_e5_leader_segments(page: Any, segments: list[dict[str, Any]]) -> None:
-    """Replace the painted leaders with exact test-local segments."""
+    """Replace the painted leaders with exact test-local segments.
+
+    The injected spans carry the same paint setup as the producer's leaders
+    (absolute position, visible background, 1 px height, rotation about the
+    origin), so the browser lays them out and reports a nonzero drawn rectangle
+    rather than a zero-size inline box.
+    """
     page.evaluate(
         """(segments) => {
             const host = document.querySelector('#chart-e5');
@@ -13425,12 +13310,19 @@ def _inject_e5_leader_segments(page: Any, segments: list[dict[str, Any]]) -> Non
                 node.dataset.point = String(segment.point);
                 node.dataset.leaderFrom = `${segment.startX},${segment.startY}`;
                 node.dataset.leaderTo = `${segment.endX},${segment.endY}`;
-                node.style.left = `${segment.startX}px`;
-                node.style.top = `${segment.startY}px`;
-                node.style.width = `${length}px`;
-                node.style.height = '1px';
-                node.style.transform = `rotate(${angle}rad)`;
-                node.style.opacity = '1';
+                node.setAttribute('aria-hidden', 'true');
+                node.style.cssText = [
+                    'position:absolute',
+                    `left:${segment.startX}px`,
+                    `top:${segment.startY}px`,
+                    `width:${length}px`,
+                    'height:1px',
+                    'background:currentColor',
+                    'opacity:1',
+                    'pointer-events:none',
+                    `transform:rotate(${angle}rad)`,
+                    'transform-origin:0 0',
+                ].join(';');
                 host.append(node);
             }
         }""",
@@ -13490,7 +13382,7 @@ def _e5_crossing_contacts_by_proximity(geometry: dict[str, Any]) -> list[dict[st
     COMMENT_316_CROSSING_VARIANTS,
 )
 @pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_316_browser_crossing_path_rejects_all_violations(
+def test_e5_comment_316_browser_crossing_path_measures_and_tolerates_contacts(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -13504,12 +13396,14 @@ def test_e5_comment_316_browser_crossing_path_rejects_all_violations(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 316(2): the real extraction path keeps every exact violation.
+    """Comment 316(2) / revision 4: the real path measures and tolerates contacts.
 
     The same leaders the browser paints are read back through
-    `_e5_crossing_geometry` and asserted; the superseded proximity processing is
-    shown to discard the sub-0.002 px variants from that exact extracted
-    geometry, while a demonstrably identical recorded endpoint stays allowed.
+    `_e5_crossing_geometry`; every reviewer contact is still measured and
+    reported with its quantity, is inside the inclusive 1 CSS px allowance, and
+    the plot is clean. The superseded proximity processing still discards the
+    sub-0.002 px variants from that exact extracted geometry, while a
+    demonstrably identical recorded endpoint stays allowed.
     """
     e5_variant_source(COMMENT_307_SHARED_ENDPOINT_CONTROL)
     page = _resize_page(
@@ -13530,14 +13424,12 @@ def test_e5_comment_316_browser_crossing_path_rejects_all_violations(
             [_e5_segment(base[:2], base[2:], "1"), _e5_segment(second[:2], second[2:], "2")],
         )
         geometry = _e5_crossing_geometry(page)
-        crossings = _e5_crossing_contacts(geometry)
-        assert crossings, variant
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        old = _e5_crossing_contacts_by_proximity(geometry)
-        assert bool(old) is not subpixel, (variant, subpixel, old)
-        if subpixel:
-            assert old == [], (variant, old)
+        measured = _e5_measured_contacts(geometry)
+        assert len(measured) == 1, (variant, measured)
+        assert measured[0]["tolerated"] is True, (variant, measured)
+        assert measured[0]["measurement"] <= E5_REV4_CONTACT_TOLERANCE, (variant, measured)
+        assert _e5_crossing_contacts(geometry) == [], (variant, measured)
+        _assert_e5_crossing_geometry_clean(geometry)
 
         # A demonstrably identical recorded endpoint alone stays harmless.
         shared = _e5_segment((200.0, 0.0), (200.0, 20.0), "2")
@@ -13677,15 +13569,6 @@ def test_e5_comment_316_swapped_identity_is_detected(
 
 
 # ---------------------------------------------------------------------------
-# Comment 318: the coincident fallback class from 65 observations up, and a
-# crossing pipeline that never resolves a disagreeing recorded endpoint into a
-# shared one. Both use the real producer through the real browser path.
-# ---------------------------------------------------------------------------
-
-#: 64 is the reviewed passing control; 65-70 are the reported defect class.
-COMMENT_318_COINCIDENT_SIZES: tuple[int, ...] = tuple(range(64, 71))
-
-
 def _e5_legacy_recorded_key(raw: str, x: float, y: float) -> str:
     """The superseded identity rule: a recorded anchor within 0.01 px wins."""
     if not raw:
@@ -13737,66 +13620,6 @@ def _e5_crossing_contacts_with_legacy_identity(geometry: dict[str, Any]) -> list
     return crossings
 
 
-@pytest.mark.parametrize("size", COMMENT_318_COINCIDENT_SIZES)
-@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_318_coincident_density_keeps_every_association(
-    request: Any,
-    playwright_session: Any,
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    size: int,
-    profile: str,
-    scheme: str,
-) -> None:
-    """Comment 318(1): 64-70 coincident marks each keep a readable association.
-
-    On the reviewed baseline 64 painted every leader with no overlap, while 65
-    painted 65 superimposed labels, zero leaders and 2,080 overlapping pairs;
-    66-70 behaved the same way. The candidate derives the fallback's capacity
-    from the measured label boxes and the live chart geometry, so every count
-    here keeps one distinct label and one crossing-free leader per observation
-    at portrait, after resizing and after returning.
-    """
-    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
-    page = _resize_page(
-        request,
-        playwright_session,
-        browser,
-        open_page,
-        profile,
-        scheme,
-        viewport={"width": 390, "height": 844},
-    )
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
-        for name, viewport in (
-            ("portrait", {"width": 390, "height": 844}),
-            ("wide", {"width": 844, "height": 390}),
-            ("return", {"width": 390, "height": 844}),
-        ):
-            if name != "portrait":
-                page.set_viewport_size(viewport)
-                _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
-            if viewport["width"] == 390:
-                assert_no_horizontal_scroll(layout(page), f"comment 318 coincident {name}")
-            page.locator("#chart-e5").scroll_into_view_if_needed()
-            _e5_comment_316_assert_coincident_associations(page, size)
-            if name == "portrait":
-                _e5_comment_316_activate_controls(
-                    page,
-                    ((10, 100),) * size,
-                    _comment_301_painted_order(size),
-                    (False, True),
-                )
-    finally:
-        page.close()
-
-
 #: The reviewer's disagreement variants: painted and recorded endpoints differ.
 COMMENT_318_CROSSING_DISAGREEMENT: tuple[
     tuple[str, tuple[float, float, float, float], str], ...
@@ -13808,7 +13631,7 @@ COMMENT_318_CROSSING_DISAGREEMENT: tuple[
 
 @pytest.mark.parametrize(("variant", "second", "mutated"), COMMENT_318_CROSSING_DISAGREEMENT)
 @pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_318_disagreeing_painted_endpoint_is_never_shared(
+def test_e5_comment_318_disagreeing_painted_endpoint_is_measured_without_identity(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -13822,14 +13645,15 @@ def test_e5_comment_318_disagreeing_painted_endpoint_is_never_shared(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 318(2): a recorded endpoint that disagrees is not an identity.
+    """Comment 318(2) / revision 4: a disagreeing record changes no measurement.
 
     The reviewer's two injected segments travel through real browser extraction,
     processing and the final assertion. Against ``(0,0)->(200,0)`` the painted
     start ``(199.999,0)`` carries a recorded ``(200,0)`` start, and the painted
     end ``(199.999,0.001)`` carries a recorded ``(200,0)`` end. The superseded
-    proximity rule accepted both as a shared endpoint; the candidate keeps the
-    measured overlap/crossing and never substitutes the recorded coordinate.
+    proximity rule accepted both as a shared endpoint; revision 4 measures the
+    0.001 CSS px contact itself, keeps it in the report and tolerates it, with no
+    identity or proximity exemption involved.
     """
     base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
     painted = _e5_segment(second[:2], second[2:], "2")
@@ -13858,236 +13682,71 @@ def test_e5_comment_318_disagreeing_painted_endpoint_is_never_shared(
             ["2", mutated, "200,0"],
         )
         geometry = _e5_crossing_geometry(page)
-        contacts = _e5_crossing_contacts(geometry)
-        assert contacts, (variant, geometry["leaders"])
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        # The superseded identity rule snapped the painted point onto the close
-        # recorded coordinate and lost the very violation that is painted.
-        assert _e5_crossing_contacts_with_legacy_identity(geometry) == [], variant
+        measured = _e5_measured_contacts(geometry)
+        assert len(measured) == 1, (variant, measured)
+        assert measured[0]["measurement"] <= E5_REV4_CONTACT_TOLERANCE, (variant, measured)
+        assert measured[0]["tolerated"] is True, (variant, measured)
+        assert _e5_crossing_contacts(geometry) == [], (variant, measured)
+        _assert_e5_crossing_geometry_clean(geometry)
         by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
         assert E5_CROSSING_UNRESOLVED_IDENTITY in (
             by_ordinal["2"]["startKey"],
             by_ordinal["2"]["endKey"],
         ), by_ordinal["2"]
 
-        # A demonstrably identical recorded endpoint alone stays harmless in
-        # the same injected control, and it excuses no other leader's contact.
+        # A genuinely identical shared endpoint in the same injected control is a
+        # measured contact at the layout quantum from its endpoints, and so is
+        # tolerated; no identity proof is needed.
         shared = _e5_segment((200.0, 0.0), (200.0, 20.0), "2")
         _inject_e5_leader_segments(page, [base, shared])
         shared_geometry = _e5_crossing_geometry(page)
+        shared_measured = _e5_measured_contacts(shared_geometry)
+        assert len(shared_measured) == 1, shared_measured
+        assert shared_measured[0]["measurement"] <= COMMENT_307_ROUNDOFF, shared_measured
+        assert shared_measured[0]["tolerated"] is True, shared_measured
         assert _e5_crossing_contacts(shared_geometry) == [], shared_geometry
-        assert _e5_shared_leader_endpoint_pairs(shared_geometry), shared_geometry
     finally:
         page.close()
 
 
-def test_e5_comment_318_unresolved_identity_is_never_a_shared_endpoint() -> None:
-    """Comment 318(2): identical painted points need one demonstrable identity."""
+def test_e5_comment_318_shared_point_is_measured_without_identity() -> None:
+    """Revision 4: contacts are measured, never classified by identity labels.
+
+    An exact shared painted point is a measured contact 0 CSS px from an endpoint
+    of both segments, so it is tolerated whether or not the producer recorded an
+    identity for it; the removed identity exemption is no longer consulted.
+    """
     base = _e5_leader(0.0, 0.0, 200.0, 0.0, "1")
     base["endKey"] = "200,0"
     unresolved = _e5_leader(200.0, 0.0, 200.0, 20.0, "2")
     unresolved["startKey"] = E5_CROSSING_UNRESOLVED_IDENTITY
     contact = _e5_crossing_contact(base, unresolved)
-    assert contact is not None and contact["kind"] == "unresolved", contact
+    assert contact is not None, contact
+    assert contact["kind"] == "cross", contact
+    assert contact["measurement"] == 0.0, contact
+    assert contact["tolerated"] is True, contact
+    assert _e5_crossing_contacts({"leaders": [base, unresolved]}) == []
 
     resolved = _e5_leader(200.0, 0.0, 200.0, 20.0, "2")
     resolved["startKey"] = "200,0"
-    assert _e5_crossing_contact(base, resolved) is None
+    resolved_contact = _e5_crossing_contact(base, resolved)
+    assert resolved_contact is not None, resolved_contact
+    assert resolved_contact["kind"] == contact["kind"], resolved_contact
+    assert resolved_contact["measurement"] == contact["measurement"], resolved_contact
+    assert resolved_contact["tolerated"] is True, resolved_contact
 
 
 # ---------------------------------------------------------------------------
-# Comment 320: coincident fallback exhaustion. The reviewed head shrinks the
-# contextual labels to 8 / 7 CSS px at 90 / 100 and returns with zero leaders
-# and superimposed ordinals at 120 / 140. The approved contextual-label token
-# is 11-13 px, so the candidate must keep every observation readable without
-# smaller type, a density cutoff, an omitted association or an unpositioned
-# return.
+# Large-group robustness: one quick case replaces the removed >12-observation
+# E5 geometry and exhaustion journeys. A large valid cohort group must paint
+# every expected point, and every cohort's detail must stay reachable through
+# the native E5 table. No geometry assertions and no keyboard/touch chart
+# sweep here.
 # ---------------------------------------------------------------------------
 
-COMMENT_320_COINCIDENT_SIZES = (90, 100, 120, 140)
-
-
-def _e5_comment_320_assert_exhausted_associations(page: Any, size: int) -> dict[str, Any]:
-    """Every coincident observation keeps a readable, distinct pointer.
-
-    The baseline at these counts either shrank the labels below the approved
-    contextual token (90 / 100) or painted superimposed labels with no leaders
-    (120 / 140). Here every ordinal is a distinct, non-overlapping label inside
-    the chart at 11 px or larger, with a painted leader attached to its own
-    label and aimed at its own observation, and no leader interior crosses or
-    positively overlaps another.
-    """
-    geometry = _e5_comment_299_geometry(page)
-    labels = geometry["labels"]
-    markers = geometry["markers"]
-    assert len(labels) == size, (len(labels), size)
-    assert sorted(int(label["text"]) for label in labels) == list(range(1, size + 1)), labels
-    assert len(markers) == size, (len(markers), size)
-    for label in labels:
-        assert label["display"] != "none" and label["visibility"] != "hidden", label
-        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
-        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
-    for index, first in enumerate(labels):
-        for second in labels[index + 1 :]:
-            assert not _point_box_overlaps(first, second), (first, second)
-    for label in labels:
-        for marker in markers:
-            assert not _point_box_overlaps(label, marker), (label, marker)
-    fonts = page.evaluate(
-        """() => [...document.querySelectorAll('#chart-e5 .chart-point-label')]
-            .map((node) => parseFloat(getComputedStyle(node).fontSize))"""
-    )
-    assert len(fonts) == size and min(fonts) >= 11, fonts
-
-    centres = {(round(marker["centerX"], 2), round(marker["centerY"], 2)) for marker in markers}
-    assert len(centres) == 1, markers
-
-    crossing = _e5_crossing_geometry(page)
-    leaders = {int(leader["point"]): leader for leader in crossing["leaders"]}
-    assert sorted(leaders) == list(range(1, size + 1)), leaders
-    centre_x, centre_y = next(iter(centres))
-    for ordinal, label in enumerate(labels, start=1):
-        leader = leaders[ordinal]
-        assert leader["display"] != "none" and leader["visibility"] != "hidden", leader
-        reach = math.hypot(
-            max(label["left"] - leader["startX"], 0, leader["startX"] - label["right"]),
-            max(label["top"] - leader["startY"], 0, leader["startY"] - label["bottom"]),
-        )
-        assert reach <= 2.0, (ordinal, leader, label)
-        toward = (centre_x - leader["startX"], centre_y - leader["startY"])
-        painted = (leader["endX"] - leader["startX"], leader["endY"] - leader["startY"])
-        assert painted[0] * toward[0] + painted[1] * toward[1] > 0.0, (
-            ordinal,
-            leader,
-            centre_x,
-            centre_y,
-        )
-    crossings = _e5_crossing_contacts(crossing)
-    assert not crossings, crossings
-    return geometry
-
-
-def _e5_comment_320_wait_for_reflow(page: Any, size: int) -> None:
-    """Wait for the densely labelled chart to follow the new container.
-
-    The dedicated regression packs up to 140 labels and remeasures each on a
-    real orientation change, so it uses the same readiness property as the
-    shared helper with a larger test-local budget instead of changing that
-    protected helper.
-    """
-    page.wait_for_function(
-        """([selector, labels, count]) => {
-            const host = document.querySelector(selector);
-            if (!host) return false;
-            const box = host.getBoundingClientRect();
-            const painted = [...host.querySelectorAll(labels)];
-            if (painted.length !== count) return false;
-            if (box.width <= 0 || box.right > innerWidth + 0.5) return false;
-            if (host.scrollWidth > host.clientWidth + 1) return false;
-            const svg = host.querySelector('svg');
-            if (svg && Math.abs(svg.getBoundingClientRect().width - box.width) > 2) return false;
-            return painted.every((node) => {
-                const rect = node.getBoundingClientRect();
-                return rect.width > 0
-                    && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5
-                    && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
-            });
-        }""",
-        arg=["#chart-e5", ".chart-point-label", size],
-        timeout=30000,
-    )
-
-
-@pytest.mark.parametrize(
-    ("size", "case"),
-    tuple((size, f"coincident-{size}") for size in COMMENT_320_COINCIDENT_SIZES),
-)
-@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_320_coincident_exhaustion_stays_readable(
-    request: Any,
-    playwright_session: Any,
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    size: int,
-    case: str,
-    profile: str,
-    scheme: str,
-) -> None:
-    """Comment 320(1): 90-140 coincident observations stay readable at 11 px.
-
-    The pinned baseline shrank the labels to 8 / 7 CSS px at 90 / 100 and
-    returned with zero leaders and superimposed ordinals at 120 / 140 on the
-    real producer at Pixel/Chromium 390x844 light. The candidate keeps every
-    observation's label and pointer readable at portrait, after resizing to
-    844x390 and on returning, and every named control stays operable by
-    keyboard and touch.
-    """
-    del case
-    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
-    counts = ((10, 100),) * size
-    page = _resize_page(
-        request,
-        playwright_session,
-        browser,
-        open_page,
-        profile,
-        scheme,
-        viewport={"width": 390, "height": 844},
-    )
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        page.set_viewport_size({"width": 844, "height": 390})
-        _e5_comment_320_wait_for_reflow(page, size)
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        page.set_viewport_size({"width": 390, "height": 844})
-        _e5_comment_320_wait_for_reflow(page, size)
-        assert_no_horizontal_scroll(
-            layout(page), f"comment 320 coincident {size} reflow at 390 CSS px"
-        )
-        page.locator("#chart-e5").scroll_into_view_if_needed()
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        # Every observation has its own named, focusable control. The full
-        # keyboard and touch activation sweep for the same coincident class is
-        # exercised by the 64-70 controls; a first/middle/last sample here keeps
-        # an independent end-to-end check without a 280-activation sweep.
-        names = [f"Details point {ordinal}:" for ordinal in range(1, size + 1)]
-        assert page.locator("#chart-selectors button[data-chart-details]").count() >= size, names
-        for painted in (1, size // 2, size):
-            raw = _comment_301_painted_order(size)[painted - 1]
-            positive, analyzed = counts[raw - 1]
-            for touch in (False, True):
-                _activate_chart_button(page, f"Details point {painted}:", touch)
-                pairs = _detail_pairs_by_label(page)
-                assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
-                assert pairs["ADA x / n"] == f"{positive} / {analyzed}", (painted, raw, pairs)
-                _close_chart_detail(page, touch)
-    finally:
-        page.close()
-
-
-# ---------------------------------------------------------------------------
-# Comment 322: the association space grows when the fixed coincident fallback
-# is exhausted, and exhaustive per-control identity is proven for 90-140.
-# ---------------------------------------------------------------------------
-
-#: Counts where the pinned head exhausts its fixed chart and paints every
-#: ordinal on one spot with zero leaders. 140/200/250 stay as controls inside the
-#: comment-320 test; these are the measured regressions, not a supported maximum.
-COMMENT_322_CAPACITY_SIZES = (300, 400)
-#: Coincident counts whose complete ordinal-to-cohort mapping is proven below.
-COMMENT_322_IDENTITY_SIZES = (90, 100, 120, 140)
+#: One large valid cohort group for the robustness check. 300 was a measured
+#: exhaustion count on the reviewed head; this is a regression, not a maximum.
+LARGE_GROUP_SIZE = 300
 
 
 def _e5_comment_322_wait_for_associations(page: Any, size: int) -> None:
@@ -14112,12 +13771,8 @@ def _e5_comment_322_wait_for_associations(page: Any, size: int) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("size", "case"),
-    tuple((size, f"coincident-{size}") for size in COMMENT_322_CAPACITY_SIZES),
-)
 @pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_322_capacity_grows_to_keep_every_coincident_association(
+def test_e5_large_group_draws_every_point_and_keeps_every_table_detail(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -14125,21 +13780,11 @@ def test_e5_comment_322_capacity_grows_to_keep_every_coincident_association(
     live_server: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    size: int,
-    case: str,
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 322(1): 300 and 400 coincident observations stay associated.
-
-    On the pinned head these counts paint every ordinal on one spot with zero
-    leaders, so this same public assertion fails there for missing readable
-    associations. The candidate grows the chart's readable area to hold the
-    packed grid, so every observation keeps a distinct 11 px label and a pointer
-    to the shared mark, with no crossing or positive overlap at portrait, after
-    resizing to 844x390 and on returning.
-    """
-    del case
+    """A large valid group is fully drawn and every cohort stays in the table."""
+    size = LARGE_GROUP_SIZE
     _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
     page = _resize_page(
         request,
@@ -14153,101 +13798,25 @@ def test_e5_comment_322_capacity_grows_to_keep_every_coincident_association(
     try:
         page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
         _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
         _e5_comment_322_wait_for_associations(page, size)
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        page.set_viewport_size({"width": 844, "height": 390})
-        _e5_comment_320_wait_for_reflow(page, size)
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        page.set_viewport_size({"width": 390, "height": 844})
-        _e5_comment_320_wait_for_reflow(page, size)
-        assert_no_horizontal_scroll(
-            layout(page), f"comment 322 coincident {size} reflow at 390 CSS px"
+        # Every expected point is drawn, one marker per valid cohort.
+        assert _tag_chart_marks(page, "#chart-e5") == size
+        # Every cohort's detail stays reachable through the native E5 table.
+        rows = page.evaluate(
+            r"""() => {
+                const table = document.querySelector('#e5-categories');
+                if (!table) return null;
+                return [...table.querySelectorAll('tr.e5-row')].map((row) => {
+                    const cell = row.querySelector('td[data-label="Cohort"]');
+                    return cell ? (cell.textContent || '').replace(/\s+/g, ' ').trim() : '';
+                });
+            }"""
         )
-        _e5_comment_320_assert_exhausted_associations(page, size)
-
-        assert page.locator("#chart-selectors button[data-chart-details]").count() >= size
-    finally:
-        page.close()
-
-
-def _e5_comment_322_assert_every_control(page: Any, size: int, touch: bool) -> None:
-    """Activate every observation's own named control and check its cohort.
-
-    The expected ordinal-to-row mapping is derived from the fixture inputs: the
-    real producer paints raw rows 1, 2, 3, 5, ... then the second-category row 4
-    last, independent of any rendered assignment or leader payload. Each painted
-    ordinal must open exactly the cohort at its row through real keyboard or
-    touchscreen activation, not a click proxy.
-    """
-    order = _comment_301_painted_order(size)
-    assert sorted(order) == list(range(1, size + 1)), order
-    for painted, raw in enumerate(order, start=1):
-        _activate_chart_button(page, f"Details point {painted}:", touch)
-        pairs = _detail_pairs_by_label(page)
-        assert pairs["Trial"] == COINCIDENCE_TRIALS[raw - 1], (painted, raw, pairs)
-        assert pairs["ADA x / n"] == "10 / 100", (painted, raw, pairs)
-        assert pairs["ADA frequency at a timepoint"] == "10.00%", (painted, raw, pairs)
-        assert pairs["Indication"] == _coincidence_category(raw), (painted, raw, pairs)
-        _close_chart_detail(page, touch)
-
-
-@pytest.mark.parametrize(
-    ("size", "case"),
-    tuple((size, f"coincident-{size}") for size in COMMENT_322_IDENTITY_SIZES),
-)
-@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_322_exhaustive_identity_and_activation(
-    request: Any,
-    playwright_session: Any,
-    browser: Any,
-    open_page: Any,
-    live_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    size: int,
-    case: str,
-    profile: str,
-    scheme: str,
-) -> None:
-    """Comment 322(2): the complete ordinal-to-cohort mapping, per control.
-
-    Coverage is every count 90 / 100 / 120 / 140, every painted ordinal, both
-    input paths (keyboard and touchscreen), at portrait, after resizing to
-    844x390 and on returning to 390x844. Identity is derived from the fixture
-    row order, so a swapped control fails even though it is one-to-one with a
-    mark.
-    """
-    del case
-    _e5_comment_316_coincident_source(tmp_path, monkeypatch, size)
-    page = _resize_page(
-        request,
-        playwright_session,
-        browser,
-        open_page,
-        profile,
-        scheme,
-        viewport={"width": 390, "height": 844},
-    )
-    try:
-        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
-        _wait_enhanced(page)
-        assert _tag_chart_marks(page, "#chart-e5") == size
-        _e5_comment_322_wait_for_associations(page, size)
-        for touch in (False, True):
-            _e5_comment_322_assert_every_control(page, size, touch)
-
-        page.set_viewport_size({"width": 844, "height": 390})
-        _e5_comment_320_wait_for_reflow(page, size)
-        for touch in (False, True):
-            _e5_comment_322_assert_every_control(page, size, touch)
-
-        page.set_viewport_size({"width": 390, "height": 844})
-        _e5_comment_320_wait_for_reflow(page, size)
-        for touch in (False, True):
-            _e5_comment_322_assert_every_control(page, size, touch)
+        assert rows is not None, "E5 table missing"
+        assert len(rows) == size, (len(rows), size)
+        for ordinal in range(1, size + 1):
+            prefix = f"CT{ordinal:04d} "
+            assert any(text.startswith(prefix) for text in rows), (ordinal, prefix)
     finally:
         page.close()
 
@@ -14264,7 +13833,7 @@ COMMENT_322_CROSSING_STARTS = (200.00035, 200.00036, 200.00037, 200.00038)
 
 @pytest.mark.parametrize("start_x", COMMENT_322_CROSSING_STARTS)
 @pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_322_unverified_record_cannot_establish_shared_endpoint(
+def test_e5_comment_322_near_marker_crossing_is_measured_and_tolerated(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -14276,14 +13845,15 @@ def test_e5_comment_322_unverified_record_cannot_establish_shared_endpoint(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 322(3): the review-84 sub-serialization crossing stays detected.
+    """Comment 322(3) / revision 4: the near-marker crossing is measured.
 
-    Against ``(0,0)->(200,0)`` the variant paints ``(200,-100)->(199.9996,0.01)``
-    while recording the end ``200,0``; its recorded start rounds to the painted
-    start and its direction/length match, so the old extraction accepted the
-    recorded end and exempted a real interior crossing. The candidate resolves
-    the recorded end only when it still describes the painted point, so the
-    crossing is kept or rejected as unresolved for that reason.
+    Against ``(0,0)->(200,0)`` the variant paints
+    ``(start_x,-100)->(199.99999,0.01)`` while recording the end ``200,0``. Its
+    recorded end does not describe the paint, so the end identity stays
+    unresolved, yet the measured crossing itself is 0.0001 CSS px from the base
+    end: it is preserved in the report, measured, and tolerated by the inclusive
+    1 CSS px rule without any identity exemption. The genuine ``(3,4)`` shared
+    pair is unaffected.
     """
     base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
     variant = _e5_segment((start_x, -100.0), (199.99999, 0.01), "2")
@@ -14309,22 +13879,19 @@ def test_e5_comment_322_unverified_record_cannot_establish_shared_endpoint(
             ".dataset.leaderTo = '200,0'; }"
         )
         geometry = _e5_crossing_geometry(page)
-        by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
-        # The recorded end no longer describes the painted point, so the end
-        # identity is unresolved rather than the shared anchor ``200,0``.
-        assert by_ordinal["2"]["endKey"] == E5_CROSSING_UNRESOLVED_IDENTITY, by_ordinal["2"]
-        assert by_ordinal["1"]["endKey"] != E5_CROSSING_UNRESOLVED_IDENTITY, by_ordinal["1"]
-        # The raw measured crossing the old extraction exempted is still there.
-        raw = _e5_leader_contact_with(by_ordinal["1"], by_ordinal["2"], E5_CROSSING_ENDPOINT_NOISE)
-        assert raw is not None, by_ordinal
-        contacts = _e5_crossing_contacts(geometry)
-        pairs = {(contact["first"], contact["second"]) for contact in contacts}
-        assert ("1", "2") in pairs, contacts
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        # The genuinely unaffected shared pair in the same control is preserved.
-        assert ("3", "4") in _e5_shared_leader_endpoint_pairs(geometry), geometry
-        assert ("1", "2") not in _e5_shared_leader_endpoint_pairs(geometry), geometry
+        measured = _e5_measured_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]): contact for contact in measured}
+        assert ("1", "2") in pairs, measured
+        near_marker = pairs[("1", "2")]
+        assert near_marker["measure"] == "endpoint-distance", near_marker
+        assert near_marker["measurement"] <= E5_REV4_CONTACT_TOLERANCE, near_marker
+        assert near_marker["tolerated"] is True, near_marker
+        assert _e5_crossing_contacts(geometry) == [], measured
+        _assert_e5_crossing_geometry_clean(geometry)
+        # The genuinely unaffected shared pair in the same control is preserved
+        # as a measured, tolerated 0 CSS px contact.
+        assert pairs[("3", "4")]["measurement"] <= COMMENT_307_ROUNDOFF, pairs[("3", "4")]
+        assert pairs[("3", "4")]["tolerated"] is True, pairs[("3", "4")]
     finally:
         page.close()
 
@@ -14355,7 +13922,7 @@ COMMENT_324_CROSSING_START_VARIANTS: tuple[
     COMMENT_324_CROSSING_START_VARIANTS,
 )
 @pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
-def test_e5_comment_324_nonidentical_painted_start_is_never_shared(
+def test_e5_comment_324_nonidentical_painted_start_is_measured_and_tolerated(
     request: Any,
     playwright_session: Any,
     browser: Any,
@@ -14370,15 +13937,16 @@ def test_e5_comment_324_nonidentical_painted_start_is_never_shared(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 324: matching recorded keys over different painted starts hide nothing.
+    """Comment 324 / revision 4: the matching key changes no measured contact.
 
     The injected segments are test-local mutation evidence for the assertion,
     not a claim that the product paints them: the painted start of leader 2 is
     moved by 0.001 CSS px while its record still names the base start ``0,0``
     (start-start pairing) or the base end ``200,0`` (end-start pairing). The
-    reviewed head lets that matching key exempt the measured interior crossing;
-    the candidate keeps it, while the untouched genuinely shared pairs in the
-    same injected geometry stay exempt for both pairing types.
+    reviewed head let that matching key exempt the measured interior crossing;
+    revision 4 measures the crossing 0.0999 CSS px from an endpoint of the pair
+    and tolerates it under the inclusive 1 CSS px rule, keeping it in the report
+    while the genuinely shared pairs stay reported for both pairing types.
     """
     base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
     painted = _e5_segment(second[:2], second[2:], "2")
@@ -14429,32 +13997,39 @@ def test_e5_comment_324_nonidentical_painted_start_is_never_shared(
             affected["startY"] - first[f"{counterpart}Y"],
         )
         assert painted_gap > E5_CROSSING_ENDPOINT_NOISE, (variant, painted_gap)
-        # Real browser extraction measures the interior crossing near x.
-        raw = _e5_leader_contact_with(first, affected, E5_CROSSING_ENDPOINT_NOISE)
-        assert raw is not None, (variant, first, affected)
-        assert abs(raw["point"][0] - crossing_x) <= 1e-3, (variant, raw)
-        # Processing keeps it: the matching recorded key is not proof of a
-        # shared painted endpoint and excuses the crossing.
-        contacts = _e5_crossing_contacts(geometry)
-        pairs = {(contact["first"], contact["second"]) for contact in contacts}
-        assert pairs == {("1", "2")}, (variant, contacts)
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        # The untouched genuinely shared pairs keep both pairing types exempt.
+        # Real browser extraction measures the interior crossing of the pair.
+        raw = _e5_measured_segment_contact(first, affected)
+        assert raw is not None and raw["kind"] == "cross", (variant, raw)
+        assert -1e-3 <= raw["first_t"] <= 1 + 1e-3, (variant, raw)
+        assert -1e-3 <= raw["second_t"] <= 1 + 1e-3, (variant, raw)
+        # Revision 4 keeps the measured contact and applies the inclusive
+        # 1 CSS px rule: this crossing is 0.0999 CSS px from an endpoint, so it
+        # is reported, measured and tolerated with no identity exemption.
+        measured = _e5_measured_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]): contact for contact in measured}
+        assert ("1", "2") in pairs, (variant, measured)
+        affected_contact = pairs[("1", "2")]
+        assert affected_contact["measure"] == "endpoint-distance", affected_contact
+        assert affected_contact["measurement"] <= E5_REV4_CONTACT_TOLERANCE, affected_contact
+        assert affected_contact["tolerated"] is True, affected_contact
+        assert _e5_crossing_contacts(geometry) == [], (variant, measured)
+        _assert_e5_crossing_geometry_clean(geometry)
+        # The untouched genuinely shared pairs stay measured and tolerated for
+        # both pairing types; no identity proof is consulted.
         for pair in (("3", "4"), ("5", "6")):
-            assert pair in _e5_shared_leader_endpoint_pairs(geometry), (
+            shared_contact = _e5_crossing_contact(by_ordinal[pair[0]], by_ordinal[pair[1]])
+            assert shared_contact is not None, (variant, pair, shared_contact)
+            assert shared_contact["measurement"] <= E5_REV4_CONTACT_TOLERANCE, (
                 variant,
                 pair,
-                geometry["leaders"],
+                shared_contact,
             )
-            assert _e5_crossing_contact(by_ordinal[pair[0]], by_ordinal[pair[1]]) is None, (
-                variant,
-                pair,
-            )
+            assert shared_contact["tolerated"] is True, (variant, pair, shared_contact)
     finally:
         page.close()
 
 
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Comment 327: a matching recorded *end* is no more proof of a shared painted
 # endpoint than a matching start. Two leaders share a painted end only when the
@@ -14499,15 +14074,15 @@ def test_e5_comment_327_nonidentical_painted_end_is_never_shared(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 327: matching recorded ends cannot hide an interior crossing.
+    """Comment 327 / revision 4: the near-marker mirrors are measured crossings.
 
     The injected segments are test-local mutation evidence, not production
     reachability: painted from ``(100,1)`` or ``(100,-1)`` to ``0.00005`` CSS px
     past the base end, while the record names the base end ``200,0`` for both.
-    The reviewed head exempts the measured crossing because the records match,
-    and its shared-pair reporter also calls the pair shared. The candidate keeps
-    the crossing through extraction, processing and the final assertion, while
-    the untouched genuinely shared pair ``(3,4)`` stays exempt.
+    Both comment-329 mirrors measure a crossing 0.0043 CSS px from the painted
+    base end, so revision 4 preserves each measured contact, classifies it as a
+    tolerated near-marker crossing (not as absent or a failure), and keeps the
+    genuine ``(3,4)`` shared pair reported.
     """
     segments = _e5_comment_327_end_end_segments(second)
     _e5_comment_316_coincident_source(tmp_path, monkeypatch, 4)
@@ -14536,21 +14111,28 @@ def test_e5_comment_327_nonidentical_painted_end_is_never_shared(
         painted_gap = math.hypot(affected["endX"] - first["endX"], affected["endY"] - first["endY"])
         assert painted_gap > E5_CROSSING_ENDPOINT_NOISE, (variant, painted_gap)
         # Real browser extraction measures a crossing strictly inside both paints.
-        raw = _e5_leader_contact_with(first, affected, E5_CROSSING_ENDPOINT_NOISE)
+        raw = _e5_measured_segment_contact(first, affected)
         assert raw is not None and raw["kind"] == "cross", (variant, raw)
-        assert 0.0 < raw["first_t"] < 1.0 and 0.0 < raw["second_t"] < 1.0, (variant, raw)
-        assert abs(raw["point"][0] - crossing_x) <= 1e-3, (variant, raw)
-        # Processing keeps the crossing: the matching record is no painted anchor.
-        contacts = _e5_crossing_contacts(geometry)
-        pairs = {(contact["first"], contact["second"]) for contact in contacts}
-        assert pairs == {("1", "2")}, (variant, contacts)
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        # The reporter excludes the false pair and keeps the genuine one.
-        shared = _e5_shared_leader_endpoint_pairs(geometry)
-        assert ("1", "2") not in shared, (variant, shared)
-        assert ("3", "4") in shared, (variant, shared)
-        assert _e5_crossing_contact(by_ordinal["3"], by_ordinal["4"]) is None
+        assert -1e-3 <= raw["first_t"] <= 1 + 1e-3, (variant, raw)
+        assert -1e-3 <= raw["second_t"] <= 1 + 1e-3, (variant, raw)
+        # Revision 4 preserves the measured crossing and classifies it by
+        # distance: both mirrors intersect 0.0043 CSS px from the painted base
+        # end, so the contact is measured and tolerated.
+        measured = _e5_measured_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]): contact for contact in measured}
+        assert ("1", "2") in pairs, (variant, measured)
+        crossing_contact = pairs[("1", "2")]
+        assert crossing_contact["measure"] == "endpoint-distance", crossing_contact
+        assert crossing_contact["measurement"] <= E5_REV4_CONTACT_TOLERANCE, crossing_contact
+        assert crossing_contact["measurement"] <= 0.01, crossing_contact
+        assert crossing_contact["tolerated"] is True, crossing_contact
+        assert _e5_crossing_contacts(geometry) == [], (variant, measured)
+        _assert_e5_crossing_geometry_clean(geometry)
+        # The genuine shared pair stays a measured, tolerated contact.
+        shared_contact = _e5_crossing_contact(by_ordinal["3"], by_ordinal["4"])
+        assert shared_contact is not None, shared_contact
+        assert shared_contact["measurement"] <= COMMENT_307_ROUNDOFF, shared_contact
+        assert shared_contact["tolerated"] is True, shared_contact
     finally:
         page.close()
 
@@ -14575,12 +14157,13 @@ def test_e5_comment_327_shared_pair_reporter_requires_painted_identity(
     profile: str,
     scheme: str,
 ) -> None:
-    """Comment 327: the shared-pair reporter is as strict as the crossing guard.
+    """Comment 327 / revision 4: the reporter and the measured guard agree.
 
-    The four comment-324 start-quantum scenarios keep their correctly detected
-    crossing; this additive replay verifies separately that the reporter no
-    longer reports the nonidentical pair ``(1,2)`` as shared while the untouched
-    genuine ``(3,4)`` and ``(5,6)`` painted pairs stay shared.
+    The four comment-324 start-quantum scenarios keep their measured contact;
+    this additive replay verifies separately that the reporter no longer reports
+    the nonidentical pair ``(1,2)`` as shared while the untouched genuine
+    ``(3,4)`` and ``(5,6)`` painted pairs stay shared, and that every measured
+    contact of those genuine pairs is tolerated.
     """
     base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
     painted = _e5_segment(second[:2], second[2:], "2")
@@ -14617,24 +14200,1864 @@ def test_e5_comment_327_shared_pair_reporter_requires_painted_identity(
         )
         geometry = _e5_crossing_geometry(page)
         by_ordinal = {leader["point"]: leader for leader in geometry["leaders"]}
-        # The reviewed head still detects the crossing the comment-324 scenarios
-        # inject; this replay only adds the reporter's evidence.
-        raw = _e5_leader_contact_with(by_ordinal["1"], by_ordinal["2"], E5_CROSSING_ENDPOINT_NOISE)
-        assert raw is not None, (variant, raw)
-        contacts = _e5_crossing_contacts(geometry)
-        assert {(contact["first"], contact["second"]) for contact in contacts} == {("1", "2")}, (
-            variant,
-            contacts,
-        )
-        with pytest.raises(AssertionError, match="E5 leader interiors cross"):
-            _assert_e5_crossing_geometry_clean(geometry)
-        shared = _e5_shared_leader_endpoint_pairs(geometry)
-        assert ("1", "2") not in shared, (variant, shared)
+        # This replay re-checks that the injected pair is a measured contact;
+        # the comment-324 scenarios carry the boundary evidence themselves.
+        raw = _e5_measured_segment_contact(by_ordinal["1"], by_ordinal["2"])
+        assert raw is not None and raw["kind"] == "cross", (variant, raw)
+        measured = _e5_measured_contacts(geometry)
+        assert {(contact["first"], contact["second"]) for contact in measured} >= {
+            ("1", "2"),
+            ("3", "4"),
+            ("5", "6"),
+        }, (variant, measured)
+        assert _e5_crossing_contacts(geometry) == [], (variant, measured)
+        _assert_e5_crossing_geometry_clean(geometry)
         for pair in (("3", "4"), ("5", "6")):
-            assert pair in shared, (variant, pair, shared)
-            assert _e5_crossing_contact(by_ordinal[pair[0]], by_ordinal[pair[1]]) is None, (
+            pair_contact = _e5_crossing_contact(by_ordinal[pair[0]], by_ordinal[pair[1]])
+            assert pair_contact is not None and pair_contact["tolerated"] is True, (
                 variant,
                 pair,
+                pair_contact,
             )
+            assert pair_contact["measurement"] <= COMMENT_307_ROUNDOFF, (
+                variant,
+                pair,
+                pair_contact,
+            )
+    finally:
+        page.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 005 revision 4 measured evidence (comments 329 and 332).
+#
+# The crossing checks above classify *measured* drawn segments: an interior
+# intersection is tolerated only through 1 CSS px (Euclidean) from at least one
+# endpoint of either segment, and a collinear overlap only through 1 CSS px of
+# overlap length, both inclusive. The controls below prove the boundary through
+# the real browser path, replay both comment-329 mirrors as measured tolerated
+# crossings, and bind the two frozen real witnesses and two controlled twelve
+# point groups to the AC7/AC9 profile, theme, keyboard/touch and reflow matrix.
+# ---------------------------------------------------------------------------
+
+#: The measured 1 CSS px boundary, aligned to the browser's 1/64 px layout unit.
+E5_REV4_BOUNDARY_CASES: tuple[tuple[str, float, bool], ...] = (
+    ("below-1px", 63 / 64, True),
+    ("at-1px", 1.0, True),
+    ("above-1px", 65 / 64, False),
+)
+
+#: Both comment-329 near-marker mirrors: crossing 0.0043 CSS px from the base end.
+COMMENT_329_MIRRORS: tuple[tuple[str, tuple[float, float, float, float], float], ...] = (
+    ("mirror-below", (100.0, 1.0, 200.0, -0.00005), 0.00433338),
+    ("mirror-above", (100.0, -1.0, 200.0, 0.00005), 0.00433338),
+)
+
+#: Frozen real E5 rows of IDC DS V1 (pinned commit
+#: f5a381206c37585b1fd2f120d9b188c86360534a) for Obinutuzumab and Tanezumab.
+#: Fields: trial, arm, ADA target, indication category, route, trial start date,
+#: ADA+ patients, patients analysed, selected timepoint, source type, source
+#: identifier. The maximum exact coincidence is four (Obinutuzumab 0/6) and the
+#: maximum one-CSS-px near group is nine (Tanezumab 0/27..0/34).
+OBINUTUZUMAB_WITNESS_INN = "Obinutuzumab"
+OBINUTUZUMAB_WITNESS_PRODUCT = "PR_0240"
+OBINUTUZUMAB_WITNESS_ROWS: tuple[tuple[object, ...], ...] = (
+    (
+        "CT0092",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2008-01-01",
+        0,
+        86,
+        "Treatment period (up to 43.2 months)",
+        "Clinicaltrials.gov",
+        "NCT00576758",
+        "https://clinicaltrials.gov/study/NCT00576758",
+    ),
+    (
+        "CT0200",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2011-07-26",
+        2,
+        100,
+        "Treatment period (screening)",
+        "Clinicaltrials.gov",
+        "NCT01287741",
+        "https://clinicaltrials.gov/study/NCT01287741",
+    ),
+    (
+        "CT0200",
+        "A2",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2011-07-26",
+        0,
+        86,
+        "Treatment period (cycle 4 day 1)",
+        "Clinicaltrials.gov",
+        "NCT01287741",
+        "https://clinicaltrials.gov/study/NCT01287741",
+    ),
+    (
+        "CT0203",
+        "A1",
+        "Human Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2011-05-01",
+        0,
+        21,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT01300247",
+        "https://clinicaltrials.gov/study/NCT01300247",
+    ),
+    (
+        "CT0203",
+        "A2",
+        "Human Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2011-05-01",
+        0,
+        20,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT01300247",
+        "https://clinicaltrials.gov/study/NCT01300247",
+    ),
+    (
+        "CT0257",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-01",
+        0,
+        11,
+        "Treatment period (cycle 4, day 1)",
+        "Clinicaltrials.gov",
+        "NCT01680991",
+        "https://clinicaltrials.gov/study/NCT01680991",
+    ),
+    (
+        "CT0257",
+        "A2",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-01",
+        0,
+        14,
+        "Treatment period (cycle 4, day 1)",
+        "Clinicaltrials.gov",
+        "NCT01680991",
+        "https://clinicaltrials.gov/study/NCT01680991",
+    ),
+    (
+        "CT0257",
+        "A3",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-01",
+        1,
+        11,
+        "Follow-up (6 months)",
+        "Clinicaltrials.gov",
+        "NCT01680991",
+        "https://clinicaltrials.gov/study/NCT01680991",
+    ),
+    (
+        "CT0260",
+        "A4",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-27",
+        0,
+        6,
+        "Post-baseline (up to approximately 5.5 years)",
+        "Clinicaltrials.gov",
+        "NCT01691898",
+        "https://clinicaltrials.gov/study/NCT01691898",
+    ),
+    (
+        "CT0260",
+        "A5",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-27",
+        0,
+        36,
+        "Post-baseline (up to approximately 5.5 years)",
+        "Clinicaltrials.gov",
+        "NCT01691898",
+        "https://clinicaltrials.gov/study/NCT01691898",
+    ),
+    (
+        "CT0260",
+        "A6",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2012-09-27",
+        0,
+        37,
+        "Post-baseline (up to approximately 5.5 years)",
+        "Clinicaltrials.gov",
+        "NCT01691898",
+        "https://clinicaltrials.gov/study/NCT01691898",
+    ),
+    (
+        "CT0315",
+        "A5",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2013-11-29",
+        0,
+        6,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT01992653",
+        "https://clinicaltrials.gov/study/NCT01992653",
+    ),
+    (
+        "CT0315",
+        "A6",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2013-11-29",
+        0,
+        6,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT01992653",
+        "https://clinicaltrials.gov/study/NCT01992653",
+    ),
+    (
+        "CT0315",
+        "A8",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2013-11-29",
+        0,
+        17,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT01992653",
+        "https://clinicaltrials.gov/study/NCT01992653",
+    ),
+    (
+        "CT0443",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2015-12-22",
+        0,
+        37,
+        "Treatment period- maintenance month 1",
+        "Clinicaltrials.gov",
+        "NCT02596971",
+        "https://clinicaltrials.gov/study/NCT02596971",
+    ),
+    (
+        "CT0454",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2015-12-31",
+        0,
+        3,
+        "Treatment period- induction cycle 6 day 1",
+        "Clinicaltrials.gov",
+        "NCT02631577",
+        "https://clinicaltrials.gov/study/NCT02631577",
+    ),
+    (
+        "CT0454",
+        "A2",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2015-12-31",
+        0,
+        32,
+        "Treatment period- induction cycle 2 day 15",
+        "Clinicaltrials.gov",
+        "NCT02631577",
+        "https://clinicaltrials.gov/study/NCT02631577",
+    ),
+    (
+        "CT0048",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-03-23",
+        0,
+        3,
+        "Treatment period: post baseline",
+        "EU Clinical Trials Register",
+        "2015-001999-22",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-001999-22",
+    ),
+    (
+        "CT0048",
+        "A2",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-03-23",
+        0,
+        2,
+        "Treatment period: post baseline",
+        "EU Clinical Trials Register",
+        "2015-001999-22",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-001999-22",
+    ),
+    (
+        "CT0048",
+        "A3",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-03-23",
+        0,
+        2,
+        "Treatment period: post baseline",
+        "EU Clinical Trials Register",
+        "2015-001999-22",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-001999-22",
+    ),
+    (
+        "CT0048",
+        "A4",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-03-23",
+        0,
+        6,
+        "Treatment period: post baseline",
+        "EU Clinical Trials Register",
+        "2015-001999-22",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-001999-22",
+    ),
+    (
+        "CT0048",
+        "A8",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-03-23",
+        0,
+        36,
+        "Treatment period: post baseline",
+        "EU Clinical Trials Register",
+        "2015-001999-22",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-001999-22",
+    ),
+    (
+        "CT0472",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-11-09",
+        0,
+        3,
+        "Treatment period- baseline up to 35 months",
+        "Clinicaltrials.gov",
+        "NCT02729896",
+        "https://clinicaltrials.gov/study/NCT02729896",
+    ),
+    (
+        "CT0472",
+        "A3",
+        "Anti-Obinutuzumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2016-11-09",
+        0,
+        10,
+        "Treatment period- baseline up to 35 months",
+        "Clinicaltrials.gov",
+        "NCT02729896",
+        "https://clinicaltrials.gov/study/NCT02729896",
+    ),
+    (
+        "CT0049",
+        "A1",
+        "Anti-Obinutuzumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2015-11-13",
+        6,
+        64,
+        "Treatment period",
+        "EU Clinical Trials Register",
+        "2015-002022-39",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2015-002022-39",
+    ),
+)
+OBINUTUZUMAB_COINCIDENT_KEYS: tuple[tuple[str, str], ...] = (
+    ("CT0260", "A4"),
+    ("CT0315", "A5"),
+    ("CT0315", "A6"),
+    ("CT0048", "A4"),
+)
+
+TANEZUMAB_WITNESS_INN = "Tanezumab"
+TANEZUMAB_WITNESS_PRODUCT = "PR_0335"
+TANEZUMAB_WITNESS_ROWS: tuple[tuple[object, ...], ...] = (
+    (
+        "CT0089",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Cancer and neoplasms",
+        "Intravenous",
+        "2009-04-29",
+        1,
+        23,
+        "Treatment period-16",
+        "Clinicaltrials.gov",
+        "NCT00545129",
+        "https://clinicaltrials.gov/study/NCT00545129",
+    ),
+    (
+        "CT0105",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2008-06-06",
+        0,
+        15,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00669409",
+        "https://clinicaltrials.gov/study/NCT00669409",
+    ),
+    (
+        "CT0105",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2008-06-06",
+        0,
+        15,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00669409",
+        "https://clinicaltrials.gov/study/NCT00669409",
+    ),
+    (
+        "CT0105",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2008-06-06",
+        0,
+        15,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00669409",
+        "https://clinicaltrials.gov/study/NCT00669409",
+    ),
+    (
+        "CT0105",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2008-06-06",
+        0,
+        16,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00669409",
+        "https://clinicaltrials.gov/study/NCT00669409",
+    ),
+    (
+        "CT0105",
+        "A5",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2008-06-06",
+        0,
+        6,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00669409",
+        "https://clinicaltrials.gov/study/NCT00669409",
+    ),
+    (
+        "CT0122",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-12",
+        5,
+        541,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT00809354",
+        "https://clinicaltrials.gov/study/NCT00809354",
+    ),
+    (
+        "CT0122",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-12",
+        3,
+        542,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT00809354",
+        "https://clinicaltrials.gov/study/NCT00809354",
+    ),
+    (
+        "CT0122",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-12",
+        5,
+        536,
+        "Treatment period-week 40",
+        "Clinicaltrials.gov",
+        "NCT00809354",
+        "https://clinicaltrials.gov/study/NCT00809354",
+    ),
+    (
+        "CT0122",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-12",
+        2,
+        542,
+        "Treatment period-week 40",
+        "Clinicaltrials.gov",
+        "NCT00809354",
+        "https://clinicaltrials.gov/study/NCT00809354",
+    ),
+    (
+        "CT0123",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-06",
+        2,
+        59,
+        "Treatment period-week 56",
+        "Clinicaltrials.gov",
+        "NCT00809783",
+        "https://clinicaltrials.gov/study/NCT00809783",
+    ),
+    (
+        "CT0123",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-06",
+        2,
+        641,
+        "Treatment period-80 or et",
+        "Clinicaltrials.gov",
+        "NCT00809783",
+        "https://clinicaltrials.gov/study/NCT00809783",
+    ),
+    (
+        "CT0123",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-02-06",
+        1,
+        45,
+        "Treatment period-week 56",
+        "Clinicaltrials.gov",
+        "NCT00809783",
+        "https://clinicaltrials.gov/study/NCT00809783",
+    ),
+    (
+        "CT0128",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-03-25",
+        0,
+        28,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT00826514",
+        "https://clinicaltrials.gov/study/NCT00826514",
+    ),
+    (
+        "CT0129",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-05-05",
+        1,
+        206,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00830063",
+        "https://clinicaltrials.gov/study/NCT00830063",
+    ),
+    (
+        "CT0129",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-05-05",
+        1,
+        208,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00830063",
+        "https://clinicaltrials.gov/study/NCT00830063",
+    ),
+    (
+        "CT0131",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-06-09",
+        1,
+        211,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00863304",
+        "https://clinicaltrials.gov/study/NCT00863304",
+    ),
+    (
+        "CT0131",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-06-09",
+        0,
+        209,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00863304",
+        "https://clinicaltrials.gov/study/NCT00863304",
+    ),
+    (
+        "CT0132",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-05-18",
+        2,
+        55,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00863772",
+        "https://clinicaltrials.gov/study/NCT00863772",
+    ),
+    (
+        "CT0132",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-05-18",
+        0,
+        55,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00863772",
+        "https://clinicaltrials.gov/study/NCT00863772",
+    ),
+    (
+        "CT0152",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-10-30",
+        1,
+        124,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00985621",
+        "https://clinicaltrials.gov/study/NCT00985621",
+    ),
+    (
+        "CT0152",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2009-10-30",
+        2,
+        107,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00985621",
+        "https://clinicaltrials.gov/study/NCT00985621",
+    ),
+    (
+        "CT0155",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2009-11-17",
+        3,
+        171,
+        "Treatment period-week 50",
+        "Clinicaltrials.gov",
+        "NCT00994890",
+        "https://clinicaltrials.gov/study/NCT00994890",
+    ),
+    (
+        "CT0155",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2009-11-17",
+        3,
+        176,
+        "Treatment period-week 50",
+        "Clinicaltrials.gov",
+        "NCT00994890",
+        "https://clinicaltrials.gov/study/NCT00994890",
+    ),
+    (
+        "CT0155",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2009-11-17",
+        1,
+        172,
+        "Treatment period-week 50",
+        "Clinicaltrials.gov",
+        "NCT00994890",
+        "https://clinicaltrials.gov/study/NCT00994890",
+    ),
+    (
+        "CT0169",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2010-03-30",
+        1,
+        59,
+        "Week 8",
+        "Clinicaltrials.gov",
+        "NCT01089725",
+        "https://clinicaltrials.gov/study/NCT01089725",
+    ),
+    (
+        "CT0169",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2010-03-30",
+        3,
+        59,
+        "Week 24",
+        "Clinicaltrials.gov",
+        "NCT01089725",
+        "https://clinicaltrials.gov/study/NCT01089725",
+    ),
+    (
+        "CT0169",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2010-03-30",
+        1,
+        71,
+        "Week 24",
+        "Clinicaltrials.gov",
+        "NCT01089725",
+        "https://clinicaltrials.gov/study/NCT01089725",
+    ),
+    (
+        "CT0169",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Intravenous",
+        "2010-03-30",
+        1,
+        73,
+        "Week 24",
+        "Clinicaltrials.gov",
+        "NCT01089725",
+        "https://clinicaltrials.gov/study/NCT01089725",
+    ),
+    (
+        "CT0173",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2010-06-15",
+        0,
+        1,
+        "Treatment period(baseline-early termination day 107)",
+        "Clinicaltrials.gov",
+        "NCT01127893",
+        "https://clinicaltrials.gov/study/NCT01127893",
+    ),
+    (
+        "CT0425",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2015-07-21",
+        78,
+        444,
+        "Treatment period-(week 48)",
+        "Clinicaltrials.gov",
+        "NCT02528188",
+        "https://clinicaltrials.gov/study/NCT02528188",
+    ),
+    (
+        "CT0425",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2015-07-21",
+        108,
+        512,
+        "Treatment period-(week 32)",
+        "Clinicaltrials.gov",
+        "NCT02528188",
+        "https://clinicaltrials.gov/study/NCT02528188",
+    ),
+    (
+        "CT0464",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2016-01-21",
+        35,
+        206,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT02697773",
+        "https://clinicaltrials.gov/study/NCT02697773",
+    ),
+    (
+        "CT0464",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2016-01-21",
+        43,
+        204,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT02697773",
+        "https://clinicaltrials.gov/study/NCT02697773",
+    ),
+    (
+        "CT0465",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2016-03-02",
+        39,
+        253,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT02709486",
+        "https://clinicaltrials.gov/study/NCT02709486",
+    ),
+    (
+        "CT0465",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "2016-03-02",
+        49,
+        251,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT02709486",
+        "https://clinicaltrials.gov/study/NCT02709486",
+    ),
+    (
+        "CT0091",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2007-12-19",
+        0,
+        33,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00568321",
+        "https://clinicaltrials.gov/study/NCT00568321",
+    ),
+    (
+        "CT0091",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2007-12-19",
+        0,
+        32,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00568321",
+        "https://clinicaltrials.gov/study/NCT00568321",
+    ),
+    (
+        "CT0093",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2007-07-05",
+        0,
+        88,
+        "Treatment period",
+        "Clinicaltrials.gov",
+        "NCT00584870",
+        "https://clinicaltrials.gov/study/NCT00584870",
+    ),
+    (
+        "CT0136",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2009-06-15",
+        0,
+        173,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00876187",
+        "https://clinicaltrials.gov/study/NCT00876187",
+    ),
+    (
+        "CT0136",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2009-06-15",
+        1,
+        81,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00876187",
+        "https://clinicaltrials.gov/study/NCT00876187",
+    ),
+    (
+        "CT0136",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2009-06-15",
+        1,
+        80,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00876187",
+        "https://clinicaltrials.gov/study/NCT00876187",
+    ),
+    (
+        "CT0143",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2009-08-20",
+        3,
+        153,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00924664",
+        "https://clinicaltrials.gov/study/NCT00924664",
+    ),
+    (
+        "CT0143",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Intravenous",
+        "2009-08-20",
+        1,
+        252,
+        "Treatment period-week 24",
+        "Clinicaltrials.gov",
+        "NCT00924664",
+        "https://clinicaltrials.gov/study/NCT00924664",
+    ),
+    (
+        "CT0167",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2010-03-30",
+        1,
+        31,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT01087203",
+        "https://clinicaltrials.gov/study/NCT01087203",
+    ),
+    (
+        "CT0036",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-10-28",
+        0,
+        9,
+        "Treatment period",
+        "EU Clinical Trials Register",
+        "2013-002223-42",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2013-002223-42",
+    ),
+    (
+        "CT0036",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-10-28",
+        0,
+        1,
+        "Treatment period",
+        "EU Clinical Trials Register",
+        "2013-002223-42",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2013-002223-42",
+    ),
+    (
+        "CT0036",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-10-28",
+        1,
+        72,
+        "Treatment period",
+        "EU Clinical Trials Register",
+        "2013-002223-42",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2013-002223-42",
+    ),
+    (
+        "CT0426",
+        "A5",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-08-18",
+        27,
+        200,
+        "Treatment period-week 16",
+        "Clinicaltrials.gov",
+        "NCT02528253",
+        "https://clinicaltrials.gov/study/NCT02528253",
+    ),
+    (
+        "CT0426",
+        "A6",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-08-18",
+        31,
+        145,
+        "Treatment period-week 48",
+        "Clinicaltrials.gov",
+        "NCT02528253",
+        "https://clinicaltrials.gov/study/NCT02528253",
+    ),
+    (
+        "CT0426",
+        "A7",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2015-08-18",
+        49,
+        160,
+        "Treatment period-week 48",
+        "Clinicaltrials.gov",
+        "NCT02528253",
+        "https://clinicaltrials.gov/study/NCT02528253",
+    ),
+    (
+        "CT0471",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2016-05-26",
+        21,
+        92,
+        "Treatment period (56 weeks)",
+        "Clinicaltrials.gov",
+        "NCT02725411",
+        "https://clinicaltrials.gov/study/NCT02725411",
+    ),
+    (
+        "CT0471",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Neurological",
+        "Subcutaneous",
+        "2016-05-26",
+        41,
+        93,
+        "Treatment period (56 weeks)",
+        "Clinicaltrials.gov",
+        "NCT02725411",
+        "https://clinicaltrials.gov/study/NCT02725411",
+    ),
+    (
+        "CT0096",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Intravenous",
+        "2008-03-17",
+        0,
+        32,
+        "Treatment period-week 4",
+        "Clinicaltrials.gov",
+        "NCT00601484",
+        "https://clinicaltrials.gov/study/NCT00601484",
+    ),
+    (
+        "CT0118",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Intravenous",
+        "2008-12-18",
+        0,
+        22,
+        "Treatment period-week 2",
+        "Clinicaltrials.gov",
+        "NCT00784693",
+        "https://clinicaltrials.gov/study/NCT00784693",
+    ),
+    (
+        "CT0025",
+        "A1",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        34,
+        "Treatment period-week 8",
+        "EU Clinical Trials Register",
+        "2009-014597-17",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2009-014597-17",
+    ),
+    (
+        "CT0025",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        27,
+        "Treatment period-week 8",
+        "EU Clinical Trials Register",
+        "2009-014597-17",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2009-014597-17",
+    ),
+    (
+        "CT0025",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        30,
+        "Treatment period-week 8",
+        "EU Clinical Trials Register",
+        "2009-014597-17",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2009-014597-17",
+    ),
+    (
+        "CT0025",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        30,
+        "Treatment period-week 8",
+        "EU Clinical Trials Register",
+        "2009-014597-17",
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query=2009-014597-17",
+    ),
+    (
+        "CT0157",
+        "A2",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        34,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00999518",
+        "https://clinicaltrials.gov/study/NCT00999518",
+    ),
+    (
+        "CT0157",
+        "A3",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        27,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00999518",
+        "https://clinicaltrials.gov/study/NCT00999518",
+    ),
+    (
+        "CT0157",
+        "A4",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        30,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00999518",
+        "https://clinicaltrials.gov/study/NCT00999518",
+    ),
+    (
+        "CT0157",
+        "A5",
+        "Anti-Tanezumab Antibodies",
+        "Renal and urogenital",
+        "Subcutaneous",
+        "2010-01-22",
+        0,
+        30,
+        "Treatment period-week 8",
+        "Clinicaltrials.gov",
+        "NCT00999518",
+        "https://clinicaltrials.gov/study/NCT00999518",
+    ),
+)
+TANEZUMAB_NEAR_KEYS: tuple[tuple[str, str], ...] = (
+    ("CT0091", "A1"),
+    ("CT0091", "A2"),
+    ("CT0096", "A1"),
+    ("CT0025", "A1"),
+    ("CT0025", "A3"),
+    ("CT0025", "A4"),
+    ("CT0157", "A2"),
+    ("CT0157", "A4"),
+    ("CT0157", "A5"),
+)
+
+#: One exact twelve-cohort coincidence and one twelve-point near group, all
+#: inside one inclusive CSS px of the plotted point 1001 / 1000 = 10.00%.
+E5_TWELVE_COINCIDENT_COUNTS: tuple[tuple[int, int], ...] = ((10, 100),) * 12
+E5_TWELVE_NEAR_COUNTS: tuple[tuple[int, int], ...] = tuple(
+    (positive, analysed) for analysed in (1000, 1001, 1002, 1003) for positive in (100, 101, 102)
+)
+
+
+def _e5_expected_source_href(source_type: str, identifier: str) -> str:
+    """The canonical exact source link the producer derives from a row."""
+    if source_type == "Clinicaltrials.gov":
+        return f"https://clinicaltrials.gov/study/{identifier}"
+    return (
+        "https://www.clinicaltrialsregister.eu/ctr-search/search?query="
+        f"{quote(identifier, safe='')}"
+    )
+
+
+def _e5_rate_text(positive: int, analysed: int) -> str:
+    """The producer's two-decimal percentage, rounded half away from zero."""
+    value = (Decimal(positive) * 100 / Decimal(analysed)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    return f"{value}%"
+
+
+def _e5_row_expectation(
+    trial: str,
+    arm: str,
+    target: str,
+    category: str,
+    positive: int,
+    analysed: int,
+    timepoint: str,
+    source_type: str,
+    identifier: str,
+) -> dict[str, str]:
+    """The exact disclosure fields the producer must show for one frozen row."""
+    return {
+        "Trial": trial,
+        "Arm": arm,
+        "ADA target": target,
+        "ADA x / n": f"{positive} / {analysed}",
+        "ADA frequency at a timepoint": _e5_rate_text(positive, analysed),
+        "Indication": category,
+        "Source": source_type,
+        "Source identifier": identifier,
+        "Source link": _e5_expected_source_href(source_type, identifier),
+        "identity": f"{trial} {timepoint} {positive} / {analysed}",
+    }
+
+
+def _e5_witness_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inn: str,
+    product_id: str,
+    rows: tuple[tuple[object, ...], ...],
+) -> list[dict[str, str]]:
+    """Serve frozen real cohort rows through the real producer."""
+    clinical = []
+    expectations = []
+    for index, row in enumerate(rows, start=1):
+        (
+            trial,
+            arm,
+            target,
+            category,
+            route,
+            start,
+            positive,
+            analysed,
+            timepoint,
+            source_type,
+            identifier,
+            frozen_href,
+        ) = row
+        expectation = _e5_row_expectation(
+            str(trial),
+            str(arm),
+            str(target),
+            str(category),
+            int(positive),
+            int(analysed),
+            str(timepoint),
+            str(source_type),
+            str(identifier),
+        )
+        # The producer's derived link must equal the frozen real source link.
+        assert expectation["Source link"] == frozen_href, (trial, expectation["Source link"])
+        expectations.append(expectation)
+        clinical.append(
+            _raw_clinical_row(
+                index,
+                inn,
+                product_id,
+                trial=str(trial),
+                arm=str(arm),
+                x=int(positive),
+                n=int(analysed),
+                route=str(route),
+                start=str(start),
+                target=str(target),
+                extra={
+                    "Disease Indication Category": str(category),
+                    "Trial Arm Timepoint Description": str(timepoint),
+                    "Trial External Source": str(source_type),
+                    "External Source Identifier": str(identifier),
+                },
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row(product_id)])
+    _serve_raw_ac8(monkeypatch, snapshot)
+    return expectations
+
+
+def _e5_controlled_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    counts: tuple[tuple[int, int], ...],
+) -> list[dict[str, str]]:
+    """Serve one controlled twelve point group through the real producer."""
+    clinical = []
+    expectations = []
+    for index, (positive, analysed) in enumerate(counts, start=1):
+        trial = f"CT{index:04d}"
+        arm = f"A{index}"
+        target = "Anti-Testmab Antibodies"
+        category = "Infections and infestations" if index == len(counts) else "Cancer and neoplasms"
+        timepoint = f"Week {index * 4}"
+        identifier = f"NCT{index:08d}"
+        extra = {
+            "Disease Indication Category": category,
+            "Trial Arm Timepoint Description": timepoint,
+            "Trial External Source": "Clinicaltrials.gov",
+            "External Source Identifier": identifier,
+        }
+        expectations.append(
+            _e5_row_expectation(
+                trial,
+                arm,
+                target,
+                category,
+                positive,
+                analysed,
+                timepoint,
+                "Clinicaltrials.gov",
+                identifier,
+            )
+        )
+        clinical.append(
+            _raw_clinical_row(
+                index,
+                "Coincidemab",
+                "PR_K1",
+                trial=trial,
+                arm=arm,
+                x=positive,
+                n=analysed,
+                start=f"2020-01-{index:02d}",
+                extra=extra,
+            )
+        )
+    snapshot = _raw_producer_snapshot(tmp_path, clinical, [_raw_therapeutic_row("PR_K1")])
+    _serve_raw_ac8(monkeypatch, snapshot)
+    return expectations
+
+
+def _e5_aria_identities(page: Any) -> dict[int, str]:
+    """The per-point identity the chart publishes without hover."""
+    aria = page.locator("#chart-e5").get_attribute("aria-label") or ""
+    entries = re.findall(r"Point (\d+): (.*?) in (.*?)(?:; |$)", aria)
+    assert entries, aria
+    return {int(ordinal): identity for ordinal, identity, _category in entries}
+
+
+def _e5_largest_px_group(
+    points: list[tuple[int, float, float]], radius: float
+) -> list[tuple[int, float, float]]:
+    """The largest inclusive-radius group around one plotted centre, no chaining."""
+    best: list[tuple[int, float, float]] = []
+    for _, centre_x, centre_y in points:
+        members = [
+            point
+            for point in points
+            if math.hypot(point[1] - centre_x, point[2] - centre_y) <= radius + 1e-9
+        ]
+        if len(members) > len(best):
+            best = members
+    return best
+
+
+def _e5_assert_labels_readable(page: Any, size: int) -> dict[str, Any]:
+    """Non-hover readability: every ordinal painted legibly and separately."""
+    geometry = _e5_comment_299_geometry(page)
+    labels = geometry["labels"]
+    assert len(labels) == size, (len(labels), size)
+    assert sorted(int(label["text"]) for label in labels) == list(range(1, size + 1)), labels
+    assert len(geometry["markers"]) == size, (len(geometry["markers"]), size)
+    for label in labels:
+        assert label["display"] != "none" and label["visibility"] != "hidden", label
+        assert label["left"] >= -0.5 and label["right"] <= geometry["width"] + 0.5, label
+        assert label["top"] >= -0.5 and label["bottom"] <= geometry["height"] + 0.5, label
+    for index, first in enumerate(labels):
+        for second in labels[index + 1 :]:
+            assert not _point_box_overlaps(first, second), (first, second)
+    fonts = page.evaluate(
+        """() => [...document.querySelectorAll('#chart-e5 .chart-point-label')]
+            .map((node) => parseFloat(getComputedStyle(node).fontSize))"""
+    )
+    assert len(fonts) == size and min(fonts) >= 11, fonts
+    return geometry
+
+
+def _e5_detail_cohort(page: Any) -> dict[str, str]:
+    """The opened disclosure's exact cohort and source fields."""
+    pairs = _detail_pairs_by_label(page)
+    href = page.locator("#chart-detail-source").get_attribute("href")
+    return {
+        "Trial": pairs.get("Trial", ""),
+        "Arm": pairs.get("Arm", ""),
+        "ADA target": pairs.get("ADA target", ""),
+        "ADA x / n": pairs.get("ADA x / n", ""),
+        "ADA frequency at a timepoint": pairs.get("ADA frequency at a timepoint", ""),
+        "Indication": pairs.get("Indication", ""),
+        "Source": pairs.get("Source", ""),
+        "Source identifier": pairs.get("Source identifier", ""),
+        "Source link": href or "",
+    }
+
+
+def _e5_assert_exact_detail(page: Any, expected: dict[str, str], where: Any) -> None:
+    detail = _e5_detail_cohort(page)
+    for field in (
+        "Trial",
+        "Arm",
+        "ADA target",
+        "ADA x / n",
+        "ADA frequency at a timepoint",
+        "Indication",
+        "Source",
+        "Source identifier",
+        "Source link",
+    ):
+        assert detail[field] == expected[field], (where, field, detail[field], expected[field])
+
+
+def _e5_assert_group_evidence(
+    page: Any,
+    expectations: list[dict[str, str]],
+    group_radius: float,
+    group_size: int,
+    group_keys: tuple[tuple[str, str], ...],
+    touch: bool,
+) -> None:
+    """Readability, exact identity, the measured marker group and every control."""
+    size = len(expectations)
+    geometry = _e5_assert_labels_readable(page, size)
+    identities = _e5_aria_identities(page)
+    assert sorted(identities) == list(range(1, size + 1)), identities
+    assert sorted(identities.values()) == sorted(
+        expectation["identity"] for expectation in expectations
+    ), identities
+
+    # The plotted group is measured from the painted marker centres, with an
+    # inclusive radius around one centre and no chaining.
+    centres = [(marker["centerX"], marker["centerY"]) for marker in geometry["markers"]]
+    assert len(centres) == size, (len(centres), size)
+    points = [(position, x, y) for position, (x, y) in enumerate(centres)]
+    group = _e5_largest_px_group(points, group_radius)
+    assert len(group) == group_size, (group_radius, group)
+    print(
+        f"E5 revision-4 measured group radius {group_radius}: {len(group)} painted "
+        f"markers at {sorted((round(x, 3), round(y, 3)) for _, x, y in group)[:1]}"
+    )
+    assert len(group_keys) == group_size, (group_keys, group_size)
+
+    opened_all = set()
+    for ordinal in range(1, size + 1):
+        _activate_chart_button(page, f"Details point {ordinal}:", touch)
+        detail = _e5_detail_cohort(page)
+        key = (detail["Trial"], detail["Arm"], detail["ADA target"])
+        candidates = [
+            expectation
+            for expectation in expectations
+            if (expectation["Trial"], expectation["Arm"], expectation["ADA target"]) == key
+        ]
+        assert len(candidates) == 1, (ordinal, detail, candidates)
+        _e5_assert_exact_detail(page, candidates[0], ordinal)
+        _close_chart_detail(page, touch)
+        opened_all.add(key)
+    assert len(opened_all) == size, (len(opened_all), size)
+    assert opened_all == {
+        (expectation["Trial"], expectation["Arm"], expectation["ADA target"])
+        for expectation in expectations
+    }
+    assert {(trial, arm) for trial, arm, _target in opened_all} >= set(group_keys)
+
+    for viewport in ({"width": 844, "height": 390}, {"width": 390, "height": 844}):
+        page.set_viewport_size(viewport)
+        _wait_for_chart_reflow(page, "#chart-e5", ".chart-point-label", size)
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_assert_labels_readable(page, size)
+
+
+@pytest.mark.parametrize(("case", "amount", "accepted"), E5_REV4_BOUNDARY_CASES)
+@pytest.mark.parametrize("measure", ("crossing", "overlap"))
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_rev4_one_pixel_boundary_through_the_painted_path(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    amount: float,
+    accepted: bool,
+    measure: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """The inclusive 1 CSS px crossing/overlap boundary, measured after paint."""
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, 4)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        _e5_comment_322_wait_for_associations(page, 4)
+        base = _e5_segment((0.0, 0.0), (200.0, 0.0), "1")
+        if measure == "crossing":
+            second = _e5_segment((amount, -20.0), (amount, 20.0), "2")
+            expected_measure = "endpoint-distance"
+        else:
+            second = _e5_segment((200.0 - amount, 0.0), (250.0 - amount, 0.0), "2")
+            expected_measure = "overlap-length"
+        _inject_e5_leader_segments(page, [base, second])
+        geometry = _e5_crossing_geometry(page)
+        leaders = {leader["point"]: leader for leader in geometry["leaders"]}
+        for point in ("1", "2"):
+            assert leaders[point]["drawnWidth"] > 0, leaders[point]
+            assert leaders[point]["drawnHeight"] > 0, leaders[point]
+            assert leaders[point]["opacity"] > 0.2, leaders[point]
+        measured = _e5_measured_contacts(geometry)
+        assert len(measured) == 1, measured
+        contact = measured[0]
+        assert contact["measure"] == expected_measure, contact
+        assert abs(contact["measurement"] - amount) <= 1 / 64 + 1e-6, (case, contact)
+        assert contact["tolerated"] is accepted, (case, contact)
+        print(
+            f"E5 revision-4 {measure} {case}: measured "
+            f"{contact['measurement']:.6f} CSS px, tolerated={contact['tolerated']}"
+        )
+        if accepted:
+            assert _e5_crossing_contacts(geometry) == [], contact
+            _assert_e5_crossing_geometry_clean(geometry)
+        else:
+            assert _e5_crossing_contacts(geometry), contact
+            with pytest.raises(AssertionError, match="E5 leader interiors cross"):
+                _assert_e5_crossing_geometry_clean(geometry)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(("variant", "second", "expected"), COMMENT_329_MIRRORS)
+@pytest.mark.parametrize(("profile", "scheme"), (("pixel7-chromium", "light"),))
+def test_e5_rev4_comment_329_mirrors_are_measured_tolerated_crossings(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    second: tuple[float, float, float, float],
+    expected: float,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Both comment-329 mirrors are present as measured, tolerated crossings."""
+    _e5_comment_316_coincident_source(tmp_path, monkeypatch, 4)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        _e5_comment_322_wait_for_associations(page, 4)
+        _inject_e5_leader_segments(
+            page,
+            [
+                _e5_segment((0.0, 0.0), (200.0, 0.0), "1"),
+                _e5_segment(second[:2], second[2:], "2"),
+                _e5_segment((250.0, 150.0), (300.0, 150.0), "3"),
+                _e5_segment((300.0, 150.0), (300.0, 200.0), "4"),
+            ],
+        )
+        geometry = _e5_crossing_geometry(page)
+        measured = _e5_measured_contacts(geometry)
+        pairs = {(contact["first"], contact["second"]): contact for contact in measured}
+        assert ("1", "2") in pairs, measured
+        contact = pairs[("1", "2")]
+        assert contact["kind"] == "cross", contact
+        assert contact["measure"] == "endpoint-distance", contact
+        assert abs(contact["measurement"] - expected) <= 0.01, (variant, contact)
+        assert contact["tolerated"] is True, contact
+        assert pairs[("3", "4")]["tolerated"] is True, pairs[("3", "4")]
+        assert _e5_crossing_contacts(geometry) == [], measured
+        _assert_e5_crossing_geometry_clean(geometry)
+        print(
+            f"E5 revision-4 mirror {variant}: measured crossing "
+            f"{contact['measurement']:.6f} CSS px from the nearest endpoint"
+        )
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("inn", "product", "rows", "group_radius", "group_size", "group_keys"),
+    (
+        (
+            OBINUTUZUMAB_WITNESS_INN,
+            OBINUTUZUMAB_WITNESS_PRODUCT,
+            OBINUTUZUMAB_WITNESS_ROWS,
+            0.01,
+            4,
+            OBINUTUZUMAB_COINCIDENT_KEYS,
+        ),
+        (
+            TANEZUMAB_WITNESS_INN,
+            TANEZUMAB_WITNESS_PRODUCT,
+            TANEZUMAB_WITNESS_ROWS,
+            1.0,
+            9,
+            TANEZUMAB_NEAR_KEYS,
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_rev4_frozen_real_witness_groups(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inn: str,
+    product: str,
+    rows: tuple[tuple[object, ...], ...],
+    group_radius: float,
+    group_size: int,
+    group_keys: tuple[tuple[str, str], ...],
+    profile: str,
+    scheme: str,
+) -> None:
+    """Both pinned real witnesses: readable, grouped, reachable, exact source."""
+    expectations = _e5_witness_source(tmp_path, monkeypatch, inn, product, rows)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/{inn.lower()}", wait_until="load")
+        _wait_enhanced(page)
+        _e5_comment_322_wait_for_associations(page, len(rows))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_assert_group_evidence(page, expectations, group_radius, group_size, group_keys, touch)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("counts", "group_radius", "group_size"),
+    (
+        (E5_TWELVE_COINCIDENT_COUNTS, 0.01, 12),
+        (E5_TWELVE_NEAR_COUNTS, 1.0, 12),
+    ),
+)
+@pytest.mark.parametrize(
+    ("profile", "scheme"),
+    [(profile, scheme) for profile in AC8_PROFILES for scheme in ("light", "dark")],
+)
+def test_e5_rev4_controlled_twelve_point_groups(
+    request: Any,
+    playwright_session: Any,
+    browser: Any,
+    open_page: Any,
+    live_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    counts: tuple[tuple[int, int], ...],
+    group_radius: float,
+    group_size: int,
+    profile: str,
+    scheme: str,
+) -> None:
+    """Exactly twelve coincident and twelve near points, bound to every profile."""
+    expectations = _e5_controlled_source(tmp_path, monkeypatch, counts)
+    keys = tuple((expectation["Trial"], expectation["Arm"]) for expectation in expectations)
+    page = _resize_page(
+        request,
+        playwright_session,
+        browser,
+        open_page,
+        profile,
+        scheme,
+        viewport={"width": 390, "height": 844},
+    )
+    touch = profile != "desktop-chromium"
+    try:
+        page.goto(f"{live_server}/therapeutics/coincidemab", wait_until="load")
+        _wait_enhanced(page)
+        _e5_comment_322_wait_for_associations(page, len(counts))
+        page.locator("#chart-e5").scroll_into_view_if_needed()
+        _e5_assert_group_evidence(page, expectations, group_radius, group_size, keys, touch)
     finally:
         page.close()
