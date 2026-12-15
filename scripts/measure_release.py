@@ -96,7 +96,11 @@ acceptance runner bundles 1.48.0 while CI uses 1.58.0 and records that pin
 discrepancy.  The ``--spec-005`` mode instead inherits the frozen Spec 003
 runner: it requires Playwright 1.58.0 and Chromium 145.0.7632.6 from
 ``mcr.microsoft.com/playwright/python:v1.58.0-noble`` and marks the run
-incomplete for any absent or mismatching identity.  Spec 005 also requires
+incomplete for any absent or mismatching identity.  That digest-pinned image
+bundles the pinned browsers but not the Python ``playwright`` package, so the
+Spec 005 invocation example builds a local derivative that adds only
+``playwright==1.58.0`` on top of the same browser payload; the local tag does
+not change the runner identity the measurement records.  Spec 005 also requires
 independently obtained app-container limit evidence
 (``--app-bounds-evidence``) tied to the target image and commit, a declared
 cold instance, complete Jinja-only first-view series and the runner host
@@ -5275,24 +5279,44 @@ INVOCATION_EXAMPLE = (
 
 SPEC_005_INVOCATION_EXAMPLE = (
     "mkdir -p release-evidence && chown 65534:65534 release-evidence\n"
+    "# The measurement runner is a separate image from the measured app image.\n"
+    "# The digest-pinned upstream runner bundles the pinned browsers and their\n"
+    "# system dependencies but not the Python playwright package, so this local\n"
+    "# derivative adds exactly that matching binding at build time and reuses the\n"
+    "# bundled browser payload.  The Dockerfile is local; nothing is committed.\n"
+    "mkdir -p spec-005-runner\n"
+    "cat > spec-005-runner/Dockerfile <<'EOF'\n"
+    f"FROM {SPEC_005_EXPECTED_RUNNER_IMAGE}\n"
+    f"RUN python -m pip install --no-cache-dir playwright=={SPEC_005_EXPECTED_PLAYWRIGHT}\n"
+    "EOF\n"
+    "docker build -t spec-005-runner:1.58.0 spec-005-runner\n"
     "docker run --rm --user 65534:65534 --network app-only --read-only \\\n"
     "  --tmpfs /tmp:rw,exec,size=1g -e TMPDIR=/tmp \\\n"
     '  -v "$PWD/release-evidence:/report:rw" --memory 2g --cpus 2 \\\n'
     '  -v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro" \\\n'
-    "  " + SPEC_005_EXPECTED_RUNNER_IMAGE + " python /measure/measure_release.py \\\n"
+    "  spec-005-runner:1.58.0 python /measure/measure_release.py \\\n"
     "    --base-url http://app:8000 --output /report/spec-005-evidence.json \\\n"
     "    --image immunogenicity-explorer:release \\\n"
     "    --commit 0123456789abcdef0123456789abcdef01234567 --cold-instance \\\n"
     "    --app-bounds-evidence /report/app-bounds.json --spec-005"
 )
 SPEC_005_RUNNER_NOTE = (
-    "Spec 005 requires the frozen Spec 003 runner: "
-    f"{SPEC_005_EXPECTED_RUNNER_IMAGE} with Playwright {SPEC_005_EXPECTED_PLAYWRIGHT} "
-    f"and Chromium {SPEC_005_EXPECTED_CHROMIUM}. Any absent or mismatching runner or "
-    "browser version makes the Spec 005 evidence incomplete. The "
-    "--app-bounds-evidence JSON is independently obtained from the target host "
-    "(for example docker inspect) and must carry image, commit, memory_bytes "
-    f"({SPEC_005_APP_MEMORY_BYTES}) and cpus ({SPEC_005_APP_CPUS})."
+    "Spec 005 requires the frozen Spec 003 runner identity\n"
+    f"  {SPEC_005_EXPECTED_RUNNER_IMAGE}\n"
+    f"with Playwright {SPEC_005_EXPECTED_PLAYWRIGHT} and Chromium "
+    f"{SPEC_005_EXPECTED_CHROMIUM}.  That digest-pinned upstream image bundles\n"
+    "Chromium and its system dependencies but not the Python playwright package,\n"
+    "so the invocation above builds the local tag spec-005-runner:1.58.0, which\n"
+    "adds only the matching Python binding on top of the same digest-pinned Linux\n"
+    f"amd64 browser payload, reusing Chromium {SPEC_005_EXPECTED_CHROMIUM} without\n"
+    "a browser download or a runtime package install.  The local tag is only a\n"
+    "convenience for running the probe: it does not change or replace the runner\n"
+    "identity that measurement records, which stays the digest-pinned image above.\n"
+    "Any absent or mismatching runner or browser version makes the Spec 005\n"
+    "evidence incomplete.  The --app-bounds-evidence JSON is independently obtained\n"
+    "from the target host (for example docker inspect) and must carry image,\n"
+    f"commit, memory_bytes ({SPEC_005_APP_MEMORY_BYTES}) and cpus "
+    f"({SPEC_005_APP_CPUS})."
 )
 
 

@@ -3187,6 +3187,121 @@ def test_spec_005_mode_is_opt_in_and_default_invocation_is_unchanged(
     assert (tmp_path / "b.json").exists()
 
 
+def _spec_005_help_block() -> list[str]:
+    """The rendered Spec 005 runner section of the public CLI help."""
+    text = measure.build_parser().format_help()
+    marker = "Spec 005 mode (three Therapeutic Evidence gates; same image and protocol):"
+    assert marker in text
+    section = text.split(marker, 1)[1]
+    assert "Exit 0 = all gates pass" in section
+    return section.split("Exit 0 = all gates pass", 1)[0].splitlines()
+
+
+def _shell_commands(lines: list[str]) -> list[str]:
+    """Join backslash continuations so each entry is one runnable command."""
+    commands: list[str] = []
+    current = ""
+    for line in lines:
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            current += stripped[:-1].strip() + " "
+            continue
+        current += stripped.strip()
+        if current.strip():
+            commands.append(current.strip())
+        current = ""
+    if current.strip():
+        commands.append(current.strip())
+    return commands
+
+
+def test_spec_005_help_builds_the_runner_from_the_pinned_digest() -> None:
+    lines = _spec_005_help_block()
+    # The digest-pinned upstream runner is the build base of a local derivative.
+    from_lines = [line.strip() for line in lines if line.strip().startswith("FROM ")]
+    assert from_lines == [f"FROM {measure.SPEC_005_EXPECTED_RUNNER_IMAGE}"]
+    assert (
+        "@sha256:cd8493e380df200a471821e2690b710eab8d793dde3c0946fd0a39a961022914" in from_lines[0]
+    )
+    # The absent Python binding is installed once at build time; the bundled
+    # browser payload is reused, never downloaded or installed again.
+    build_steps = [line.strip() for line in lines if line.strip().startswith("RUN ")]
+    assert any(
+        step.startswith("RUN python -m pip install")
+        and "--no-cache-dir" in step
+        and f"playwright=={measure.SPEC_005_EXPECTED_PLAYWRIGHT}" in step
+        for step in build_steps
+    )
+    assert not any("playwright install" in step for step in build_steps)
+
+
+def test_spec_005_help_runs_the_probe_through_the_built_local_tag() -> None:
+    lines = _spec_005_help_block()
+    commands = _shell_commands(lines)
+    tags = [command.split()[3] for command in commands if command.startswith("docker build -t ")]
+    assert len(tags) == 1
+    tag = tags[0]
+    runs = [command for command in commands if command.startswith("docker run ")]
+    assert len(runs) == 1
+    run = runs[0]
+    # One consistent local tag: built by the documented build, used by the probe.
+    assert f" {tag} python /measure/measure_release.py " in run
+    # The digest-pinned upstream image is never run directly.
+    assert "mcr.microsoft.com" not in run
+    assert "sha256:" not in run
+    assert "playwright/python" not in run
+    # The measurement runner stays distinct from the measured app image.
+    assert "--image immunogenicity-explorer:release" in run
+    # Everything else of the frozen invocation is retained unchanged.
+    for fragment in (
+        "--rm",
+        "--user 65534:65534",
+        "--network app-only",
+        "--read-only",
+        "--tmpfs /tmp:rw,exec,size=1g",
+        "-e TMPDIR=/tmp",
+        '-v "$PWD/release-evidence:/report:rw"',
+        "--memory 2g --cpus 2",
+        '-v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro"',
+        "--base-url http://app:8000",
+        "--output /report/spec-005-evidence.json",
+        "--commit 0123456789abcdef0123456789abcdef01234567",
+        "--cold-instance",
+        "--app-bounds-evidence /report/app-bounds.json",
+        "--spec-005",
+    ):
+        assert fragment in run
+    # A persistent, explicitly writable report directory stays documented.
+    assert "chown 65534:65534 release-evidence" in "\n".join(lines)
+
+
+def test_spec_005_help_explains_the_added_binding_without_changing_identity() -> None:
+    text = measure.build_parser().format_help()
+    # The explanation is part of the rendered help, not only of a module string.
+    assert measure.SPEC_005_RUNNER_NOTE in text
+    note = measure.SPEC_005_RUNNER_NOTE
+    prose = " ".join(note.split())
+    assert measure.SPEC_005_EXPECTED_RUNNER_IMAGE in note
+    assert measure.SPEC_005_EXPECTED_PLAYWRIGHT in note
+    assert measure.SPEC_005_EXPECTED_CHROMIUM in note
+    # Bundled browsers are distinguished from the absent Python binding.
+    assert (
+        "bundles Chromium and its system dependencies but not the Python playwright package"
+        in prose
+    )
+    # The local build adds only the matching binding on the same browser payload.
+    assert "adds only the matching Python binding" in prose
+    assert "without a browser download or a runtime package install" in prose
+    # The local tag never becomes or replaces the recorded runner identity.
+    assert "spec-005-runner:1.58.0" in prose
+    assert "does not change or replace the runner identity" in prose
+    assert "spec-005-runner" not in measure.SPEC_005_EXPECTED_RUNNER_IMAGE
+    assert measure.SPEC_005_EXPECTED_RUNNER_IMAGE == (
+        "mcr.microsoft.com/playwright/python:v1.58.0-noble"
+        "@sha256:cd8493e380df200a471821e2690b710eab8d793dde3c0946fd0a39a961022914"
+    )
+
+
 # --- Pure helpers ----------------------------------------------------------
 
 
