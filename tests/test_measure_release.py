@@ -2754,3 +2754,1127 @@ def test_main_writes_the_report_without_raw_payloads_and_returns_the_exit_code(
     assert written["status"]["exit_code"] == 0
     assert written["owner_decision"]["sampled_size_gate"] is True
     assert "payload" not in written
+
+
+# ---------------------------------------------------------------------------
+# Spec 005: Therapeutic Evidence release measurement mode
+# ---------------------------------------------------------------------------
+#
+# Positive evidence runs against the genuine FastAPI app on loopback (the same
+# public origin fixture the Spec 004 tests use); no app response is replaced.
+# The browser runner is a test double because the offline gate has no browser,
+# but every expected value it returns is derived from the real application
+# payload and the readiness predicate is also checked against the real rendered
+# HTML.
+
+
+def _spec005_row(
+    index: int,
+    inn: str,
+    *,
+    trial: str,
+    indication: str,
+    route: str,
+    n: int = 100,
+    x: int = 10,
+    exposure: str = "Therapeutic Exposed",
+    target: str = "Anti-Zeta Antibodies",
+) -> dict[str, str]:
+    """One controlled clinical row for the real application snapshot."""
+    import test_overview as public
+
+    return dict(
+        public._clinical(
+            **{
+                "Trial ID": trial,
+                "IDC Row identifier": f"{trial}_A1_{index:03d}",
+                "Molecule Assessed for ADA INN Name": inn,
+                "Therapeutic Exposure Status": exposure,
+                "Disease Indication Category": indication,
+                "Therapeutic Route of Administration": route,
+                "Immunogenicity testing": target,
+                "Number of Patients analyzed for ADA": str(n),
+                "Number of ADA+ patients": str(x),
+                "Frequency of ADA+ patients": str(x),
+            }
+        )
+    )
+
+
+def _spec005_rows() -> list[dict[str, str]]:
+    """Zetamab has the largest initial projection and is genuinely filterable."""
+    return [
+        _spec005_row(
+            1, "Zetamab", trial="CT9001", indication="Disease A", route="Intravenous", x=10
+        ),
+        _spec005_row(
+            2, "Zetamab", trial="CT9002", indication="Disease A", route="Subcutaneous", x=20
+        ),
+        _spec005_row(
+            3, "Zetamab", trial="CT9003", indication="Disease B", route="Intravenous", x=30
+        ),
+        _spec005_row(
+            4, "Zetamab", trial="CT9004", indication="Disease B", route="Subcutaneous", x=40
+        ),
+        _spec005_row(5, "Alphamab", trial="CT9101", indication="Disease A", route="Intravenous"),
+    ]
+
+
+def _spec005_origin(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Any:
+    """Serve the genuine app with the controlled Spec 005 snapshot."""
+    return _real_overview_origin(monkeypatch, directory, _spec005_rows())
+
+
+def _spec005_default(
+    transport: Any,
+) -> tuple[str, dict[str, Any], Any, dict[str, Any]]:
+    """Return the selected path, real payload, validated facts and expectation."""
+    directory = measure.fetch_text(transport, "/therapeutics", encoding="identity", timeout=5.0)
+    assert directory["ok"], directory
+    selection = measure.select_largest_projection(transport, directory["text"], timeout=5.0)
+    assert selection.path is not None, selection
+    assert selection.facts is not None
+    record = measure.fetch_json(
+        transport, measure.spec_005_detail_path(selection.path), encoding="identity", timeout=5.0
+    )
+    errors, facts = measure.spec_005_detail_errors(
+        record["payload"], path=selection.path, expected_query={}
+    )
+    assert errors == [] and facts is not None
+    expected = measure.expected_therapeutic_first_view(facts)
+    return selection.path, record["payload"], facts, expected
+
+
+class _Spec005Page:
+    def __init__(self, context: _Spec005Context) -> None:
+        self.context = context
+        self.owner = context.owner
+        self.url = ""
+
+    def add_init_script(self, script: str) -> None:
+        self.script = script
+
+    def goto(self, url: str, wait_until: str | None = None) -> None:
+        self.url = url
+        if (
+            self.context.options.get("java_script_enabled", True)
+            and self.owner.enhanced_pages <= self.owner.fail_samples
+        ):
+            raise RuntimeError("controlled sample failure")
+
+    def wait_for_function(self, expression: str, timeout: float | None = None) -> None:
+        return None
+
+    def evaluate(self, expression: str) -> dict[str, Any]:
+        owner = self.owner
+        expected = owner.expected
+        witness = owner.witness or [100.0, 100.1]
+        first_time, second_time = witness[0], witness[-1]
+        snapshot = {
+            "kpis": dict(expected["kpis"]),
+            "summaryVisible": True,
+            "summaryCohorts": expected["cohorts"],
+            "rows": list(expected["refs"]),
+            "rowCount": len(expected["refs"]),
+            "chartExposed": True,
+            "chartVisible": True,
+            "chartMarks": len(expected["refs"]),
+            "enhancedAttribute": True,
+            "enhancedStatus": "Enhanced charts are ready. 3 referenced source rows are documented.",
+            "enhancedReady": True,
+            "path": urlsplit(self.url).path,
+            "readyState": "complete",
+        }
+        if owner.mode == "shell":
+            snapshot.update(
+                kpis={"trials": None, "exposed_cohorts": None, "patients_analyzed": None},
+                summaryVisible=False,
+                summaryCohorts=None,
+                rows=[],
+                rowCount=0,
+                chartExposed=False,
+                chartVisible=False,
+                chartMarks=0,
+                enhancedAttribute=False,
+                enhancedStatus="",
+                enhancedReady=False,
+            )
+        elif owner.mode == "hidden":
+            snapshot.update(
+                summaryVisible=False, chartExposed=False, chartVisible=False, chartMarks=0
+            )
+        elif owner.mode == "jinja-fallback":
+            # The native page has the exact KPI and summary, but the enhanced
+            # entry never wrote its ready status (slow or failed /data fetch).
+            snapshot.update(
+                enhancedAttribute=True,
+                enhancedStatus="",
+                enhancedReady=False,
+                chartExposed=False,
+                chartVisible=False,
+                chartMarks=0,
+            )
+        elif owner.mode == "chart-only":
+            snapshot.update(summaryVisible=False)
+        elif owner.mode == "bad-kpi":
+            snapshot["kpis"] = {**expected["kpis"], "trials": "0"}
+        events = [
+            {
+                "type": "frame",
+                "phase": "ready-first",
+                "frameTime": first_time,
+                "executedAt": first_time + 0.05,
+                "at": first_time + 0.05,
+                "visible": not owner.hidden_callback,
+            },
+            {
+                "type": "frame",
+                "phase": "ready-second",
+                "frameTime": second_time,
+                "executedAt": second_time + 0.05,
+                "at": second_time + 0.05,
+                "visible": not owner.hidden_callback,
+            },
+        ]
+        if owner.mode != "missing-mark":
+            events.append({"type": "mark", "at": owner.mark_start})
+        return {
+            "events": events,
+            "witness": witness,
+            "snapshot": snapshot,
+            "markStart": owner.mark_start,
+            "resources": (
+                []
+                if owner.mode == "no-data-resource"
+                else [
+                    {
+                        "name": f"{urlsplit(self.url).scheme}://{urlsplit(self.url).netloc}"
+                        f"{urlsplit(self.url).path}/data",
+                        "initiatorType": "fetch",
+                        "encodedBodySize": 512,
+                        "decodedBodySize": 2048,
+                        "transferSize": 600,
+                    }
+                ]
+            ),
+        }
+
+    def content(self) -> str:
+        owner = self.owner
+        expected = owner.expected
+        kpis = dict(expected["kpis"])
+        if owner.jinja_mode == "wrong":
+            kpis["trials"] = "0"
+        elements = "".join(
+            f'<li id="kpi-{key}"><span class="kpi-value">{value}</span></li>'
+            for key, value in (
+                ("trials", kpis["trials"]),
+                ("exposed-cohorts", kpis["exposed_cohorts"]),
+                ("patients-analyzed", kpis["patients_analyzed"]),
+            )
+        )
+        if owner.jinja_mode == "hidden":
+            return f"<html><ul>{elements}</ul><section></section></html>"
+        rows = "".join(
+            f'<tr class="e3-row" data-ref="{ref}"><td>x</td></tr>' for ref in expected["refs"]
+        )
+        return (
+            f"<html><ul>{elements}</ul>"
+            f'<p id="e3-exposed-summary" data-cohorts="{expected["cohorts"]}">summary</p>'
+            f'<table id="e3-exposed-marks"><tbody>{rows}</tbody></table></html>'
+        )
+
+
+class _Spec005Context:
+    def __init__(self, owner: Spec005PlaywrightModule, options: dict[str, Any]) -> None:
+        self.owner = owner
+        self.options = options
+
+    def new_page(self) -> _Spec005Page:
+        if self.options.get("java_script_enabled", True):
+            self.owner.enhanced_pages += 1
+        return _Spec005Page(self)
+
+    def close(self) -> None:
+        return None
+
+
+class _Spec005Browser:
+    version = "145.0.7632.6"
+
+    def __init__(self, owner: Spec005PlaywrightModule) -> None:
+        self.owner = owner
+        self.version = owner.browser_version
+
+    def new_context(self, **options: Any) -> _Spec005Context:
+        return _Spec005Context(self.owner, options)
+
+    def close(self) -> None:
+        return None
+
+
+class _Spec005Chromium:
+    def __init__(self, owner: Spec005PlaywrightModule) -> None:
+        self.owner = owner
+
+    def launch(self) -> _Spec005Browser:
+        return _Spec005Browser(self.owner)
+
+
+class _Spec005Playwright:
+    def __init__(self, owner: Spec005PlaywrightModule) -> None:
+        self.owner = owner
+        self.chromium = _Spec005Chromium(owner)
+        self.devices = {
+            "Pixel 7": {
+                "viewport": {"width": 412, "height": 915},
+                "device_scale_factor": 2.625,
+                "is_mobile": True,
+                "has_touch": True,
+                "default_browser_type": "chromium",
+            }
+        }
+
+    def __enter__(self) -> _Spec005Playwright:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+
+class Spec005PlaywrightModule:
+    """Deterministic browser double with a real derived expectation."""
+
+    def __init__(
+        self,
+        expected: dict[str, Any],
+        *,
+        mode: str = "ready",
+        mark_start: float = 120.0,
+        witness: list[float] | None = None,
+        fail_samples: int = 0,
+        jinja_mode: str = "ready",
+        hidden_callback: bool = False,
+        browser_version: str = "145.0.7632.6",
+        playwright_version: str = "1.58.0",
+    ) -> None:
+        self.expected = expected
+        self.mode = mode
+        self.mark_start = mark_start
+        self.witness = witness
+        self.fail_samples = fail_samples
+        self.jinja_mode = jinja_mode
+        self.hidden_callback = hidden_callback
+        self.browser_version = browser_version
+        self.playwright_version = playwright_version
+        self.enhanced_pages = 0
+
+    def sync_playwright(self) -> _Spec005Playwright:
+        return _Spec005Playwright(self)
+
+
+def _measure_spec005_payload(
+    *,
+    slug: str = "zetamab",
+    query: dict[str, str] | None = None,
+    refs: tuple[int, ...] = (1, 2, 3),
+    state: str = "ready",
+) -> dict[str, Any]:
+    selected = list(refs)
+    return {
+        "view_version": 1,
+        "dataset_version": VERSION,
+        "slug": slug,
+        "query": dict(query or {}),
+        "state": state,
+        "observations": [{"source_index": ref} for ref in selected],
+        "panels": {
+            "kpi": {
+                "trials": 2,
+                "exposed_cohorts": len(selected),
+                "patients_analyzed": 300,
+                "naive_cohorts": None,
+                "exposed": selected,
+                "naive": [],
+            },
+            "e3": {
+                "tier": "within-product",
+                "baseline_enabled": False,
+                "exposed": {"cohorts": len(selected), "observations": selected},
+                "naive": {"cohorts": 0, "observations": []},
+            },
+            "controls": {"exploratory": False, "facets": [], "chips": [], "reset_href": "/"},
+        },
+    }
+
+
+def _spec005_expected() -> dict[str, Any]:
+    facts = measure._Spec005DetailFacts(
+        kpis={"trials": "2", "exposed_cohorts": "3", "patients_analyzed": "300"},
+        exposed=[1, 2, 3],
+        refs=[1, 2, 3],
+        cohorts=3,
+        dataset_version=VERSION,
+    )
+    return measure.expected_therapeutic_first_view(facts)
+
+
+# --- CLI and legacy compatibility ------------------------------------------
+
+
+def test_spec_005_mode_is_opt_in_and_default_invocation_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parser = measure.build_parser()
+    default = parser.parse_args(["--base-url", "http://127.0.0.1:8000", "--output", "r.json"])
+    enabled = parser.parse_args(
+        ["--base-url", "http://127.0.0.1:8000", "--output", "r.json", "--spec-005"]
+    )
+    assert default.spec_005 is False
+    assert enabled.spec_005 is True
+
+    help_text = parser.format_help()
+    assert "--spec-005" in help_text
+    assert "measure the three Spec 005 Therapeutic Evidence gates" in help_text
+    assert "--output /report/spec-005-evidence.json" in help_text
+    assert "therapeutic evidence" in help_text.lower()
+
+    calls: list[str] = []
+
+    def fake_spec(args: Any, transport: Any) -> dict[str, Any]:
+        calls.append("spec-005")
+        return {
+            "status": {
+                "status": "pass",
+                "exit_code": 0,
+                "checks": 1,
+                "failed_checks": [],
+                "incomplete_checks": [],
+            }
+        }
+
+    def fake_legacy(args: Any, transport: Any, *, playwright_module: Any = None) -> dict[str, Any]:
+        calls.append("spec-004")
+        return {
+            "status": {
+                "status": "pass",
+                "exit_code": 0,
+                "checks": 1,
+                "failed_checks": [],
+                "incomplete_checks": [],
+            }
+        }
+
+    monkeypatch.setattr(measure, "build_spec_005_report", fake_spec)
+    monkeypatch.setattr(measure, "build_report", fake_legacy)
+    assert (
+        measure.main(["--base-url", "http://127.0.0.1:8000", "--output", str(tmp_path / "a.json")])
+        == 0
+    )
+    assert (
+        measure.main(
+            [
+                "--base-url",
+                "http://127.0.0.1:8000",
+                "--output",
+                str(tmp_path / "b.json"),
+                "--spec-005",
+            ]
+        )
+        == 0
+    )
+    assert calls == ["spec-004", "spec-005"]
+    assert (tmp_path / "b.json").exists()
+
+
+# --- Pure helpers ----------------------------------------------------------
+
+
+def test_spec_005_directory_parser_is_attribute_order_agnostic() -> None:
+    html = (
+        '<a class="directory-link" href="/therapeutics/adalimumab">A</a>'
+        '<a href="/therapeutics/zetamab" class="directory-link other">Z</a>'
+        '<a href="https://elsewhere.example/therapeutics/x" class="directory-link">X</a>'
+        '<a href="/overview" class="directory-link">O</a>'
+    )
+    assert measure.spec_005_directory_paths(html) == [
+        "/therapeutics/adalimumab",
+        "/therapeutics/zetamab",
+    ]
+
+
+def test_spec_005_inline_bootstrap_json_is_budgeted_and_html_is_separate() -> None:
+    html = (
+        '<html><script type="application/json">{"payload": 1}</script>'
+        "<script>var x = 1;</script>"
+        '<script src="/assets/x.js"></script></html>'
+    )
+    evidence = measure.inline_bootstrap_evidence(html)
+    assert evidence["script_count"] == 2
+    assert evidence["json_bytes"] == len('{"payload": 1}')
+    assert evidence["inline_bytes"] == len('{"payload": 1}') + len("var x = 1;")
+    assert measure.inline_bootstrap_evidence("<html></html>")["json_bytes"] == 0
+
+
+def test_spec_005_detail_validation_rejects_invalid_and_empty_bodies() -> None:
+    valid = _measure_spec005_payload()
+    errors, facts = measure.spec_005_detail_errors(
+        valid, path="/therapeutics/zetamab", expected_query={}
+    )
+    assert errors == []
+    assert facts is not None and facts.refs == [1, 2, 3] and facts.cohorts == 3
+
+    empty = _measure_spec005_payload(state="empty", refs=())
+    empty["panels"]["e3"]["exposed"] = {"cohorts": 0, "observations": []}
+    errors, facts = measure.spec_005_detail_errors(
+        empty, path="/therapeutics/zetamab", expected_query={}
+    )
+    assert facts is None
+    assert "state:empty" in errors and "e3:cohorts" in errors
+
+    allowed, allowed_facts = measure.spec_005_detail_errors(
+        empty, path="/therapeutics/zetamab", expected_query={}, allow_empty=True
+    )
+    assert allowed == [] and allowed_facts is not None
+    assert allowed_facts.exposed == [] and allowed_facts.refs == [] and allowed_facts.cohorts == 0
+
+    wrong_query = _measure_spec005_payload(query={"indication": "Disease A"})
+    errors, facts = measure.spec_005_detail_errors(
+        wrong_query, path="/therapeutics/zetamab", expected_query={}
+    )
+    assert facts is None and "query" in errors
+
+    missing_ref = _measure_spec005_payload()
+    missing_ref["observations"] = []
+    errors, facts = measure.spec_005_detail_errors(
+        missing_ref, path="/therapeutics/zetamab", expected_query={}
+    )
+    assert facts is None and "observations" in errors
+
+
+def test_spec_005_readiness_rejects_shell_and_hidden_only_views() -> None:
+    expected = _spec005_expected()
+    ready = {
+        "kpis": dict(expected["kpis"]),
+        "summaryVisible": True,
+        "summaryCohorts": expected["cohorts"],
+        "rows": list(expected["refs"]),
+        "chartExposed": False,
+        "chartVisible": False,
+        "chartMarks": 0,
+        "enhancedReady": True,
+    }
+    assert measure.spec_005_readiness_errors(ready, expected) == []
+    assert measure.spec_005_readiness_errors({**ready, "kpis": {}}, expected) == ["kpi-values"]
+    # The native Jinja page renders the same KPI and summary before the
+    # enhanced fetch; it must never satisfy the enhanced readiness predicate.
+    native = {**ready, "enhancedReady": False}
+    assert measure.spec_005_readiness_errors(native, expected) == ["enhanced-not-ready"]
+    hidden = {**ready, "summaryVisible": False}
+    assert measure.spec_005_readiness_errors(hidden, expected) == ["distribution-evidence"]
+    wrong_rows = {**ready, "rows": [1, 2]}
+    assert measure.spec_005_readiness_errors(wrong_rows, expected) == ["summary-rows"]
+    chart_only = {
+        **ready,
+        "summaryVisible": False,
+        "chartExposed": True,
+        "chartVisible": True,
+        "chartMarks": 3,
+    }
+    assert measure.spec_005_readiness_errors(chart_only, expected) == []
+    hidden_chart = {**chart_only, "chartVisible": False}
+    assert measure.spec_005_readiness_errors(hidden_chart, expected) == ["distribution-evidence"]
+
+
+# --- Genuine application evidence -----------------------------------------
+
+
+def test_spec_005_selection_uses_the_real_directory_and_largest_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        directory = measure.fetch_text(transport, "/therapeutics", encoding="identity", timeout=5.0)
+        assert directory["ok"]
+        paths = measure.spec_005_directory_paths(directory["text"])
+        assert paths
+        selection = measure.select_largest_projection(transport, directory["text"], timeout=5.0)
+        assert selection.path is not None and selection.facts is not None
+        assert selection.failures == [] and selection.errors == []
+
+        sizes: dict[str, int] = {}
+        for path in paths:
+            record = measure.fetch_json(
+                transport, measure.spec_005_detail_path(path), encoding="identity", timeout=5.0
+            )
+            sizes[path] = record["decoded_bytes"]
+        assert selection.path == "/therapeutics/zetamab"
+        assert sizes[selection.path] == max(sizes.values())
+        assert (
+            max(selection.candidates, key=lambda item: item["decoded_bytes"])["path"]
+            == selection.path
+        )
+        expected_digest = hashlib.sha256(
+            json.dumps(
+                sorted((path, size) for path, size in sizes.items()), separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        assert selection.digest == expected_digest
+        evidence = measure._spec_005_selection_evidence(selection)
+        assert evidence["assumed_slug"] is False
+        assert evidence["candidates_considered"] == len(paths)
+
+
+def test_spec_005_first_view_evidence_exists_on_the_real_rendered_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        path, _payload, _facts, expected = _spec005_default(transport)
+        page = measure.fetch_text(transport, path, encoding="identity", timeout=5.0)
+        assert page["ok"]
+        html = page["text"]
+        assert 'id="therapeutic-charts" hidden' in html
+
+        kpis = {
+            name: re.search(
+                rf'id="kpi-{element}".*?<span class="kpi-value">([^<]+)</span>', html, re.S
+            ).group(1)
+            for name, element in (
+                ("trials", "trials"),
+                ("exposed_cohorts", "exposed-cohorts"),
+                ("patients_analyzed", "patients-analyzed"),
+            )
+        }
+        cohorts = re.search(r'id="e3-exposed-summary" data-cohorts="(\d+)"', html).group(1)
+        rows = [int(value) for value in re.findall(r'class="e3-row" data-ref="(\d+)"', html)]
+        snapshot = {
+            "kpis": kpis,
+            "summaryVisible": True,
+            "summaryCohorts": cohorts,
+            "rows": rows,
+            "chartExposed": False,
+            "chartVisible": False,
+            "chartMarks": 0,
+            "enhancedAttribute": True,
+            "enhancedStatus": "",
+            "enhancedReady": False,
+        }
+        # The real detail template renders the exact KPI and E3 summary before
+        # the enhancement's /data fetch. That native-only state is not first
+        # meaningful enhanced view readiness; it is measured separately as the
+        # Jinja-only view.
+        assert measure.spec_005_readiness_errors(snapshot, expected) == ["enhanced-not-ready"]
+        assert (
+            measure.spec_005_readiness_errors({**snapshot, "enhancedReady": True}, expected) == []
+        )
+        assert measure.inline_bootstrap_evidence(html)["json_bytes"] == 0
+
+
+def test_spec_005_positive_report_measures_all_three_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.58.0")
+    bounds_path = tmp_path / "app-bounds.json"
+    bounds_path.write_text(
+        json.dumps(
+            {
+                "image": "immunogenicity-explorer:release",
+                "commit": "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
+                "memory_bytes": 512 * 1024 * 1024,
+                "cpus": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        path, _payload, _facts, expected = _spec005_default(transport)
+        args = args_for(
+            tmp_path,
+            "--spec-005",
+            "--cold-instance",
+            "--app-bounds-evidence",
+            str(bounds_path),
+        )
+        report = measure.build_spec_005_report(
+            args,
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected, mark_start=1200.0),
+        )
+    assert report["mode"] == "spec-005"
+    assert report["tool"]["duration_ms"] > 0
+    assert report["tool"]["started_at"].endswith("+00:00")
+    assert report["status"]["status"] == "pass", {
+        check["id"]: check.get("errors") for check in report["checks"] if check["status"] != "pass"
+    }
+    assert report["status"]["exit_code"] == 0
+    checks = {check["id"]: check for check in report["checks"]}
+    assert checks["therapeutic-selection"]["chosen_path"] == path
+    assert checks["first-view-data-budget"]["status"] == "pass"
+    assert checks["first-view-data-budget"]["decoded_json_bytes"] > 0
+    assert checks["default-detail-body"]["status"] == "pass"
+    assert checks["timing:detail-default"]["status"] == "pass"
+    assert checks["timing:detail-representative"]["status"] == "pass"
+    assert checks["timing:detail-representative"]["query"]
+    assert checks["therapeutic-first-view:desktop-chromium"]["status"] == "pass"
+    assert checks["therapeutic-first-view:android-chromium"]["status"] == "pass"
+    assert checks["cold-observation"]["status"] == "pass"
+    assert report["spec_005"]["cold"]["operation"].startswith("GET /therapeutics")
+    assert report["spec_005"]["cold"]["per_operation_cold"] is False
+    assert report["spec_005"]["selection"]["assumed_slug"] is False
+    assert report["spec_005"]["default"]["slug"] == "zetamab"
+    filter_check = checks["therapeutic-representative-filter"]
+    assert filter_check["status"] == "pass"
+    assert filter_check["default_substitution"] is False
+    assert report["spec_005"]["representative_filter"]["strictly_narrower"] is True
+    assert report["spec_005"]["representative_filter"]["populated"] is True
+    jinja = report["browser"]["jinja_only"]["desktop-chromium"]
+    assert jinja["status"] == "measured" and jinja["p95_ms"] is not None
+    # Jinja-only first view is reported separately without a performance gate,
+    # but its complete measured evidence is a protocol obligation.
+    assert checks["jinja-only-evidence"]["status"] == "pass"
+    assert checks["jinja-only-evidence"]["note"].startswith("separate Jinja-only")
+    assert checks["runner-identity"]["status"] == "pass"
+    assert checks["host-identity"]["status"] == "pass"
+    assert report["runtime"]["host"]["hostname"]
+    assert report["runtime"]["app_bounds"]["verified_external"] is True
+    assert report["runtime"]["required_runner"]["playwright"] == "1.58.0"
+    assert report["runtime"]["required_runner"]["chromium"] == "145.0.7632.6"
+
+
+def test_spec_005_budget_breach_and_missing_data_never_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.58.0")
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        _path, _payload, _facts, expected = _spec005_default(transport)
+        incomplete = measure.build_spec_005_report(
+            args_for(tmp_path, "--spec-005", "--samples", "3"),
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected),
+        )
+        monkeypatch.setattr(measure, "SPEC_005_DATA_CAP_BYTES", 1)
+        args = args_for(tmp_path, "--spec-005")
+        report = measure.build_spec_005_report(
+            args, transport, playwright_module=Spec005PlaywrightModule(expected)
+        )
+        checks = {check["id"]: check for check in report["checks"]}
+        assert checks["first-view-data-budget"]["status"] == "fail"
+        assert report["status"]["status"] == "fail"
+        assert report["status"]["exit_code"] == 1
+    statuses = {check["id"]: check["status"] for check in incomplete["checks"]}
+    assert statuses["release-protocol"] == "incomplete"
+    assert incomplete["status"]["status"] == "incomplete"
+
+
+def test_spec_005_threshold_breaches_are_reported_and_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = _spec005_expected()
+    slow = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        "/therapeutics/zetamab",
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mark_start=2600.0),
+    )
+    assert slow["status"] == "fail"
+    assert slow["profiles"]["desktop-chromium"]["p95_ms"] > 2500
+    assert slow["profiles"]["android-chromium"]["p95_ms"] > 2500
+
+    # A real nearest-rank p95 just above the hard limit must fail even though
+    # three-decimal presentation rounds it down to the limit.
+    edge = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        "/therapeutics/zetamab",
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mark_start=2500.0004),
+    )
+    assert edge["status"] == "fail"
+    desktop = edge["profiles"]["desktop-chromium"]
+    assert desktop["p95_ms"] == 2500.0
+    assert desktop["p95_exact_ms"] == 2500.0004
+    assert desktop["status"] == "fail"
+
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        path, _payload, _facts, _expected = _spec005_default(transport)
+        series = measure.run_spec_005_detail_series(
+            "detail-default",
+            transport,
+            measure.spec_005_detail_path(path),
+            slug="zetamab",
+            expected_query={},
+            gate_ms=0.0,
+        )
+    assert series["status"] == "fail"
+    assert len(series["samples"]) == measure.SAMPLES == 20
+    assert series["p95_ms"] > 0.0
+
+    body = json.dumps(_measure_spec005_payload()).encode("utf-8")
+
+    def detail_edge(path: str, encoding: str) -> Any:
+        return measure.HttpResult(200, {}, body, 900.0004)
+
+    edge_series = measure.run_spec_005_detail_series(
+        "detail-edge",
+        _StubTransport(detail_edge),
+        "/therapeutics/zetamab/data",
+        slug="zetamab",
+        expected_query={},
+    )
+    assert edge_series["status"] == "fail"
+    assert edge_series["p95_ms"] == 900.0
+    assert edge_series["p95_exact_ms"] == 900.0004
+
+
+def test_spec_005_browser_shell_hidden_and_broken_marks_are_rejected() -> None:
+    expected = _spec005_expected()
+    path = "/therapeutics/zetamab"
+    shell = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mode="shell"),
+    )
+    assert shell["status"] == "fail"
+    assert shell["profiles"]["desktop-chromium"]["samples"][0]["failure"] == "kpi-values"
+
+    hidden = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mode="hidden"),
+    )
+    assert (
+        hidden["profiles"]["desktop-chromium"]["samples"][0]["failure"] == "distribution-evidence"
+    )
+
+    nonconsecutive = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(
+            expected, witness=[100.0, 100.5, 100.1], mark_start=101.0
+        ),
+    )
+    assert nonconsecutive["profiles"]["desktop-chromium"]["samples"][0]["failure"] == (
+        "witness-intervening-frame"
+    )
+
+    missing_mark = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mode="missing-mark"),
+    )
+    assert missing_mark["profiles"]["desktop-chromium"]["samples"][0]["failure"] == "missing-mark"
+
+    hidden_callback = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, hidden_callback=True),
+    )
+    assert hidden_callback["profiles"]["desktop-chromium"]["samples"][0]["failure"] == (
+        "readiness-callback-hidden"
+    )
+
+    # The native Jinja fallback already carries the exact KPI and E3 summary;
+    # it must not supply a passing first-view time while the enhanced fetch is
+    # slow or failed and charts are still absent.
+    fallback = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mode="jinja-fallback"),
+    )
+    assert fallback["status"] == "fail"
+    assert fallback["profiles"]["desktop-chromium"]["samples"][0]["failure"] == (
+        "enhanced-not-ready"
+    )
+
+    no_data = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, mode="no-data-resource"),
+    )
+    assert no_data["profiles"]["desktop-chromium"]["samples"][0]["failure"] == (
+        "enhanced-data-request-missing"
+    )
+
+
+def test_spec_005_browser_failures_and_short_runs_stay_incomplete() -> None:
+    expected = _spec005_expected()
+    path = "/therapeutics/zetamab"
+    short = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        samples=5,
+        playwright_module=Spec005PlaywrightModule(expected),
+    )
+    assert short["status"] == "incomplete"
+    assert "insufficient-browser-samples:5<20" in short["profiles"]["desktop-chromium"]["errors"]
+
+    missing_runner = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000", path, expected, playwright_module=None
+    )
+    assert missing_runner["status"] == "incomplete"
+
+    empty = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        samples=0,
+        playwright_module=Spec005PlaywrightModule(expected),
+    )
+    assert empty["profiles"]["desktop-chromium"]["sample_count"] == 0
+    assert empty["profiles"]["desktop-chromium"]["status"] == "incomplete"
+
+    jinja_unready = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, jinja_mode="hidden"),
+    )
+    assert jinja_unready["status"] == "pass"
+    assert jinja_unready["jinja_only"]["desktop-chromium"]["status"] == "not-ready"
+
+    runner_mismatch = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, playwright_version="1.57.0"),
+    )
+    assert runner_mismatch["status"] == "incomplete"
+    assert runner_mismatch["runner_errors"] == ["runner-version-mismatch:1.57.0!=1.58.0"]
+
+    browser_mismatch = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, browser_version="144.0.0.0"),
+    )
+    assert browser_mismatch["status"] == "incomplete"
+    assert browser_mismatch["runner_errors"] == ["browser-version-mismatch:144.0.0.0!=145.0.7632.6"]
+
+    warmup_failed = measure.run_spec_005_browser_series(
+        "http://127.0.0.1:8000",
+        path,
+        expected,
+        playwright_module=Spec005PlaywrightModule(expected, fail_samples=1),
+    )
+    assert warmup_failed["status"] == "incomplete"
+    assert "browser-warmup-failed" in warmup_failed["profiles"]["desktop-chromium"]["errors"]
+
+
+class _StubTransport:
+    """Minimal transport for negative contract responses."""
+
+    def __init__(self, handler: Any) -> None:
+        self.handler = handler
+
+    def get(self, path: str, *, encoding: str = "gzip", timeout: float) -> Any:
+        return self.handler(path, encoding)
+
+
+def test_spec_005_unavailable_directory_and_rejected_filters_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.58.0")
+    unavailable = _StubTransport(
+        lambda path, encoding: measure.HttpResult(503, {}, b'{"error":"unavailable"}', 1.0)
+    )
+    args = args_for(tmp_path, "--spec-005")
+    report = measure.build_spec_005_report(
+        args, unavailable, playwright_module=Spec005PlaywrightModule(_spec005_expected())
+    )
+    checks = {check["id"]: check for check in report["checks"]}
+    assert checks["therapeutic-selection"]["status"] == "incomplete"
+    assert report["status"]["status"] != "pass"
+    assert report["status"]["exit_code"] != 0
+
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        directory = measure.fetch_text(transport, "/therapeutics", encoding="identity", timeout=5.0)
+        selection = measure.select_largest_projection(transport, directory["text"], timeout=5.0)
+        assert selection.path is not None and selection.facts is not None
+        default = measure.fetch_json(
+            transport,
+            measure.spec_005_detail_path(selection.path),
+            encoding="identity",
+            timeout=5.0,
+        )
+        payload = default["payload"]
+
+        def reject_filter(path: str, encoding: str) -> Any:
+            if "/data?" in path:
+                return measure.HttpResult(422, {}, b'{"error":"invalid_filters"}', 1.0)
+            return transport.get(path, encoding=encoding, timeout=5.0)
+
+        representative = measure.select_spec_005_representative(
+            _StubTransport(reject_filter),
+            selection.path,
+            payload,
+            selection.facts,
+            timeout=5.0,
+        )
+        assert representative.params is None
+        assert representative.failures
+        assert representative.errors == []
+
+        # A body that echoes the default query (a fallback) is never accepted as
+        # the representative filtered view, even when it is populated and ready.
+        def fallback_filter(path: str, encoding: str) -> Any:
+            if "/data?" in path:
+                body = json.dumps(payload).encode()
+                return measure.HttpResult(200, {"content-encoding": "identity"}, body, 1.0)
+            return transport.get(path, encoding=encoding, timeout=5.0)
+
+        fallback = measure.select_spec_005_representative(
+            _StubTransport(fallback_filter),
+            selection.path,
+            payload,
+            selection.facts,
+            timeout=5.0,
+        )
+        assert fallback.params is None
+        assert fallback.failures or fallback.non_qualifying
+
+
+def test_spec_005_app_bounds_evidence_is_validated_against_the_target(tmp_path: Path) -> None:
+    image = "immunogenicity-explorer:release"
+    commit = "d5e5dffe4243f4a4b9f903f5a446097b14bbedda"
+    missing = measure.app_bounds_evidence(None, image=image, commit=commit)
+    assert missing["verified"] is False
+    assert missing["errors"] == ["missing-app-bounds-evidence"]
+
+    path = tmp_path / "bounds.json"
+    path.write_text(
+        json.dumps(
+            {
+                "image": image,
+                "commit": commit,
+                "memory_bytes": 512 * 1024 * 1024,
+                "cpus": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    valid = measure.app_bounds_evidence(str(path), image=image, commit=commit)
+    assert valid["verified"] is True and valid["errors"] == []
+
+    path.write_text(
+        json.dumps(
+            {
+                "image": image,
+                "commit": commit,
+                "memory_bytes": 1024 * 1024 * 1024,
+                "cpus": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    over = measure.app_bounds_evidence(str(path), image=image, commit=commit)
+    assert over["verified"] is False
+    assert "app-bounds-memory-mismatch:1073741824!=536870912" in over["errors"]
+
+    path.write_text(
+        json.dumps(
+            {
+                "image": image,
+                "commit": "0000000000000000000000000000000000000000",
+                "memory_bytes": 512 * 1024 * 1024,
+                "cpus": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    wrong_target = measure.app_bounds_evidence(str(path), image=image, commit=commit)
+    assert wrong_target["verified"] is False
+    assert "app-bounds-commit-mismatch" in wrong_target["errors"]
+
+
+def test_spec_005_incomplete_protocol_evidence_never_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_uid: None
+) -> None:
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1.58.0")
+    bounds_path = tmp_path / "app-bounds.json"
+    bounds_path.write_text(
+        json.dumps(
+            {
+                "image": "immunogenicity-explorer:release",
+                "commit": "d5e5dffe4243f4a4b9f903f5a446097b14bbedda",
+                "memory_bytes": 512 * 1024 * 1024,
+                "cpus": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
+        transport = measure.UrllibTransport(origin)
+        _path, _payload, _facts, expected = _spec005_default(transport)
+
+        no_cold = measure.build_spec_005_report(
+            args_for(tmp_path, "--spec-005", "--app-bounds-evidence", str(bounds_path)),
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected),
+        )
+        no_cold_checks = {check["id"]: check for check in no_cold["checks"]}
+        assert no_cold_checks["cold-observation"]["status"] == "incomplete"
+        assert no_cold_checks["cold-observation"]["errors"] == ["cold-instance-not-declared"]
+        assert no_cold["status"]["status"] == "incomplete"
+
+        no_bounds = measure.build_spec_005_report(
+            args_for(tmp_path, "--spec-005", "--cold-instance"),
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected),
+        )
+        no_bounds_checks = {check["id"]: check for check in no_bounds["checks"]}
+        assert no_bounds_checks["runtime-provenance"]["status"] == "incomplete"
+        assert "missing-app-bounds-evidence" in no_bounds_checks["runtime-provenance"]["errors"]
+        assert no_bounds["status"]["status"] == "incomplete"
+
+        # A Jinja-only browser failure leaves the enhanced series passing but
+        # removes required separate first-view evidence, so the run cannot pass.
+        no_jinja = measure.build_spec_005_report(
+            args_for(
+                tmp_path,
+                "--spec-005",
+                "--cold-instance",
+                "--app-bounds-evidence",
+                str(bounds_path),
+            ),
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected, jinja_mode="hidden"),
+        )
+        no_jinja_checks = {check["id"]: check for check in no_jinja["checks"]}
+        assert no_jinja_checks["jinja-only-evidence"]["status"] == "incomplete"
+        assert (
+            "jinja-only-series-not-ready:desktop-chromium"
+            in no_jinja_checks["jinja-only-evidence"]["errors"]
+        )
+        assert no_jinja["status"]["status"] == "incomplete"
+
+        # A failed or missing host identity cannot identify the run.
+        monkeypatch.setattr(measure.platform, "node", lambda: "")
+        no_host = measure.build_spec_005_report(
+            args_for(
+                tmp_path,
+                "--spec-005",
+                "--cold-instance",
+                "--app-bounds-evidence",
+                str(bounds_path),
+            ),
+            transport,
+            playwright_module=Spec005PlaywrightModule(expected),
+        )
+        no_host_checks = {check["id"]: check for check in no_host["checks"]}
+        assert no_host_checks["host-identity"]["status"] == "incomplete"
+        assert "host-identity-missing:hostname" in no_host_checks["host-identity"]["errors"]
+        assert no_host["status"]["status"] == "incomplete"
