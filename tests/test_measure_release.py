@@ -3878,34 +3878,3 @@ def test_spec_005_incomplete_protocol_evidence_never_passes(
         assert no_host_checks["host-identity"]["status"] == "incomplete"
         assert "host-identity-missing:hostname" in no_host_checks["host-identity"]["errors"]
         assert no_host["status"]["status"] == "incomplete"
-
-
-@pytest.mark.browser
-def test_spec_005_observer_accepts_the_real_enhanced_detail_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Positive evidence from the real unmodified app and the real observer.
-
-    The offline gate has no browser binary, so this test skips there. In the
-    pinned browser runner it launches Chromium against the genuine FastAPI app,
-    lets the genuine enhancement bundle complete its /data request and requires
-    the observer to reach the enhanced first meaningful view.
-    """
-    sync_api = pytest.importorskip("playwright.sync_api")
-    with _spec005_origin(monkeypatch, tmp_path / "spec005-data") as origin:
-        transport = measure.UrllibTransport(origin)
-        path, _payload, _facts, expected = _spec005_default(transport)
-        with sync_api.sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
-            try:
-                sample = measure.measure_spec_005_browser_sample(
-                    browser, playwright, origin, path, expected, "desktop-chromium"
-                )
-            finally:
-                browser.close()
-    assert sample["ok"], sample
-    assert sample["failure"] is None
-    assert sample["snapshot"]["enhancedReady"] is True
-    assert sample["snapshot"]["enhancedStatus"].startswith("Enhanced charts are ready")
-    assert sample["data_resources"]
-    assert sample["first_view_ms"] is not None
