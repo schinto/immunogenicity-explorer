@@ -13,14 +13,15 @@
 <div class="shell-inner">
 <p id="site-name">Immunogenicity Explorer</p>
 <nav id="primary-navigation" aria-label="Primary">
-<a href="/"{% if request.url.path == "/" %} aria-current="page"{% endif %}>Cohorts</a>
 <a href="/overview"{% if request.url.path == "/overview" %} aria-current="page"{% endif %}>Overview</a>
+<a href="/"{% if request.url.path == "/" %} aria-current="page"{% endif %}>Cohorts</a>
+<a href="/therapeutics"{% if request.url.path == "/therapeutics" or request.url.path.startswith("/therapeutics/") %} aria-current="page"{% endif %}>Therapeutics</a>
 <a href="/about/methods"{% if request.url.path == "/about/methods" %} aria-current="page"{% endif %}>Methods</a>
 </nav>
 </div>
 </header>
 <main id="main">
-{% block content %}{% if message is defined %}<p id="unavailable">{{ message }}</p><p id="context-notice">{{ context_notice_text }}</p>{% endif %}{% endblock %}
+{% block content %}{% if message is defined %}<p id="unavailable">{{ message }}</p>{% if invalid_fields is defined and invalid_fields %}<ul id="invalid-fields">{% for field in invalid_fields %}<li data-invalid-field="{{ field }}">{{ field }}</li>{% endfor %}</ul>{% endif %}{% if recovery_url is defined %}<p><a id="{{ recovery_id if recovery_id is defined else 'recovery-link' }}" href="{{ recovery_url }}">{{ recovery_label }}</a></p>{% endif %}<p id="context-notice">{{ context_notice_text }}</p>{% endif %}{% endblock %}
 </main>
 <footer id="footer">
 <p>Source: Immunogenicity Database Collaborative. License: CC BY 4.0. DOI: <a class="doi-link" href="https://doi.org/10.3389/fimmu.2026.1816949" target="_blank" rel="noopener noreferrer">10.3389/fimmu.2026.1816949<svg class="new-tab-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg><span class="methods-new-tab"> (opens in a new tab)</span></a></p>

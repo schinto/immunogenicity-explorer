@@ -91,9 +91,20 @@ complete pinned IDC data; those are declared with ``--memory-mb`` and
 writable browser temp directory, because Chromium cannot start inside a
 completely read-only container without one.
 
-The runner reports the Playwright version it actually imported.  The repository
-CI browser matrix uses Playwright 1.58.0 while the acceptance runner bundles
-1.48.0; the report records that pin discrepancy instead of claiming equivalence.
+The runner reports the Playwright version it actually imported.  Spec 004's
+acceptance runner bundles 1.48.0 while CI uses 1.58.0 and records that pin
+discrepancy.  The ``--spec-005`` mode instead inherits the frozen Spec 003
+runner: it requires Playwright 1.58.0 and Chromium 145.0.7632.6 from
+``mcr.microsoft.com/playwright/python:v1.58.0-noble`` and marks the run
+incomplete for any absent or mismatching identity.  That digest-pinned image
+bundles the pinned browsers but not the Python ``playwright`` package, so the
+Spec 005 invocation example builds a local derivative that adds only
+``playwright==1.58.0`` on top of the same browser payload; the local tag does
+not change the runner identity the measurement records.  Spec 005 also requires
+independently obtained app-container limit evidence
+(``--app-bounds-evidence``) tied to the target image and commit, a declared
+cold instance, complete Jinja-only first-view series and the runner host
+identity; none of those are inferred from the tester's own cgroup.
 
 Exit codes: ``0`` all gates pass, ``1`` at least one gate fails, ``2`` evidence
 is incomplete (including an unavailable browser runner, a partial coverage
@@ -121,9 +132,10 @@ import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from html import unescape
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
 
 SCHEMA = "ida-release-measurement/1"
 TOOL_VERSION = "2"
@@ -2173,12 +2185,12 @@ def expected_first_view(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _new_context(browser: Any, playwright: Any, profile: str) -> Any:
+def _new_context(browser: Any, playwright: Any, profile: str, *, javascript: bool = True) -> Any:
     spec = BROWSER_PROFILES[profile]
     options: dict[str, Any] = {
         "viewport": dict(spec["viewport"]),
         "color_scheme": "light",
-        "java_script_enabled": True,
+        "java_script_enabled": javascript,
     }
     if spec["device"]:
         device = dict(playwright.devices[spec["device"]])
@@ -2541,6 +2553,76 @@ def host_bounds_evidence(
     }
 
 
+def host_identity() -> dict[str, Any]:
+    """Record the runner host identity required by the Spec 005 handoff."""
+    uname = platform.uname()
+    return {
+        "hostname": platform.node(),
+        "system": uname.system,
+        "release": uname.release,
+        "version": uname.version,
+        "machine": uname.machine,
+        "platform": platform.platform(),
+    }
+
+
+def host_identity_errors(host: Mapping[str, Any]) -> list[str]:
+    """Return the missing host fields; an empty host cannot identify a run."""
+    required = ("hostname", "system", "release", "machine")
+    return [f"host-identity-missing:{name}" for name in required if not host.get(name)]
+
+
+def app_bounds_evidence(
+    path: str | None, *, image: str | None, commit: str | None
+) -> dict[str, Any]:
+    """Validate independently obtained app-container limit evidence.
+
+    The tester cannot measure another container's cgroup from inside itself, so
+    Spec 005 requires the operator to supply a JSON document obtained from the
+    host (for example ``docker inspect``) and ties it to the target image and
+    commit.  The declared CLI limits are not evidence; this document is.
+    """
+    evidence: dict[str, Any] = {
+        "source": "independent operator-supplied host/container limit evidence",
+        "path": path,
+        "available": False,
+        "verified": False,
+        "target": {"image": image, "commit": commit},
+        "limits": None,
+        "errors": [],
+    }
+    if not path:
+        evidence["errors"].append("missing-app-bounds-evidence")
+        return evidence
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        evidence["errors"].append(f"unreadable-app-bounds-evidence:{type(error).__name__}")
+        return evidence
+    evidence["available"] = True
+    if not isinstance(document, Mapping):
+        evidence["errors"].append("invalid-app-bounds-evidence")
+        return evidence
+    target_image = document.get("image")
+    target_commit = document.get("commit")
+    memory_bytes = document.get("memory_bytes")
+    cpus = document.get("cpus")
+    evidence["target"] = {"image": target_image, "commit": target_commit}
+    evidence["limits"] = {"memory_bytes": memory_bytes, "cpus": cpus}
+    if not image or target_image != image:
+        evidence["errors"].append("app-bounds-image-mismatch")
+    if not commit or target_commit != commit:
+        evidence["errors"].append("app-bounds-commit-mismatch")
+    if memory_bytes != SPEC_005_APP_MEMORY_BYTES:
+        evidence["errors"].append(
+            f"app-bounds-memory-mismatch:{memory_bytes}!={SPEC_005_APP_MEMORY_BYTES}"
+        )
+    if cpus != SPEC_005_APP_CPUS:
+        evidence["errors"].append(f"app-bounds-cpus-mismatch:{cpus}!={SPEC_005_APP_CPUS}")
+    evidence["verified"] = not evidence["errors"]
+    return evidence
+
+
 def runtime_evidence(args: argparse.Namespace) -> dict[str, Any]:
     """Document the operator invocation, app vs tester limits and smoke state."""
     smoke = (
@@ -2821,6 +2903,1793 @@ def _representative_query(
     if selection.params is None or selection.record is None:
         return None
     return selection.params, selection.record
+
+
+# ---------------------------------------------------------------------------
+# Spec 005: Therapeutic Evidence release measurement (explicit opt-in mode)
+# ---------------------------------------------------------------------------
+#
+# The default invocation measures Spec 004 exactly as before. `--spec-005`
+# selects this mode instead: the same installed image, pinned dataset, single
+# client and report envelope, but the three Spec 005 gates (first-view data,
+# first meaningful view, detail data API). No product code or instrumentation
+# is changed; the enhanced page exposes no timing mark, so the tool installs
+# its own readiness observer through a fresh-context init script and proves the
+# mark with two consecutive rendered frames.
+
+#: Frozen Spec 005 owner-approved budgets (revision 5).
+SPEC_005_DATA_CAP_BYTES = 512 * KIB
+SPEC_005_FIRST_VIEW_GATE_MS = 2500.0
+SPEC_005_DETAIL_API_GATE_MS = 900.0
+#: Canonical detail query parameter order of the frozen spec 005 contract.
+SPEC_005_PARAM_ORDER: tuple[str, ...] = (
+    "product",
+    "indication",
+    "route",
+    "baseline",
+    "hide_small",
+    "year_from",
+    "year_to",
+    "comparison",
+)
+SPEC_005_MARK = "therapeutics-first-meaningful-view"
+SPEC_005_BROWSER_PROFILES: tuple[str, ...] = ("desktop-chromium", "android-chromium")
+#: Frozen Spec 003 pinned browser runner (inherited by Spec 005's protocol).
+SPEC_005_EXPECTED_PLAYWRIGHT = "1.58.0"
+SPEC_005_EXPECTED_CHROMIUM = "145.0.7632.6"
+SPEC_005_EXPECTED_RUNNER_IMAGE = (
+    "mcr.microsoft.com/playwright/python:v1.58.0-noble"
+    "@sha256:cd8493e380df200a471821e2690b710eab8d793dde3c0946fd0a39a961022914"
+)
+#: Exact Hard limits have no tolerance: compare the unrounded nearest-rank p95.
+SPEC_005_APP_MEMORY_BYTES = 512 * 1024 * 1024
+SPEC_005_APP_CPUS = 0.5
+
+
+def spec_005_detail_query(params: Mapping[str, str]) -> dict[str, str]:
+    """Return one canonical detail query in frozen parameter order."""
+    return {name: params[name] for name in SPEC_005_PARAM_ORDER if name in params}
+
+
+def spec_005_detail_path(path: str, params: Mapping[str, str] | None = None) -> str:
+    """Return the data route of a detail page path plus its canonical query."""
+    values = spec_005_detail_query(params or {})
+    pairs = [(name, values[name]) for name in SPEC_005_PARAM_ORDER if name in values]
+    suffix = f"?{urlencode(pairs)}" if pairs else ""
+    return f"{path}/data{suffix}"
+
+
+_DIRECTORY_LINK_TAG = re.compile(r"<a\b[^>]*>", re.IGNORECASE)
+_HREF_ATTR = re.compile(r'\bhref\s*=\s*"([^"]*)"', re.IGNORECASE)
+_SCRIPT_ELEMENT = re.compile(r"(?is)<script\b([^>]*)>(.*?)</script>")
+_SCRIPT_SRC_ATTR = re.compile(r"\bsrc\s*=", re.IGNORECASE)
+_SCRIPT_TYPE_ATTR = re.compile(r'\btype\s*=\s*"([^"]*)"', re.IGNORECASE)
+
+
+def spec_005_directory_paths(html: str) -> list[str]:
+    """Return every same-origin detail path the directory page links to.
+
+    The directory is the authoritative enumeration of the pinned snapshot's
+    assessed INNs; the selection below never assumes a slug. Attribute order is
+    not part of the contract, so the whole start tag is inspected.
+    """
+    paths: list[str] = []
+    for tag in _DIRECTORY_LINK_TAG.findall(html):
+        if "directory-link" not in tag:
+            continue
+        match = _HREF_ATTR.search(tag)
+        if match is None:
+            continue
+        href = unescape(match.group(1)).strip()
+        href = href.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        if not href.startswith("/therapeutics/"):
+            continue
+        if len(href.split("/")) != 3:
+            continue
+        if href not in paths:
+            paths.append(href)
+    return paths
+
+
+def inline_bootstrap_evidence(html: str) -> dict[str, Any]:
+    """Return inline script bytes; JSON-shaped inline data is budgeted.
+
+    Decoded HTML is reported separately and never counted as the JSON data
+    budget. Inline scripts without a source are measured too, and any that
+    carry JSON (declared `application/json` or a JSON object/array body) are
+    additionally counted in the data budget, so a payload cannot evade the cap
+    by moving inline.
+    """
+    scripts: list[dict[str, Any]] = []
+    inline_bytes = 0
+    json_bytes = 0
+    for attrs, body in _SCRIPT_ELEMENT.findall(html or ""):
+        if _SCRIPT_SRC_ATTR.search(attrs):
+            continue
+        encoded = body.encode("utf-8")
+        inline_bytes += len(encoded)
+        type_match = _SCRIPT_TYPE_ATTR.search(attrs)
+        script_type = type_match.group(1).strip().lower() if type_match else ""
+        stripped = body.strip()
+        json_payload = "json" in script_type or stripped.startswith(("{", "["))
+        if json_payload:
+            json_bytes += len(encoded)
+        scripts.append(
+            {
+                "type": script_type or None,
+                "bytes": len(encoded),
+                "json_payload": json_payload,
+            }
+        )
+    return {
+        "script_count": len(scripts),
+        "inline_bytes": inline_bytes,
+        "json_bytes": json_bytes,
+        "scripts": scripts,
+    }
+
+
+@dataclass
+class _Spec005DetailFacts:
+    """Validated facts of one ready detail projection."""
+
+    kpis: dict[str, str]
+    exposed: list[int]
+    refs: list[int]
+    cohorts: int
+    dataset_version: str
+
+
+def _spec_005_ref_list(value: object) -> list[int] | None:
+    """Return a list of distinct non-negative integer refs, or None."""
+    if not isinstance(value, list):
+        return None
+    refs = [item for item in value if isinstance(item, int) and not isinstance(item, bool)]
+    if len(refs) != len(value) or len(set(refs)) != len(refs) or any(ref < 0 for ref in refs):
+        return None
+    return refs
+
+
+def spec_005_detail_errors(
+    payload: object,
+    *,
+    path: str,
+    expected_query: Mapping[str, str],
+    allow_empty: bool = False,
+) -> tuple[list[str], _Spec005DetailFacts | None]:
+    """Validate one frozen `view_version: 1` detail body.
+
+    A rejected body, a non-ready state, a different canonical query, a missing
+    projection or an empty exposed distribution is an error; there is no
+    permissive fallback and no default substitution. `allow_empty` is used only
+    by the snapshot-wide selection audit, where a structurally sound empty view
+    is a real but non-eligible candidate.
+    """
+    errors: list[str] = []
+    if not isinstance(payload, Mapping):
+        return ["body:not-an-object"], None
+    if payload.get("view_version") != 1:
+        errors.append("view_version")
+    dataset_version = payload.get("dataset_version")
+    if not isinstance(dataset_version, str) or not dataset_version:
+        errors.append("dataset_version")
+    slug = unquote(path.rsplit("/", 1)[-1])
+    if payload.get("slug") != slug:
+        errors.append("slug")
+    query = payload.get("query")
+    if not isinstance(query, Mapping) or dict(query) != dict(expected_query):
+        errors.append("query")
+    states = {"ready", "empty"} if allow_empty else {"ready"}
+    state = payload.get("state")
+    if state not in states:
+        errors.append(f"state:{state}")
+    empty = allow_empty and state == "empty"
+    observations = payload.get("observations")
+    if not isinstance(observations, list) or (not observations and not empty):
+        errors.append("observations")
+    panels = payload.get("panels")
+    kpi = panels.get("kpi") if isinstance(panels, Mapping) else None
+    e3 = panels.get("e3") if isinstance(panels, Mapping) else None
+    kpis: dict[str, str] = {}
+    exposed: list[int] = []
+    refs: list[int] = []
+    cohorts = 0
+    if not isinstance(kpi, Mapping):
+        errors.append("panels:kpi")
+    else:
+        for name in ("trials", "exposed_cohorts", "patients_analyzed"):
+            value = kpi.get(name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                errors.append(f"kpi:{name}")
+            else:
+                kpis[name] = str(value)
+        exposed_refs = _spec_005_ref_list(kpi.get("exposed"))
+        if exposed_refs is None or (not exposed_refs and not empty):
+            errors.append("kpi:exposed")
+        else:
+            exposed = exposed_refs
+    if not isinstance(e3, Mapping):
+        errors.append("panels:e3")
+    else:
+        exposed_partition = e3.get("exposed")
+        if not isinstance(exposed_partition, Mapping):
+            errors.append("e3:exposed")
+        else:
+            value = exposed_partition.get("cohorts")
+            valid = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            if not valid or (value == 0 and not empty):
+                errors.append("e3:cohorts")
+            else:
+                assert isinstance(value, int)
+                cohorts = value
+            partition_refs = _spec_005_ref_list(exposed_partition.get("observations"))
+            if partition_refs is None or (not partition_refs and not empty):
+                errors.append("e3:observations")
+            else:
+                refs = partition_refs
+    if not errors and isinstance(observations, list):
+        present = {
+            item.get("source_index")
+            for item in observations
+            if isinstance(item, Mapping) and isinstance(item.get("source_index"), int)
+        }
+        if not set(exposed) <= present:
+            errors.append("observations:kpi-refs-missing")
+        if not set(refs) <= present:
+            errors.append("observations:e3-refs-missing")
+    if errors:
+        return errors, None
+    assert isinstance(dataset_version, str)
+    return [], _Spec005DetailFacts(
+        kpis=kpis,
+        exposed=exposed,
+        refs=refs,
+        cohorts=cohorts,
+        dataset_version=dataset_version,
+    )
+
+
+def expected_therapeutic_first_view(facts: _Spec005DetailFacts) -> dict[str, Any]:
+    """Derive the exact rendered values the unfiltered default view must show."""
+    return {
+        "kpis": {
+            "trials": facts.kpis["trials"],
+            "exposed_cohorts": facts.kpis["exposed_cohorts"],
+            "patients_analyzed": facts.kpis["patients_analyzed"],
+        },
+        "refs": list(facts.refs),
+        "cohorts": str(facts.cohorts),
+    }
+
+
+def _spec_005_chart_ok(snapshot: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    marks = snapshot.get("chartMarks")
+    if not isinstance(marks, int) or isinstance(marks, bool):
+        return False
+    required = max(1, len(expected.get("refs") or []))
+    return (
+        bool(snapshot.get("chartExposed"))
+        and bool(snapshot.get("chartVisible"))
+        and marks >= required
+    )
+
+
+def spec_005_readiness_errors(snapshot: object, expected: Mapping[str, Any]) -> list[str]:
+    """Return the first failing clause of the first-meaningful-view predicate.
+
+    The KPI values must be the populated projection values, the enhanced path
+    must have completed its data request and render, and the distribution must
+    be exposed either as the visible accessible E3 summary (exact cohort count
+    and exact selected rows) or as a visible populated distribution chart.
+    Hidden containers and the hidden chart region never count as evidence.  The
+    native Jinja page alone is deliberately not readiness: it renders the same
+    KPI and summary before the enhanced fetch, so accepting it would time the
+    native fallback.  Jinja-only first view is measured separately.
+    """
+    if not isinstance(snapshot, Mapping):
+        return ["visible-content"]
+    if snapshot.get("kpis") != dict(expected.get("kpis") or {}):
+        return ["kpi-values"]
+    if not snapshot.get("enhancedReady"):
+        return ["enhanced-not-ready"]
+    summary_visible = bool(snapshot.get("summaryVisible"))
+    if summary_visible:
+        if str(snapshot.get("summaryCohorts")) != str(expected.get("cohorts")):
+            return ["summary-cohorts"]
+        if snapshot.get("rows") != list(expected.get("refs") or []):
+            return ["summary-rows"]
+    if not summary_visible and not _spec_005_chart_ok(snapshot, expected):
+        return ["distribution-evidence"]
+    return []
+
+
+def spec_005_trace_failure(trace: Mapping[str, Any], expected: Mapping[str, Any]) -> str | None:
+    """Return the first failing clause of the first-view trace, or None."""
+    readiness = spec_005_readiness_errors(trace.get("snapshot"), expected)
+    if readiness:
+        return readiness[0]
+    mark = trace.get("mark")
+    if mark is None:
+        return "missing-mark"
+    mark_start = trace.get("mark_start")
+    if not _is_number(mark_start) or mark_start <= 0:
+        return "missing-mark-start"
+    if abs(float(mark_start) - float(mark)) > MARK_TOLERANCE_MS:
+        return "mark-start-mismatch"
+    readiness_frames = trace.get("readinessFrames")
+    if not isinstance(readiness_frames, list) or len(readiness_frames) != 2:
+        return "readiness-length"
+    first_time, second_time = readiness_frames
+    if not _is_number(first_time) or not _is_number(second_time):
+        return "readiness-types"
+    if second_time <= first_time:
+        return "readiness-order"
+    if mark_start < second_time:
+        return "mark-before-second-frame"
+    frames = trace.get("frames") or []
+    firsts = [
+        frame
+        for frame in frames
+        if frame.get("phase") == "ready-first" and frame.get("frameTime") == first_time
+    ]
+    seconds = [
+        frame
+        for frame in frames
+        if frame.get("phase") == "ready-second" and frame.get("frameTime") == second_time
+    ]
+    if not firsts or not seconds:
+        return "readiness-callback-identity"
+    first_callback = firsts[-1]
+    second_callback = seconds[-1]
+    if not (first_callback.get("visible") and second_callback.get("visible")):
+        return "readiness-callback-hidden"
+    executed = [first_callback.get("executedAt"), second_callback.get("executedAt")]
+    if not all(_is_number(value) for value in executed):
+        return "readiness-execution-missing"
+    if executed[1] < executed[0] or executed[1] > mark:
+        return "readiness-execution-order"
+    witness = trace.get("witness") or []
+    if first_time not in witness or second_time not in witness:
+        return "witness-missing-frame"
+    first_index = witness.index(first_time)
+    if first_index + 1 >= len(witness) or witness[first_index + 1] != second_time:
+        return "witness-intervening-frame"
+    return None
+
+
+_SPEC_005_READY_SCRIPT = """
+(() => {
+  const expected = __EXPECTED__;
+  const events = (window.__releaseEvents = []);
+  const witness = (window.__releaseFrames = []);
+  const raf = window.requestAnimationFrame.bind(window);
+  const now = () => performance.now();
+  function visible(element) {
+    if (!element) return false;
+    try {
+      if (typeof element.checkVisibility === "function" &&
+          !element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) {
+        return false;
+      }
+    } catch (error) {
+      /* engines without the extended options still get the geometric checks */
+    }
+    const style = window.getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  }
+  function kpiValue(id) {
+    const item = document.getElementById(id);
+    const value = item ? item.querySelector(".kpi-value") : null;
+    if (!visible(item) || !value) return null;
+    return value.textContent.trim();
+  }
+  function snapshot() {
+    const table = document.getElementById("e3-exposed-marks");
+    const summary = document.getElementById("e3-exposed-summary");
+    const charts = document.getElementById("therapeutic-charts");
+    const chart = document.getElementById("chart-e3");
+    const status = document.getElementById("charts-status");
+    const rows = Array.from(document.querySelectorAll("#e3-exposed-marks tbody tr.e3-row"));
+    const enhancedAttribute =
+      document.documentElement.getAttribute("data-therapeutics-enhanced") === "true";
+    const enhancedStatus = status ? status.textContent.trim() : "";
+    return {
+      kpis: {
+        trials: kpiValue("kpi-trials"),
+        exposed_cohorts: kpiValue("kpi-exposed-cohorts"),
+        patients_analyzed: kpiValue("kpi-patients-analyzed"),
+      },
+      summaryVisible: visible(summary) && visible(table),
+      summaryCohorts: summary ? summary.getAttribute("data-cohorts") : null,
+      rows: rows.map((row) => Number(row.getAttribute("data-ref"))),
+      rowCount: rows.length,
+      chartExposed: visible(charts),
+      chartVisible: visible(chart),
+      chartMarks: chart ? chart.querySelectorAll("svg path, svg rect").length : 0,
+      enhancedAttribute: enhancedAttribute,
+      enhancedStatus: enhancedStatus,
+      // The enhanced entry writes this status only after its /data response was
+      // accepted and the charts were rendered. The native Jinja page never
+      // writes it, so the same KPI and summary alone cannot satisfy readiness.
+      enhancedReady: enhancedAttribute && visible(charts) &&
+        enhancedStatus.indexOf("Enhanced charts are ready") === 0,
+      path: window.location.pathname,
+      readyState: document.readyState,
+    };
+  }
+  function ready(state) {
+    const kpis = expected.kpis;
+    if (state.kpis.trials !== kpis.trials ||
+        state.kpis.exposed_cohorts !== kpis.exposed_cohorts ||
+        state.kpis.patients_analyzed !== kpis.patients_analyzed) return false;
+    if (!state.enhancedReady) return false;
+    const refs = expected.refs;
+    const summaryOk = state.summaryVisible &&
+      String(state.summaryCohorts) === String(expected.cohorts) &&
+      state.rows.length === refs.length &&
+      state.rows.every((value, index) => value === refs[index]);
+    const chartOk = state.chartExposed && state.chartVisible &&
+      state.chartMarks >= Math.max(1, refs.length);
+    return summaryOk || chartOk;
+  }
+  let firstFrame = null;
+  function tick(frameTime) {
+    witness.push(frameTime);
+    const state = snapshot();
+    window.__releaseSnapshot = state;
+    if (ready(state)) {
+      if (firstFrame === null) {
+        firstFrame = frameTime;
+        events.push({
+          type: "frame",
+          phase: "ready-first",
+          frameTime: frameTime,
+          executedAt: now(),
+          at: now(),
+          visible: true,
+        });
+      } else {
+        events.push({
+          type: "frame",
+          phase: "ready-second",
+          frameTime: frameTime,
+          executedAt: now(),
+          at: now(),
+          visible: true,
+        });
+        performance.mark("therapeutics-first-meaningful-view");
+        events.push({type: "mark", at: now()});
+        return;
+      }
+    }
+    raf(tick);
+  }
+  raf(tick);
+})();
+"""
+
+_SPEC_005_COLLECT_SCRIPT = """
+() => ({
+  events: window.__releaseEvents || [],
+  witness: window.__releaseFrames || [],
+  snapshot: window.__releaseSnapshot || null,
+  markStart: performance.getEntriesByName("therapeutics-first-meaningful-view")
+    .map((entry) => entry.startTime)[0],
+  resources: performance.getEntriesByType("resource").map((entry) => ({
+    name: entry.name,
+    initiatorType: entry.initiatorType,
+    encodedBodySize: entry.encodedBodySize,
+    decodedBodySize: entry.decodedBodySize,
+    transferSize: entry.transferSize,
+  })),
+})
+"""
+
+
+def _spec_005_origin(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _spec_005_page_url(origin: str, path: str) -> str:
+    return urljoin(origin + "/", path.lstrip("/"))
+
+
+def _collect_spec_005_trace(page: Any, origin: str, path: str) -> dict[str, Any]:
+    page.goto(_spec_005_page_url(origin, path), wait_until="load")
+    page.wait_for_function(
+        "() => performance.getEntriesByName('therapeutics-first-meaningful-view').length === 1",
+        timeout=15000,
+    )
+    return page.evaluate(_SPEC_005_COLLECT_SCRIPT)
+
+
+def measure_spec_005_browser_sample(
+    browser: Any,
+    playwright: Any,
+    base_url: str,
+    path: str,
+    expected: Mapping[str, Any],
+    profile: str,
+) -> dict[str, Any]:
+    """Measure one fresh-context navigation of the default detail page."""
+    context = _new_context(browser, playwright, profile)
+    page = context.new_page()
+    try:
+        page.add_init_script(
+            _SPEC_005_READY_SCRIPT.replace("__EXPECTED__", json.dumps(expected, sort_keys=True))
+        )
+        trace = _collect_spec_005_trace(page, _spec_005_origin(base_url), path)
+    finally:
+        context.close()
+    events = [event for event in (trace.get("events") or []) if isinstance(event, Mapping)]
+    frame_events = [event for event in events if event.get("type") == "frame"]
+    mark_events = [event["at"] for event in events if event.get("type") == "mark"]
+    first_times = [
+        event["frameTime"] for event in frame_events if event.get("phase") == "ready-first"
+    ]
+    second_times = [
+        event["frameTime"] for event in frame_events if event.get("phase") == "ready-second"
+    ]
+    trace["mark"] = mark_events[0] if mark_events else None
+    trace["frames"] = frame_events
+    trace["witness"] = trace.get("witness") or []
+    trace["readinessFrames"] = (
+        [first_times[-1], second_times[-1]] if first_times and second_times else []
+    )
+    mark_start = trace.get("markStart")
+    trace["mark_start"] = mark_start if _is_number(mark_start) else None
+
+    origin = _spec_005_origin(base_url)
+    resources = [entry for entry in (trace.get("resources") or []) if isinstance(entry, Mapping)]
+    external = [
+        entry.get("name")
+        for entry in resources
+        if isinstance(entry.get("name"), str) and not entry["name"].startswith(origin + "/")
+    ]
+    data_path = spec_005_detail_path(path)
+    data_resources = [
+        {
+            "url": entry.get("name"),
+            "encoded_body_bytes": entry.get("encodedBodySize"),
+            "decoded_body_bytes": entry.get("decodedBodySize"),
+            "transfer_bytes": entry.get("transferSize"),
+        }
+        for entry in resources
+        if isinstance(entry.get("name"), str) and urlsplit(entry["name"]).path == data_path
+    ]
+    failure = spec_005_trace_failure(trace, expected)
+    if failure is None and external:
+        failure = "cross-origin-request"
+    if failure is None and not data_resources:
+        failure = "enhanced-data-request-missing"
+    exact_ms = float(mark_start) if isinstance(mark_start, (int, float)) else None
+    return {
+        "profile": profile,
+        "viewport": BROWSER_PROFILES[profile]["viewport"],
+        "path": path,
+        "first_view_ms": (round(exact_ms, 3) if exact_ms is not None else None),
+        "first_view_ms_exact": exact_ms,
+        "mark": trace.get("mark"),
+        "mark_start": trace.get("mark_start"),
+        "failure": failure,
+        "ok": failure is None,
+        "snapshot": trace.get("snapshot"),
+        "cross_origin_requests": external,
+        "data_resources": data_resources,
+        "frames": len(frame_events),
+        "witness_frames": len(trace.get("witness") or []),
+    }
+
+
+def _failed_spec_005_sample(path: str, profile: str, error: Exception) -> dict[str, Any]:
+    return {
+        "profile": profile,
+        "viewport": BROWSER_PROFILES[profile]["viewport"],
+        "path": path,
+        "first_view_ms": None,
+        "first_view_ms_exact": None,
+        "mark": None,
+        "mark_start": None,
+        "failure": f"browser-error:{type(error).__name__}",
+        "ok": False,
+        "snapshot": None,
+        "cross_origin_requests": [],
+        "data_resources": [],
+        "frames": 0,
+        "witness_frames": 0,
+        "error": str(error),
+    }
+
+
+def _measure_spec_005_sample_safe(
+    browser: Any,
+    playwright: Any,
+    base_url: str,
+    path: str,
+    expected: Mapping[str, Any],
+    profile: str,
+) -> dict[str, Any]:
+    try:
+        return measure_spec_005_browser_sample(
+            browser, playwright, base_url, path, expected, profile
+        )
+    except Exception as error:  # noqa: BLE001 - a per-sample failure is evidence
+        return _failed_spec_005_sample(path, profile, error)
+
+
+_JINJA_KPI = re.compile(
+    r'id="kpi-(?P<key>trials|exposed-cohorts|patients-analyzed)".*?'
+    r'<span class="kpi-value">(?P<value>[^<]+)</span>',
+    re.S,
+)
+_JINJA_SUMMARY = re.compile(r'id="e3-exposed-summary" data-cohorts="(\d+)"')
+_JINJA_ROWS = re.compile(r'class="e3-row" data-ref="(\d+)"')
+
+
+def _jinja_only_measured(page: Any, origin: str, path: str) -> tuple[float, str]:
+    """Return wall-clock milliseconds and the rendered HTML with scripts off."""
+    start = time.perf_counter()
+    page.goto(_spec_005_page_url(origin, path), wait_until="load")
+    html = page.content()
+    return (time.perf_counter() - start) * 1000.0, html
+
+
+def measure_jinja_only_sample(
+    browser: Any,
+    playwright: Any,
+    base_url: str,
+    path: str,
+    expected: Mapping[str, Any],
+    profile: str,
+) -> dict[str, Any]:
+    """Measure the Jinja-only first view separately, with page scripts disabled.
+
+    This is supporting evidence, not the gate: it records how quickly the
+    server-rendered KPI line and accessible E3 summary become readable when the
+    enhanced entry cannot run. The HTML is read through the browser protocol,
+    not page script, so the measurement never depends on the disabled entry.
+    """
+    context = _new_context(browser, playwright, profile, javascript=False)
+    page = context.new_page()
+    try:
+        elapsed, html = _jinja_only_measured(page, _spec_005_origin(base_url), path)
+    finally:
+        context.close()
+    kpis = {
+        match.group("key").replace("-", "_"): match.group("value").strip()
+        for match in _JINJA_KPI.finditer(html)
+    }
+    summary = _JINJA_SUMMARY.search(html)
+    rows = [int(value) for value in _JINJA_ROWS.findall(html)]
+    errors: list[str] = []
+    if kpis != dict(expected.get("kpis") or {}):
+        errors.append("kpi-values")
+    if summary is None:
+        errors.append("summary-hidden")
+    elif summary.group(1) != str(expected.get("cohorts")):
+        errors.append("summary-cohorts")
+    if rows != list(expected.get("refs") or []):
+        errors.append("summary-rows")
+    return {
+        "profile": profile,
+        "viewport": BROWSER_PROFILES[profile]["viewport"],
+        "path": path,
+        "first_view_ms": round(elapsed, 3),
+        "first_view_ms_exact": elapsed,
+        "method": (
+            "python wall clock from before navigation to the rendered HTML carrying "
+            "the populated KPI line and accessible E3 summary; page scripts disabled"
+        ),
+        "kpis": kpis,
+        "summary_cohorts": summary.group(1) if summary else None,
+        "summary_rows": len(rows),
+        "failure": errors[0] if errors else None,
+        "errors": errors,
+        "ok": not errors,
+    }
+
+
+def _jinja_only_sample_safe(
+    browser: Any,
+    playwright: Any,
+    base_url: str,
+    path: str,
+    expected: Mapping[str, Any],
+    profile: str,
+) -> dict[str, Any]:
+    try:
+        return measure_jinja_only_sample(browser, playwright, base_url, path, expected, profile)
+    except Exception as error:  # noqa: BLE001 - a per-sample failure is evidence
+        return {
+            "profile": profile,
+            "viewport": BROWSER_PROFILES[profile]["viewport"],
+            "path": path,
+            "first_view_ms": None,
+            "first_view_ms_exact": None,
+            "failure": f"browser-error:{type(error).__name__}",
+            "errors": [f"browser-error:{type(error).__name__}"],
+            "ok": False,
+            "error": str(error),
+        }
+
+
+def _spec_005_series_status(
+    samples: Sequence[Mapping[str, Any]], p95: float | None, gate_ms: float | None
+) -> tuple[str, list[str]]:
+    """Classify one warm series with retained failures and exact sample counts."""
+    errors: list[str] = []
+    failures = [sample for sample in samples if not sample.get("ok")]
+    if len(samples) < SAMPLES:
+        errors.append(f"insufficient-browser-samples:{len(samples)}<{SAMPLES}")
+    elif len(samples) > SAMPLES:
+        errors.append(f"unexpected-browser-samples:{len(samples)}>{SAMPLES}")
+    if failures:
+        errors.append(f"failed-browser-samples:{len(failures)}")
+    if len(samples) != SAMPLES or p95 is None:
+        return "incomplete", errors
+    if failures or (gate_ms is not None and p95 > gate_ms):
+        return "fail", errors
+    return "pass", errors
+
+
+def run_spec_005_browser_series(
+    base_url: str,
+    path: str,
+    expected: Mapping[str, Any],
+    *,
+    samples: int = SAMPLES,
+    profiles: Sequence[str] = SPEC_005_BROWSER_PROFILES,
+    playwright_module: Any | None = None,
+) -> dict[str, Any]:
+    """Run one warm-up and 20 measured fresh-context samples per profile."""
+    result: dict[str, Any] = {
+        "status": "incomplete",
+        "gate_ms": SPEC_005_FIRST_VIEW_GATE_MS,
+        "expected_runner": {
+            "image": SPEC_005_EXPECTED_RUNNER_IMAGE,
+            "playwright": SPEC_005_EXPECTED_PLAYWRIGHT,
+            "chromium": SPEC_005_EXPECTED_CHROMIUM,
+        },
+        "runner": {},
+        "runner_errors": [],
+        "pin_discrepancy": False,
+        "path": path,
+        "profiles": {},
+        "jinja_only": {},
+        "errors": [],
+    }
+    if playwright_module is None:
+        try:
+            from playwright import sync_api as playwright_api
+
+            playwright_module = playwright_api
+        except ImportError:
+            result["errors"].append("playwright-unavailable")
+            return result
+    runner = playwright_module  # type: ignore[assignment]
+    try:
+        with runner.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                try:
+                    from importlib import metadata
+
+                    playwright_version = getattr(
+                        playwright_module, "playwright_version", None
+                    ) or metadata.version("playwright")
+                except Exception:  # noqa: BLE001 - version is evidence only
+                    playwright_version = "unknown"
+                result["runner"] = {
+                    "playwright": playwright_version,
+                    "chromium": browser.version,
+                    "recorded_source": "measured from the imported runner",
+                }
+                runner_errors: list[str] = []
+                if playwright_version != SPEC_005_EXPECTED_PLAYWRIGHT:
+                    runner_errors.append(
+                        "runner-version-mismatch:"
+                        f"{playwright_version}!={SPEC_005_EXPECTED_PLAYWRIGHT}"
+                    )
+                if browser.version != SPEC_005_EXPECTED_CHROMIUM:
+                    runner_errors.append(
+                        f"browser-version-mismatch:{browser.version}!={SPEC_005_EXPECTED_CHROMIUM}"
+                    )
+                result["runner_errors"] = runner_errors
+                result["pin_discrepancy"] = bool(runner_errors)
+                for profile in profiles:
+                    warmup = _measure_spec_005_sample_safe(
+                        browser, playwright, base_url, path, expected, profile
+                    )
+                    measured = [
+                        _measure_spec_005_sample_safe(
+                            browser, playwright, base_url, path, expected, profile
+                        )
+                        for _ in range(max(0, samples))
+                    ]
+                    durations = [
+                        sample["first_view_ms_exact"]
+                        for sample in measured
+                        if _is_number(sample.get("first_view_ms_exact"))
+                    ]
+                    p95 = nearest_rank_p95(durations) if durations else None
+                    status, errors = _spec_005_series_status(
+                        measured, p95, SPEC_005_FIRST_VIEW_GATE_MS
+                    )
+                    if not warmup.get("ok"):
+                        errors.append("browser-warmup-failed")
+                        if status == "pass":
+                            status = "incomplete"
+                    result["profiles"][profile] = {
+                        "profile": profile,
+                        "viewport": BROWSER_PROFILES[profile]["viewport"],
+                        "browser_warmup": {
+                            **warmup,
+                            "counted": False,
+                            "note": (
+                                "additional fresh-context navigation for browser warm-up "
+                                "diagnosis; the server is already warm and this is not "
+                                "cold-server evidence"
+                            ),
+                        },
+                        "samples": list(measured),
+                        "sample_count": len(measured),
+                        "fresh_contexts": len(measured) + 1,
+                        "failures": [sample for sample in measured if not sample.get("ok")],
+                        "errors": errors,
+                        "p95_ms": round(p95, 3) if p95 is not None else None,
+                        "p95_exact_ms": p95,
+                        "max_ms": round(max(durations), 3) if durations else None,
+                        "status": status,
+                    }
+                for profile in profiles:
+                    warmup = _jinja_only_sample_safe(
+                        browser, playwright, base_url, path, expected, profile
+                    )
+                    measured = [
+                        _jinja_only_sample_safe(
+                            browser, playwright, base_url, path, expected, profile
+                        )
+                        for _ in range(max(0, samples))
+                    ]
+                    durations = [
+                        sample["first_view_ms_exact"]
+                        for sample in measured
+                        if _is_number(sample.get("first_view_ms_exact"))
+                    ]
+                    p95 = nearest_rank_p95(durations) if durations else None
+                    result["jinja_only"][profile] = {
+                        "profile": profile,
+                        "viewport": BROWSER_PROFILES[profile]["viewport"],
+                        "browser_warmup": {**warmup, "counted": False},
+                        "samples": list(measured),
+                        "sample_count": len(measured),
+                        "fresh_contexts": len(measured) + 1,
+                        "failures": [sample for sample in measured if not sample.get("ok")],
+                        "p95_ms": round(p95, 3) if p95 is not None else None,
+                        "p95_exact_ms": p95,
+                        "max_ms": round(max(durations), 3) if durations else None,
+                        "status": (
+                            "measured"
+                            if len(measured) == SAMPLES
+                            and p95 is not None
+                            and all(sample.get("ok") for sample in measured)
+                            else "not-ready"
+                        ),
+                        "note": "reported separately; not a release gate",
+                    }
+            finally:
+                browser.close()
+    except Exception as error:  # noqa: BLE001 - recorded as an evidence blocker
+        result["errors"].append(f"browser-run:{type(error).__name__}")
+        return result
+    if samples != SAMPLES or result["runner_errors"]:
+        result["status"] = "incomplete"
+    elif any(profile["status"] == "fail" for profile in result["profiles"].values()):
+        result["status"] = "fail"
+    elif any(profile["status"] != "pass" for profile in result["profiles"].values()):
+        result["status"] = "incomplete"
+    else:
+        result["status"] = "pass"
+    return result
+
+
+def _decode_detail_response(result: HttpResult) -> tuple[bytes | None, dict[str, Any]]:
+    """Decode a detail response under normal negotiation.
+
+    The detail data route does not encode its JSON body, so the client asks for
+    gzip exactly as a browser does and accepts either coding; an unexpected
+    coding is still an error and a gzip body is still decompressed.
+    """
+    observed = observed_encoding(result.headers)
+    evidence: dict[str, Any] = {
+        "requested_encoding": "gzip",
+        "observed_content_encoding": observed,
+        "status": result.status,
+        "body_bytes": len(result.body),
+        "elapsed_ms": round(result.elapsed_ms, 3),
+        "ok": False,
+        "errors": [],
+    }
+    errors: list[str] = evidence["errors"]
+    if result.error is not None:
+        errors.append(f"request-failed:{result.error}")
+    if result.status != 200:
+        errors.append(f"http-status:{result.status}")
+    if observed not in {"identity", "gzip"}:
+        errors.append(f"wrong-encoding:{observed}")
+    if errors:
+        return None, evidence
+    body = result.body
+    if observed == "gzip":
+        try:
+            body = gzip.decompress(body)
+        except (OSError, EOFError, zlib.error) as error:
+            errors.append(f"decompression:{type(error).__name__}")
+            return None, evidence
+    evidence["decoded_bytes"] = len(body)
+    evidence["decoded_sha256"] = _sha256(body)
+    evidence["ok"] = True
+    return body, evidence
+
+
+def fetch_detail_json(transport: HttpTransport, path: str, *, timeout: float) -> dict[str, Any]:
+    """Fetch a detail body under normal encoding negotiation plus parsed payload."""
+    result = transport.get(path, encoding="gzip", timeout=timeout)
+    body, evidence = _decode_detail_response(result)
+    record: dict[str, Any] = {"path": path, **evidence, "payload": None}
+    if body is not None:
+        try:
+            record["payload"] = _load_json(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            record["errors"].append(f"invalid-json:{type(error).__name__}")
+            record["ok"] = False
+    return record
+
+
+def spec_005_detail_sample(
+    transport: HttpTransport,
+    path: str,
+    *,
+    slug: str,
+    expected_query: Mapping[str, str],
+    timeout: float,
+) -> dict[str, Any]:
+    """Time one detail GET through the complete body read and validate it."""
+    result = transport.get(path, encoding="gzip", timeout=timeout)
+    body, evidence = _decode_detail_response(result)
+    record: dict[str, Any] = {
+        "path": path,
+        "elapsed_ms": round(result.elapsed_ms, 3),
+        "elapsed_ms_exact": result.elapsed_ms,
+        "status": result.status,
+        "bytes": len(result.body),
+        "content_encoding": observed_encoding(result.headers),
+        "decoded_bytes": evidence.get("decoded_bytes"),
+        "ok": False,
+        "errors": list(evidence["errors"]),
+    }
+    if result.elapsed_ms > timeout * 1000.0:
+        record["errors"].append("timeout")
+    if body is not None:
+        try:
+            payload = _load_json(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            record["errors"].append(f"invalid-json:{type(error).__name__}")
+        else:
+            page_path = path.split("?", 1)[0]
+            if page_path.endswith("/data"):
+                page_path = page_path[: -len("/data")]
+            errors, facts = spec_005_detail_errors(
+                payload, path=page_path, expected_query=expected_query
+            )
+            record["errors"].extend(errors)
+            record["query"] = payload.get("query") if isinstance(payload, Mapping) else None
+            record["state"] = payload.get("state") if isinstance(payload, Mapping) else None
+            if facts is not None:
+                record["exposed_cohorts"] = len(facts.exposed)
+                record["e3_cohorts"] = facts.cohorts
+    record["ok"] = not record["errors"]
+    return record
+
+
+def run_spec_005_detail_series(
+    name: str,
+    transport: HttpTransport,
+    path: str,
+    *,
+    slug: str,
+    expected_query: Mapping[str, str],
+    gate_ms: float = SPEC_005_DETAIL_API_GATE_MS,
+    samples: int = SAMPLES,
+    warmups: int = WARMUPS,
+    timeout: float = REQUEST_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Measure one detail API operation with retained failures and p95."""
+    series: dict[str, Any] = {
+        "name": name,
+        "path": path,
+        "query": spec_005_detail_query(expected_query),
+        "gate_ms": gate_ms,
+        "timed_through": ("complete body read of the gzip-requested, normally negotiated response"),
+        "warmups": [],
+        "samples": [],
+        "failures": [],
+        "errors": [],
+    }
+    for _ in range(max(0, warmups)):
+        warmup = spec_005_detail_sample(
+            transport,
+            path,
+            slug=slug,
+            expected_query=expected_query,
+            timeout=timeout,
+        )
+        warmup["warmup"] = True
+        series["warmups"].append(warmup)
+    for _ in range(max(0, samples)):
+        record = spec_005_detail_sample(
+            transport,
+            path,
+            slug=slug,
+            expected_query=expected_query,
+            timeout=timeout,
+        )
+        series["samples"].append(record)
+        if not record["ok"]:
+            series["failures"].append(record)
+    durations = [record["elapsed_ms_exact"] for record in series["samples"]]
+    if durations:
+        p95_exact = nearest_rank_p95(durations)
+        series["p95_ms"] = round(p95_exact, 3)
+        series["p95_exact_ms"] = p95_exact
+        series["max_ms"] = round(max(durations), 3)
+    else:
+        series["p95_ms"] = None
+        series["p95_exact_ms"] = None
+        series["max_ms"] = None
+    series["sample_count"] = len(series["samples"])
+    if samples != SAMPLES:
+        series["errors"].append(f"insufficient-samples:{samples}<{SAMPLES}")
+    if warmups != WARMUPS:
+        series["errors"].append(f"unexpected-warmups:{warmups}!={WARMUPS}")
+    if any(not warmup["ok"] for warmup in series["warmups"]):
+        series["errors"].append("warmup-failed")
+    p95_exact = series["p95_exact_ms"]
+    if p95_exact is None:
+        series["errors"].append("no-samples")
+    if "warmup-failed" in series["errors"] or samples != SAMPLES:
+        series["status"] = "incomplete"
+    elif series["failures"] or (p95_exact is not None and p95_exact > gate_ms):
+        series["status"] = "fail"
+    else:
+        series["status"] = "pass"
+    return series
+
+
+def fetch_text(
+    transport: HttpTransport, path: str, *, encoding: str, timeout: float
+) -> dict[str, Any]:
+    """Fetch one representation and return its text plus byte evidence."""
+    result = transport.get(path, encoding=encoding, timeout=timeout)
+    body, evidence = decode_representation(result, requested=encoding)
+    record: dict[str, Any] = {"path": path, **evidence}
+    record["text"] = None
+    if body is not None:
+        try:
+            record["text"] = body.decode("utf-8")
+        except UnicodeDecodeError as error:
+            record["errors"].append(f"invalid-utf8:{type(error).__name__}")
+            record["ok"] = False
+    return record
+
+
+@dataclass
+class _Spec005Selection:
+    """Outcome of the largest-initial-projection search."""
+
+    path: str | None
+    facts: _Spec005DetailFacts | None
+    candidates: list[dict[str, Any]]
+    failures: list[dict[str, Any]]
+    errors: list[str]
+    digest: str | None
+
+
+def select_largest_projection(
+    transport: HttpTransport,
+    directory_html: str,
+    *,
+    timeout: float,
+) -> _Spec005Selection:
+    """Select the INN with the largest decoded initial detail projection.
+
+    Every directory link is measured with an identity encoding GET of its
+    default `/data` response. A single invalid candidate makes the selection
+    evidence incomplete; the tool never falls back to an assumed slug.
+    """
+    paths = spec_005_directory_paths(directory_html)
+    if not paths:
+        return _Spec005Selection(
+            None, None, [], [], ["no directory entries in the pinned snapshot"], None
+        )
+    candidates: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    facts_by_path: dict[str, _Spec005DetailFacts] = {}
+    for path in paths:
+        record = fetch_json(
+            transport, spec_005_detail_path(path), encoding="identity", timeout=timeout
+        )
+        payload = record.get("payload")
+        errors, facts = spec_005_detail_errors(
+            payload, path=path, expected_query={}, allow_empty=True
+        )
+        if not record["ok"] or errors or facts is None:
+            failures.append({"path": path, "errors": [*record["errors"], *errors][:6]})
+            continue
+        facts_by_path[path] = facts
+        state = payload.get("state") if isinstance(payload, Mapping) else None
+        candidates.append(
+            {
+                "path": path,
+                "state": state,
+                "decoded_bytes": record.get("decoded_bytes"),
+                "exposed_cohorts": len(facts.exposed),
+                "trials": facts.kpis["trials"] if state == "ready" and facts.exposed else None,
+                "e3_cohorts": facts.cohorts,
+            }
+        )
+    if failures:
+        return _Spec005Selection(
+            None, None, candidates, failures, ["candidate-validation-failed"], None
+        )
+    eligible = [
+        item for item in candidates if item["state"] == "ready" and item["trials"] is not None
+    ]
+    audit = sorted((item["path"], item["decoded_bytes"]) for item in candidates)
+    digest = _sha256(_json_bytes(audit))
+    if not eligible:
+        return _Spec005Selection(None, None, candidates, [], ["no-ready-candidates"], digest)
+    ordered = sorted(
+        eligible,
+        key=lambda item: (
+            -int(item["decoded_bytes"]),
+            -int(item["exposed_cohorts"]),
+            item["path"],
+        ),
+    )
+    chosen = ordered[0]
+    return _Spec005Selection(
+        chosen["path"],
+        facts_by_path[chosen["path"]],
+        candidates,
+        [],
+        [],
+        digest,
+    )
+
+
+def _spec_005_facet_candidates(payload: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Return single-facet canonical candidates from the default controls."""
+    panels = payload.get("panels")
+    controls = panels.get("controls") if isinstance(panels, Mapping) else None
+    facets = controls.get("facets") if isinstance(controls, Mapping) else None
+    if not isinstance(facets, list):
+        return []
+    by_key: dict[str, list[dict[str, str]]] = {}
+    for facet in facets:
+        if not isinstance(facet, Mapping):
+            continue
+        key = facet.get("key")
+        options = facet.get("options")
+        if key not in ("product", "indication", "route") or not isinstance(options, list):
+            continue
+        by_key[key] = [
+            {"key": key, "value": option["value"]}
+            for option in options
+            if isinstance(option, Mapping)
+            and isinstance(option.get("value"), str)
+            and option["value"]
+        ]
+    candidates: list[dict[str, str]] = []
+    for key in ("indication", "route", "product"):
+        candidates.extend(by_key.get(key, []))
+    return candidates
+
+
+@dataclass
+class _Spec005Representative:
+    """Outcome of the representative filtered-detail search."""
+
+    params: dict[str, str] | None
+    record: dict[str, Any] | None
+    errors: list[str]
+    failures: list[str]
+    non_qualifying: list[str]
+
+
+def select_spec_005_representative(
+    transport: HttpTransport,
+    base_path: str,
+    default_payload: Mapping[str, Any],
+    default_facts: _Spec005DetailFacts,
+    *,
+    timeout: float,
+) -> _Spec005Representative:
+    """Pick a valid, ready, nonempty and strictly narrower filtered view."""
+    candidates = _spec_005_facet_candidates(default_payload)
+    if not candidates:
+        return _Spec005Representative(
+            None, None, ["default controls expose no canonical facet options"], [], []
+        )
+    failures: list[str] = []
+    non_qualifying: list[str] = []
+    default_refs = set(default_facts.exposed)
+    for candidate in candidates:
+        params = {candidate["key"]: candidate["value"]}
+        path = spec_005_detail_path(base_path, params)
+        record = fetch_json(transport, path, encoding="identity", timeout=timeout)
+        errors, facts = spec_005_detail_errors(
+            record.get("payload"), path=base_path, expected_query=spec_005_detail_query(params)
+        )
+        if not record["ok"] or errors or facts is None:
+            failures.append(path)
+            continue
+        narrowed = set(facts.exposed) < default_refs and bool(facts.exposed)
+        if narrowed and facts.refs and facts.cohorts > 0:
+            return _Spec005Representative(params, record, [], failures, non_qualifying)
+        non_qualifying.append(path)
+    return _Spec005Representative(
+        None,
+        None,
+        [],
+        failures,
+        non_qualifying,
+    )
+
+
+def measure_spec_005_data_budget(
+    transport: HttpTransport,
+    path: str,
+    *,
+    expected_query: Mapping[str, str],
+    timeout: float,
+) -> dict[str, Any]:
+    """Measure the first-view data budget from real identity/gzip responses."""
+    data_path = spec_005_detail_path(path, expected_query)
+    data = fetch_json(transport, data_path, encoding="identity", timeout=timeout)
+    data_gzip = fetch_detail_json(transport, data_path, timeout=timeout)
+    html = fetch_text(transport, path, encoding="identity", timeout=timeout)
+    inline = inline_bootstrap_evidence(html.get("text") or "")
+    decoded_json = data.get("decoded_bytes")
+    budgeted = (decoded_json or 0) + int(inline["json_bytes"])
+    errors: list[str] = []
+    if not data["ok"]:
+        errors.extend(data["errors"] or ["data-response-invalid"])
+    if not html["ok"]:
+        errors.extend(html["errors"] or ["html-response-invalid"])
+    if not data_gzip["ok"]:
+        errors.extend(data_gzip["errors"] or ["gzip-response-invalid"])
+    requests = [
+        {
+            "path": data_path,
+            "representation": "identity",
+            "status": data.get("status"),
+            "content_encoding": data.get("observed_content_encoding"),
+            "decoded_bytes": data.get("decoded_bytes"),
+            "ok": data.get("ok"),
+        },
+        {
+            "path": data_path,
+            "representation": "gzip-requested",
+            "status": data_gzip.get("status"),
+            "content_encoding": data_gzip.get("observed_content_encoding"),
+            "body_bytes": data_gzip.get("body_bytes"),
+            "decoded_bytes": data_gzip.get("decoded_bytes"),
+            "ok": data_gzip.get("ok"),
+        },
+    ]
+    return {
+        "path": path,
+        "data_path": data_path,
+        "query": spec_005_detail_query(expected_query),
+        "data_responses": 1,
+        "data_response_enumeration": (
+            "the enhanced detail entry requests exactly one data response, the complete "
+            "unfiltered projection from this data route; no other data response is needed "
+            "for the first meaningful view"
+        ),
+        "decoded_json_bytes": decoded_json,
+        "inline_json_bytes": int(inline["json_bytes"]),
+        "budgeted_bytes": budgeted,
+        "decoded_html_bytes": html.get("decoded_bytes"),
+        "inline_script_bytes": int(inline["inline_bytes"]),
+        "inline_scripts": inline["scripts"],
+        "cap_bytes": SPEC_005_DATA_CAP_BYTES,
+        "headroom_bytes": SPEC_005_DATA_CAP_BYTES - budgeted,
+        "html_counted_in_budget": False,
+        "requests": requests,
+        "data": data,
+        "data_gzip": data_gzip,
+        "html": html,
+        "ok": not errors,
+        "errors": errors,
+    }
+
+
+def _spec_005_selection_evidence(selection: _Spec005Selection) -> dict[str, Any]:
+    return {
+        "method": (
+            "every directory-linked INN measured with an identity-encoded GET of its "
+            "default /data response; largest decoded JSON body wins"
+        ),
+        "chosen_path": selection.path,
+        "candidates_considered": len(selection.candidates),
+        "candidates": selection.candidates,
+        "candidate_failures": selection.failures,
+        "audit_sha256": selection.digest,
+        "assumed_slug": False,
+    }
+
+
+def build_spec_005_report(
+    args: argparse.Namespace,
+    transport: HttpTransport,
+    *,
+    playwright_module: Any | None = None,
+) -> dict[str, Any]:
+    """Run the three Spec 005 release gates and return the structured report."""
+    report: dict[str, Any] = {
+        "schema": SCHEMA,
+        "mode": "spec-005",
+        "tool": {
+            "name": "measure_release.py",
+            "version": TOOL_VERSION,
+            "mode": "spec-005",
+            "argv": list(sys.argv),
+            "generated_at": utc_now().isoformat(),
+            "python": platform.python_version(),
+        },
+        "inputs": {
+            "base_url": args.base_url,
+            "image": {"value": args.image, "source": "operator-supplied"},
+            "commit": {"value": args.commit, "source": "operator-supplied"},
+            "cold_instance": {
+                "declared": bool(args.cold_instance),
+                "source": "operator declaration" if args.cold_instance else "not declared",
+            },
+            "app_bounds_evidence": {
+                "path": args.app_bounds_evidence,
+                "source": (
+                    "independent host/container evidence supplied by the operator"
+                    if args.app_bounds_evidence
+                    else "not supplied"
+                ),
+            },
+        },
+        "checks": [],
+        "api": {},
+        "sizes": {},
+        "coverage": {},
+        "browser": {},
+        "spec_005": {
+            "protocol": {
+                "samples": SAMPLES,
+                "warmups": WARMUPS,
+                "requested_samples": args.samples,
+                "client": "one client, one request at a time",
+                "p95": "nearest-rank",
+                "failures_retained": True,
+            },
+            "gates": {
+                "data_cap_bytes": SPEC_005_DATA_CAP_BYTES,
+                "first_view_ms": SPEC_005_FIRST_VIEW_GATE_MS,
+                "detail_api_ms": SPEC_005_DETAIL_API_GATE_MS,
+            },
+        },
+        "owner_decision": {
+            "sampled_size_gate": False,
+            "description": (
+                "Spec 005 release evidence only: the three owner-approved budgets "
+                "measured on the installed production image. This report is not a "
+                "merge or deployment decision."
+            ),
+        },
+    }
+    started_at = utc_now()
+    started_clock = time.perf_counter()
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        """Record wall-clock duration and the overall status of this mode."""
+        result["tool"]["started_at"] = started_at.isoformat()
+        result["tool"]["finished_at"] = utc_now().isoformat()
+        result["tool"]["duration_ms"] = round((time.perf_counter() - started_clock) * 1000.0, 3)
+        result["status"] = _overall(result["checks"])
+        return result
+
+    timeout = args.timeout
+    report["runtime"] = runtime_evidence(args)
+    report["runtime"]["host"] = host_identity()
+    report["inputs"]["host_bounds"] = host_bounds_evidence(
+        args.memory_mb, args.cpus, args.tester_memory_mb, args.tester_cpus
+    )
+    bounds_evidence = app_bounds_evidence(
+        args.app_bounds_evidence, image=args.image, commit=args.commit
+    )
+    report["runtime"]["app_bounds"]["external_evidence"] = bounds_evidence
+    report["runtime"]["app_bounds"]["verified_external"] = bounds_evidence["verified"]
+    report["runtime"]["required_runner"] = {
+        "image": SPEC_005_EXPECTED_RUNNER_IMAGE,
+        "playwright": SPEC_005_EXPECTED_PLAYWRIGHT,
+        "chromium": SPEC_005_EXPECTED_CHROMIUM,
+    }
+    host_errors = host_identity_errors(report["runtime"].get("host") or {})
+    report["checks"].append(
+        _check(
+            "host-identity",
+            "incomplete" if host_errors else "pass",
+            host=report["runtime"].get("host"),
+            errors=host_errors,
+        )
+    )
+    report["checks"].append(
+        _check(
+            "operator-provenance",
+            "pass" if args.image and args.commit else "incomplete",
+            image_source="operator-supplied",
+            commit_source="operator-supplied",
+            detail=(
+                "image and commit were supplied by the operator"
+                if args.image and args.commit
+                else "the operator did not supply the image and commit identity"
+            ),
+        )
+    )
+    protocol_errors: list[str] = []
+    if args.samples != SAMPLES:
+        protocol_errors.append(f"sample-count:{args.samples}!={SAMPLES}")
+    report["checks"].append(
+        _check(
+            "release-protocol",
+            "incomplete" if protocol_errors else "pass",
+            required_samples=SAMPLES,
+            requested_samples=args.samples,
+            errors=protocol_errors,
+        )
+    )
+
+    # First HTTP request of the run: the directory enumeration. A declared
+    # fresh instance is observed here and nowhere else, so the record is honest
+    # about what the very first request measured.
+    directory = fetch_text(transport, "/therapeutics", encoding="identity", timeout=timeout)
+    if args.cold_instance:
+        report["spec_005"]["cold"] = {
+            "available": True,
+            "operation": "GET /therapeutics (directory enumeration)",
+            "observation": {
+                "elapsed_ms": directory.get("elapsed_ms"),
+                "status": directory.get("status"),
+                "bytes": directory.get("decoded_bytes"),
+                "content_encoding": directory.get("observed_content_encoding"),
+                "ok": bool(directory.get("ok")),
+                "errors": list(directory.get("errors") or []),
+            },
+            "reason": "first request against the operator-declared fresh instance",
+            "per_operation_cold": False,
+            "cold_scope_note": (
+                "the largest-projection INN is only known after enumeration, so a "
+                "detail operation cannot be the run's first request; no per-operation "
+                "cold sample is claimed"
+            ),
+        }
+        report["checks"].append(
+            _check(
+                "cold-observation",
+                "pass" if directory.get("ok") else "incomplete",
+                operation="GET /therapeutics (directory enumeration)",
+            )
+        )
+    else:
+        report["spec_005"]["cold"] = {
+            "available": False,
+            "operation": None,
+            "observation": None,
+            "reason": (
+                "no freshly started instance was declared; a warm first request "
+                "is never labelled cold"
+            ),
+            "per_operation_cold": False,
+        }
+        report["checks"].append(
+            _check(
+                "cold-observation",
+                "incomplete",
+                available=False,
+                errors=["cold-instance-not-declared"],
+                detail=report["spec_005"]["cold"]["reason"],
+            )
+        )
+
+    meta_identity = fetch_json(transport, "/api/v2/meta", encoding="identity", timeout=timeout)
+    meta_check = meta_provenance_check(meta_identity)
+    report["checks"].append(meta_check)
+    report["inputs"]["dataset"] = dict(meta_check["identity"])
+    meta_version = meta_check["identity"].get("dataset_version")
+
+    if not directory.get("ok"):
+        report["checks"].append(
+            _check(
+                "therapeutic-selection",
+                "incomplete",
+                errors=list(directory.get("errors") or ["directory-unavailable"]),
+            )
+        )
+        return finish(report)
+
+    selection = select_largest_projection(transport, directory.get("text") or "", timeout=timeout)
+    report["spec_005"]["selection"] = _spec_005_selection_evidence(selection)
+    selection_errors = list(selection.errors)
+    if selection.failures:
+        selection_errors.append(f"candidate-failures:{len(selection.failures)}")
+    report["checks"].append(
+        _check(
+            "therapeutic-selection",
+            "incomplete" if selection_errors or selection.path is None else "pass",
+            chosen_path=selection.path,
+            candidates=len(selection.candidates),
+            failures=selection.failures,
+            audit_sha256=selection.digest,
+            errors=selection_errors,
+        )
+    )
+    if selection.path is None or selection.facts is None:
+        return finish(report)
+    path = selection.path
+    facts = selection.facts
+    report["spec_005"]["default"] = {
+        "path": path,
+        "slug": unquote(path.rsplit("/", 1)[-1]),
+        "dataset_version": facts.dataset_version,
+        "kpis": dict(facts.kpis),
+        "exposed_cohorts": len(facts.exposed),
+        "e3_cohorts": facts.cohorts,
+        "expected_query": {},
+    }
+    if meta_version is not None and facts.dataset_version != meta_version:
+        report["checks"].append(
+            _check(
+                "default-detail-body",
+                "fail",
+                errors=[f"dataset-version-mismatch:{facts.dataset_version}!={meta_version}"],
+            )
+        )
+        return finish(report)
+
+    budget = measure_spec_005_data_budget(transport, path, expected_query={}, timeout=timeout)
+    report["spec_005"]["data_budget"] = {
+        key: value for key, value in budget.items() if key not in {"data", "data_gzip", "html"}
+    }
+    report["spec_005"]["data_budget"]["requests"] = budget["requests"]
+    data_payload = budget["data"].get("payload")
+    default_errors, default_facts = spec_005_detail_errors(
+        data_payload, path=path, expected_query={}
+    )
+    if not budget["ok"]:
+        default_errors = [*budget["errors"], *default_errors]
+    report["checks"].append(
+        _check(
+            "default-detail-body",
+            "fail" if default_errors else "pass",
+            path=path,
+            decoded_bytes=budget.get("decoded_json_bytes"),
+            errors=default_errors,
+        )
+    )
+    report["checks"].append(
+        _check(
+            "first-view-data-budget",
+            (
+                "incomplete"
+                if default_errors or not budget["ok"]
+                else ("fail" if budget["budgeted_bytes"] > SPEC_005_DATA_CAP_BYTES else "pass")
+            ),
+            cap_bytes=SPEC_005_DATA_CAP_BYTES,
+            decoded_json_bytes=budget.get("decoded_json_bytes"),
+            inline_json_bytes=budget.get("inline_json_bytes"),
+            budgeted_bytes=budget.get("budgeted_bytes"),
+            decoded_html_bytes=budget.get("decoded_html_bytes"),
+            inline_script_bytes=budget.get("inline_script_bytes"),
+            headroom_bytes=budget.get("headroom_bytes"),
+            data_responses=budget.get("data_responses"),
+            errors=default_errors,
+        )
+    )
+    if default_errors or default_facts is None:
+        return finish(report)
+
+    # The default facts used everywhere below come from the same real body.
+    expected = expected_therapeutic_first_view(default_facts)
+
+    # Representative filtered detail: selected and verified before timing.
+    representative = select_spec_005_representative(
+        transport,
+        path,
+        data_payload if isinstance(data_payload, Mapping) else {},
+        default_facts,
+        timeout=timeout,
+    )
+    rep_errors = list(representative.errors)
+    if representative.failures:
+        rep_errors.append(f"candidate-rejected:{len(representative.failures)}")
+    if representative.non_qualifying:
+        rep_errors.append(f"candidate-not-narrower:{len(representative.non_qualifying)}")
+    filter_check_id = "therapeutic-representative-filter"
+    if representative.params is None:
+        report["checks"].append(
+            _check(
+                filter_check_id,
+                "incomplete",
+                canonical_filter=None,
+                errors=rep_errors or ["no-valid-filter"],
+                failures=representative.failures[:5],
+                non_qualifying=representative.non_qualifying[:5],
+                default_substitution=False,
+            )
+        )
+        return finish(report)
+    rep_params = representative.params
+    rep_path = spec_005_detail_path(path, rep_params)
+    rep_payload = (representative.record or {}).get("payload")
+    rep_errors, rep_facts = spec_005_detail_errors(
+        rep_payload, path=path, expected_query=spec_005_detail_query(rep_params)
+    )
+    strictly_narrower = bool(rep_facts) and set(rep_facts.exposed) < set(default_facts.exposed)
+    populated = bool(rep_facts) and bool(rep_facts.refs) and rep_facts.cohorts > 0
+    if not (strictly_narrower and populated):
+        rep_errors.append("not-a-genuinely-filtered-populated-view")
+    report["spec_005"]["representative_filter"] = {
+        "canonical_filter": spec_005_detail_query(rep_params),
+        "path": rep_path,
+        "state": rep_payload.get("state") if isinstance(rep_payload, Mapping) else None,
+        "query_echo": rep_payload.get("query") if isinstance(rep_payload, Mapping) else None,
+        "default_exposed_cohorts": len(default_facts.exposed),
+        "filtered_exposed_cohorts": len(rep_facts.exposed) if rep_facts else None,
+        "strictly_narrower": strictly_narrower,
+        "populated": populated,
+        "default_substitution": False,
+    }
+    report["checks"].append(
+        _check(
+            filter_check_id,
+            "fail" if rep_errors else "pass",
+            canonical_filter=spec_005_detail_query(rep_params),
+            default_substitution=False,
+            errors=rep_errors,
+        )
+    )
+    if rep_errors:
+        return finish(report)
+
+    default_series = run_spec_005_detail_series(
+        "detail-default",
+        transport,
+        spec_005_detail_path(path),
+        slug=unquote(path.rsplit("/", 1)[-1]),
+        expected_query={},
+        samples=args.samples,
+        timeout=timeout,
+    )
+    representative_series = run_spec_005_detail_series(
+        "detail-representative",
+        transport,
+        rep_path,
+        slug=unquote(path.rsplit("/", 1)[-1]),
+        expected_query=spec_005_detail_query(rep_params),
+        samples=args.samples,
+        timeout=timeout,
+    )
+    report["api"]["series"] = [default_series, representative_series]
+    for item in (default_series, representative_series):
+        report["checks"].append(
+            _check(
+                f"timing:{item['name']}",
+                item["status"],
+                p95_ms=item["p95_ms"],
+                gate_ms=item["gate_ms"],
+                sample_count=item["sample_count"],
+                failures=len(item["failures"]),
+                warmup_ok=all(warmup["ok"] for warmup in item["warmups"]),
+                query=item["query"],
+                timed_through=item["timed_through"],
+                errors=item["errors"],
+            )
+        )
+
+    browser = run_spec_005_browser_series(
+        args.base_url,
+        path,
+        expected,
+        samples=args.samples,
+        playwright_module=playwright_module,
+    )
+    report["browser"] = browser
+    report["checks"].append(
+        _check(
+            "therapeutic-first-view",
+            browser["status"],
+            runner=browser.get("runner"),
+            expected_runner=browser.get("expected_runner"),
+            runner_errors=browser.get("runner_errors", []),
+            pin_discrepancy=browser.get("pin_discrepancy"),
+            errors=browser.get("errors", []),
+        )
+    )
+    report["checks"].append(
+        _check(
+            "runner-identity",
+            "incomplete" if browser.get("runner_errors") else "pass",
+            expected_runner=browser.get("expected_runner"),
+            actual_runner=browser.get("runner"),
+            errors=browser.get("runner_errors", []),
+        )
+    )
+    for profile, evidence in browser.get("profiles", {}).items():
+        report["checks"].append(
+            _check(
+                f"therapeutic-first-view:{profile}",
+                evidence["status"],
+                p95_ms=evidence["p95_ms"],
+                p95_exact_ms=evidence.get("p95_exact_ms"),
+                gate_ms=SPEC_005_FIRST_VIEW_GATE_MS,
+                samples=evidence["sample_count"],
+                failures=len(evidence["failures"]),
+                errors=evidence.get("errors", []),
+            )
+        )
+    jinja_errors: list[str] = []
+    for profile in SPEC_005_BROWSER_PROFILES:
+        series = (browser.get("jinja_only") or {}).get(profile)
+        if not series:
+            jinja_errors.append(f"missing-jinja-only-series:{profile}")
+        elif series.get("status") != "measured":
+            jinja_errors.append(f"jinja-only-series-not-ready:{profile}")
+    report["checks"].append(
+        _check(
+            "jinja-only-evidence",
+            "incomplete" if jinja_errors else "pass",
+            profiles={
+                profile: series.get("status")
+                for profile, series in (browser.get("jinja_only") or {}).items()
+            },
+            note=(
+                "separate Jinja-only first-view evidence; completeness is required, "
+                "but there is no Jinja performance threshold"
+            ),
+            errors=jinja_errors,
+        )
+    )
+
+    runtime_errors = runtime_conformance(report["runtime"])
+    if not bounds_evidence["verified"]:
+        runtime_errors.extend(bounds_evidence["errors"] or ["app-bounds-unverified"])
+    report["checks"].append(
+        _check(
+            "runtime-provenance",
+            "incomplete" if runtime_errors else "pass",
+            errors=runtime_errors,
+            app_bounds=report["runtime"]["app_bounds"],
+            tester_bounds=report["runtime"]["tester_bounds"],
+            observed_uid_gid=report["runtime"]["observed_uid_gid"],
+        )
+    )
+    smoke = report["runtime"]["smoke"]
+    if smoke.get("requested"):
+        report["checks"].append(
+            _check("container-smoke", smoke.get("status"), blocker=smoke.get("blocker"))
+        )
+    return finish(report)
 
 
 def build_report(
@@ -3408,19 +5277,65 @@ INVOCATION_EXAMPLE = (
     "    --commit 0123456789abcdef0123456789abcdef01234567 --cold-instance"
 )
 
+SPEC_005_INVOCATION_EXAMPLE = (
+    "mkdir -p release-evidence && chown 65534:65534 release-evidence\n"
+    "# The measurement runner is a separate image from the measured app image.\n"
+    "# The digest-pinned upstream runner bundles the pinned browsers and their\n"
+    "# system dependencies but not the Python playwright package, so this local\n"
+    "# derivative adds exactly that matching binding at build time and reuses the\n"
+    "# bundled browser payload.  The Dockerfile is local; nothing is committed.\n"
+    "mkdir -p spec-005-runner\n"
+    "cat > spec-005-runner/Dockerfile <<'EOF'\n"
+    f"FROM {SPEC_005_EXPECTED_RUNNER_IMAGE}\n"
+    f"RUN python -m pip install --no-cache-dir playwright=={SPEC_005_EXPECTED_PLAYWRIGHT}\n"
+    "EOF\n"
+    "docker build -t spec-005-runner:1.58.0 spec-005-runner\n"
+    "docker run --rm --user 65534:65534 --network app-only --read-only \\\n"
+    "  --tmpfs /tmp:rw,exec,size=1g -e TMPDIR=/tmp \\\n"
+    '  -v "$PWD/release-evidence:/report:rw" --memory 2g --cpus 2 \\\n'
+    '  -v "$PWD/scripts/measure_release.py:/measure/measure_release.py:ro" \\\n'
+    "  spec-005-runner:1.58.0 python /measure/measure_release.py \\\n"
+    "    --base-url http://app:8000 --output /report/spec-005-evidence.json \\\n"
+    "    --image immunogenicity-explorer:release \\\n"
+    "    --commit 0123456789abcdef0123456789abcdef01234567 --cold-instance \\\n"
+    "    --app-bounds-evidence /report/app-bounds.json --spec-005"
+)
+SPEC_005_RUNNER_NOTE = (
+    "Spec 005 requires the frozen Spec 003 runner identity\n"
+    f"  {SPEC_005_EXPECTED_RUNNER_IMAGE}\n"
+    f"with Playwright {SPEC_005_EXPECTED_PLAYWRIGHT} and Chromium "
+    f"{SPEC_005_EXPECTED_CHROMIUM}.  That digest-pinned upstream image bundles\n"
+    "Chromium and its system dependencies but not the Python playwright package,\n"
+    "so the invocation above builds the local tag spec-005-runner:1.58.0, which\n"
+    "adds only the matching Python binding on top of the same digest-pinned Linux\n"
+    f"amd64 browser payload, reusing Chromium {SPEC_005_EXPECTED_CHROMIUM} without\n"
+    "a browser download or a runtime package install.  The local tag is only a\n"
+    "convenience for running the probe: it does not change or replace the runner\n"
+    "identity that measurement records, which stays the digest-pinned image above.\n"
+    "Any absent or mismatching runner or browser version makes the Spec 005\n"
+    "evidence incomplete.  The --app-bounds-evidence JSON is independently obtained\n"
+    "from the target host (for example docker inspect) and must carry image,\n"
+    f"commit, memory_bytes ({SPEC_005_APP_MEMORY_BYTES}) and cpus "
+    f"({SPEC_005_APP_CPUS})."
+)
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="measure_release.py",
         description=(
             "Measure Spec 004 revision 4 release evidence against a running "
-            "installed image and write one structured JSON report."
+            "installed image and write one structured JSON report. Pass --spec-005 "
+            "to measure the three Spec 005 Therapeutic Evidence gates instead."
         ),
         epilog=(
             "The measured app runs separately with 512 MB memory, 0.5 CPU, the complete "
             "pinned IDC data and one client; declare those with --memory-mb and --cpus.  "
             "The tester below has its own larger limits and a writable browser temp:\n\n"
             f"{INVOCATION_EXAMPLE}\n\n"
+            "Spec 005 mode (three Therapeutic Evidence gates; same image and protocol):\n\n"
+            f"{SPEC_005_INVOCATION_EXAMPLE}\n\n"
+            f"{SPEC_005_RUNNER_NOTE}\n\n"
             "Exit 0 = all gates pass, 1 = a gate fails, 2 = evidence is incomplete."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3491,10 +5406,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional operator-supplied path to the separate build-gzip evidence",
     )
     parser.add_argument(
+        "--app-bounds-evidence",
+        default=None,
+        help=(
+            "Spec 005: path to independently obtained JSON evidence of the app "
+            "container limits, carrying image, commit, memory_bytes (536870912) and "
+            "cpus (0.5); without it Spec 005 runtime provenance is incomplete"
+        ),
+    )
+    parser.add_argument(
         "--runtime-smoke-image",
         default=None,
         help="optional image for an unprivileged browser-launch/report-write smoke; "
         "unavailable Docker is recorded as the exact blocker",
+    )
+    parser.add_argument(
+        "--spec-005",
+        action="store_true",
+        help=(
+            "measure the three Spec 005 Therapeutic Evidence gates instead of the "
+            "Spec 004 dashboard gates"
+        ),
     )
     parser.add_argument(
         "--smoke",
@@ -3549,10 +5481,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--samples must be positive")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    if args.random_queries <= 0:
+    if args.random_queries <= 0 and not args.spec_005:
         parser.error("--random-queries must be positive")
     transport = UrllibTransport(args.base_url)
-    report = build_report(args, transport)
+    if args.spec_005:
+        report = build_spec_005_report(args, transport)
+    else:
+        report = build_report(args, transport)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(

@@ -1,0 +1,12 @@
+{
+  "registration": "ScatterChart",
+  "condition": "document-undefined",
+  "nodeFalsePass": true,
+  "entry": "entry.js",
+  "entryBytes": 510325,
+  "entrySha256": "5978201e850d154d66cdb01a09d01540bdfd0be8d8f7bf71696d3566fa7cd695",
+  "fixture": "entry.js.gz",
+  "node": "v24.22.3",
+  "vite": "8.3.8",
+  "zlib": "1.3.2.1-motley-285e94b"
+}

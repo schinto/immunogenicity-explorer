@@ -1,0 +1,753 @@
+{% extends "base.html" %}
+{% macro focus_attr(refs) -%}
+ data-focus-refs="{{ refs|join(',') }}"{% if focus.selected %} data-therapeutics-focus-match="{% set ns = namespace(hits=0) %}{% for r in refs %}{% if r in focus_refs %}{% set ns.hits = ns.hits + 1 %}{% endif %}{% endfor %}{% if ns.hits == refs|length %}true{% elif ns.hits == 0 %}none{% else %}partial{% endif %}"{% endif %}
+{%- endmacro %}
+{% macro table_focus(scope, kinds) -%}
+<div class="table-focus" data-focus-scope="{{ scope }}" role="group" aria-label="Focus controls for the {{ scope }} table">
+{% for kind in kinds %}
+{% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
+{% set selectable_entries = kind_entries if kind != 'product' else kind_entries | selectattr("value", "ne", "") | list %}
+{% if selectable_entries %}
+<form class="focus-form" id="focus-{{ scope }}-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="{{ kind }}">
+<label for="focus-{{ scope }}-value-{{ kind }}">{{ kind | capitalize }} focus ({{ scope }})</label>
+<select id="focus-{{ scope }}-value-{{ kind }}" name="focus_value">
+{% for entry in kind_entries %}
+{% if not (kind == 'product' and entry.value == '') %}
+<option value="{% if kind == 'year' %}{{ entry.value }}..{{ entry.value }}{% else %}{{ entry.value }}{% endif %}">{{ entry.value }}</option>
+{% endif %}
+{% endfor %}
+{% if kind == 'year' %}
+{% set year_values = kind_entries | map(attribute='value') | list %}
+{% for start in year_values %}{% for end in year_values if end > start %}
+<option value="{{ start }}..{{ end }}">{{ start }}–{{ end }}</option>
+{% endfor %}{% endfor %}
+{% endif %}
+</select>
+<button type="submit">Apply {{ kind }} focus</button>
+</form>
+{% endif %}
+{% endfor %}
+{% set year_entries = focus.entries | selectattr("kind", "equalto", "year") | list %}
+{% if year_entries %}
+<form class="focus-range-form" id="focus-range-{{ scope }}" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="year">
+<label for="focus-range-{{ scope }}-from">Year range from ({{ scope }})</label>
+<input type="number" id="focus-range-{{ scope }}-from" name="focus_year_from" min="1900" max="2099" inputmode="numeric" placeholder="From">
+<label for="focus-range-{{ scope }}-to">Year range to ({{ scope }})</label>
+<input type="number" id="focus-range-{{ scope }}-to" name="focus_year_to" min="1900" max="2099" inputmode="numeric" placeholder="To">
+<button type="submit" id="focus-range-{{ scope }}-apply">Focus year range</button>
+</form>
+{% endif %}
+</div>
+{%- endmacro %}
+{% macro reporting_label(value) -%}
+{%- if value == "reported" -%}Reported
+{%- elif value == "zero_positive" -%}Reported (zero positives)
+{%- elif value == "not_tested" -%}Not tested
+{%- else -%}Not reported
+{%- endif -%}
+{%- endmacro %}
+{% macro impact_label(value) -%}
+{%- if value == "documented" -%}Documented
+{%- elif value == "investigated_without_effect" -%}Investigated without effect
+{%- elif value == "inconclusive" -%}Inconclusive
+{%- else -%}Not reported
+{%- endif -%}
+{%- endmacro %}
+{% macro missing_label(value) -%}
+{%- if value == "~missing" -%}Not reported{%- else -%}{{ value }}{%- endif -%}
+{%- endmacro %}
+{% macro ratio(x, n) -%}
+{%- if x is none or n is none -%}<span class="missing-value">unavailable</span>{%- else -%}{{ x }} / {{ n }}{%- endif -%}
+{%- endmacro %}
+{% macro pct(value) -%}
+{%- if value is none -%}<span class="missing-value">unavailable</span>{%- else -%}{{ "%.2f"|format(value) }}%{%- endif -%}
+{%- endmacro %}
+{% macro interval(low, high) -%}
+{%- if low is none or high is none -%}<span class="missing-value">unavailable</span>{%- else -%}{{ "%.2f"|format(low) }}%&#8211;{{ "%.2f"|format(high) }}%{%- endif -%}
+{%- endmacro %}
+{% macro nab_evidence(nab) -%}
+{{ reporting_label(nab.state) }}{% if nab.x is not none and nab.n is not none and nab.n > 0 and nab.x <= nab.n %} (<span class="nab-ratio">{{ nab.x }} / {{ nab.n }}</span>{% if nab.source_pct is not none %}; source {{ "%.2f"|format(nab.source_pct) }}%{% endif %}){% else %}{% if nab.x is not none %} <span class="nab-numerator">nADA-positive {{ nab.x }}</span>{% endif %}{% if nab.n is not none %} <span class="nab-denominator">nADA analyzed {{ nab.n }}</span>{% endif %}{% if nab.source_pct is not none %} <span class="nab-source">source {{ "%.2f"|format(nab.source_pct) }}%</span>{% endif %}{% endif %}{% if nab.detection_text %} <span class="detection-text">{{ nab.detection_text }}</span>{% endif %}
+{%- endmacro %}
+{% macro small_flag(obs) -%}
+{%- if obs.small -%}<span class="small-flag">Small cohort (n &lt; 10)</span>{%- endif -%}
+{%- endmacro %}
+{% macro difference_with_zero(value, extra_class) -%}
+<span class="zero-reference" data-zero-reference="0"><span class="zero-line" aria-hidden="true"></span><span class="zero-reference-text">0 pp</span></span>
+<span class="{{ extra_class }}{% if value == 0 %} e4-zero{% endif %}">{{ "%.2f"|format(value) }} pp{% if value == 0 %} (zero){% endif %}</span>
+{%- endmacro %}
+{% macro arm_evidence(obs) -%}
+<span class="e6-arm" data-ref="{{ obs.source_index }}"{{ focus_attr([obs.source_index]) }} data-arm-id="{{ obs.cohort_key[1] if obs.cohort_key else '' }}" data-n="{{ obs.n if obs.n is not none else '' }}"><span class="e6-arm-id">{{ obs.cohort_key[1] if obs.cohort_key else "Arm not reported" }}</span> {{ product_cell(obs) }} {{ ratio(obs.x, obs.n) }}{{ small_flag(obs) }}; {{ pct(obs.rate_pct) }}; Wilson {{ interval(obs.wilson_lo_pct, obs.wilson_hi_pct) }}{% if obs.source_rate_pct is not none %}; <span class="source-discrepancy">Source {{ "%.2f"|format(obs.source_rate_pct) }}%; difference {{ "%.2f"|format(obs.discrepancy_pp) }} pp</span>{% endif %}; {{ source_cell(obs.source) }}</span>
+{%- endmacro %}
+{% macro partition_label(value) -%}
+{%- if value == "exposed" -%}therapeutic exposed{%- else -%}therapeutic-naive baseline{%- endif -%}
+{%- endmacro %}
+{% macro cohort_heading(obs) -%}
+{{ obs.trial_id }} / {{ obs.cohort_key[1] if obs.cohort_key else "" }} / {{ obs.cohort_key[2] if obs.cohort_key else "" }}, {{ partition_label(obs.exposure) }}
+{%- endmacro %}
+{% macro product_cell(obs) -%}
+{%- if obs.product_id -%}<span class="product-id">{{ obs.product_id }}</span>{% if obs.trade_name %} <span class="trade-name">{{ obs.trade_name }}</span>{% endif %}{%- else -%}<span class="missing-value">Not reported</span>{%- endif -%}
+{%- endmacro %}
+{% macro evidence_context(obs) -%}
+<dl class="evidence-context">
+<dt>Trial start date</dt><dd>{{ obs.trial_start_date or "Not reported" }}</dd>
+<dt>Arm description</dt><dd>{{ obs.arm_description or "Not reported" }}</dd>
+<dt>Indication description</dt><dd>{{ obs.indication_description or "Not reported" }}</dd>
+<dt>Patient population</dt><dd>{{ obs.population or "Not reported" }}</dd>
+<dt>Dose</dt><dd>{{ obs.dose_text or "Not reported" }}</dd>
+<dt>Schedule</dt><dd>{{ obs.schedule_text or "Not reported" }}</dd>
+<dt>Co-administered drugs</dt><dd>{{ obs.co_medication or "Not reported" }}</dd>
+<dt>ADA assay used</dt><dd>{{ obs.assay_description or "Not reported" }}</dd>
+<dt>Assay sensitivity or calculation</dt><dd>{{ obs.assay_sensitivity or "Not reported" }}</dd>
+</dl>
+{%- endmacro %}
+{% macro source_cell(source) -%}
+{%- if source.type is none and source.identifier is none -%}
+<span class="missing-value">Not reported</span>
+{%- else -%}
+<span class="source-text">{% if source.type %}<span class="source-type">{{ source.type }}</span> {% endif %}{% if source.identifier %}{% if source.href %}<a class="cohort-source-link" href="{{ source.href }}" target="_blank" rel="noopener noreferrer">{{ source.identifier }}<svg class="new-tab-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg><span class="methods-new-tab"> (opens in a new tab)</span></a>{% else %}<span class="source-identifier">{{ source.identifier }}</span>{% endif %}{% else %}<span class="missing-value">Not reported</span>{% endif %}</span>
+{%- endif -%}
+{%- endmacro %}
+{% macro context_cell(obs) -%}
+<span class="context-indication">{{ missing_label(obs.indication) }}</span>
+<span class="context-route">{{ missing_label(obs.route) }}</span>
+{%- if obs.population %} <span class="context-population">{{ obs.population }}</span>{% endif %}
+{%- if obs.dose_text %} <span class="context-dose">{{ obs.dose_text }}</span>{% endif %}
+{%- if obs.schedule_text %} <span class="context-schedule">{{ obs.schedule_text }}</span>{% endif %}
+{%- if obs.co_medication %} <span class="context-comedication">{{ obs.co_medication }}</span>{% endif %}
+{%- endmacro %}
+{% set p = controls.projection %}
+{% block content %}
+{# Slice 6 focus/detail affordances, kept on this page so the shared stylesheet
+   stays inside its frozen byte budget; the values are the approved tokens. #}
+<style>
+[data-therapeutics-focus-match="none"]{opacity:1;text-decoration:underline dotted}
+.focus-form select,.focus-form button,.focus-range-form input,.focus-range-form button,#linked-focus-clear,#chart-selectors button,#chart-detail button,#therapeutic-retry{min-height:44px;min-width:44px}
+.table-focus form,.focus-range-form{display:inline-flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.25rem .75rem .25rem 0}
+.chart-detail{border:1px solid var(--border);margin-top:1rem;padding:.5rem}
+.chart-detail dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem .75rem}
+.chart-detail dd{margin:0}
+</style>
+<div id="therapeutic-detail" data-therapeutics-detail data-slug="{{ entry.slug }}" data-dataset-version="{{ dataset_version }}">
+<h1 id="therapeutic-name">{{ entry.inn }}</h1>
+<p id="context-notice">{{ context_notice_text }}</p>
+{% if exploratory %}<p id="exploratory-banner" role="note">Exploratory: many comparisons, not adjusted</p>{% endif %}
+<section id="therapeutic-identity" aria-labelledby="identity-heading">
+<h2 id="identity-heading">Assessed identity</h2>
+<p>Assessed INN: <strong>{{ entry.inn }}</strong></p>
+<h3>Source spellings</h3>
+<ul id="identity-labels">
+{% for label in entry.labels %}
+<li>{{ label }}</li>
+{% endfor %}
+</ul>
+<h3>Assessed products</h3>
+{% if entry.products %}
+<ul id="identity-products">
+{% for product in entry.products %}
+<li data-product-id="{{ product.product_id }}"><span class="product-id">{{ product.product_id }}</span>{% if product.trade_names %} <span class="trade-names">{{ product.trade_names | join(", ") }}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p id="identity-no-products">No assessed product identifier is recorded for this active substance.</p>
+{% endif %}
+</section>
+<form id="therapeutic-search" class="filter-form" method="get" action="/therapeutics">
+<div class="filter-field">
+<label for="therapeutic-search-q">Search active substances</label>
+<input type="search" id="therapeutic-search-q" name="q" value="" placeholder="INN or trade name">
+</div>
+<button type="submit">Search</button>
+</form>
+<form id="therapeutic-filters" class="filter-form" method="post" action="{{ controls.action }}">
+<div class="filter-field">
+<label for="filter-product">Product</label>
+<select id="filter-product" name="product">
+<option value="">All products</option>
+{% for option in controls.products %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="filter-indication">Indication category</label>
+<select id="filter-indication" name="indication">
+<option value="">All categories</option>
+{% for option in controls.indications %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<div class="filter-field">
+<label for="filter-route">Route</label>
+<select id="filter-route" name="route">
+<option value="">All routes</option>
+{% for option in controls.routes %}
+<option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}
+</select>
+</div>
+<label class="filter-field filter-check" for="filter-baseline">
+<input type="checkbox" id="filter-baseline" name="baseline" value="1"{% if filters.baseline %} checked{% endif %}>
+<span>Include therapeutic-naive baseline</span>
+</label>
+<label class="filter-field filter-check" for="filter-hide-small">
+<input type="checkbox" id="filter-hide-small" name="hide_small" value="1"{% if filters.hide_small %} checked{% endif %}>
+<span>Hide small cohorts (fewer than 10 patients analyzed)</span>
+</label>
+<div class="filter-field">
+<label for="filter-year-from">Year from</label>
+<input type="number" id="filter-year-from" name="year_from" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_from or '' }}" placeholder="All years">
+</div>
+<div class="filter-field">
+<label for="filter-year-to">Year to</label>
+<input type="number" id="filter-year-to" name="year_to" min="1900" max="2099" inputmode="numeric" value="{{ filters.year_to or '' }}" placeholder="All years">
+</div>
+{% if p.panels.e4 and filters.comparison != "both" %}
+<input type="hidden" id="filter-comparison-state" name="comparison" value="{{ filters.comparison }}">
+{% endif %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+<button type="submit">Apply filters</button>
+<a class="reset-link" href="{{ controls.reset_href }}">Reset</a>
+</form>
+{% if p.panels.e4 %}
+<form id="e4-mode-form" class="filter-form mode-form" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() if key != "comparison" %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+<fieldset class="mode-field">
+<legend>E4 presentation</legend>
+<label class="mode-option" for="filter-comparison-both"><input type="radio" id="filter-comparison-both" name="comparison" value="both"{% if filters.comparison == "both" %} checked{% endif %}> <span>Both</span></label>
+<label class="mode-option" for="filter-comparison-head-to-head"><input type="radio" id="filter-comparison-head-to-head" name="comparison" value="head-to-head"{% if filters.comparison == "head-to-head" %} checked{% endif %}> <span>Head-to-head only</span></label>
+<label class="mode-option" for="filter-comparison-originator-only"><input type="radio" id="filter-comparison-originator-only" name="comparison" value="originator-only"{% if filters.comparison == "originator-only" %} checked{% endif %}> <span>Originator only</span></label>
+</fieldset>
+<button type="submit" id="e4-mode-submit">Apply presentation</button>
+</form>
+{% endif %}
+{% if controls.chips %}
+<h2 id="active-filters-heading">Active filters</h2>
+<ul id="active-filters">
+{% for chip in controls.chips %}
+<li><a class="filter-chip" data-filter="{{ chip.name }}" href="{{ chip.remove_href }}">{{ chip.label }} (remove)</a></li>
+{% endfor %}
+</ul>
+{% endif %}
+<section id="linked-focus" aria-labelledby="linked-focus-heading">
+<h2 id="linked-focus-heading">Linked focus</h2>
+<p id="linked-focus-status" role="status">{% if focus.selected %}Focus: {{ focus.selected.kind }} = {{ focus.selected.value }}{% else %}No focus selected.{% endif %}</p>
+{% for kind in ("trial", "product", "indication", "route", "year") %}
+{% set kind_entries = focus.entries | selectattr("kind", "equalto", kind) | list %}
+{% set selectable_entries = kind_entries if kind != 'product' else kind_entries | selectattr("value", "ne", "") | list %}
+{% if selectable_entries %}
+<form class="focus-form" id="focus-{{ kind }}" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="{{ kind }}">
+<label for="focus-value-{{ kind }}">{{ kind | capitalize }}</label>
+<select id="focus-value-{{ kind }}" name="focus_value">
+{% for entry in kind_entries %}
+{% if not (kind == 'product' and entry.value == '') %}
+{% set option_value = entry.value ~ '..' ~ entry.value if kind == 'year' else entry.value %}
+<option value="{{ option_value }}"{% if focus.selected and focus.selected.kind == kind and focus.selected.value == option_value %} selected{% endif %}>{{ entry.value }}{% if kind == 'year' %}{% else %} ({{ entry.observations | length }}){% endif %}</option>
+{% endif %}
+{% endfor %}
+{% if kind == 'year' %}
+{% set year_values = kind_entries | map(attribute='value') | list %}
+{% for start in year_values %}{% for end in year_values if end > start %}
+<option value="{{ start }}..{{ end }}"{% if focus.selected and focus.selected.kind == 'year' and focus.selected.value == start ~ '..' ~ end %} selected{% endif %}>{{ start }}–{{ end }}</option>
+{% endfor %}{% endfor %}
+{% endif %}
+</select>
+<button type="submit" id="focus-apply-{{ kind }}">Focus</button>
+</form>
+{% endif %}
+{% endfor %}
+{% set year_entries = focus.entries | selectattr("kind", "equalto", "year") | list %}
+{% if year_entries %}
+<form class="focus-range-form" id="focus-year-range" method="post" action="{{ controls.action }}" autocomplete="off">
+{% for key, value in filters.as_query().items() %}
+<input type="hidden" name="{{ key }}" value="{{ value }}">
+{% endfor %}
+<input type="hidden" name="applied" value="{{ filters.as_query() | urlencode }}">
+{% if focus.selected %}<input type="hidden" name="focus_applied_kind" value="{{ focus.selected.kind }}"><input type="hidden" name="focus_applied_value" value="{{ focus.selected.value }}">{% endif %}
+<input type="hidden" name="focus_kind" value="year">
+<label for="focus-range-from">Year range from</label>
+<input type="number" id="focus-range-from" name="focus_year_from" min="1900" max="2099" inputmode="numeric" placeholder="From">
+<label for="focus-range-to">Year range to</label>
+<input type="number" id="focus-range-to" name="focus_year_to" min="1900" max="2099" inputmode="numeric" placeholder="To">
+<button type="submit" id="focus-range-apply">Focus year range</button>
+</form>
+{% endif %}
+<p><a id="linked-focus-clear" href="{{ controls.action }}{% if filters.as_query() %}?{{ filters.as_query() | urlencode }}{% endif %}">Clear focus</a></p>
+</section>
+<section id="therapeutic-state" aria-labelledby="state-heading">
+<h2 id="state-heading">Cohort state</h2>
+{% if state == "empty" %}
+<p id="therapeutic-empty">No cohorts match these filters.</p>
+<p><a id="therapeutic-reset" class="reset-link" href="{{ controls.reset_href }}">Reset</a></p>
+{% else %}
+<p id="therapeutic-ready">Matching cohorts are recorded in the selected clinical context.</p>
+{% endif %}
+</section>
+<section id="therapeutic-kpi" aria-labelledby="kpi-heading"{{ focus_attr(p.panels.kpi.exposed + p.panels.kpi.naive) }}>
+<h2 id="kpi-heading">Key figures</h2>
+<p id="kpi-scope" class="design-caveat">Scope: selected exposed cohorts of {{ entry.inn }} after the active filters. A therapeutic-naive baseline is a separate partition and never contributes to these figures.</p>
+<ul class="kpi-list">
+<li class="kpi-item" id="kpi-trials" data-value="{{ p.panels.kpi.trials }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Trials</span> <span class="kpi-value">{{ p.panels.kpi.trials }}</span></li>
+<li class="kpi-item" id="kpi-exposed-cohorts" data-value="{{ p.panels.kpi.exposed_cohorts }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Selected exposed cohorts</span> <span class="kpi-value">{{ p.panels.kpi.exposed_cohorts }}</span></li>
+<li class="kpi-item" id="kpi-patients-analyzed" data-value="{{ p.panels.kpi.patients_analyzed }}"{{ focus_attr(p.panels.kpi.exposed) }}><span class="kpi-label">Patients analyzed at selected exposed rows (not unique patients)</span> <span class="kpi-value">{{ p.panels.kpi.patients_analyzed }}</span></li>
+{% if p.panels.kpi.naive_cohorts is not none %}
+<li class="kpi-item" id="kpi-naive-cohorts" data-value="{{ p.panels.kpi.naive_cohorts }}"{{ focus_attr(p.panels.kpi.naive) }}><span class="kpi-label">Therapeutic-naive baseline cohorts</span> <span class="kpi-value">{{ p.panels.kpi.naive_cohorts }}</span></li>
+{% endif %}
+</ul>
+<p id="kpi-patients-caveat" class="design-caveat">The patients-analyzed figure is the sum of the selected exposed cohort denominators (n). It is not a count of unique patients: one person can contribute to more than one cohort.</p>
+{% if p.descriptive_caveat %}
+<p id="kpi-cross-product-caveat" class="design-caveat">Design tier: {{ p.tier }}; this summarises more than one product of the same INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+{% endif %}
+</section>
+<section id="panel-e1" aria-labelledby="e1-heading">
+<h2 id="e1-heading">E1 Identity and relations</h2>
+<p>Assessed INN: <strong>{{ p.panels.e1.inn }}</strong></p>
+<table class="evidence-table" id="e1-products">
+<caption>One row per assessed product identifier</caption>
+<thead><tr><th scope="col">Product</th><th scope="col">Trade names</th><th scope="col">Attributes</th><th scope="col">Relations</th></tr></thead>
+<tbody>
+{% for product in p.panels.e1.products %}
+<tr data-product-id="{{ product.product_id }}">
+<th scope="row" data-label="Product"><span class="product-id">{{ product.product_id }}</span></th>
+<td data-label="Trade names">{% if product.trade_names %}{{ product.trade_names | join(", ") }}{% else %}<span class="missing-value">Not reported</span>{% endif %}</td>
+<td data-label="Attributes">
+<dl class="e1-attributes">
+<dt>Protein modality</dt><dd>{{ product.modality or "Not reported" }}</dd>
+<dt>Species</dt><dd>{{ product.species or "Not reported" }}</dd>
+<dt>Antibody backbone</dt><dd>{{ product.backbone or "Not reported" }}</dd>
+<dt>Fc modifications</dt><dd>{{ product.fc_modifications or "Not reported" }}</dd>
+<dt>Conjugate modification</dt><dd>{{ product.conjugate_modification or "Not reported" }}</dd>
+<dt>Conjugate description</dt><dd>{{ product.conjugate_description or "Not reported" }}</dd>
+<dt>Target</dt><dd>{{ product.target or "Not reported" }}</dd>
+<dt>Mechanism of action</dt><dd>{{ product.mechanism or "Not reported" }}</dd>
+<dt>FDA approved</dt><dd>{{ product.fda_approved or "Not reported" }}</dd>
+<dt>First FDA approval</dt><dd>{{ product.first_fda_approval or "Not reported" }}</dd>
+<dt>EU approval</dt><dd>{{ product.eu_approval or "Not reported" }}</dd>
+<dt>First EU approval</dt><dd>{{ product.first_eu_approval or "Not reported" }}</dd>
+<dt>Labelled as biosimilar</dt><dd>{{ product.biosimilar or "Not reported" }}</dd>
+<dt>Progeny of</dt><dd>{{ product.progeny_of or "Not reported" }}</dd>
+</dl>
+</td>
+<td data-label="Relations">
+{% if product.related %}
+<ul class="e1-relations">
+{% for relation in product.related %}
+<li data-related-product="{{ relation.product_id }}" data-role="{{ relation.role }}"><span class="relation-role">{{ relation.role }}</span>: {% if relation.href %}<a class="e1-relation-link" href="{{ relation.href }}">{{ relation.product_id }}</a>{% else %}<span class="relation-id">{{ relation.product_id }}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% else %}
+<span class="missing-value">Not reported</span>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if p.panels.e1.case_variants %}
+<aside id="e1-case-variants" aria-labelledby="e1-case-variants-heading">
+<h3 id="e1-case-variants-heading">Spelling variants that differ only by letter case</h3>
+<p>These labels share a source meaning but differ in letter case. Every spelling is preserved, and unrelated case families stay in separate groups.</p>
+<ul>
+{% for variant in p.panels.e1.case_variants %}
+<li data-field="{{ variant.field }}"><span class="variant-field">{{ variant.field | replace("_", " ") }}</span>: {{ variant["values"] | join(" / ") }}</li>
+{% endfor %}
+</ul>
+</aside>
+{% endif %}
+<details id="why-e1" class="why-view"><summary aria-label="Why this view? Panel E1 identity and relations">Why this view?</summary><p>Identity and relations come from the assessed therapeutic join only; no trade-name inference is used, so an unresolvable or shared product identifier stays literal text. This view cannot establish that two products are interchangeable or clinically equivalent. See <a href="/about/methods#methods-terms">Methods: Terms</a> and IDC reporting limitations in reference <a href="/about/methods#ref-1">[1]</a>.</p></details>
+</section>
+<section id="panel-e2" aria-labelledby="e2-heading">
+<h2 id="e2-heading">E2 Cohorts and timepoints</h2>
+{{ table_focus("e2", ("trial", "product", "year")) }}
+<p id="e2-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
+{% if p.descriptive_caveat %}<p id="e2-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>{% endif %}
+{% for trial in p.panels.e2.trials %}
+<section class="trial-group" aria-labelledby="trial-{{ trial.trial_id }}">
+<h3 id="trial-{{ trial.trial_id }}">Trial {{ trial.trial_id }} ({% if trial.year == "~missing" %}year not reported{% else %}{{ trial.year }}{% endif %})</h3>
+<table class="evidence-table e2-cohorts" data-trial-id="{{ trial.trial_id }}">
+<caption>Selected representatives for trial {{ trial.trial_id }}</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">Partition</th><th scope="col">Selected timepoint</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
+<tbody>
+{% for cohort in trial.cohorts %}
+{% set o = p.observations[cohort.selected] %}
+<tr class="cohort-row" data-ref="{{ cohort.selected }}"{{ focus_attr([cohort.selected]) }} data-cohort-key="{{ o.cohort_key | join(' / ') }}" data-exposure="{{ o.exposure }}" data-selection-rule="IDC maximum" data-product="{{ o.product_id or '' }}" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}" data-rate-pct="{{ o.rate_pct if o.rate_pct is not none else '' }}" data-wilson-lo-pct="{{ o.wilson_lo_pct if o.wilson_lo_pct is not none else '' }}" data-wilson-hi-pct="{{ o.wilson_hi_pct if o.wilson_hi_pct is not none else '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}" data-indication="{{ o.indication }}" data-route="{{ o.route }}">
+<td data-label="Cohort"><span class="cohort-arm">{{ o.cohort_key[1] if o.cohort_key else "" }}</span> <span class="cohort-target">{{ o.cohort_key[2] if o.cohort_key else "" }}</span></td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="Partition">{{ "Exposed" if o.exposure == "exposed" else "Therapeutic-naive baseline" }}</td>
+<td data-label="Selected timepoint"><span class="selection-rule">IDC maximum</span>: <span class="selected-timepoint">{{ o.timepoint_text or "Not reported" }}</span>{% if o.horizon_days is not none %} <span class="selected-horizon">(reported up to {{ o.horizon_days }} days)</span>{% endif %}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+<tr class="timepoints-row"><td colspan="10">
+<details id="e2-timepoints-{{ cohort.selected }}" class="timepoints">
+<summary>Show all timepoints for cohort {{ cohort_heading(o) }} ({{ cohort.timepoints | length }} source rows)</summary>
+<table class="timepoint-table">
+<caption>Every original source row for this cohort and partition, in source order</caption>
+<thead><tr><th scope="col">Source row</th><th scope="col">Timepoint</th><th scope="col">Reporting horizon (days)</th><th scope="col">Status</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source</th><th scope="col">Source context</th></tr></thead>
+<tbody>
+{% for ref in cohort.timepoints %}
+{% set t = p.observations[ref] %}
+<tr class="timepoint-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-selected="{{ 'true' if ref == cohort.selected else 'false' }}" data-x="{{ t.x if t.x is not none else '' }}" data-n="{{ t.n if t.n is not none else '' }}" data-rate-pct="{{ t.rate_pct if t.rate_pct is not none else '' }}" data-horizon-days="{{ t.horizon_days if t.horizon_days is not none else '' }}">
+<td data-label="Source row">{{ ref }}</td>
+<td data-label="Timepoint">{{ t.timepoint_text or "Not reported" }}</td>
+<td data-label="Reporting horizon (days)">{% if t.horizon_days is not none %}{{ t.horizon_days }}{% else %}<span class="missing-value">Not reported</span>{% endif %}</td>
+<td data-label="Status">{{ "Selected representative" if ref == cohort.selected else "Other source row" }}</td>
+<td data-label="ADA x / n">{{ ratio(t.x, t.n) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(t.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(t.wilson_lo_pct, t.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(t) }}</td>
+<td data-label="Source">{{ source_cell(t.source) }}</td>
+<td data-label="Source context">{{ evidence_context(t) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</details>
+</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+{% endfor %}
+<details id="why-e2" class="why-view"><summary aria-label="Why this view? Panel E2 cohorts and timepoints">Why this view?</summary><p>This view shows one selected representative per exposed cohort under the IDC selection rule, with every other original source row kept in source order. The selected timepoint is an observed timepoint proportion, not a longitudinal incidence, and the reporting horizon is not the measurement day, so it cannot establish a trajectory or a like-for-like assay comparison. Traceable to IDC Fig. 1D and Data Sheet S2; see <a href="/about/methods#methods-selection">Methods: IDC selection rule</a> and <a href="/about/methods#methods-xn">Methods: How to read x/n</a>.</p></details>
+</section>
+<section id="panel-e3" aria-labelledby="e3-heading">
+<h2 id="e3-heading">E3 Exposed and therapeutic-naive baseline</h2>
+{{ table_focus("e3", ("trial", "product", "indication", "route", "year")) }}
+<p id="e3-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
+{% if p.descriptive_caveat %}<p id="e3-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>{% endif %}
+<p id="e3-exposed-summary" data-cohorts="{{ p.panels.e3.exposed.cohorts }}">Therapeutic exposed: {{ p.panels.e3.exposed.cohorts }} selected cohort{% if p.panels.e3.exposed.cohorts != 1 %}s{% endif %}.</p>
+<table class="evidence-table cohort-marks" id="e3-exposed-marks">
+<caption>Therapeutic exposed selected cohorts with their count-derived rate, Wilson interval, context and source</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
+<tbody>
+{% for ref in p.panels.e3.exposed.observations %}{% set o = p.observations[ref] %}
+<tr class="e3-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if not p.panels.e3.baseline_enabled %}
+<p id="e3-baseline-hint">The therapeutic-naive baseline is hidden. Enable "Include therapeutic-naive baseline" to review it separately.</p>
+{% else %}
+<p id="e3-naive-summary" data-cohorts="{{ p.panels.e3.naive.cohorts }}">Therapeutic-naive baseline: {{ p.panels.e3.naive.cohorts }} selected cohort{% if p.panels.e3.naive.cohorts != 1 %}s{% endif %}.</p>
+<table class="evidence-table cohort-marks" id="e3-naive-marks">
+<caption>Both therapeutic-naive spellings, kept separate from exposed values</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
+<tbody>
+{% for ref in p.panels.e3.naive.observations %}{% set o = p.observations[ref] %}
+<tr class="e3-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if p.panels.e3.pre_existing_observed %}<p id="e3-pre-existing">Nonzero ADA positivity is recorded in a visible therapeutic-naive baseline cohort; this is described as pre-existing ADA, without a clinical threshold.</p>{% endif %}
+{% endif %}
+<section id="e3-fig1c" aria-labelledby="e3-fig1c-heading">
+<h3 id="e3-fig1c-heading">Traceable Figure 1C examples</h3>
+<p id="e3-fig1c-intro">These four molecules are the examples the IDC paper names for elevated pre-existing ADA in Figure 1C. Every value below is recomputed from this validated snapshot, not quoted from the publication. A measurement appears only on its own exact assessed INN page, only for selected records that survive the active scientific filters and the permitted exposure partition; other molecules are listed by name only and no rates are pooled.</p>
+<table class="evidence-table" id="e3-fig1c-table">
+<caption>Recomputed snapshot measurements for the four Figure 1C molecules, each only on its own exact assessed INN page</caption>
+<thead><tr><th scope="col">Molecule and cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th><th scope="col">Detail</th></tr></thead>
+<tbody>
+{% for example in p.fig1c %}
+{% if example.naive %}
+{% for o in example.naive %}
+<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn }}" data-ref="{{ o.source_index }}"{{ focus_attr([o.source_index]) }} data-own="true" data-measured="true" data-x="{{ o.x if o.x is not none else '' }}" data-n="{{ o.n if o.n is not none else '' }}">
+<td data-label="Molecule and cohort">{{ example.inn }} {{ o.trial_id }} {{ o.cohort_key | join(' / ') }}{{ small_flag(o) }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}{% if o.assay_description or o.assay_sensitivity %}<span class="context-assay">ADA assay: {{ o.assay_description or "Not reported" }}{% if o.assay_sensitivity %}; sensitivity or calculation {{ o.assay_sensitivity }}{% endif %}</span>{% endif %}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+<td data-label="Detail">{% if example.href %}<a class="fig1c-detail-link" href="{{ example.href }}">{{ example.inn }} baseline detail</a>{% else %}<span class="missing-value">Not linkable</span>{% endif %}</td>
+</tr>
+{% endfor %}
+{% else %}
+<tr class="fig1c-row" data-molecule="{{ example.label }}" data-inn="{{ example.inn or '' }}" data-own="{{ 'true' if example.own else 'false' }}" data-ambiguous="{{ 'true' if example.ambiguous else 'false' }}" data-measured="false">
+<td data-label="Molecule and cohort">{% if example.names %}{{ example.names | join(" / ") }}{% else %}{{ example.label }}{% endif %}</td>
+<td data-label="Product" colspan="7">{% if example.ambiguous %}Distinct exact-case source spellings are not merged; this Figure 1C reference has no single assessed identity, so no measurement or link is shown.{% elif example.own and example.baseline_hidden %}The therapeutic-naive baseline is hidden. Enable "Include therapeutic-naive baseline" to review this molecule's selected cohorts.{% elif example.own %}No selected therapeutic-naive baseline cohort is shown for this molecule under the active filters.{% elif example.names %}Measurements for this molecule are shown only on its own assessed INN page.{% else %}No assessed INN matches this Figure 1C name in this snapshot.{% endif %}</td>
+<td data-label="Detail">{% if example.href %}<a class="fig1c-detail-link" href="{{ example.href }}">Open {{ example.inn }} baseline detail</a>{% else %}<span class="missing-value">Not linkable</span>{% endif %}</td>
+</tr>
+{% endif %}
+{% endfor %}
+</tbody>
+</table>
+</section>
+<details id="why-e3" class="why-view"><summary aria-label="Why this view? Panel E3 exposed and therapeutic-naive baseline">Why this view?</summary><p>Exposed and therapeutic-naive baseline observations are separate partitions and are never pooled. Each member is an observed timepoint proportion with `x/n` and a Wilson interval; where naive positivity is recorded it is described as pre-existing ADA, without any `elevated` cutoff, ordering or clinical threshold. This view cannot establish treatment-emergent incidence, a causal effect or a cross-molecule ordering. Traceable to IDC Fig. 1C; see <a href="/about/methods#methods-terms">Methods: Terms</a> and <a href="/about/methods#methods-xn">Methods: How to read x/n</a>.</p></details>
+</section>
+{% if p.panels.e4 %}
+<section id="panel-e4" aria-labelledby="e4-heading">
+<h2 id="e4-heading">E4 Reference and biosimilars</h2>
+{{ table_focus("e4", ("trial", "product", "year")) }}
+<p id="e4-mode" data-mode="{{ p.panels.e4.mode }}">Presentation: {{ p.panels.e4.mode }}.</p>
+{% set e4_pairs_cross_product = p.panels.e4.mode != "originator-only" and p.panels.e4.head_to_head %}
+{% set e4_originator_cross_product = p.panels.e4.mode != "head-to-head" and p.panels.e4.originator_only_tier == "descriptive across products" %}
+<p id="e4-caveat" class="design-caveat">These are within-trial observations, not a prediction of immunogenicity and not an equivalence or biosimilarity conclusion. Assay design, antigen source, dose, schedule and population differ between arms and trials; early trials sit in a different era. {% if e4_pairs_cross_product or e4_originator_cross_product %}Differences in assay methods preclude meaningful comparisons. {% endif %}<a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+{% if p.panels.e4.mode != "originator-only" %}
+<section id="e4-head-to-head" aria-labelledby="e4-head-to-head-heading">
+<h3 id="e4-head-to-head-heading">Biosimilar versus its reference product</h3>
+<p id="e4-head-to-head-tier" data-tier="{{ p.panels.e4.head_to_head_tier }}">Design tier: {{ p.panels.e4.head_to_head_tier }}.</p>
+{% if p.panels.e4.head_to_head %}
+<table class="evidence-table" id="e4-pairs">
+<caption>Eligible same-trial, same-ADA-target product pairs in distinct parsed arms; the difference is biosimilar minus reference in percentage points</caption>
+<thead><tr><th scope="col">Trial and year</th><th scope="col">ADA target</th><th scope="col">Biosimilar arm</th><th scope="col">Reference arm</th><th scope="col">Difference (pp)</th></tr></thead>
+<tbody>
+{% for pair in p.panels.e4.head_to_head %}{% set bio = p.observations[pair.biosimilar] %}{% set ref = p.observations[pair.reference] %}
+<tr class="e4-pair-row"{{ focus_attr([pair.biosimilar, pair.reference]) }} data-trial-id="{{ pair.trial_id }}" data-year="{{ pair.year }}" data-ada-target="{{ pair.ada_target }}" data-biosimilar-id="{{ pair.biosimilar_id }}" data-reference-id="{{ pair.reference_id }}" data-biosimilar-arm="{{ pair.biosimilar_arm }}" data-reference-arm="{{ pair.reference_arm }}" data-biosimilar="{{ pair.biosimilar }}" data-reference="{{ pair.reference }}" data-difference-pp="{{ pair.difference_pp }}">
+<th scope="row" data-label="Trial and year">{{ pair.trial_id }}{% if pair.year != "~missing" %} ({{ pair.year }}){% endif %}</th>
+<td data-label="ADA target">{{ pair.ada_target }}</td>
+<td data-label="Biosimilar arm"><span class="e4-arm-id" data-arm-id="{{ pair.biosimilar_arm }}"{{ focus_attr([pair.biosimilar]) }}>Arm {{ pair.biosimilar_arm }}</span> <span class="e4-product" data-product-id="{{ pair.biosimilar_id }}"{{ focus_attr([pair.biosimilar]) }}>{{ pair.biosimilar_id }}</span> {{ ratio(bio.x, bio.n) }}{{ small_flag(bio) }}; {{ pct(bio.rate_pct) }}; Wilson {{ interval(bio.wilson_lo_pct, bio.wilson_hi_pct) }}; {{ source_cell(bio.source) }}</td>
+<td data-label="Reference arm"><span class="e4-arm-id" data-arm-id="{{ pair.reference_arm }}"{{ focus_attr([pair.reference]) }}>Arm {{ pair.reference_arm }}</span> <span class="e4-product" data-product-id="{{ pair.reference_id }}"{{ focus_attr([pair.reference]) }}>{{ pair.reference_id }}</span> {{ ratio(ref.x, ref.n) }}{{ small_flag(ref) }}; {{ pct(ref.rate_pct) }}; Wilson {{ interval(ref.wilson_lo_pct, ref.wilson_hi_pct) }}; {{ source_cell(ref.source) }}</td>
+<td data-label="Difference (pp)">{{ difference_with_zero(pair.difference_pp, "e4-difference") }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p id="e4-difference-note" class="design-caveat">A pair is eligible only when both arms carry an exact count-derived rate; no difference interval is drawn. Every signed difference is shown against a visible zero reference line, and a zero difference is still only this trial's observation.</p>
+{% else %}
+<p id="e4-head-to-head-empty">No eligible head-to-head pair matches these filters. Eligibility itself is decided on the unfiltered snapshot, so filtering never reclassifies a trial.</p>
+{% endif %}
+</section>
+{% endif %}
+{% if p.panels.e4.mode != "head-to-head" %}
+<section id="e4-originator" aria-labelledby="e4-originator-heading">
+<h3 id="e4-originator-heading">Originator-only trials</h3>
+<p id="e4-originator-tier" data-tier="{{ p.panels.e4.originator_only_tier }}">Design tier: {{ p.panels.e4.originator_only_tier }}.</p>
+{% if p.panels.e4.originator_only %}
+<table class="evidence-table" id="e4-originator-cohorts">
+<caption>Selected reference-product cohorts in trials where no biosimilar of that reference is recorded</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source</th></tr></thead>
+<tbody>
+{% for ref in p.panels.e4.originator_only %}{% set o = p.observations[ref] %}
+<tr class="e4-originator-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p id="e4-originator-note" class="design-caveat">Originator-only means no biosimilar of that reference product is recorded in the trial in the unfiltered snapshot. A missing or filtered-out rate never reclassifies the trial.</p>
+{% else %}
+<p id="e4-originator-empty">No originator-only cohort matches these filters. A trial whose reference product already records a biosimilar is never originator-only.</p>
+{% endif %}
+</section>
+{% endif %}
+<details id="why-e4" class="why-view"><summary aria-label="Why this view? Panel E4 reference and biosimilars">Why this view?</summary><p>Only a biosimilar labelled Yes whose joined progeny is a reference labelled No in the same assessed INN, trial and exact ADA target, in distinct parsed arms, forms a pair. Different products, trials and ADA targets are never pooled, and no cross-trial matching happens. The difference is biosimilar minus reference in percentage points, computed from exact counts; the result describes this trial's arms and is not a causal, era, equivalence or biosimilarity estimate. Traceable to IDC Figs. 5B&#8211;5I; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
+</section>
+{% endif %}
+{% if p.panels.e5 %}
+<section id="panel-e5" aria-labelledby="e5-heading">
+<h2 id="e5-heading">E5 Indication categories</h2>
+{{ table_focus("e5", ("indication", "product", "trial", "year")) }}
+<p id="e5-tier" data-tier="{{ p.tier }}">Design tier: {{ p.tier }}.</p>
+{% if p.descriptive_caveat %}<p id="e5-caveat" class="design-caveat">This view summarises more than one product of the same assessed INN and is not a like-for-like comparison. Differences in assay methods preclude meaningful comparisons. <a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>. It is not an indication effect estimate.</p>{% endif %}
+<table class="evidence-table" id="e5-categories">
+<caption>Selected exposed cohorts by exact indication category, missing last; each member is one interpretable cohort</caption>
+<thead><tr><th scope="col">Category</th><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">ADA x / n</th><th scope="col">ADA frequency at a timepoint</th><th scope="col">Wilson 95%</th><th scope="col">Context</th><th scope="col">Source discrepancy</th><th scope="col">Source</th></tr></thead>
+{% for category in p.panels.e5.categories %}
+<tbody class="e5-group" data-category-key="{{ category.key }}" data-category-label="{{ category.label }}" data-cohorts="{{ category.cohorts }}">
+{% for ref in category.observations %}{% set o = p.observations[ref] %}
+<tr class="e5-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-product="{{ o.product_id or '' }}" data-small="{% if o.small is none %}{% elif o.small %}true{% else %}false{% endif %}">
+<th scope="row" data-label="Category">{{ category.label }}</th>
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }}</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="ADA x / n">{{ ratio(o.x, o.n) }}{{ small_flag(o) }}</td>
+<td data-label="ADA frequency at a timepoint">{{ pct(o.rate_pct) }}</td>
+<td data-label="Wilson 95%">{{ interval(o.wilson_lo_pct, o.wilson_hi_pct) }}</td>
+<td data-label="Context">{{ context_cell(o) }}</td>
+<td data-label="Source discrepancy">{% if o.source_rate_pct is not none %}<span class="source-discrepancy">Source {{ "%.2f"|format(o.source_rate_pct) }}%; difference {{ "%.2f"|format(o.discrepancy_pp) }} pp</span>{% else %}<span class="missing-value">Not flagged</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+{% endfor %}
+</table>
+<p id="e5-limitations" class="design-caveat">Indication category, immune status and co-medication can overlap across these cohorts, so category differences are descriptive and are not an indication effect estimate. Categories are taken from the unfiltered selected exposed cohorts; the missing category stays visible but never satisfies the two-category threshold on its own. IDC references <a href="/about/methods#ref-1">[1]</a> <a href="/about/methods#ref-2">[2]</a>; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p>
+<details id="why-e5" class="why-view"><summary aria-label="Why this view? Panel E5 indication categories">Why this view?</summary><p>This view shows selected exposed cohorts grouped by exact indication category, missing last. Indication, immune status and co-medication overlap across cohorts, so it cannot establish an indication effect, a category ordering or a pooled rate; it is a descriptive distribution only. Traceable to IDC Figs. 4D&#8211;E; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
+</section>
+{% endif %}
+{% if p.panels.e6 %}
+<section id="panel-e6" aria-labelledby="e6-heading">
+<h2 id="e6-heading">E6 Route within trial</h2>
+{{ table_focus("e6", ("route", "trial", "product", "year")) }}
+<p id="e6-tier" data-tier="{{ p.panels.e6.tier }}">Design tier: {{ p.panels.e6.tier }}.</p>
+<p id="e6-caveat" class="design-caveat">Within-trial route groups reuse the overview's C4 matching, conflict exclusion, membership, order and exact percentage-point difference; this panel neither adds a new estimator nor pools arms across trials. Even within a trial the arms can differ in dose, schedule and product, so the contrast is descriptive and not causal. {% if p.panels.e6.cross_product %}Differences in assay methods preclude meaningful comparisons. {% endif %}<a href="/about/methods#ref-5">FDA draft labeling guidance [5]</a>.</p>
+{% if p.panels.e6.contrasts %}
+<table class="evidence-table" id="e6-contrasts">
+<caption>Within-trial route contrasts from C4's own rule: each side lists its contributing arms with x / n, and the difference is SC minus IV in percentage points</caption>
+<thead><tr><th scope="col">Trial and ADA target</th><th scope="col">Subcutaneous arms</th><th scope="col">Intravenous arms</th><th scope="col">SC median (%)</th><th scope="col">IV median (%)</th><th scope="col">Difference (pp)</th><th scope="col">Group note</th></tr></thead>
+<tbody>
+{% for contrast in p.panels.e6.contrasts %}
+<tr class="e6-contrast-row"{{ focus_attr(contrast.sc + contrast.iv) }} data-trial-id="{{ contrast.trial_id }}" data-inn="{{ contrast.inn }}" data-ada-target="{{ contrast.ada_target }}" data-sc="{{ contrast.sc | join(',') }}" data-iv="{{ contrast.iv | join(',') }}" data-difference-pp="{{ contrast.difference_pp }}" data-all-arms-small="{{ 'true' if contrast.all_arms_small else 'false' }}">
+<th scope="row" data-label="Trial and ADA target">{{ contrast.trial_id }} · {{ contrast.ada_target }}</th>
+<td data-label="Subcutaneous arms">{% for ref in contrast.sc %}{% set o = p.observations[ref] %}{{ arm_evidence(o) }}{% if not loop.last %}; {% endif %}{% endfor %}</td>
+<td data-label="Intravenous arms">{% for ref in contrast.iv %}{% set o = p.observations[ref] %}{{ arm_evidence(o) }}{% if not loop.last %}; {% endif %}{% endfor %}</td>
+<td data-label="SC median (%)">{{ "%.2f"|format(contrast.sc_median_pct) }}</td>
+<td data-label="IV median (%)">{{ "%.2f"|format(contrast.iv_median_pct) }}</td>
+<td data-label="Difference (pp)">{{ difference_with_zero(contrast.difference_pp, "e6-difference") }}</td>
+<td data-label="Group note">{% if contrast.all_arms_small %}<span class="small-group-label" id="e6-small-{{ loop.index }}">Small cohorts (all arms n &lt; 10)</span>{% else %}<span class="not-small-group">Not all arms below 10 patients</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p id="e6-no-match">No eligible within-trial route contrast matches these filters. Matching uses only the exact Subcutaneous and Intravenous routes; a route disagreement excludes its arm from matching even when the disagreeing row is hidden.</p>
+{% endif %}
+<details id="why-e6" class="why-view"><summary aria-label="Why this view? Panel E6 route within trial">Why this view?</summary><p>This panel renders the same C4 comparison list the overview uses, scoped to this assessed INN and the current scientific filters. C4's matching, global pre-filter conflicts, membership, order, medians and exact percentage-point difference are reused unchanged; no separate estimator is introduced. The small-group note appears only when every contributing SC and IV arm has fewer than 10 patients. Traceable to IDC Figs. 2 and 5; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a>.</p></details>
+</section>
+{% endif %}
+<section id="panel-e7" aria-labelledby="e7-heading">
+<h2 id="e7-heading">E7 Other immunogenicity evidence</h2>
+{{ table_focus("e7", ("trial", "product", "indication", "route", "year")) }}
+<table class="evidence-table" id="e7-cohorts">
+<caption>Selected cohorts in E2 order; missing is not zero and NAb has its own denominator</caption>
+<thead><tr><th scope="col">Cohort</th><th scope="col">Product</th><th scope="col">NAb</th><th scope="col">ADA titer</th><th scope="col">NAb titer</th><th scope="col">Hypersensitivity</th><th scope="col">PK impact</th><th scope="col">Efficacy impact</th><th scope="col">Source</th><th scope="col">Source rows</th></tr></thead>
+<tbody>
+{% for ref in p.panels.e7.cohorts %}
+{% set o = p.observations[ref] %}
+<tr class="e7-cohort-row" data-ref="{{ ref }}"{{ focus_attr([ref]) }} data-nab-state="{{ o.nab.state }}" data-hypersensitivity-state="{{ o.hypersensitivity.state }}" data-pk-impact="{{ o.pk_impact.state }}" data-efficacy-impact="{{ o.efficacy_impact.state }}">
+<td data-label="Cohort">{{ o.trial_id }} {{ o.cohort_key | join(' / ') }} ({{ "Exposed" if o.exposure == "exposed" else "Therapeutic-naive baseline" }})</td>
+<td data-label="Product">{{ product_cell(o) }}</td>
+<td data-label="NAb" data-nab-x="{{ o.nab.x if o.nab.x is not none else '' }}" data-nab-n="{{ o.nab.n if o.nab.n is not none else '' }}">{{ nab_evidence(o.nab) }}</td>
+<td data-label="ADA titer" data-titer-state="{{ o.ada_titer.state }}">{{ reporting_label(o.ada_titer.state) }}{% if o.ada_titer.n is not none %} (n={{ o.ada_titer.n }}){% endif %}{% if o.ada_titer.average_text %} <span class="titer-text">{{ o.ada_titer.average_text }}</span>{% endif %}</td>
+<td data-label="NAb titer" data-titer-state="{{ o.nab_titer.state }}">{{ reporting_label(o.nab_titer.state) }}{% if o.nab_titer.n is not none %} (n={{ o.nab_titer.n }}){% endif %}{% if o.nab_titer.average_text %} <span class="titer-text">{{ o.nab_titer.average_text }}</span>{% endif %}</td>
+<td data-label="Hypersensitivity" data-hypersensitivity-pct="{{ o.hypersensitivity.source_pct if o.hypersensitivity.source_pct is not none else '' }}">{{ reporting_label(o.hypersensitivity.state) }}{% if o.hypersensitivity.source_pct is not none %} ({{ "%.2f"|format(o.hypersensitivity.source_pct) }}%){% endif %}</td>
+<td data-label="PK impact">{{ impact_label(o.pk_impact.state) }}{% if o.pk_impact.source_text %} <span class="impact-source">{{ o.pk_impact.source_text }}</span>{% endif %}</td>
+<td data-label="Efficacy impact">{{ impact_label(o.efficacy_impact.state) }}{% if o.efficacy_impact.source_text %} <span class="impact-source">{{ o.efficacy_impact.source_text }}</span>{% endif %}</td>
+<td data-label="Source">{{ source_cell(o.source) }}</td>
+<td data-label="Source rows">
+<details id="e7-source-{{ ref }}" class="e7-source">
+<summary>Show source rows for cohort {{ cohort_heading(o) }} ({{ p.timepoints[ref] | length }} source rows)</summary>
+<table class="timepoint-table">
+<caption>Other evidence at source-row grain, with its own counts, source wording, source reference and context</caption>
+<thead><tr><th scope="col">Source row</th><th scope="col">Timepoint and horizon</th><th scope="col">NAb evidence</th><th scope="col">Titer and hypersensitivity</th><th scope="col">Impact wording</th><th scope="col">Source and context</th></tr></thead>
+<tbody>
+{% for tp in p.timepoints[ref] %}
+{% set t = p.observations[tp] %}
+<tr data-evidence-ref="{{ tp }}" data-nab-n="{{ t.nab.n if t.nab.n is not none else '' }}" data-nab-x="{{ t.nab.x if t.nab.x is not none else '' }}">
+<td data-label="Source row">{{ tp }}</td>
+<td data-label="Timepoint and horizon">{{ t.timepoint_text or "Not reported" }}{% if t.horizon_days is not none %} <span class="selected-horizon">reported up to {{ t.horizon_days }} days</span>{% endif %}</td>
+<td data-label="NAb evidence">{{ nab_evidence(t.nab) }}</td>
+<td data-label="Titer and hypersensitivity"><span class="titer-label">ADA titer</span>: {{ reporting_label(t.ada_titer.state) }}{% if t.ada_titer.n is not none %} (n={{ t.ada_titer.n }}){% endif %}{% if t.ada_titer.average_text %} <span class="titer-text">{{ t.ada_titer.average_text }}</span>{% endif %}; <span class="titer-label">NAb titer</span>: {{ reporting_label(t.nab_titer.state) }}{% if t.nab_titer.n is not none %} (n={{ t.nab_titer.n }}){% endif %}{% if t.nab_titer.average_text %} <span class="titer-text">{{ t.nab_titer.average_text }}</span>{% endif %}; <span class="titer-label">Hypersensitivity</span>: {{ reporting_label(t.hypersensitivity.state) }}{% if t.hypersensitivity.source_pct is not none %} ({{ "%.2f"|format(t.hypersensitivity.source_pct) }}%){% endif %}</td>
+<td data-label="Impact wording"><span class="impact-label">PK</span>: {{ impact_label(t.pk_impact.state) }}{% if t.pk_impact.source_text %} — <span class="impact-source">{{ t.pk_impact.source_text }}</span>{% endif %}; <span class="impact-label">Efficacy</span>: {{ impact_label(t.efficacy_impact.state) }}{% if t.efficacy_impact.source_text %} — <span class="impact-source">{{ t.efficacy_impact.source_text }}</span>{% endif %}</td>
+<td data-label="Source and context">{{ source_cell(t.source) }}{{ evidence_context(t) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</details>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<details id="why-e7" class="why-view"><summary aria-label="Why this view? Panel E7 other immunogenicity evidence">Why this view?</summary><p>Each present NAb count keeps its own denominator and is never substituted with the ADA or titer denominator; a missing value stays missing and a zero stays zero, and the source reporting classification is unchanged. This view cannot establish a protective threshold, a causal effect or an ordering. See <a href="/about/methods#methods-terms">Methods: Terms</a> and reporting limitations in IDC reference <a href="/about/methods#ref-1">[1]</a>.</p></details>
+</section>
+<details id="panel-e8" class="e8-panel why-view" aria-labelledby="e8-heading">
+<summary id="e8-heading">E8 Published IDC aggregates{% if p.panels.e8.state != "ready" %} (unavailable){% endif %}</summary>
+<p id="e8-warning" class="design-caveat">Single aggregate values should not be used in isolation because they obscure heterogeneity arising from trial design and cohort context (IDC Discussion).</p>
+{% if p.panels.e8.state != "ready" %}
+<p id="e8-unavailable" role="status">Published IDC aggregates unavailable</p>
+{% else %}
+<p id="e8-published-note">Values are published source percentages shown exactly as reported at their own source scope; they are not recalculated, carry no recomputed x or confidence interval, and never feed the other panels or the KPI line.</p>
+{% if p.panels.e8.diagnostics and (p.panels.e8.diagnostics.missing_product_id or p.panels.e8.diagnostics.unknown_product_id or p.panels.e8.diagnostics.missing_or_mismatched_inn) %}
+<p id="e8-diagnostics" class="design-caveat" data-missing-product-id="{{ p.panels.e8.diagnostics.missing_product_id }}" data-unknown-product-id="{{ p.panels.e8.diagnostics.unknown_product_id }}" data-missing-or-mismatched-inn="{{ p.panels.e8.diagnostics.missing_or_mismatched_inn }}">Source rows without a safe assessed-identity assignment are excluded from these values ({{ p.panels.e8.diagnostics.missing_product_id }} missing product ID, {{ p.panels.e8.diagnostics.unknown_product_id }} unknown product, {{ p.panels.e8.diagnostics.missing_or_mismatched_inn }} missing or disagreeing INN).</p>
+{% endif %}
+{% if p.panels.e8.groups %}
+<table class="evidence-table" id="e8-groups">
+<caption>Deduplicated published aggregates at their own source scope, exposed before therapeutic-naive baseline; a missing or inconsistent cell is shown as unavailable, never zero</caption>
+<thead><tr><th scope="col">Level</th><th scope="col">Source group</th><th scope="col">Exposure partition</th><th scope="col">Published percent</th><th scope="col">Source denominator</th></tr></thead>
+<tbody>
+{% for group in p.panels.e8.groups %}
+<tr class="e8-group-row" data-level="{{ group.level }}" data-group-id="{{ group.group_id }}" data-exposure="{{ group.exposure }}" data-percent="{% if group.percent is not none %}{{ group.percent }}{% endif %}" data-n="{% if group.n is not none %}{{ group.n }}{% endif %}">
+<th scope="row" data-label="Level">{{ group.level }}</th>
+<td data-label="Source group">{{ group.group_id }}</td>
+<td data-label="Exposure partition">{% if group.exposure == "naive" %}Therapeutic-naive baseline (published){% else %}Therapeutic exposed (published){% endif %}</td>
+<td data-label="Published percent">{% if group.percent is none %}<span class="missing-value e8-unavailable-value">unavailable</span>{% else %}{{ "%.2f"|format(group.percent) }}%{% endif %}</td>
+<td data-label="Source denominator">{% if group.n is none %}<span class="missing-value">unavailable</span>{% else %}{{ group.n }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p id="e8-empty">No published aggregate is recorded for this assessed active substance in the current publication scope.</p>
+{% endif %}
+{% endif %}
+</details>
+<details id="why-e8" class="why-view"><summary aria-label="Why this view? Panel E8 published IDC aggregates">Why this view?</summary><p>These are published source aggregates for the whole INN or a named source group, independent of the active E filters and linked selection. They are shown exactly as published at their own level, without a recalculated x, denominator or Wilson interval, and they never feed E1–E7 or the KPI line. A single aggregate obscures heterogeneity from trial design and cohort context, so this view cannot establish an incidence, a pooled rate, an ordering or a clinical recommendation. Traceable to the IDC Discussion and supplement; see <a href="/about/methods#methods-limits">Methods: Design tiers and limits</a> and <a href="/about/methods#ref-1">IDC reference [1]</a>.</p></details>
+{# Enhanced-only chart region: the server renders the empty containers and the
+   entry fills them after a successful same-origin data request. Without
+   scripting the region stays hidden and the native panels above are complete. #}
+<section id="therapeutic-charts" hidden aria-labelledby="charts-heading">
+<h2 id="charts-heading">Charts</h2>
+<p id="charts-status" role="status"></p>
+<div id="chart-e3" class="therapeutic-chart" role="img" aria-label="ADA rate per selected exposed cohort"></div>
+<div id="chart-e5" class="therapeutic-chart" role="img" aria-label="ADA rate by indication category"></div>
+<h3 id="chart-selectors-heading">Focus and cohort details from a chart</h3>
+<ul id="chart-selectors" aria-labelledby="chart-selectors-heading"></ul>
+<div id="chart-detail" class="chart-detail" role="group" aria-labelledby="chart-detail-heading" hidden>
+<h3 id="chart-detail-heading">Cohort details</h3>
+<button type="button" id="chart-detail-close" aria-label="Close cohort details">Close</button>
+<dl id="chart-detail-body"></dl>
+<a id="chart-detail-source" href="/about/methods">Exact source record</a>
+</div>
+</section>
+<div id="therapeutic-recovery" hidden>
+<p id="therapeutic-recovery-message" role="alert"></p>
+<button type="button" id="therapeutic-retry" aria-label="Reload the enhanced view data">Reload charts</button>
+</div>
+{# Spec 005 Workstream E: the distinct enhanced entry resolved from
+   static/therapeutics/manifest.json. It is the page's only script; the native
+   server-rendered panels and forms remain the complete fallback. #}
+<script type="module" src="/assets/therapeutics/entry.js"></script>
+</div>
+{% endblock %}

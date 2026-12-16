@@ -1144,7 +1144,7 @@ def accessible_names(page: Any) -> dict[str, Any]:
     but absent from the accessibility tree fails here.
     """
     names: dict[str, Any] = {
-        "navigation": aria_node(page, "#primary-navigation a"),
+        "navigation": aria_node(page, '#primary-navigation a[href="/"]'),
         "inn": aria_node(page, '#filters input[name="inn"]'),
         "indication": aria_node(page, '#filters input[name="indication"]'),
         "route": aria_node(page, '#filters input[name="route"]'),
