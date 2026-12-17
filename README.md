@@ -26,7 +26,6 @@ acceptance criteria are machine-checkable.
 | A — Spec 002 | Separate draft for a read-only Data API v2. Its `app.py` integration follows B's static mount. B does not consume v2. |
 | B — [Spec 003](specs/003-frontend-foundation/spec.md) | Apply the approved design to existing FastAPI/Jinja shell and cohort pages: CSS tokens, local fonts and CSS-only system themes. No JavaScript or frontend build tooling. |
 | C — Spec 004: Overview dashboard | Dashboard, KPI tiles, cards, chart frames and fixtures; Svelte and ECharts, their build tooling and the dashboard JavaScript/load-time budget. Follow the system theme only, with no manual switch. The approved dashboard image is a design reference only. |
-
 | [Spec 006](specs/006-home-and-methods/spec.md) — Home, Cohorts, and Methods | Planned migration: Home at `/`, the cohort table at `/cohorts`, and the Overview no-JS notice linking directly to `/cohorts` and the pinned data download. Existing query-bearing cohort bookmarks redirect under R2. Before migration, `/` remains the cohort table. |
 
 B owns the single `app.py` static-asset mount and merges it first; A integrates
