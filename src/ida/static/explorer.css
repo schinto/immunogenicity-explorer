@@ -1265,5 +1265,12 @@ input:focus-visible {
 }
 .illus { max-width: 100%; height: auto; }
 .illus svg { max-width: 100%; height: auto; display: block; }
-.illus-dark, .illus-wide { display: none; }
-@media (min-width: 851px) { .illus-wide { display: block; } .illus-signals { display: none; } }
+.illus-dark { display: none; }
+.illus-wide { display: none; }
+@media (min-width: 851px) { .illus-signals { display: none; } }
+@media (min-width: 851px) and (prefers-color-scheme: light) {
+  .illus-wide.illus-light { display: block; }
+}
+@media (min-width: 851px) and (prefers-color-scheme:dark) {
+  .illus-wide.illus-dark { display: block; }
+}

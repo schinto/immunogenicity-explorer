@@ -607,9 +607,9 @@ def home(request: Request) -> Response:
     if raw:
         if any(byte in _CONTROL_QUERY_BYTES for byte in raw):
             return Response(status_code=400)
-        return RedirectResponse(
-            "/cohorts?" + raw.decode("latin-1"),
+        return Response(
             status_code=307,
+            headers={"location": "/cohorts?" + raw.decode("latin-1")},
         )
     return templates.TemplateResponse(request, "home.html", {})
 

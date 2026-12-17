@@ -2745,7 +2745,7 @@
       <p>The overview could not be loaded. The requested address was kept.</p>
       <p class="recovery-links">
         <button type="button" id="summary-retry" on:click={retrySummary}>Retry</button>
-        <a href="/" id="unavailable-cohort-link">Open the cohort table</a>
+        <a href="/cohorts" id="unavailable-cohort-link">Open the cohort table</a>
         <a href="https://codeload.github.com/Immunogenicity-Database-Collaborative/IDC-DB/zip/f5a381206c37585b1fd2f120d9b188c86360534a" id="unavailable-download-link">Pinned IDC archive download</a>
       </p>
     </div>
