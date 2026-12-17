@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="home-hero" id="home-hero" aria-labelledby="page-title">
+<div class="home-hero-main">
+<h1 id="page-title">Explore clinical immunogenicity evidence</h1>
+<p class="home-lead">Find reported anti-drug antibody frequencies and inspect the study context behind each observation.</p>
+<div class="home-actions">
+<a class="home-action home-action-primary" href="/therapeutics">Explore therapeutics</a>
+<a class="home-action home-action-secondary" href="/overview">View overview</a>
+</div>
+</div>
+<div class="home-tasks">
+<p class="home-task-title" id="home-task-title">Explore by task</p>
+<ul class="home-task-list" aria-labelledby="home-task-title">
+<li><a href="#ada">Understand ADA</a></li>
+<li><a href="/cohorts">Investigate cohorts</a></li>
+<li><a href="/about/methods">Review methods</a></li>
+</ul>
+</div>
+</section>
+<aside class="home-notice" aria-labelledby="home-notice-title">
+<strong id="home-notice-title">For research only</strong>
+<p>ADA rates of different therapeutics are not comparable without their clinical context. This page serves research only and makes no medical or regulatory statement.</p>
+</aside>
+<section class="home-understand" aria-label="Understand ADA">
+<h2 class="home-framing">Understand ADA</h2>
+<article class="home-question">
+<h3 id="ada" tabindex="-1">What is immunogenicity?</h3>
+<p>In this Explorer, immunogenicity refers to an unwanted immune response to a biologic medicine. The immune system can make antibodies against the medicine, called anti-drug antibodies <span class="cite-tail">(ADAs). <a class="cite" href="#source-1" aria-label="Source 1">[1]</a></span></p>
+</article>
+<article class="home-question">
+<h3>How is it measured?</h3>
+<p>In a study, a lab test checks samples for ADAs. At a given measurement time, ADA frequency is the percentage of tested people in a study group who tested positive. It is not the percentage who newly developed ADAs during the study. Test methods and measurement timing can differ across studies; a missing result is not a negative <span class="cite-tail">test. <span class="cite-source"><a class="cite" href="#sources-1-3" aria-label="Sources 1 and 3">[1, 3]</a></span></span></p>
+<figure class="home-frequency" id="frequency-figure" aria-labelledby="frequency-title">
+<figcaption>
+<h4 id="frequency-title">Reading one ADA frequency</h4>
+<p>Week 24 &middot; Illustrative example, not study data</p>
+</figcaption>
+<div class="home-frequency-body">
+<div class="illus illus-light">{% include "illustrations/week24.svg" %}</div>
+<div class="illus illus-dark">{% include "illustrations/week24-dark.svg" %}</div>
+<div>
+<p class="home-equation">4 / 16 = 25%</p>
+<p>positive &divide; tested at that time point</p>
+</div>
+</div>
+<ul>
+<li>Untested is not negative.</li>
+<li>This is not the share who ever tested positive.</li>
+<li>Different tests can give different results. Check the study context before comparing.</li>
+</ul>
+</figure>
+</article>
+<article class="home-question">
+<h3>Why does it matter?</h3>
+<p>ADAs can sometimes reduce a medicine's activity, cause it to be cleared faster, or be associated with hypersensitivity reactions. A positive test alone does not tell you what happened to an individual or whether a treatment is right for <span class="cite-tail">them. <span class="cite-source"><a class="cite" href="#sources-1-3" aria-label="Sources 1 and 3">[1, 3]</a></span></span></p>
+</article>
+<article class="home-question">
+<h3>What can this dataset show?</h3>
+<p>These published observations show how reported ADA frequency varies by study group and clinical context. They do not establish cause, a fair ranking of medicines, individual risk, or what happened in unreported studies. Public reports may not represent all <span class="cite-tail">studies. <span class="cite-source"><a class="cite" href="#sources-1-2-3" aria-label="Sources 1, 2 and 3">[1, 2, 3]</a></span></span></p>
+</article>
+</section>
+<section class="home-mechanism" aria-labelledby="mechanism-title">
+<p class="home-kicker">ADA illustrated &middot; Two signals meet</p>
+<h2 id="mechanism-title">How anti-drug antibodies can form</h2>
+<p>One possible path begins when two kinds of immune cells work together. Not every therapeutic or individual follows this path.</p>
+<div class="home-mechanism-layout">
+<figure class="home-mechanism-figure" id="mechanism-figure">
+<div class="illus illus-wide illus-light">{% include "illustrations/ada-wide.svg" %}</div>
+<div class="illus illus-wide illus-dark">{% include "illustrations/ada-wide-dark.svg" %}</div>
+<div class="illus illus-signals illus-light">{% include "illustrations/ada-signals.svg" %}</div>
+<div class="illus illus-signals illus-dark">{% include "illustrations/ada-signals-dark.svg" %}</div>
+<figcaption>Concept illustration &middot; An antibody drug is one example. Not every therapeutic or individual follows this path.</figcaption>
+</figure>
+<div class="home-mechanism-copy">
+<h3>The immune steps</h3>
+<ol>
+<li>An antigen-presenting cell (APC) takes up the drug and breaks it into small pieces called <span class="cite-tail">peptides. <span class="cite-source"><a class="cite" href="#sources-4-5" aria-label="Sources 4 and 5">[4, 5]</a></span></span></li>
+<li>The APC displays those pieces on a surface protein called MHC-II. A helper T cell (CD4) recognizes them.</li>
+<li>A B-cell receptor (BCR) binds a specific site on the intact drug. The B cell presents a related peptide to the helper T cell and receives additional signals, including cytokines.</li>
+<li>Some activated cells become antibody-secreting plasma cells or memory B cells.</li>
+</ol>
+</div>
+</div>
+</section>
+<section class="home-specialists" aria-labelledby="specialists-title">
+<p class="home-kicker">Dataset &amp; methods</p>
+<h2 id="specialists-title">For specialists</h2>
+<p>IDC Dataset V1 (Explorer snapshot 1.0.0) gathers published clinical observations of anti-drug antibodies by therapeutic, study group and measurement <span class="cite-tail">time. <a class="cite" href="#source-1" aria-label="Source 1">[1]</a></span></p>
+<p class="home-context"><strong>Context of use:</strong> The Explorer is for exploring reported immunogenicity data, not for individual patient decisions or choosing or ranking therapeutics.</p>
+<div class="home-specialist-grid">
+<div>
+<h3>How studies define a positive result</h3>
+<p>Studies report their own definition; the Explorer does not impose a common cut-off. Screening, confirmatory specificity and titration are distinct, and visit positivity is not a follow-up classification. Pre-existing, treatment-induced, treatment-boosted and treatment-emergent categories stay study-defined. Cut points, sensitivity, drug interference and sampling vary <span class="cite-tail">by study. <span class="cite-source"><a class="cite" href="#sources-8-10" aria-label="Sources 8 and 10">[8, 10]</a></span></span></p>
+</div>
+<div>
+<h3>Suggested dataset citation</h3>
+<p>Immunogenicity Database Collaborative. <cite>IDC Dataset V1</cite> [dataset]. Explorer snapshot 1.0.0.</p>
+<p>The accompanying publication is named separately: Agnihotri et al. <span class="cite-tail">(2026). <a class="cite" href="#source-1" aria-label="Source 1">[1]</a></span></p>
+<p class="home-method-link"><a href="/about/methods">Read the Methods</a></p>
+</div>
+<div>
+<h3>Interpreting ADA findings</h3>
+<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide estimate. Titers are assay-dependent relative measures; one-tier and three-tier frequencies are not directly comparable. Interpret findings with drug exposure, efficacy and safety, and do not infer a clinical action or causality from a positive <span class="cite-tail">result. <span class="cite-source"><a class="cite" href="#sources-8-12-13" aria-label="Sources 8, 12 and 13">[8, 12, 13]</a></span></span> ICH M10 &sect;1.3 excludes immunogenicity, and the FDA biomarker guidance is not the ADA-specific FDA <span class="cite-tail">guidance. <span class="cite-source"><a class="cite" href="#sources-8-17-18" aria-label="Sources 8, 17 and 18">[8, 17, 18]</a></span></span></p>
+</div>
+<div>
+<h3>Lab methods behind the illustration</h3>
+<dl>
+<div><dt>In silico prediction</dt><dd>Computer-based estimation of peptide&ndash;MHC binding; not a measurement of clinical <span class="cite-tail">ADAs. <a class="cite" href="#source-7" aria-label="Source 7">[7]</a></span></dd></div>
+<div><dt>MAPPs</dt><dd>MHC-associated peptide proteomics identifies presented <span class="cite-tail">peptides. <a class="cite" href="#source-6" aria-label="Source 6">[6]</a></span></dd></div>
+<div><dt>T-cell assays</dt><dd>Measure an in-vitro response, not an individual's <span class="cite-tail">outcome. <a class="cite" href="#source-11" aria-label="Source 11">[11]</a></span></dd></div>
+<div><dt>Clinical ADA test</dt><dd>Binding does not alone establish <span class="cite-tail">neutralization. <a class="cite" href="#source-8" aria-label="Source 8">[8]</a></span></dd></div>
+</dl>
+</div>
+</div>
+</section>
+<section class="home-bibliography" aria-labelledby="references-title">
+<h2 id="references-title">Sources and study references</h2>
+<ol class="home-source-list">
+<li id="source-1"><a href="https://doi.org/10.3389/fimmu.2026.1816949"><span class="source-key">[1]</span> Agnihotri et al. (2026). The immunogenicity database collaborative. <em>Front Immunol.</em> 17:1816949.</a></li>
+<li id="source-2"><a href="https://doi.org/10.1002/psp4.70184"><span class="source-key">[2]</span> Tascedda et al. (2026). Immunogenicity Publication Bias and Its Consequences for Predictive Models. <em>CPT Pharmacometrics Syst Pharmacol.</em> 15:e70184.</a></li>
+<li id="source-3"><a href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md"><span class="source-key">[3]</span> Immunogenicity Explorer (2026). Lessons for the Immunogenicity Explorer. Project research notes, sections B2, C1, C2, E and F.</a></li>
+<li id="source-4"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/"><span class="source-key">[4]</span> Alberts et al. (2002). T Cells and MHC Proteins. <em>Molecular Biology of the Cell</em>, 4th ed.</a></li>
+<li id="source-5"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/"><span class="source-key">[5]</span> Janeway et al. (2001). B-cell activation by armed helper T cells. <em>Immunobiology</em>, 5th ed.</a></li>
+<li id="source-6"><a href="https://doi.org/10.26508/lsa.202302095"><span class="source-key">[6]</span> Di Ianni et al. (2024). Assessing MAPPs assay as a tool to predict the immunogenicity potential of protein therapeutics. <em>Life Sci Alliance</em> 7:e202302095.</a></li>
+<li id="source-7"><a href="https://doi.org/10.3389/fimmu.2023.1215939"><span class="source-key">[7]</span> De Groot et al. (2023). Does human homology reduce the potential immunogenicity of non-antibody scaffolds? <em>Front Immunol.</em> 14:1215939.</a></li>
+<li id="source-8"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/immunogenicity-testing-therapeutic-protein-products-developing-and-validating-assays-anti-drug"><span class="source-key">[8]</span> FDA (2019). Immunogenicity Testing of Therapeutic Protein Products &mdash; Developing and Validating Assays for Anti-Drug Antibody Detection.</a></li>
+<li id="source-9"><a href="https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf"><span class="source-key">[9]</span> FDA (2014). Immunogenicity Assessment for Therapeutic Protein Products.</a></li>
+<li id="source-10"><a href="https://doi.org/10.3389/fimmu.2024.1457993"><span class="source-key">[10]</span> Tourdot et al. (2025). Antidrug antibodies to adalimumab do not associate with immunologically related adverse events. <em>Front Immunol.</em> 15 (2024 volume):1457993.</a></li>
+<li id="source-11"><a href="https://doi.org/10.3389/fimmu.2017.00500"><span class="source-key">[11]</span> Hamze et al. (2017). Characterization of CD4 T Cell Epitopes of Infliximab and Rituximab Identified from Healthy Donors. <em>Front Immunol.</em> 8:500.</a></li>
+<li id="source-12"><a href="https://doi.org/10.3389/fimmu.2026.1751717"><span class="source-key">[12]</span> Valentine et al. (2026). Immunogenicity assessment for vidutolimod. <em>Front Immunol.</em> 17:1751717.</a></li>
+<li id="source-13"><a href="https://doi.org/10.1080/17576180.2026.2677736"><span class="source-key">[13]</span> Stevenson (2026). Immunogenicity assays are biomarker assays. <em>Bioanalysis</em> 18(5&ndash;6):503&ndash;516.</a></li>
+<li id="source-14"><a href="https://doi.org/10.1080/17576180.2026.2672455"><span class="source-key">[14]</span> Stevenson (2026). From tiers to truth. <em>Bioanalysis</em> 18(4):403&ndash;413.</a></li>
+<li id="source-15"><a href="https://doi.org/10.1080/17576180.2026.2667854"><span class="source-key">[15]</span> Mehta et al. (2026). PK/PD impact of pre-existing and drug-sustaining ADA. <em>Bioanalysis</em> 18(4):367&ndash;381.</a></li>
+<li id="source-16"><a href="https://www.ncbi.nlm.nih.gov/books/NBK338448/"><span class="source-key">[16]</span> FDA&ndash;NIH Biomarker Working Group (2016&ndash;). BEST Resource. Glossary.</a></li>
+<li id="source-17"><a href="https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7"><span class="source-key">[17]</span> ICH (2022). M10: Bioanalytical Method Validation and Study Sample Analysis. &sect;1.3.</a></li>
+<li id="source-18"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/bioanalytical-method-validation-biomarkers"><span class="source-key">[18]</span> FDA (April 2026). Bioanalytical Method Validation for Biomarkers.</a></li>
+</ol>
+<div class="home-source-groups" aria-label="Citation groups">
+<span id="sources-1-3" tabindex="-1">Sources [1, 3] <a href="#source-1" aria-label="Go to reference 1">[1]</a> <a href="#source-3" aria-label="Go to reference 3">[3]</a></span>
+<span id="sources-1-2-3" tabindex="-1">Sources [1, 2, 3] <a href="#source-1" aria-label="Go to reference 1">[1]</a> <a href="#source-2" aria-label="Go to reference 2">[2]</a> <a href="#source-3" aria-label="Go to reference 3">[3]</a></span>
+<span id="sources-4-5" tabindex="-1">Sources [4, 5] <a href="#source-4" aria-label="Go to reference 4">[4]</a> <a href="#source-5" aria-label="Go to reference 5">[5]</a></span>
+<span id="sources-8-10" tabindex="-1">Sources [8, 10] <a href="#source-8" aria-label="Go to reference 8">[8]</a> <a href="#source-10" aria-label="Go to reference 10">[10]</a></span>
+<span id="sources-8-12-13" tabindex="-1">Sources [8, 12, 13] <a href="#source-8" aria-label="Go to reference 8">[8]</a> <a href="#source-12" aria-label="Go to reference 12">[12]</a> <a href="#source-13" aria-label="Go to reference 13">[13]</a></span>
+<span id="sources-8-17-18" tabindex="-1">Sources [8, 17, 18] <a href="#source-8" aria-label="Go to reference 8">[8]</a> <a href="#source-17" aria-label="Go to reference 17">[17]</a> <a href="#source-18" aria-label="Go to reference 18">[18]</a></span>
+</div>
+</section>
+{% endblock %}
