@@ -995,7 +995,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
             assert first == "CT0050", f"default Next rendered {first!r} as first page-2 row"
             assert last == "CT0059", f"default Next rendered {last!r} as last page-2 row"
         else:
-            page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2$"))
+            page.wait_for_url(re.compile(r"/cohorts\?inn=deliberately&page=2$"))
             wait_for_state(page)
             assert page.locator("#cohorts tbody tr").count() == 10
         return
@@ -1148,7 +1148,7 @@ def test_ac4_previous_dropped_filter_negative_control(
     assert href is not None and "inn=deliberately" in href and "page=4" in href
 
     # Break only the link's filter retention, exactly as the review probe did.
-    page.locator(PREVIOUS).evaluate("(link) => link.setAttribute('href', '/?page=4')")
+    page.locator(PREVIOUS).evaluate("(link) => link.setAttribute('href', '/cohorts?page=4')")
     with page.expect_navigation(wait_until="load"):
         page.locator(PREVIOUS).first.tap(position={"x": 3, "y": 3})
     wait_for_state(page)

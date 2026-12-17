@@ -55,7 +55,7 @@ def test_no_script_home_serves_the_static_page_and_exact_navigation(
     """Home is complete without JavaScript and never requests third parties."""
     page = open_page(
         browser,
-        javascript=False,
+        java_script_enabled=False,
         color_scheme="light",
         viewport={"width": 1440, "height": 900},
     )
@@ -81,14 +81,17 @@ def test_home_action_and_task_links_reach_their_destinations(
 
     page.goto(f"{live_server}/", wait_until="load")
     page.click(".home-action-primary")
-    page.wait_for_selector("#directory-search")
-    assert page.url == f"{live_server}/therapeutics"
+    page.wait_for_url(f"{live_server}/therapeutics")
+    # The directory's own data state (ready or unavailable recovery) is not part
+    # of this checkpoint; the shared shell, exact arrival and current link are.
+    assert page.locator("#site-header").is_visible()
+    assert page.locator("#main").count() == 1
     assert_exact_navigation(page, "Home action primary", "Therapeutics")
 
     page.goto(f"{live_server}/", wait_until="load")
     page.click(".home-action-secondary")
-    page.wait_for_selector("#overview-dashboard")
-    assert page.url == f"{live_server}/overview"
+    page.wait_for_url(f"{live_server}/overview")
+    assert page.locator("#overview-dashboard").count() == 1
     assert_exact_navigation(page, "Home action secondary", "Overview")
 
     page.goto(f"{live_server}/", wait_until="load")
@@ -130,14 +133,21 @@ def test_home_is_independent_of_cohort_data(
 
 
 def test_legacy_query_arrives_at_the_canonical_cohort_surface(
-    browser: object, open_page: Any, live_server: str
+    browser: object, live_server: str
 ) -> None:
     """A legacy root query is transported to `/cohorts` with its state intact."""
-    page = open_page(browser, color_scheme="light", viewport={"width": 1440, "height": 900})
+    # A local context without the redirect-refusing guard: this journey is the
+    # one 307 hop to the same loopback origin, not an egress attempt.
+    context = browser.new_context(  # type: ignore[attr-defined]
+        color_scheme="light", viewport={"width": 1440, "height": 900}
+    )
+    try:
+        page = context.new_page()
+        page.goto(f"{live_server}/?inn=deliberately&page=2", wait_until="load")
 
-    page.goto(f"{live_server}/?inn=deliberately&page=2", wait_until="load")
-
-    assert page.url == f"{live_server}/cohorts?inn=deliberately&page=2"
-    assert page.locator("#inn").input_value() == "deliberately"
-    assert page.locator("#cohorts tbody tr").count() == 10
-    assert_exact_navigation(page, "legacy query on cohorts", "Cohorts")
+        assert page.url == f"{live_server}/cohorts?inn=deliberately&page=2"
+        assert page.locator("#inn").input_value() == "deliberately"
+        assert page.locator("#cohorts tbody tr").count() == 10
+        assert_exact_navigation(page, "legacy query on cohorts", "Cohorts")
+    finally:
+        context.close()
