@@ -155,7 +155,7 @@ def test_ac9_renders_the_thirty_fixture_cohorts(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC9: 200, HTML, 30 body rows and `30 results`."""
-    response = use_cohorts(load_cohorts(cohorts_csv)).get("/")
+    response = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts")
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
@@ -168,7 +168,7 @@ def test_ac10_first_page_holds_fifty_of_120_cohorts(
 ) -> None:
     """AC10: the first page shows PAGE_SIZE rows but the real total."""
     cohorts = synthetic_cohorts(make_cohort, 120)
-    response = use_cohorts(cohorts).get("/")
+    response = use_cohorts(cohorts).get("/cohorts")
 
     rows = table_body_rows(response.text)
     assert len(rows) == 50
@@ -183,7 +183,7 @@ def test_ac10b_pagination_starts_with_next_only(
 ) -> None:
     """AC10b: page 1 links to page 2 and has no Previous link."""
     cohorts = synthetic_cohorts(make_cohort, 120)
-    links = pagination_links(use_cohorts(cohorts).get("/").text)
+    links = pagination_links(use_cohorts(cohorts).get("/cohorts").text)
 
     assert "Previous" not in links
     assert links["Next"] == "?page=2"
@@ -193,7 +193,7 @@ def test_ac11_inn_filter_narrows_the_table_and_keeps_the_input(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC11: the `inn` filter narrows the table to the 4 Adalimumab rows."""
-    html = use_cohorts(load_cohorts(cohorts_csv)).get("/?inn=adalimumab").text
+    html = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts?inn=adalimumab").text
 
     rows = table_body_rows(html)
     assert len(rows) == 4
@@ -206,7 +206,7 @@ def test_ac12_unknown_inn_filter_renders_an_empty_table(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC12: a filter without matches is a 200 page with the empty notice."""
-    response = use_cohorts(load_cohorts(cohorts_csv)).get("/?inn=doesnotexist")
+    response = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts?inn=doesnotexist")
 
     assert response.status_code == 200
     assert table_body_rows(response.text) == []
@@ -219,7 +219,7 @@ def test_ac13_invalid_page_is_rejected_with_422(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path, query: str
 ) -> None:
     """AC13: `page` below 1 or not an integer is answered with 422."""
-    response = use_cohorts(load_cohorts(cohorts_csv)).get(f"/?{query}")
+    response = use_cohorts(load_cohorts(cohorts_csv)).get(f"/cohorts?{query}")
 
     assert response.status_code == 422
 
@@ -228,7 +228,7 @@ def test_ac14_page_beyond_the_last_is_empty_but_keeps_the_total(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC14: page 2 of 30 cohorts is a 200 page with no rows and the real total."""
-    response = use_cohorts(load_cohorts(cohorts_csv)).get("/?page=2")
+    response = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts?page=2")
 
     assert response.status_code == 200
     assert table_body_rows(response.text) == []
@@ -245,13 +245,13 @@ def test_ac23_pagination_links_keep_the_inn_filter(
     """AC23: Next and Previous keep `inn=adalimumab` across the pages."""
     cohorts = synthetic_cohorts(make_cohort, 120, inn_name="Adalimumab")
 
-    first = use_cohorts(cohorts).get("/?inn=adalimumab")
+    first = use_cohorts(cohorts).get("/cohorts?inn=adalimumab")
     first_links = pagination_links(first.text)
     assert "Previous" not in first_links
     assert first_links["Next"] == "?inn=adalimumab&page=2"
     assert form_inputs(first.text)["inn"] == "adalimumab"
 
-    second = use_cohorts(cohorts).get("/?inn=adalimumab&page=2")
+    second = use_cohorts(cohorts).get("/cohorts?inn=adalimumab&page=2")
     second_links = pagination_links(second.text)
     assert second_links["Previous"] == "?inn=adalimumab&page=1"
     assert second_links["Next"] == "?inn=adalimumab&page=3"
@@ -267,7 +267,9 @@ def test_pagination_links_round_trip_filter_values_and_drop_blank_ones(
     """The links encode spaces, `&` and `#` intact and omit blank filters."""
     inn = "Mab & Co #1"
     cohorts = synthetic_cohorts(make_cohort, 120, inn_name=inn)
-    response = use_cohorts(cohorts).get("/", params={"inn": inn, "indication": "", "route": "   "})
+    response = use_cohorts(cohorts).get(
+        "/cohorts", params={"inn": inn, "indication": "", "route": "   "}
+    )
 
     assert form_inputs(response.text) == {"inn": inn, "indication": "", "route": ""}
     assert pagination_links(response.text)["Next"] == "?inn=Mab+%26+Co+%231&page=2"
@@ -299,7 +301,7 @@ def test_indication_and_route_filters_are_applied_and_kept_in_pagination(
     cohorts = [*matching, *decoys]
     params = {"indication": " Cancer and neoplasms ", "route": " Subcutaneous "}
 
-    first = use_cohorts(cohorts).get("/", params=params)
+    first = use_cohorts(cohorts).get("/cohorts", params=params)
     rows = table_body_rows(first.text)
     assert len(rows) == 50
     assert text_of(first.text, "total") == "120 results"
@@ -313,7 +315,7 @@ def test_indication_and_route_filters_are_applied_and_kept_in_pagination(
     assert "Previous" not in first_links
     assert first_links["Next"] == "?indication=Cancer+and+neoplasms&route=Subcutaneous&page=2"
 
-    second = use_cohorts(cohorts).get("/", params={**params, "page": "2"})
+    second = use_cohorts(cohorts).get("/cohorts", params={**params, "page": "2"})
     second_links = pagination_links(second.text)
     assert second_links["Previous"] == "?indication=Cancer+and+neoplasms&route=Subcutaneous&page=1"
     assert second_links["Next"] == "?indication=Cancer+and+neoplasms&route=Subcutaneous&page=3"
@@ -326,7 +328,7 @@ def test_ac24_filter_value_is_escaped(
     """AC24: a script tag in a filter value never reaches the page unescaped."""
     html = (
         use_cohorts(load_cohorts(cohorts_csv))
-        .get("/", params={"inn": "<script>alert(1)</script>"})
+        .get("/cohorts", params={"inn": "<script>alert(1)</script>"})
         .text
     )
 
@@ -338,7 +340,7 @@ def test_empty_table_renders_the_empty_notice(
     use_cohorts: Callable[[list[Cohort]], TestClient],
 ) -> None:
     """An empty data set renders the table with no rows and the empty notice."""
-    html = use_cohorts([]).get("/").text
+    html = use_cohorts([]).get("/cohorts").text
 
     assert table_body_rows(html) == []
     assert text_of(html, "total") == "0 results"
@@ -349,7 +351,7 @@ def test_ac15_page_carries_footer_and_license(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC15: source attribution, license and DOI are on the page."""
-    footer = footer_text(use_cohorts(load_cohorts(cohorts_csv)).get("/").text)
+    footer = footer_text(use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts").text)
 
     for text in FOOTER_TEXTS:
         assert text in footer
@@ -359,7 +361,7 @@ def test_ac15b_page_carries_context_notice(
     use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
 ) -> None:
     """AC15b: the context notice is on the page exactly as specified."""
-    html = use_cohorts(load_cohorts(cohorts_csv)).get("/").text
+    html = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts").text
 
     assert context_notice_text(html) == CONTEXT_NOTICE
 
@@ -369,7 +371,7 @@ def test_ac16_missing_values_render_as_dash(
 ) -> None:
     """AC16: missing ADA+ count and rate show the en dash, never a number."""
     cohort = make_cohort(n_ada_positive=None, ada_frequency_percent=None)
-    html = use_cohorts([cohort]).get("/").text
+    html = use_cohorts([cohort]).get("/cohorts").text
 
     cells = row_cells(table_body_rows(html)[0])
     assert cells[5] == "\u2013"
@@ -386,7 +388,7 @@ def test_ac16b_numbers_use_the_specified_format(
         make_cohort(row_id="CT0001_A1_001", n_ada_positive=62.7, ada_frequency_percent=4.0),
         make_cohort(row_id="CT0002_A1_001", n_ada_positive=25, ada_frequency_percent=2.36),
     ]
-    html = use_cohorts(cohorts).get("/").text
+    html = use_cohorts(cohorts).get("/cohorts").text
 
     first, second = (row_cells(row) for row in table_body_rows(html))
     assert first[5] == "62.7"
@@ -404,7 +406,7 @@ def test_ac22_unavailable_data_answers_503_page_and_health_stays_up(
     monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
     reset_cohorts_cache()
 
-    response = client.get("/")
+    response = client.get("/cohorts")
 
     assert response.status_code == 503
     assert response.headers["content-type"].startswith("text/html")
@@ -427,13 +429,13 @@ def test_ac22b_failed_load_is_not_cached(
     monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
     reset_cohorts_cache()
 
-    first = client.get("/")
+    first = client.get("/cohorts")
     assert first.status_code == 503
 
     data_dir.mkdir()
     shutil.copyfile(cohorts_csv, data_dir / "clinical_trials.csv")
 
-    second = client.get("/")
+    second = client.get("/cohorts")
     assert second.status_code == 200
     assert text_of(second.text, "total") == "30 results"
 
@@ -449,17 +451,17 @@ def test_ac22b_successful_load_is_cached_until_reset(
     monkeypatch.setenv("IDA_DATA_DIR", str(data_dir))
     reset_cohorts_cache()
 
-    first = client.get("/")
+    first = client.get("/cohorts")
     assert first.status_code == 200
     assert text_of(first.text, "total") == "30 results"
 
     csv_path.unlink()
-    cached = client.get("/")
+    cached = client.get("/cohorts")
     assert cached.status_code == 200
     assert text_of(cached.text, "total") == "30 results"
 
     reset_cohorts_cache()
-    after_reset = client.get("/")
+    after_reset = client.get("/cohorts")
     assert after_reset.status_code == 503
 
 
@@ -519,7 +521,7 @@ def test_failed_load_logs_the_exception_type_without_its_message(
     reset_cohorts_cache()
 
     with caplog.at_level(logging.ERROR):
-        response = client.get("/")
+        response = client.get("/cohorts")
 
     assert response.status_code == 503
     messages = [record.getMessage() for record in caplog.records]
@@ -539,7 +541,7 @@ def test_missing_column_error_message_is_logged(
     reset_cohorts_cache()
 
     with caplog.at_level(logging.ERROR):
-        response = client.get("/")
+        response = client.get("/cohorts")
 
     assert response.status_code == 503
     messages = [record.getMessage() for record in caplog.records]
@@ -572,7 +574,7 @@ def test_data_format_error_answers_503_and_logs_without_the_cell(
     reset_cohorts_cache()
 
     with caplog.at_level(logging.ERROR):
-        response = client.get("/")
+        response = client.get("/cohorts")
 
     assert response.status_code == 503
     assert response.headers["content-type"].startswith("text/html")

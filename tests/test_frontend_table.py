@@ -255,7 +255,7 @@ def test_ac2_one_semantic_table_with_the_seven_columns_in_order(
     paged_client: TestClient,
 ) -> None:
     """Exactly one table, one thead and the seven approved column names."""
-    html = paged_client.get("/").text
+    html = paged_client.get("/cohorts").text
 
     assert html.count('id="cohorts"') == 1
     headers = table_header_cells(html)
@@ -270,7 +270,7 @@ def test_ac2_every_column_header_has_a_stable_id_and_a_column_scope(
     paged_client: TestClient,
 ) -> None:
     """The headers are programmatically associated: stable IDs and `scope="col"`."""
-    headers = table_header_cells(paged_client.get("/").text)
+    headers = table_header_cells(paged_client.get("/cohorts").text)
 
     identifiers = [header.get("id", "") for header in headers]
     assert all(identifier.startswith("col-") for identifier in identifiers), identifiers
@@ -282,7 +282,7 @@ def test_ac2_every_cell_carries_an_explicit_headers_association(
     paged_client: TestClient,
 ) -> None:
     """Each data cell names its column header through the `headers` attribute."""
-    html = paged_client.get("/").text
+    html = paged_client.get("/cohorts").text
     column_ids = [header["id"] for header in table_header_cells(html)]
 
     rows = body_rows(html)
@@ -354,7 +354,7 @@ def test_ac2_phone_labels_do_not_add_text_nodes_to_the_cells(
     paged_client: TestClient,
 ) -> None:
     """Cells still carry exactly their value text; labels come from CSS only."""
-    row = body_rows(paged_client.get("/").text)[0]
+    row = body_rows(paged_client.get("/cohorts").text)[0]
     cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
 
     assert len(cells) == 7
@@ -370,7 +370,7 @@ def test_ac2_long_and_missing_values_wrap_without_becoming_zero(
     missing_client: TestClient,
 ) -> None:
     """Missing values stay the dash while the long values stay complete."""
-    html = missing_client.get("/").text
+    html = missing_client.get("/cohorts").text
     cells = row_cell_texts(body_rows(html)[0])
 
     assert cells[0] == "CT0000"
@@ -388,7 +388,7 @@ def test_ac4_empty_page_one_has_pagination_without_links_and_a_reset(
     empty_client: TestClient,
 ) -> None:
     """An empty first page: `No results`, an empty pagination and a reset link."""
-    response = empty_client.get("/?inn=doesnotexist")
+    response = empty_client.get("/cohorts?inn=doesnotexist")
 
     assert response.status_code == 200
     html = without_comments(response.text)
@@ -400,7 +400,7 @@ def test_ac4_empty_page_one_has_pagination_without_links_and_a_reset(
 
     links = reset_links(html)
     assert len(links) == 1, "the empty page offers exactly one reset link"
-    assert links[0]["href"] == "/"
+    assert links[0]["href"] == "/cohorts"
     assert "id" in links[0]
 
 
@@ -408,7 +408,7 @@ def test_ac4_empty_later_page_steps_back_one_page_with_the_filters(
     filtered_client: TestClient,
 ) -> None:
     """A page above page 1 keeps the filters and offers exactly `Previous`."""
-    response = filtered_client.get("/?inn=adalimumab&page=2")
+    response = filtered_client.get("/cohorts?inn=adalimumab&page=2")
 
     assert response.status_code == 200
     html = without_comments(response.text)
@@ -417,20 +417,20 @@ def test_ac4_empty_later_page_steps_back_one_page_with_the_filters(
     assert links == {"Previous": "?inn=adalimumab&page=1"}, links
     assert len(reset_links(html)) == 1
 
-    far = filtered_client.get("/?inn=adalimumab&page=5")
+    far = filtered_client.get("/cohorts?inn=adalimumab&page=5")
     assert far.status_code == 200
     assert navigation_links(far.text) == {"Previous": "?inn=adalimumab&page=4"}
 
 
 def test_ac4_reset_is_absent_from_populated_pages(paged_client: TestClient) -> None:
     """Reset filters is recovery for empty result pages only."""
-    assert reset_links(paged_client.get("/").text) == []
-    assert reset_links(paged_client.get("/?page=2").text) == []
+    assert reset_links(paged_client.get("/cohorts").text) == []
+    assert reset_links(paged_client.get("/cohorts?page=2").text) == []
 
 
 def test_ac4_reset_is_absent_from_the_html_503() -> None:
     """The unavailable page is not a result page and offers no reset."""
-    unavailable = client.get("/")
+    unavailable = client.get("/cohorts")
 
     assert unavailable.status_code == 503
     assert reset_links(unavailable.text) == []
@@ -442,10 +442,10 @@ def test_ac4_populated_paging_keeps_the_filters_and_the_reset_returns_to_bare_ro
     paged_client: TestClient,
 ) -> None:
     """Paging only changes `page`; the observed reset target is `/` itself."""
-    first = navigation_links(paged_client.get("/?inn=deliberately").text)
+    first = navigation_links(paged_client.get("/cohorts?inn=deliberately").text)
     assert first == {"Next": "?inn=deliberately&page=2"}
 
-    second = navigation_links(paged_client.get("/?inn=deliberately&page=2").text)
+    second = navigation_links(paged_client.get("/cohorts?inn=deliberately&page=2").text)
     assert second == {
         "Previous": "?inn=deliberately&page=1",
     }
@@ -458,10 +458,10 @@ def test_ac3_every_root_state_marks_cohorts_as_the_current_page(
 ) -> None:
     """Filtered, paginated and empty root views all mark `Cohorts` current."""
     for controlled, path in (
-        (paged_client, "/"),
-        (paged_client, "/?inn=deliberately&page=2"),
-        (empty_client, "/?inn=doesnotexist"),
-        (filtered_client, "/?inn=adalimumab&page=2"),
+        (paged_client, "/cohorts"),
+        (paged_client, "/cohorts?inn=deliberately&page=2"),
+        (empty_client, "/cohorts?inn=doesnotexist"),
+        (filtered_client, "/cohorts?inn=adalimumab&page=2"),
     ):
         html = without_comments(controlled.get(path).text)
         navigation = re.search(r'<nav\b[^>]*aria-label="Primary"[^>]*>(.*?)</nav>', html, re.S)
@@ -469,17 +469,19 @@ def test_ac3_every_root_state_marks_cohorts_as_the_current_page(
         links = re.findall(r"<a\b([^>]*)>", navigation.group(1))
         # Spec 004 revision 4 extends the shared primary navigation; the
         # Cohorts destination must still be the single current page here.
-        assert len(links) == 4
+        assert len(links) == 5
         assert [tag_attributes(link).get("href") for link in links] == [
-            "/overview",
             "/",
+            "/overview",
+            "/cohorts",
             "/therapeutics",
             "/about/methods",
         ]
-        cohorts = [link for link in links if tag_attributes(link).get("href") == "/"]
+        cohorts = [link for link in links if tag_attributes(link).get("href") == "/cohorts"]
         assert len(cohorts) == 1
         assert tag_attributes(cohorts[0]).get("aria-current") == "page"
         assert [tag_attributes(link).get("aria-current") for link in links] == [
+            None,
             None,
             "page",
             None,
@@ -567,7 +569,7 @@ def test_ac7_phone_reflow_adds_no_script_alternate_table_or_remote_asset(
     paged_client: TestClient,
 ) -> None:
     """One table, no second mobile table, no script, no external reference."""
-    html = paged_client.get("/").text
+    html = paged_client.get("/cohorts").text
     css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
 
     assert html.count("<table") == 1
@@ -579,7 +581,7 @@ def test_ac7_phone_reflow_adds_no_script_alternate_table_or_remote_asset(
 
 def test_empty_page_keeps_the_notice_and_attribution(empty_client: TestClient) -> None:
     """Recovery never removes the source and context disclosures."""
-    html = empty_client.get("/").text
+    html = empty_client.get("/cohorts").text
 
     assert "ADA rates of different therapeutics are not comparable" in html
     assert "Immunogenicity Database Collaborative" in html
@@ -592,5 +594,5 @@ def test_pagination_always_renders_as_a_landmark(
     paged_client: TestClient,
 ) -> None:
     """`#pagination` exists on every successful page, including empty ones."""
-    assert '<nav id="pagination">' in empty_client.get("/").text
-    assert '<nav id="pagination">' in paged_client.get("/").text
+    assert '<nav id="pagination">' in empty_client.get("/cohorts").text
+    assert '<nav id="pagination">' in paged_client.get("/cohorts").text

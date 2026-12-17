@@ -595,7 +595,7 @@ def test_shell_is_js_first_notice_without_loading_data(
     html = response.text
     assert 'id="context-notice"' in html
     assert "requires JavaScript" in html
-    assert 'href="/"' in html
+    assert 'id="cohort-table-link" href="/cohorts"' in html
     assert "codeload.github.com/Immunogenicity-Database-Collaborative/IDC-DB/zip/f5a3812" in html
     assert 'id="site-name"' in html
     assert "CC BY 4.0" in html
@@ -2980,22 +2980,25 @@ def test_methods_external_links_are_user_activated_only() -> None:
 def test_primary_navigation_tracks_the_active_destination() -> None:
     """AC13/AC20: Overview, Cohorts and Methods are ordered and exactly one is current."""
     cases = {
-        "/": ["Cohorts"],
-        "/?inn=adalimumab": ["Cohorts"],
+        "/": ["Home"],
+        "/cohorts": ["Cohorts"],
+        "/cohorts?inn=adalimumab": ["Cohorts"],
         "/overview": ["Overview"],
         "/about/methods": ["Methods"],
     }
     for path, current in cases.items():
         links = _navigation(client.get(path).text)
         assert [link["text"] for link in links] == [
+            "Home",
             "Overview",
             "Cohorts",
             "Therapeutics",
             "Methods",
         ], path
         assert [link["href"] for link in links] == [
-            "/overview",
             "/",
+            "/overview",
+            "/cohorts",
             "/therapeutics",
             "/about/methods",
         ], path
