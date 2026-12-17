@@ -144,3 +144,76 @@ def test_home_navigation_is_the_exact_five_pairs_with_home_current() -> None:
 
     assert [(text, href) for text, href, _ in links] == EXPECTED_NAV
     assert [text for text, _, current in links if current] == ["Home"]
+
+
+# --- Checkpoint 2: figure names, paints and separated claim rows -------------
+
+#: The four independently sourced interpreting claims and their source groups.
+INTERPRETING_CLAIMS = [
+    ("A high frequency is not automatically unfavorable.", "#source-12"),
+    ("Titers are assay-dependent relative measures", "#sources-8-13-14"),
+    ("Interpret findings with drug exposure", "#sources-8-9-15"),
+    ("ICH M10", "#sources-8-17-18"),
+]
+
+
+def artwork_blocks(html: str) -> list[str]:
+    """Return every inline `role="img"` SVG block of the Home page."""
+    return [block for block in re.findall(r"<svg\b.*?</svg>", html, re.S) if 'role="img"' in block]
+
+
+def test_home_figure_names_reference_their_own_text_alternatives(unavailable: None) -> None:
+    """AC1a/AC7a: every figure names itself with its own unique title and desc."""
+    blocks = artwork_blocks(client.get("/").text)
+
+    assert len(blocks) == 6
+    seen: set[str] = set()
+    for block in blocks:
+        labelled = re.search(r'aria-labelledby="([^"]+)"', block)
+        assert labelled is not None
+        tokens = labelled.group(1).split()
+        assert len(tokens) == 2, labelled.group(1)
+        for token in tokens:
+            assert token not in seen, f"reused accessible-name id {token}"
+            assert f'id="{token}"' in block, f"{token} is missing from its own figure"
+            seen.add(token)
+        assert re.search(rf'<title id="{tokens[0]}"', block), tokens[0]
+        assert re.search(rf'<desc id="{tokens[1]}"', block), tokens[1]
+
+
+def test_home_artwork_paints_are_defined_locally(unavailable: None) -> None:
+    """AC1a: no undefined custom properties and no default-black dark labels."""
+    html = client.get("/").text
+
+    for undefined in ("--paper", "--line", "--accent"):
+        assert f"var({undefined})" not in html
+    blocks = artwork_blocks(html)
+    assert len(blocks) == 6
+    for block in blocks:
+        inherited = re.search(r'<g fill="(#[0-9a-fA-F]{6})">', block)
+        text_paints: list[str] = []
+        for tag in re.findall(r"<text\b[^>]*>", block):
+            explicit = re.search(r"fill:(#[0-9a-fA-F]{6})", tag) or re.search(
+                r'fill="(#[0-9a-fA-F]{6})"', tag
+            )
+            paint = explicit.group(1) if explicit else (inherited.group(1) if inherited else None)
+            assert paint is not None, f"text without a local paint in {block[:60]}"
+            text_paints.append(paint)
+        assert text_paints, "figure paints no text"
+        if "-dark-" in block:
+            for value in text_paints:
+                channels = [int(value[1 + index : 3 + index], 16) for index in (0, 2, 4)]
+                assert sum(channels) / 3 > 100, f"dark figure text {value} is too dark"
+
+
+def test_home_interpreting_claims_are_separate_rows(unavailable: None) -> None:
+    """AC7a: each independently sourced claim is its own row with its own source."""
+    html = client.get("/").text
+    group = re.search(r'<div class="home-claims">(.*?)</div>', html, re.S)
+    assert group is not None
+    rows = re.findall(r"<p>(.*?)</p>", group.group(1), re.S)
+    assert len(rows) == len(INTERPRETING_CLAIMS)
+    for row, (lead, href) in zip(rows, INTERPRETING_CLAIMS, strict=True):
+        assert lead in row
+        markers = re.findall(r'<a class="cite" href="([^"]+)"', row)
+        assert markers == [href]
