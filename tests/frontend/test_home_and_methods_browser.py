@@ -14,6 +14,7 @@ origin.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urljoin
@@ -67,31 +68,42 @@ def _route_closed(error: Exception) -> bool:
 
 
 class ExactOriginGuard:
-    """Fail closed on every request outside one exact loopback origin.
+    """Fail closed on every browser request outside one exact loopback origin.
 
-    A routing handler that continues a request lets the browser follow a
-    server redirect without another routing call, so a redirect could leave the
-    origin before the handler ran again. This guard therefore fetches approved
-    requests itself with redirect following disabled, resolves the whole target
-    chain of every redirect, and only fulfils a redirect whose targets stay on
-    the exact origin. Any other request is aborted before egress.
+    Chromium and Playwright do not run the route handler for the request that
+    follows a redirect the handler delivered: neither `route.continue_()` nor
+    an explicit `route.fulfill(status=3xx)` is intercepted again, so a redirect
+    target can leave the origin unguarded. A response that merely *looked*
+    safe when one response was fetched is therefore not enough either, because
+    the browser then fetches that target again and a state-dependent redirect
+    could point off-origin. This guard resolves every redirect hop itself with
+    redirect following disabled, refuses a hop whose target leaves the exact
+    origin before it is fetched, records the chain, and never delivers a
+    redirect to the browser. The caller navigates to the resolved target,
+    which is an ordinary guarded request again. Every other browser request is
+    checked against the exact origin before it can be sent.
+
+    `requests` records every browser request in order, `redirects` every
+    resolved hop and `blocked` every request, redirect or withheld redirect
+    response that was aborted before the browser could act on it.
     """
 
     #: How many redirect hops are resolved before the chain is refused.
-    MAX_HOPS = 3
+    MAX_HOPS = 5
 
     def __init__(self, origin: str) -> None:
         self.origin = origin
-        self.blocked: list[dict[str, str]] = []
+        self.requests: list[dict[str, str]] = []
         self.redirects: list[dict[str, str]] = []
+        self.blocked: list[dict[str, str]] = []
 
     def install(self, context: Any) -> None:
         """Guard every request of `context` before its first navigation."""
         context.route("**/*", self.handle)
 
-    def _block(self, route: Any, request: Any, reason: str) -> None:
+    def _abort(self, route: Any, entry: dict[str, str]) -> None:
         """Record and abort one request before it can leave the browser."""
-        self.blocked.append({"url": request.url, "type": request.resource_type, "reason": reason})
+        self.blocked.append(entry)
         try:
             route.abort("blockedbyclient")
         except Exception as error:
@@ -99,59 +111,95 @@ class ExactOriginGuard:
                 raise
 
     def handle(self, route: Any) -> None:
-        """Abort unapproved origins and redirects; fulfil approved responses."""
+        """Resolve every hop on the exact origin, then answer the browser."""
         request = route.request
+        self.requests.append({"url": request.url, "type": request.resource_type})
         if not is_exact_loopback(request.url, self.origin):
-            self._block(route, request, "origin")
-            return
-        try:
-            received = route.fetch(max_redirects=0)
-        except Exception as error:
-            if _route_closed(error):
-                return
-            self._block(route, request, f"error: {error}")
+            self._abort(
+                route,
+                {
+                    "url": request.url,
+                    "type": request.resource_type,
+                    "reason": "redirect" if request.redirected_from is not None else "origin",
+                },
+            )
             return
         hops: list[dict[str, str]] = []
         current_url = request.url
-        current = received
-        for _ in range(self.MAX_HOPS):
-            if not 300 <= current.status < 400:
-                break
-            location = current.headers.get("location")
-            target = urljoin(current_url, location) if location else ""
-            if not target or not is_exact_loopback(target, self.origin):
-                self._block(route, request, "redirect")
-                return
-            hops.append({"from": current_url, "to": target, "status": str(current.status)})
-            try:
-                current = route.fetch(url=target, max_redirects=0)
-            except Exception as error:
-                if _route_closed(error):
-                    return
-                self._block(route, request, f"redirect error: {error}")
-                return
-            current_url = target
-        else:
-            if 300 <= current.status < 400:
-                self._block(route, request, "redirect chain")
-                return
-        self.redirects.extend(hops)
         try:
-            route.fulfill(response=received)
+            received = route.fetch(max_redirects=0)
+            current = received
+            while 300 <= current.status < 400:
+                location = current.headers.get("location", "")
+                target = urljoin(current_url, location) if location else ""
+                if not target or not is_exact_loopback(target, self.origin):
+                    # The redirect destination is refused before it is fetched.
+                    self._abort(
+                        route,
+                        {"url": current_url, "type": request.resource_type, "reason": "redirect"},
+                    )
+                    return
+                if len(hops) >= self.MAX_HOPS:
+                    self._abort(
+                        route,
+                        {
+                            "url": current_url,
+                            "type": request.resource_type,
+                            "reason": "redirect chain",
+                        },
+                    )
+                    return
+                hops.append(
+                    {
+                        "from": current_url,
+                        "to": target,
+                        "status": str(current.status),
+                        "location": location,
+                    }
+                )
+                current = route.fetch(url=target, max_redirects=0)
+                current_url = target
+        except Exception as error:
+            if _route_closed(error):
+                return
+            self._abort(
+                route,
+                {"url": request.url, "type": request.resource_type, "reason": f"error: {error}"},
+            )
+            return
+        if hops:
+            # The redirect response never reaches the browser: Chromium would
+            # follow it without another routing call, so its target could not
+            # be checked again. The caller navigates to the recorded target.
+            self.redirects.extend(hops)
+            self._abort(
+                route,
+                {"url": request.url, "type": request.resource_type, "reason": "redirect withheld"},
+            )
+            return
+        try:
+            route.fulfill(response=current)
         except Exception as error:
             if not _route_closed(error):
                 raise
 
 
 def _start_local_origin(
-    routes: dict[str, tuple[int, dict[str, str], bytes]], seen: list[str]
+    routes: dict[
+        str, tuple[int, dict[str, str], bytes] | Callable[[], tuple[int, dict[str, str], bytes]]
+    ],
+    seen: list[str],
 ) -> tuple[ThreadingHTTPServer, str]:
     """Start an in-process HTTP origin for the isolated negative control."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
             seen.append(self.path)
-            status, headers, body = routes.get(self.path, (404, {}, b""))
+            handled = routes.get(self.path, (404, {}, b""))
+            if isinstance(handled, tuple):
+                status, headers, body = handled
+            else:
+                status, headers, body = handled()
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, value)
@@ -256,33 +304,55 @@ def test_legacy_query_arrives_at_the_canonical_cohort_surface(
     """A legacy root query is transported to `/cohorts` with its state intact.
 
     The context is guarded to the exact loopback origin before its first
-    request. The guard fulfils approved responses itself and resolves the
-    target of every redirect, so the real same-origin 307 still reaches
-    `/cohorts` while an off-origin target is aborted before egress. The
-    isolated local negative control at the end proves both the subresource and
-    the redirect case stay local.
+    request. The guard resolves every redirect hop itself, so the real 307 and
+    its exact `Location` are asserted while an off-origin destination is never
+    fetched. The redirect response never reaches the browser, because Chromium
+    would follow it without another routing call; the test therefore navigates
+    to the validated target, which the guard checks again. The isolated local
+    negative controls at the end prove the subresource, the direct redirect and
+    a redirect whose target only changes on a later request all stay local.
     """
     guard = ExactOriginGuard(live_server)
     context = browser.new_context(  # type: ignore[attr-defined]
         color_scheme="light", viewport={"width": 1440, "height": 900}
     )
     guard.install(context)
+    legacy_url = f"{live_server}/?inn=deliberately&page=2"
+    canonical_url = f"{live_server}/cohorts?inn=deliberately&page=2"
     try:
         page = context.new_page()
-        page.goto(f"{live_server}/?inn=deliberately&page=2", wait_until="load")
+        from playwright.sync_api import Error as PlaywrightError
 
-        assert page.url == f"{live_server}/cohorts?inn=deliberately&page=2"
+        with pytest.raises(PlaywrightError):
+            page.goto(legacy_url, wait_until="load")
+
+        assert guard.redirects == [
+            {
+                "from": legacy_url,
+                "to": canonical_url,
+                "status": "307",
+                "location": "/cohorts?inn=deliberately&page=2",
+            }
+        ]
+        assert guard.blocked == [
+            {"url": legacy_url, "type": "document", "reason": "redirect withheld"}
+        ]
+
+        # A fresh page in the same guarded context: the aborted navigation
+        # leaves an error page behind that must not interrupt this one.
+        page.close()
+        page = context.new_page()
+        page.goto(canonical_url, wait_until="load")
+        assert page.url == canonical_url
         assert page.locator("#inn").input_value() == "deliberately"
         assert page.locator("#cohorts tbody tr").count() == 10
         assert_exact_navigation(page, "legacy query on cohorts", "Cohorts")
-        assert guard.blocked == []
-        assert guard.redirects == [
-            {
-                "from": f"{live_server}/?inn=deliberately&page=2",
-                "to": f"{live_server}/cohorts?inn=deliberately&page=2",
-                "status": "307",
-            }
-        ]
+        # Only the exact loopback origin was ever requested by the browser.
+        assert [entry["url"] for entry in guard.requests[:2]] == [legacy_url, canonical_url]
+        assert all(entry["url"].startswith(live_server) for entry in guard.requests)
+        # The withheld redirect stays the only aborted request: nothing else
+        # was refused and no off-origin request was attempted.
+        assert [entry["reason"] for entry in guard.blocked] == ["redirect withheld"]
     finally:
         context.close()
 
@@ -330,6 +400,7 @@ def test_legacy_query_arrives_at_the_canonical_cohort_surface(
 
         from playwright.sync_api import Error as PlaywrightError
 
+        control_guard.blocked.clear()
         with pytest.raises(PlaywrightError) as aborted:
             control_page.goto(f"{source_origin}/hop", wait_until="load")
         assert "ERR_" in str(aborted.value)
@@ -346,3 +417,62 @@ def test_legacy_query_arrives_at_the_canonical_cohort_surface(
         source.server_close()
         destination.shutdown()
         destination.server_close()
+
+    # Review-395 regression: the second request to an approved same-origin
+    # redirect target answers 307 to a different loopback origin. A guard that
+    # only resolved one response and then let the browser fetch it again would
+    # reach that second origin; the guard under test must not, because it never
+    # lets a redirect response reach the browser.
+    changing_destination_seen: list[str] = []
+    changing_destination, changing_origin = _start_local_origin(
+        {"/reached": (200, {"Content-Type": "text/html; charset=utf-8"}, b"<p>reached</p>")},
+        changing_destination_seen,
+    )
+    changing_calls: list[str] = []
+
+    def changing_response() -> tuple[int, dict[str, str], bytes]:
+        """Answer 200 once, then 307 to the second loopback origin."""
+        changing_calls.append("changing")
+        if len(changing_calls) == 1:
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, b"<p>first</p>"
+        return 307, {"Location": f"{changing_origin}/reached"}, b""
+
+    changing_source_seen: list[str] = []
+    changing_source, changing_source_origin = _start_local_origin(
+        {
+            "/start": (307, {"Location": "/changing"}, b""),
+            "/changing": changing_response,
+        },
+        changing_source_seen,
+    )
+    changing_guard = ExactOriginGuard(changing_source_origin)
+    changing_context = browser.new_context(  # type: ignore[attr-defined]
+        color_scheme="light", viewport={"width": 1440, "height": 900}
+    )
+    changing_guard.install(changing_context)
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+
+        changing_page = changing_context.new_page()
+        with pytest.raises(PlaywrightError):
+            changing_page.goto(f"{changing_source_origin}/start", wait_until="load")
+
+        assert changing_destination_seen == []
+        assert changing_calls == ["changing"]
+        assert changing_guard.blocked == [
+            {
+                "url": f"{changing_source_origin}/start",
+                "type": "document",
+                "reason": "redirect withheld",
+            }
+        ]
+        assert [hop["to"] for hop in changing_guard.redirects] == [
+            f"{changing_source_origin}/changing"
+        ]
+        assert changing_page.url == "about:blank"
+    finally:
+        changing_context.close()
+        changing_source.shutdown()
+        changing_source.server_close()
+        changing_destination.shutdown()
+        changing_destination.server_close()
