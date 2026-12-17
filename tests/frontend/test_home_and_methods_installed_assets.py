@@ -1,0 +1,146 @@
+"""Production-image coverage for the Spec 006 slice 1 Home page.
+
+Checkpoint 1 scope only: Home is served from the installed distribution without
+cohort data and without scripts, its navigation is the exact R2 five pairs and
+its delivered references stay local apart from the user-activated bibliography
+and the shared DOI link. Artwork paint, citation hit areas and the Overview
+bundle belong to the later checkpoints and are not asserted here.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ida.app import DataUnavailableError, app, get_cohorts
+
+pytestmark = pytest.mark.image
+
+client = TestClient(app, follow_redirects=False)
+
+CONTEXT_NOTICE = (
+    "ADA rates of different therapeutics are not comparable without their clinical context."
+)
+DOI_URL = "https://doi.org/10.3389/fimmu.2026.1816949"
+
+#: The eighteen Home bibliography sources, in bibliography order. None of them
+#: is fetched by the page; each is a user-activated external anchor.
+SOURCE_URLS = [
+    "https://doi.org/10.3389/fimmu.2026.1816949",
+    "https://doi.org/10.1002/psp4.70184",
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/",
+    "https://doi.org/10.26508/lsa.202302095",
+    "https://doi.org/10.3389/fimmu.2023.1215939",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "immunogenicity-testing-therapeutic-protein-products-developing-and-validating-"
+    "assays-anti-drug",
+    "https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/"
+    "Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf",
+    "https://doi.org/10.3389/fimmu.2024.1457993",
+    "https://doi.org/10.3389/fimmu.2017.00500",
+    "https://doi.org/10.3389/fimmu.2026.1751717",
+    "https://doi.org/10.1080/17576180.2026.2677736",
+    "https://doi.org/10.1080/17576180.2026.2672455",
+    "https://doi.org/10.1080/17576180.2026.2667854",
+    "https://www.ncbi.nlm.nih.gov/books/NBK338448/",
+    "https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "bioanalytical-method-validation-biomarkers",
+]
+
+EXPECTED_NAV = [
+    ("Home", "/"),
+    ("Overview", "/overview"),
+    ("Cohorts", "/cohorts"),
+    ("Therapeutics", "/therapeutics"),
+    ("Methods", "/about/methods"),
+]
+
+
+@pytest.fixture
+def unavailable() -> Iterator[None]:
+    """Fail every cohort load, so Home must answer from the static template."""
+
+    def _raise() -> list[object]:
+        raise DataUnavailableError("The cohort data is not available.")
+
+    app.dependency_overrides[get_cohorts] = _raise
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_cohorts, None)
+
+
+def nav_pairs(html: str) -> list[tuple[str, str, bool]]:
+    """Return the primary-navigation pairs and their current flags."""
+    nav = re.search(r'<nav id="primary-navigation"[^>]*>(.*?)</nav>', html, re.S)
+    assert nav is not None
+    return [
+        (match.group("text"), match.group("href"), "aria-current" in match.group("current"))
+        for match in re.finditer(
+            r'<a href="(?P<href>[^"]+)"(?P<current>[^>]*)>(?P<text>[^<]*)</a>',
+            nav.group(1),
+        )
+    ]
+
+
+def test_home_is_served_from_the_installed_package_without_data(unavailable: None) -> None:
+    """Home answers 200 with its full content while cohort data is unavailable."""
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0].strip().lower() == "text/html"
+    html = response.text
+    assert "Explore clinical immunogenicity evidence" in html
+    assert "For research only" in html
+    assert "For specialists" in html
+    assert "4 / 16 = 25%" in html
+    assert 'id="ada"' in html
+    assert len(re.findall(r'id="source-[0-9]+"', html)) == 18
+    assert CONTEXT_NOTICE in html
+    assert "Source: Immunogenicity Database Collaborative" in html
+    assert "License: CC BY 4.0" in html
+    # The same unavailable dependency does fail the cohort surface.
+    assert client.get("/cohorts").status_code == 503
+
+
+def test_home_delivers_no_script_theme_control_or_dashboard_asset() -> None:
+    """Home ships the shell and local CSS only; no dashboard or E asset loads."""
+    response = client.get("/")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "<script" not in html.lower()
+    assert not re.search(r"""name=["']theme["']""", html, re.IGNORECASE)
+    assert not re.search(r"""id=["']theme["']""", html, re.IGNORECASE)
+    assert "/assets/overview/" not in html
+    assert "/assets/therapeutics/" not in html
+    assert 'id="overview-dashboard"' not in html
+    assert "<table" not in html.lower()
+    assert len(re.findall(r"<meta name=\"viewport\" ", html)) == 1
+    assert html.count('<link rel="stylesheet" href="/assets/explorer.css">') == 1
+
+
+def test_home_references_only_local_assets_and_user_activated_sources() -> None:
+    """Every reference is local or the exact user-activated bibliography/DOI set."""
+    html = client.get("/").text
+
+    references = re.findall(r'(?:src|href)="([^"]+)"', html)
+    external = [url for url in references if url.startswith(("http://", "https://"))]
+    assert external == [*SOURCE_URLS, DOI_URL]
+    assert all(url.startswith(("/", "#")) for url in references if url not in external)
+
+
+def test_home_navigation_is_the_exact_five_pairs_with_home_current() -> None:
+    """Home renders the shared header with exactly one current Home link."""
+    links = nav_pairs(client.get("/").text)
+
+    assert [(text, href) for text, href, _ in links] == EXPECTED_NAV
+    assert [text for text, _, current in links if current] == ["Home"]

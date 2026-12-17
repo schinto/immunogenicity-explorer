@@ -71,11 +71,11 @@ FIELD_LABELS = (
 
 #: Successful HTML states that the browser matrix assigns to every profile.
 STATE_PATHS = {
-    "default": "/",
-    "filtered": "/?inn=deliberately",
-    "paginated": "/?inn=deliberately&page=2",
-    "empty-page-1": "/?inn=doesnotexist",
-    "empty-later-page": "/?inn=deliberately&page=5",
+    "default": "/cohorts",
+    "filtered": "/cohorts?inn=deliberately",
+    "paginated": "/cohorts?inn=deliberately&page=2",
+    "empty-page-1": "/cohorts?inn=doesnotexist",
+    "empty-later-page": "/cohorts?inn=deliberately&page=5",
 }
 
 
@@ -1144,7 +1144,7 @@ def accessible_names(page: Any) -> dict[str, Any]:
     but absent from the accessibility tree fails here.
     """
     names: dict[str, Any] = {
-        "navigation": aria_node(page, '#primary-navigation a[href="/"]'),
+        "navigation": aria_node(page, '#primary-navigation a[href="/cohorts"]'),
         "inn": aria_node(page, '#filters input[name="inn"]'),
         "indication": aria_node(page, '#filters input[name="indication"]'),
         "route": aria_node(page, '#filters input[name="route"]'),

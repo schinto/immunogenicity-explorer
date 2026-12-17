@@ -5703,7 +5703,7 @@ def test_methods_and_navigation_work_on_every_desktop_engine(
         assert page.locator("#bibliography li").count() == 9
         page.reload(wait_until="load")
         assert page.locator("#bibliography li").count() == 9
-        page.click('#primary-navigation a[href="/"]')
+        page.click('#primary-navigation a[href="/cohorts"]')
         page.wait_for_selector("#cohorts")
         assert page.locator('#primary-navigation a[aria-current="page"]').inner_text().strip() == (
             "Cohorts"
@@ -5723,7 +5723,7 @@ def test_no_script_shell_makes_no_dashboard_requests(
     page.wait_for_selector("#no-script-notice")
     assert page.locator("#no-script-notice").is_visible()
     assert "requires JavaScript" in page.locator("#no-script-notice").inner_text()
-    assert page.locator("#cohort-table-link").get_attribute("href") == "/"
+    assert page.locator("#cohort-table-link").get_attribute("href") == "/cohorts"
     assert page.locator("#dataset-download-link").get_attribute("href") == (
         "https://codeload.github.com/Immunogenicity-Database-Collaborative/IDC-DB/zip/f5a381206c37585b1fd2f120d9b188c86360534a"
     )
@@ -5969,6 +5969,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         },
     )
     assert keyboard_focus_ring_visible(summary_failure, "#summary-retry")
+    assert summary_failure.locator("#unavailable-cohort-link").get_attribute("href") == "/cohorts"
     summary_failure.unroute("**/overview/data*")
     focus_and_activate(summary_failure, "#summary-retry")
     wait_ready(summary_failure)
@@ -6050,9 +6051,9 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     loading_page.goto(f"{overview_server}/overview", wait_until="load")
     loading_page.wait_for_selector("#loading-overview")
     assert loading_page.locator("#loading-overview").is_visible()
-    assert loading_page.locator("#primary-navigation a").count() == 4
+    assert loading_page.locator("#primary-navigation a").count() == 5
     assert_phone_state(loading_page, {"shell": PHONE_SHELL})
-    assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/"]')
+    assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/cohorts"]')
     assert held, "the held summary request was never issued"
     for route in held:
         route.abort()
@@ -6124,7 +6125,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert keyboard_focus_ring_visible(nojs, "#cohort-table-link")
     assert keyboard_focus_ring_visible(nojs, "#dataset-download-link")
     touch_edge_activate(nojs, "#cohort-table-link")
-    nojs.wait_for_url(f"{overview_server}/")
+    nojs.wait_for_url(f"{overview_server}/cohorts")
     assert nojs.locator("#cohorts tbody tr").count() >= 1
     nojs_context.close()
     page.context.close()

@@ -262,7 +262,7 @@ def test_recovery_pages_keep_the_native_shell_without_the_enhanced_entry() -> No
 
 
 def test_no_other_page_references_the_therapeutics_asset_mount() -> None:
-    """AC9: E assets never load on Cohorts, Overview, Methods or the directory."""
+    """AC9: E assets never load on Home, Cohorts, Overview, Methods or the directory."""
     from ida.app import get_cohorts
     from ida.models import Cohort
 
@@ -284,6 +284,7 @@ def test_no_other_page_references_the_therapeutics_asset_mount() -> None:
     try:
         responses = {
             "/": client.get("/"),
+            "/cohorts": client.get("/cohorts"),
             "/overview": client.get("/overview"),
             "/therapeutics": client.get("/therapeutics"),
             "/about/methods": client.get("/about/methods"),
