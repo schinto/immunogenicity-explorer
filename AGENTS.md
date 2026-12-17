@@ -28,21 +28,22 @@ depending on the clinical context.
 - **JS-first dashboard rule:** when the governing frozen spec authorizes
   JS-first delivery, render the dashboard and its accessible tables in Svelte;
   use Jinja for the shared shell and a short no-JS notice with links to the
-  cohort table at `/` and the pinned data download. Do not build a duplicate
+  cohort table and the pinned data download. Do not build a duplicate
   Jinja dashboard or require parity tests against one. This rule applies to
   `/overview` only after Spec 004 revision 3 is frozen. Spec 005 needs its own
   frozen revision before build; this rule neither revises it nor authorizes work.
-  Before the authorized Spec 006 migration, do not change `/`; the no-JS link
-  continues to target the cohort table at `/`.
+  Before the authorized Spec 006 migration, do not change `/` or load either
+  dashboard's assets there; the no-JS cohort link still targets `/`. No E assets
+  on `/overview` before or after the migration. Existing freeze and upstream
+  build prerequisites still apply.
 - **Scoped Spec 006 route exception:** only in separately authorized Slice 1
   under [frozen Spec 006](specs/006-home-and-methods/spec.md), R2 permits `/`
   to serve Home without a query and to redirect legacy nonempty queries to
   `/cohorts` with the raw query preserved. The Overview no-JS notice links to
   the cohort table at `/cohorts` and the pinned data download; the unavailable-
   summary cohort link also targets `/cohorts` directly. Do not load either
-  dashboard's assets on Home or Cohorts, or E assets on `/overview`. This
-  exception changes neither API routes nor the allowed frontend toolchain.
-  Existing freeze and upstream build prerequisites still apply.
+  dashboard's assets on Home or Cohorts. This exception changes neither API
+  routes nor the allowed frontend toolchain.
   See the [workstream roadmap](README.md#roadmap).
 - pandas for loading the CSV files
 - pytest for tests, ruff for format and lint
