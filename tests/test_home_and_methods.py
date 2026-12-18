@@ -255,6 +255,29 @@ def test_literal_control_octet_is_rejected_without_location(byte: int) -> None:
     assert b"location" not in headers
 
 
+# AC2 permits every received non-control octet to reach `Location` unchanged, so
+# the transport must neither percent-encode, decode nor drop bytes. These cases
+# are read straight off the ASGI `http.response.start` message: no HTTP client
+# follows the redirect or normalises the header on the way.
+_RAW_BYTE_QUERIES = [
+    (b"inn=a\x80z", b"/cohorts?inn=a\x80z"),
+    (b"x=\xff", b"/cohorts?x=\xff"),
+    (b"x=a b", b"/cohorts?x=a b"),
+    (b"page=1%00", b"/cohorts?page=1%00"),
+    (b"x=%0A%7F", b"/cohorts?x=%0A%7F"),
+]
+
+
+@pytest.mark.parametrize(("query", "location"), _RAW_BYTE_QUERIES)
+def test_raw_query_octets_reach_the_redirect_header_unchanged(
+    query: bytes, location: bytes
+) -> None:
+    status, headers = _call_raw_query(query)
+
+    assert status == 307
+    assert headers[b"location"] == location
+
+
 # --- AC3: canonical cohort journeys ------------------------------------------
 
 
