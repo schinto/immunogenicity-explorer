@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from html.parser import HTMLParser
 
 import pytest
 from fastapi.testclient import TestClient
@@ -217,3 +218,50 @@ def test_home_interpreting_claims_are_separate_rows(unavailable: None) -> None:
         assert lead in row
         markers = re.findall(r'<a class="cite" href="([^"]+)"', row)
         assert markers == [href]
+
+
+class _CitationTailParser(HTMLParser):
+    """Count Home citations and how many sit inside a non-wrapping tail."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stack: list[tuple[str, set[str]]] = []
+        self.citations = 0
+        self.in_tail = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        if tag == "a" and "cite" in classes:
+            self.citations += 1
+            if any("cite-tail" in entry for _, entry in self.stack):
+                self.in_tail += 1
+        if tag not in {"br", "img", "meta", "link", "input", "hr"}:
+            self.stack.append((tag, classes))
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                del self.stack[index:]
+                return
+
+
+def test_home_citation_tails_and_hit_region_are_delivered(unavailable: None) -> None:
+    """AC7a: the installed page keeps every citation tail together and out of flow."""
+    response = client.get("/")
+    parser = _CitationTailParser()
+    parser.feed(response.text)
+    assert parser.citations == 16
+    assert parser.in_tail == parser.citations
+
+    stylesheet = client.get("/assets/explorer.css")
+    assert stylesheet.status_code == 200
+    css = stylesheet.text
+    assert ".cite-source,.cite-tail{white-space:nowrap}" in css
+    pseudo = re.search(r"\.cite::after\s*\{(?P<body>[^}]*)\}", css)
+    assert pseudo is not None
+    assert re.search(r"position:\s*absolute", pseudo.group("body"))
+    assert re.search(r"width:\s*44px", pseudo.group("body"))
+    assert re.search(r"height:\s*44px", pseudo.group("body"))
+    clearance = re.search(r"\.home-mechanism-copy li[^{]*\{[^}]*padding-bottom:\s*12px", css)
+    assert clearance is not None, "cited rows must reserve target clearance"

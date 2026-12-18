@@ -1,10 +1,9 @@
 """Public browser coverage for the Spec 006 slice 1 Home and its navigation.
 
-These tests cover only behaviour that is implemented and in scope for
-checkpoint 1: the server-rendered Home at `/`, the exact five navigation
-destinations, the no-script delivery and the legacy-query arrival at the
-canonical cohort surface. Artwork paint, citation targets and Overview bundle
-evidence belong to the later checkpoints and are not asserted here.
+These tests cover the server-rendered Home at `/`, the exact five navigation
+destinations, the no-script delivery, the legacy-query arrival at the canonical
+cohort surface and the checkpoint-2 citation targets, wrapping, artwork paints
+and recorded document heights.
 
 The pinned Chromium runner serves the controlled cohorts through the shared
 `tests/frontend/conftest.py` fixtures; every request stays on the exact loopback
@@ -780,3 +779,556 @@ def test_home_no_script_fragment_history_walks_back_and_forward(
     page.go_forward()
     page.wait_for_url(f"{live_server}/#source-1")
     assert page.url.endswith("/#source-1")
+
+
+def test_home_no_script_citation_marker_arrives_and_keeps_history(
+    browser: object,
+    open_page: Any,
+    live_server: str,
+) -> None:
+    """AC7a: claim markers, not only group members, work natively with JS off."""
+    page = open_page(
+        browser,
+        java_script_enabled=False,
+        color_scheme="light",
+        viewport={"width": 390, "height": 844},
+    )
+    page.goto(f"{live_server}/", wait_until="load")
+
+    page.locator('.home-task-list a[href="#ada"]').click()
+    page.wait_for_url(f"{live_server}/#ada")
+    assert page.url.endswith("/#ada")
+
+    page.locator('#sources-1-3 a[href="#source-1"]').first.click()
+    page.wait_for_url(f"{live_server}/#source-1")
+    assert page.url.endswith("/#source-1")
+
+    page.locator('a.cite[href="#sources-4-5"]').first.click()
+    page.wait_for_url(f"{live_server}/#sources-4-5")
+    assert page.url.endswith("/#sources-4-5")
+    assert page.locator("#sources-4-5").bounding_box() is not None
+
+    page.go_back()
+    page.wait_for_url(f"{live_server}/#source-1")
+    assert page.url.endswith("/#source-1")
+    page.go_back()
+    page.wait_for_url(f"{live_server}/#ada")
+    assert page.url.endswith("/#ada")
+    page.go_forward()
+    page.wait_for_url(f"{live_server}/#source-1")
+    assert page.url.endswith("/#source-1")
+    page.go_forward()
+    page.wait_for_url(f"{live_server}/#sources-4-5")
+    assert page.url.endswith("/#sources-4-5")
+
+
+# --- Checkpoint 2 repair: citation target clearance and wrapping -------------
+
+#: Every Home citation, by exact destination and accessible name.
+EXPECTED_CITATIONS = {
+    "#source-1": ["Source 1"],
+    "#sources-1-3": ["Sources 1 and 3"],
+    "#sources-1-2-3": ["Sources 1, 2 and 3"],
+    "#sources-4-5": ["Sources 4 and 5"],
+    "#sources-8-10": ["Sources 8 and 10"],
+    "#source-12": ["Source 12"],
+    "#sources-8-13-14": ["Sources 8, 13 and 14"],
+    "#sources-8-9-15": ["Sources 8, 9 and 15"],
+    "#sources-8-17-18": ["Sources 8, 17 and 18"],
+    "#source-7": ["Source 7"],
+    "#source-6": ["Source 6"],
+    "#source-11": ["Source 11"],
+    "#source-8": ["Source 8"],
+}
+
+#: The review-402 wrapping counterexamples, per viewport width.
+COUNTEREXAMPLE_TAILS = {
+    320: [("#source-1", "(ADAs)."), ("#sources-1-2-3", "studies.")],
+    360: [("#source-7", "ADAs.")],
+    390: [("#sources-4-5", "peptides."), ("#sources-8-13-14", ".")],
+}
+
+#: Center plus the four points one CSS px inside a centered 44 x 44 region.
+HIT_REGION_SCRIPT = """marker => {
+    const rect = marker.getBoundingClientRect();
+    const cx = (rect.left + rect.right) / 2;
+    const cy = (rect.top + rect.bottom) / 2;
+    const points = {
+        center: [cx, cy],
+        upper_left: [cx - 21, cy - 21],
+        upper_right: [cx + 21, cy - 21],
+        lower_left: [cx - 21, cy + 21],
+        lower_right: [cx + 21, cy + 21],
+    };
+    const observed = {};
+    for (const [name, [x, y]] of Object.entries(points)) {
+        const hit = document.elementFromPoint(x, y);
+        observed[name] = {
+            x, y,
+            inside: hit === marker || marker.contains(hit),
+            hit: hit ? hit.tagName + '.' + String(hit.className || '') : null,
+        };
+    }
+    return {points: observed, width: rect.width, height: rect.height};
+}"""
+
+#: The review-402 split detector: the tail's final character and marker tops.
+CITATION_WRAP_SCRIPT = """() => {
+    const tails = [];
+    for (const tail of document.querySelectorAll('.cite-tail')) {
+        const marker = tail.querySelector('a.cite');
+        if (!marker) { tails.push({href: null, word: null, split: false}); continue; }
+        let node = null;
+        const walker = document.createTreeWalker(tail, NodeFilter.SHOW_TEXT);
+        let current;
+        while ((current = walker.nextNode())) {
+            if (marker.contains(current)) break;
+            if (current.textContent.trim()) node = current;
+        }
+        if (!node) { tails.push({href: marker.getAttribute('href'), word: null, split: false});
+                     continue; }
+        const end = node.textContent.trimEnd().length;
+        const range = document.createRange();
+        range.setStart(node, Math.max(0, end - 1));
+        range.setEnd(node, end);
+        const wordTop = range.getBoundingClientRect().top;
+        const markerRect = marker.getBoundingClientRect();
+        tails.push({
+            href: marker.getAttribute('href'),
+            word: node.textContent.trim(),
+            wordTop,
+            markerTop: markerRect.top,
+            markerLeft: markerRect.left,
+            markerRight: markerRect.right,
+            split: Math.abs(wordTop - markerRect.top) > 5,
+        });
+    }
+    return {
+        tails,
+        viewportWidth: document.documentElement.clientWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+    };
+}"""
+
+#: Hit-region clearance and line-box geometry for every citation.
+CITATION_CLEARANCE_SCRIPT = """() => {
+    const box = (element) => {
+        const r = element.getBoundingClientRect();
+        return {left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                width: r.width, height: r.height};
+    };
+    const blockOf = (marker) => marker.closest('p, li, dd, dt');
+    const interactive = [...document.querySelectorAll(
+        'a[href], button, summary, input, select, textarea')];
+    const overlaps = (a, b) => !(b.right <= a.left || b.left >= a.right
+                              || b.bottom <= a.top || b.top >= a.bottom);
+    const lineGaps = (block) => {
+        const range = document.createRange();
+        range.selectNodeContents(block);
+        const tops = [...new Set([...range.getClientRects()]
+            .map((rect) => Math.round(rect.top * 10) / 10))].sort((a, b) => a - b);
+        const gaps = [];
+        for (let i = 1; i < tops.length; i += 1) {
+            const gap = tops[i] - tops[i - 1];
+            if (gap > 1) gaps.push(Math.round(gap * 10) / 10);
+        }
+        return gaps;
+    };
+    const report = [];
+    for (const marker of document.querySelectorAll('a.cite')) {
+        const rect = box(marker);
+        const region = {left: (rect.left + rect.right) / 2 - 22,
+                        top: (rect.top + rect.bottom) / 2 - 22,
+                        right: (rect.left + rect.right) / 2 + 22,
+                        bottom: (rect.top + rect.bottom) / 2 + 22};
+        const block = blockOf(marker);
+        const rowGroup = block && ['DD', 'DT'].includes(block.tagName)
+            ? block.parentElement : block;
+        const next = rowGroup && rowGroup.nextElementSibling;
+        const previous = rowGroup && rowGroup.previousElementSibling;
+        const hit = interactive.filter((element) => element !== marker
+            && !marker.contains(element) && !element.contains(marker))
+            .filter((element) => overlaps(region, box(element)))
+            .map((element) => element.getAttribute('href') || element.tagName);
+        const style = getComputedStyle(marker);
+        const lineHeight = parseFloat(getComputedStyle(block).lineHeight);
+        const withGaps = lineGaps(block);
+        const display = marker.style.display;
+        marker.style.display = 'none';
+        const withoutGaps = lineGaps(block);
+        marker.style.display = display;
+        report.push({
+            href: marker.getAttribute('href'),
+            label: marker.getAttribute('aria-label'),
+            rect, region,
+            blockTag: block ? block.tagName : null,
+            next: next ? box(next) : null,
+            previous: previous ? box(previous) : null,
+            previousTag: previous ? previous.tagName : null,
+            overlaps: hit,
+            lineHeight,
+            markerHeight: rect.height,
+            padding: [style.paddingTop, style.paddingRight,
+                      style.paddingBottom, style.paddingLeft],
+            margin: [style.marginTop, style.marginRight,
+                     style.marginBottom, style.marginLeft],
+            withGaps, withoutGaps,
+            inTail: marker.closest('.cite-tail') !== null,
+            viewportWidth: document.documentElement.clientWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+        });
+    }
+    return report;
+}"""
+
+#: Visible artwork paints, text contrast and local reference resolution.
+ARTWORK_SCRIPT = """() => {
+    const visible = (element) => element.getClientRects().length > 0
+        && getComputedStyle(element).display !== 'none';
+    const parse = (value) => {
+        const match = /^rgba?\\(([^)]+)\\)$/.exec(String(value).trim());
+        if (!match) return null;
+        const parts = match[1].split(',').map((item) => parseFloat(item));
+        return parts;
+    };
+    const luminance = (channels) => {
+        const linear = (channel) => {
+            const value = channel / 255;
+            return value <= 0.04045 ? value / 12.92
+                : Math.pow((value + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(channels[0]) + 0.7152 * linear(channels[1])
+            + 0.0722 * linear(channels[2]);
+    };
+    const svgs = [];
+    for (const figure of document.querySelectorAll('.illus')) {
+        if (!visible(figure)) continue;
+        const svg = figure.querySelector('svg');
+        const background = svg.querySelector('rect');
+        const blank = (colour) => !colour
+            || colour === 'rgba(0, 0, 0, 0)' || colour === 'transparent';
+        let backdrop = background ? getComputedStyle(background).fill : '';
+        let ancestor = svg.parentElement;
+        while (blank(backdrop)) {
+            if (!ancestor || ancestor === document.body) break;
+            backdrop = getComputedStyle(ancestor).backgroundColor;
+            ancestor = ancestor.parentElement;
+        }
+        const fills = [];
+        for (const text of svg.querySelectorAll('text')) {
+            const style = getComputedStyle(text);
+            if (text.getClientRects().length === 0) continue;
+            fills.push({text: text.textContent.trim().slice(0, 40),
+                        fill: style.fill});
+        }
+        const missing = [];
+        const references = [];
+        for (const element of svg.querySelectorAll('*')) {
+            for (const attribute of ['marker-end', 'marker-start', 'clip-path',
+                                     'filter', 'fill', 'stroke']) {
+                const value = element.getAttribute(attribute);
+                if (!value || !value.includes('url(')) continue;
+                const id = value.slice(value.indexOf('url(') + 4, value.indexOf(')'))
+                    .replace(/['"]/g, '').replace('#', '');
+                references.push(id);
+                if (!svg.querySelector('#' + CSS.escape(id))
+                    && !document.getElementById(id)) missing.push(id);
+            }
+            if (element.tagName.toLowerCase() === 'use') {
+                const href = element.getAttribute('href')
+                    || element.getAttribute('xlink:href') || '';
+                if (href.startsWith('#')) {
+                    const id = href.slice(1);
+                    references.push(id);
+                    if (!svg.querySelector('#' + CSS.escape(id))
+                        && !document.getElementById(id)) missing.push(id);
+                }
+            }
+        }
+        svgs.push({
+            classes: figure.className,
+            background: backdrop || null,
+            fills, references, missing,
+            connectors: svg.querySelectorAll(
+                'path[marker-end], path[marker-start], use, polyline, line').length,
+        });
+    }
+    return svgs;
+}"""
+
+
+def _home_page(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    base: str,
+    profile: str,
+    scheme: str,
+    width: int,
+    **extra: Any,
+) -> Any:
+    """Open `/` in one named profile and theme at `width` CSS px."""
+    engine = _engine(request, profile)
+    if width == 390:
+        options = phone_context(playwright_session, profile, scheme, **extra)
+    else:
+        options = {"viewport": {"width": width, "height": 900}, "color_scheme": scheme}
+        options.update(extra)
+    page = open_page(engine, **options)
+    page.goto(f"{base}/", wait_until="load")
+    page.evaluate("document.fonts.ready")
+    return page
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_citations_activate_across_their_full_hit_region(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: every citation's center and inset edges hit and activate its anchor."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    markers = page.locator("a.cite")
+    assert markers.count() == 16
+
+    destinations = [marker.get_attribute("href") for marker in markers.all()]
+    labels = [marker.get_attribute("aria-label") for marker in markers.all()]
+    for destination, label in zip(destinations, labels, strict=True):
+        assert label in EXPECTED_CITATIONS[destination], (destination, label)
+    assert set(destinations) == set(EXPECTED_CITATIONS)
+
+    for index in range(markers.count()):
+        marker = markers.nth(index)
+        destination = marker.get_attribute("href")
+        for name in ("center", "lower_left"):
+            # Re-scroll and re-measure before every click: a fragment jump
+            # moves the page, so earlier viewport coordinates are stale.
+            marker.evaluate("element => element.scrollIntoView({block: 'center'})")
+            geometry = marker.evaluate(HIT_REGION_SCRIPT)
+            assert geometry["height"] <= 23, geometry
+            for point_name, point in geometry["points"].items():
+                assert point["inside"], (destination, point_name, point)
+            point = geometry["points"][name]
+            page.mouse.click(point["x"], point["y"])
+            page.wait_for_url(f"{live_server}/{destination}")
+            assert page.url.endswith(destination), (destination, name, page.url)
+            assert page.locator(destination).count() == 1, destination
+
+    width_state = page.evaluate(
+        "() => ({scrollWidth: document.documentElement.scrollWidth,"
+        " clientWidth: document.documentElement.clientWidth})"
+    )
+    assert width_state["scrollWidth"] <= width_state["clientWidth"] + 1, width_state
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [320, 360, 390, 720, 1440])
+def test_home_citation_tails_keep_word_punctuation_and_marker_together(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: the final word, punctuation and marker share one line, without overflow."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(CITATION_WRAP_SCRIPT)
+    tails = state["tails"]
+    assert len(tails) == 16, tails
+    for tail in tails:
+        assert tail["href"] is not None, tail
+        assert tail["word"], tail
+        assert not tail["split"], (width, scheme, tail)
+        assert tail["markerLeft"] >= -0.5, (width, tail)
+        assert tail["markerRight"] <= state["viewportWidth"] + 1, (width, tail)
+    assert state["scrollWidth"] <= state["viewportWidth"] + 1, state
+
+    observed = {(tail["href"], tail["word"]) for tail in tails}
+    for href, word in COUNTEREXAMPLE_TAILS.get(width, []):
+        assert (href, word) in observed, (width, href, word, observed)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_citation_regions_clear_neighbours_and_keep_line_boxes(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: no collision or clipping, and the marker does not grow the line box."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    report = page.evaluate(CITATION_CLEARANCE_SCRIPT)
+    assert len(report) == 16, len(report)
+
+    seen = set()
+    for entry in report:
+        label = (entry["href"], entry["label"])
+        seen.add(entry["href"])
+        assert entry["inTail"], label
+        assert entry["overlaps"] == [], (width, scheme, label, entry["overlaps"])
+        assert entry["padding"] == ["0px"] * 4, label
+        assert entry["margin"] == ["0px"] * 4, label
+        assert entry["markerHeight"] <= entry["lineHeight"] + 0.5, (
+            label,
+            entry["markerHeight"],
+            entry["lineHeight"],
+        )
+        for gaps in (entry["withGaps"], entry["withoutGaps"]):
+            for gap in gaps:
+                assert gap <= entry["lineHeight"] + 0.5, (label, gap, entry["lineHeight"])
+        assert entry["region"]["left"] >= -0.5, (label, entry["region"])
+        assert entry["region"]["right"] <= entry["viewportWidth"] + 1, (label, entry["region"])
+        if entry["next"]:
+            # The 44 px region must not reach into the following row.
+            assert entry["region"]["bottom"] <= entry["next"]["top"] + 0.5, (
+                label,
+                entry["region"],
+                entry["next"],
+            )
+        if entry["previous"] and entry["blockTag"] not in ("DD", "DT"):
+            assert entry["region"]["top"] >= entry["previous"]["bottom"] - 0.5, (
+                label,
+                entry["region"],
+                entry["previous"],
+            )
+    assert seen == set(EXPECTED_CITATIONS), seen
+    assert report[0]["scrollWidth"] <= report[0]["viewportWidth"] + 1
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7a: neighbouring text stays selectable and every marker shows focus."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, 390)
+    start_url = page.url
+
+    # Drag across the first line of the row that follows the [4, 5] marker.
+    following = page.locator(".home-mechanism-copy li").nth(1)
+    box = following.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + 4, box["y"] + 11)
+    page.mouse.down()
+    page.mouse.move(box["x"] + min(box["width"] - 4, 220), box["y"] + 11)
+    page.mouse.up()
+    selection = page.evaluate("() => window.getSelection().toString()")
+    assert "APC displays those pieces" in selection, selection
+    assert page.url == start_url
+
+    # Keyboard-only: every citation is reachable and shows a visible outline.
+    focused: dict[str, dict[str, Any]] = {}
+    for _ in range(240):
+        page.keyboard.press("Tab")
+        state = page.evaluate(
+            """() => {
+                const element = document.activeElement;
+                if (!element) return null;
+                const style = getComputedStyle(element);
+                const rect = element.getBoundingClientRect();
+                return {
+                    href: element.getAttribute && element.getAttribute('href'),
+                    cite: element.matches && element.matches('a.cite'),
+                    outlineStyle: style.outlineStyle,
+                    outlineWidth: style.outlineWidth,
+                    left: rect.left,
+                    right: rect.right,
+                };
+            }"""
+        )
+        assert state is not None
+        if state["cite"]:
+            focused[state["href"]] = state
+        if len(focused) == len(EXPECTED_CITATIONS):
+            break
+
+    assert set(focused) == set(EXPECTED_CITATIONS), focused.keys()
+    for href, state in focused.items():
+        assert state["outlineStyle"] != "none", (href, state)
+        assert float(state["outlineWidth"].removesuffix("px")) > 0, (href, state)
+        assert state["left"] >= -0.5 and state["right"] <= 390 + 1, (href, state)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_visible_artwork_paints_and_connectors_are_local(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: both visible variants use their own local paints and connector IDs."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    svgs = page.evaluate(ARTWORK_SCRIPT)
+    assert len(svgs) == 2, svgs
+    for svg in svgs:
+        assert svg["missing"] == [], (svg["classes"], svg["missing"])
+        assert svg["fills"], svg["classes"]
+        if "home-art-week24" not in svg["classes"]:
+            # The mechanism figure's wires and cell groups reference local IDs.
+            assert svg["connectors"] >= 1, svg["classes"]
+            assert svg["references"], svg["classes"]
+        assert svg["background"], svg["classes"]
+        background = parse_colour(svg["background"])
+        assert background[3] > 0.99, svg["background"]
+        for fill in svg["fills"]:
+            colour = parse_colour(fill["fill"])
+            assert colour[3] > 0.5, fill
+            ratio = contrast_ratio(fill["fill"], svg["background"])
+            assert ratio >= 4.5, (svg["classes"], fill["text"], fill["fill"], ratio)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_home_and_methods_document_heights_through_footer_are_recorded(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7a: record Home and Methods heights through the footer at 1440 x 900."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, 1440)
+    recorded: dict[str, float] = {}
+    for path in ("/", "/about/methods"):
+        if path != "/":
+            page.goto(f"{live_server}{path}", wait_until="load")
+            page.evaluate("document.fonts.ready")
+        state = page.evaluate(
+            """() => ({
+                height: document.documentElement.scrollHeight,
+                footerBottom: document.querySelector('#footer').getBoundingClientRect().bottom
+                    + window.scrollY,
+            })"""
+        )
+        assert abs(state["height"] - state["footerBottom"]) <= 1, state
+        assert state["height"] > 1000, state
+        recorded[path] = state["height"]
+        print(f"RECORD height {profile} {scheme} {path} = {state['height']}")
+    assert set(recorded) == {"/", "/about/methods"}

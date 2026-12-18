@@ -1219,6 +1219,7 @@ input:focus-visible {
 .home-question { margin: 0 0 24px; }
 .home-question p, .home-mechanism-copy li, .home-specialists dd, .home-specialists p {
   position: relative;
+  padding-bottom: 12px;
 }
 .home-frequency, .home-mechanism-figure {
   margin: 16px 0;
@@ -1252,7 +1253,7 @@ input:focus-visible {
   transform: translate(-50%, -50%);
 }
 .cite:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.cite-source{white-space:nowrap}
+.cite-source,.cite-tail{white-space:nowrap}
 @media (max-width: 900px) {
   .home-hero, .home-mechanism-layout, .home-specialist-grid { grid-template-columns: minmax(0, 1fr); }
 }
