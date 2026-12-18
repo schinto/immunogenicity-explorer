@@ -814,3 +814,124 @@ def test_controlled_rows_keep_row_key_and_exposure_units_separate() -> None:
     assert by_case["first"].derived["exposure"] == "exposed"
     assert by_case["naive"].derived["exposure"] == "naive"
     assert by_case["naive_umlaut"].derived["exposure"] == "naive"
+
+
+# --- AC5 review round 1: definitions, clinical limits and discrepancy contract --
+
+
+def test_methods_states_the_aggregate_and_runtime_key_definitions(no_data: None) -> None:
+    """AC5: 1,974/1,791 are recorded tuples; 1,973/1,788 are runtime identities."""
+    counts = _text(_section(_methods_html(), "methods-counts"))
+    data_md = _text(DATA_MD.read_text(encoding="utf-8"))
+
+    for document in (counts, data_md):
+        # The frozen required values stay.
+        assert "1,974" in document and "1,791" in document
+        # The aggregate-source counting rule is explicit, not implied.
+        assert "aggregated_ada_values.csv" in document
+        assert "Trial Arm Identifier" in document
+        assert "across every row" in document
+        assert "1,973" in document
+        assert "1,788" in document
+        assert "runtime identity" in document
+        # The difference between the two key counts has its stated cause.
+        assert "two" in document and "trial ID that disagrees" in document
+        assert "no ADA target" in document
+    assert "unfiltered" in counts and "exposed" in counts
+
+
+def test_runtime_identity_keys_exclude_the_recorded_invalid_rows() -> None:
+    """AC5: recorded aggregate tuples and non-null runtime keys are different units."""
+    rows = _projected_rows(
+        [
+            (
+                "valid",
+                {"Number of Patients analyzed for ADA": "8", "Number of ADA+ patients": "1"},
+            ),
+            (
+                "trial_mismatch",
+                {
+                    "Trial ID": "CT9002",
+                    "IDC Row identifier": "CT9001_A1_002",
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+            (
+                "missing_target",
+                {
+                    "IDC Row identifier": "CT9001_A2_001",
+                    "Immunogenicity testing": "  ",
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+        ]
+    )
+    by_case = {row.derived["case"]: row for row in rows}
+
+    recorded = {
+        (
+            row.clinical["Trial ID"],
+            row.clinical["IDC Row identifier"].split("_")[1],
+            row.clinical["Immunogenicity testing"],
+        )
+        for row in rows
+    }
+    valid = {
+        tuple(row.derived["cohort_key"])
+        for row in rows
+        if isinstance(row.derived["cohort_key"], list)
+    }
+    assert len(recorded) == 3
+    assert valid == {("CT9001", "A1", "Anti-Alpha Antibodies")}
+    assert by_case["trial_mismatch"].derived["identity_issue"] == "trial_mismatch"
+    assert by_case["missing_target"].derived["identity_issue"] == "missing_ada_target"
+
+
+def test_methods_validation_section_states_the_b2_limits(no_data: None) -> None:
+    """AC5/R3: the clinical interpretation and absent-field limits are asserted."""
+    validation = _text(_section(_methods_html(), "methods-validation"))
+
+    assert "not patient-level incidence" in validation
+    assert "inform assessment at the clinical cohort level" in validation
+    assert "cannot directly validate an epitope predictor" in validation
+    assert "no model has been validated" in validation
+    for absent in (
+        "peptide-level validation labels",
+        "HLA typing",
+        "patient-level persistence",
+        "outcomes",
+        "assay sensitivity",
+        "tolerance",
+        "cut-point",
+        "drug concentrations",
+        "product quality",
+    ):
+        assert absent in validation, absent
+
+
+def test_methods_discrepancy_copy_pins_direction_scope_and_conditions(no_data: None) -> None:
+    """AC5/R3: band direction, inclusivity, scope and comparable-row rule hold."""
+    section = _section(_methods_html(), "methods-discrepancies")
+    discrepancies = _text(section)
+    data_md = _text(DATA_MD.read_text(encoding="utf-8"))
+
+    for document in (discrepancies, data_md):
+        assert "more than 0.5 and at most 2 percentage points" in document
+        assert "more than 2 percentage points" in document
+        # The lower band is stated first; a reversed cutoff would swap these.
+        assert document.index("more than 0.5") < document.index("more than 2 percentage points")
+        assert "before timepoint selection and without user filters" in document
+        assert "row counts, not cohort counts" in document
+        assert "not the denominator for a discrepancy rate" in document
+        assert "exactly 0.5 does not flag" in document
+        assert "exactly 2 belongs to the lower band" in document
+        assert "diagnostics, not exclusions" in document
+        assert "binary floating-point" in document
+        assert "[0, 100]" in document
+        assert "including rows without a cohort key" in document
+    assert "n &gt; 0" in discrepancies
+    assert "0 &le; x &le; n" in discrepancies
+    assert "n > 0" in data_md and "0 <= x <= n" in data_md
+    assert 'href="/overview#panel-c6"' in section

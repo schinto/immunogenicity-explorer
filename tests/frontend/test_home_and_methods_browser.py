@@ -1780,3 +1780,118 @@ def test_methods_c6_link_reaches_the_visible_diagnostics_panel(
     assert page.evaluate("() => location.hash") == "#panel-c6"
     assert_exact_navigation(page, "Overview from Methods", "Overview")
     assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+# --- Review round 1: real citation target and the phone C6 journey -----------
+
+_COUNTS_TARGET_SCRIPT = """(element) => {
+    element.scrollIntoView({block: 'center'});
+    const rect = element.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const offsets = [
+        ['center', 0, 0],
+        ['left', -21, 0],
+        ['right', 21, 0],
+        ['above', 0, -21],
+        ['below', 0, 21],
+    ];
+    const points = {};
+    for (const [name, dx, dy] of offsets) {
+        const x = cx + dx;
+        const y = cy + dy;
+        points[name] = {x, y, hits: document.elementFromPoint(x, y) === element};
+    }
+    const collisions = [...document.querySelectorAll('#methods-counts a')]
+        .filter((anchor) => anchor !== element)
+        .filter((anchor) => {
+            const other = anchor.getBoundingClientRect();
+            return other.left < cx + 22 && other.right > cx - 22
+                && other.top < cy + 22 && other.bottom > cy - 22;
+        })
+        .map((anchor) => anchor.getAttribute('href'));
+    return {
+        width: rect.width,
+        height: rect.height,
+        points,
+        collisions,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_counts_citation_target_hits_and_activates_on_phone(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7: the new [1] paper citation has a real 44 x 44 target on both phones."""
+    page = open_page(
+        _engine(request, profile), **phone_context(playwright_session, profile, scheme)
+    )
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    marker = page.locator('#methods-counts a[href="#ref-1"]')
+    assert marker.count() == 1
+    geometry = marker.evaluate(_COUNTS_TARGET_SCRIPT)
+
+    assert geometry["height"] <= 23, geometry
+    for name, point in geometry["points"].items():
+        assert point["hits"], (profile, scheme, name, point)
+    assert geometry["collisions"] == [], (profile, scheme, geometry["collisions"])
+    assert geometry["scrollWidth"] <= geometry["clientWidth"] + 1, geometry
+
+    # Activate at the left inset, 21 px from the centre, not on the text itself.
+    point = geometry["points"]["left"]
+    page.mouse.click(point["x"], point["y"])
+    page.wait_for_url(f"{live_server}/about/methods#ref-1")
+    assert page.evaluate("() => location.hash") == "#ref-1"
+    assert page.locator("#ref-1").count() == 1
+    assert page.locator("#ref-1").is_visible()
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_c6_link_reaches_the_visible_panel_on_phone_profiles(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    c6_dataset: Path,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC5/AC7: the real Methods-to-C6 journey works on both 390 px engines."""
+    page = open_page(
+        _engine(request, profile), **phone_context(playwright_session, profile, scheme)
+    )
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    link = page.locator('a[href="/overview#panel-c6"]')
+    assert link.count() == 1
+    link.click()
+
+    page.wait_for_url(f"{live_server}/overview#panel-c6")
+    page.wait_for_selector("#panel-c6", state="attached")
+    page.wait_for_function(
+        """() => {
+            const panel = document.querySelector('#panel-c6');
+            if (!panel) return false;
+            const box = panel.getBoundingClientRect();
+            return box.height > 0 && box.top < window.innerHeight;
+        }"""
+    )
+    assert page.locator("#panel-c6").is_visible()
+    assert page.locator("#panel-c6-title").count() == 1
+    assert page.evaluate("() => location.hash") == "#panel-c6"
+    assert_exact_navigation(page, f"Overview from Methods {profile} {scheme}", "Overview")
+    assert loopback_guard.blocked == [], loopback_guard.blocked
