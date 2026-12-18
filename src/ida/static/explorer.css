@@ -1084,3 +1084,4 @@ input:focus-visible {
 .eligibility-branches{display:flex;flex-wrap:wrap;gap:1rem;margin:0;padding:0;list-style:none}
 .eligibility-branches>li{flex:1 1 240px;min-width:0}
 .methods-evidence-link{display:inline-flex;line-height:44px}
+.methods-cc{min-width:44px}
