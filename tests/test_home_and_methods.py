@@ -11,12 +11,17 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Iterator
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ida.app import DataUnavailableError, app, get_cohorts, reset_cohorts_cache
+from ida.data_v2 import ProjectedRow, Snapshot, _parse_source_percent, _routed_derived
 from ida.models import Cohort
+from ida.overview import OverviewFilters, _exact_difference, _source_diagnostics
 
 client = TestClient(app)
 
@@ -353,3 +358,459 @@ def test_unavailable_cohorts_keeps_exactly_one_current(monkeypatch: pytest.Monke
     links = _nav(response.text)
     assert [(text, href) for text, href, _ in links] == EXPECTED_NAV
     assert [text for text, _, is_current in links if is_current] == ["Cohorts"]
+
+
+# --- AC5: Methods documentation and verified recount --------------------------
+
+DATA_MD = Path(__file__).resolve().parent.parent / "DATA.md"
+
+#: The four existing Methods explanations, in document order.
+EXISTING_METHODS_SECTIONS = [
+    "methods-selection",
+    "methods-xn",
+    "methods-terms",
+    "methods-limits",
+]
+
+#: The four R3 additions, in the frozen order.
+R3_METHODS_SECTIONS = [
+    "methods-counts",
+    "methods-validation",
+    "methods-discrepancies",
+    "methods-eligibility",
+]
+
+#: Every critical value the recount reproduces and both documents must state.
+R3_COUNT_VALUES = [
+    "4,146",
+    "1,788",
+    "727",
+    "218",
+    "3,334",
+    "726",
+    "139",
+    "79",
+    "111",
+    "1,974",
+    "1,791",
+    "2,705",
+    "629",
+    "3,281",
+    "74",
+    "67",
+]
+
+REPORTED_LABEL = "reported by the paper; not reconstructed from this data release"
+
+
+def _methods_html() -> str:
+    return client.get("/about/methods").text
+
+
+def _section(html: str, section_id: str) -> str:
+    """Return the inner markup of one section, failing when it is absent."""
+    match = re.search(rf'<section id="{section_id}".*?</section>', html, re.S)
+    assert match is not None, f"missing section #{section_id}"
+    return match.group(0)
+
+
+def _text(markup: str) -> str:
+    """Collapse source newlines the way the rendered prose reads to a visitor."""
+    return re.sub(r"\s+", " ", markup)
+
+
+def test_methods_renders_without_script_or_clinical_data(no_data: None) -> None:
+    """AC5: Methods is static HTML and never needs the cohort dataset."""
+    response = client.get("/about/methods")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0].strip().lower() == "text/html"
+    html = response.text
+    assert "<script" not in html.lower()
+    assert 'id="methods-title"' in html
+    assert "does not load cohort data" in html
+    assert "Source: Immunogenicity Database Collaborative" in html
+    assert "License: CC BY 4.0" in html
+
+
+def test_methods_preserves_existing_sections_and_citation_anchors(no_data: None) -> None:
+    """AC5: the four existing explanations, IDs and all nine references survive."""
+    html = _methods_html()
+
+    positions = [html.index(f'id="{section_id}"') for section_id in EXISTING_METHODS_SECTIONS]
+    assert positions == sorted(positions)
+    for number in range(1, 10):
+        assert f'id="ref-{number}"' in html
+    # The FDA guidance keeps its existing key; the recount uses [1], never [3].
+    fda = re.search(r'<li id="ref-3">(.*?)</li>', html, re.S)
+    assert fda is not None and "FDA (2019)" in fda.group(1)
+    assert 'href="#ref-3"' in _section(html, "methods-limits")
+    assert 'href="#ref-5"' in _section(html, "methods-limits")
+
+
+def test_methods_appends_the_r3_sections_in_order_before_references(no_data: None) -> None:
+    """AC5/R3: the four additions sit after the existing sections and before references."""
+    html = _methods_html()
+
+    positions = [
+        html.index(f'id="{section_id}"')
+        for section_id in [*EXISTING_METHODS_SECTIONS, *R3_METHODS_SECTIONS, "methods-references"]
+    ]
+    assert positions == sorted(positions)
+    assert html.index('id="methods-references"') > positions[-2]
+    for section_id in R3_METHODS_SECTIONS:
+        assert '<h2 id="' in _section(html, section_id)
+
+
+def test_methods_states_reported_and_recounted_values_with_units(no_data: None) -> None:
+    """AC5: reported and recounted figures keep their distinct labels and units."""
+    counts = _text(_section(_methods_html(), "methods-counts"))
+
+    assert "4,146" in counts and REPORTED_LABEL in counts
+    assert "1,788" in counts and "cohort_group_id" in counts
+    assert "Therapeutic Exposed" in counts
+    assert "727" in counts and "218" in counts
+    assert "3,334 clinical source rows" in counts
+    assert "not equivalent to paper datapoints" in counts
+    assert "726 distinct" in counts
+    assert "111 distinct assessed INNs" in counts
+    assert "139" in counts and "79" in counts
+    # The reported datapoint count is explicitly not reconstructed.
+    assert re.search(r"4,146[^.]*" + re.escape(REPORTED_LABEL), counts + ".", re.S)
+
+
+def test_methods_presents_explorer_key_counts_as_key_counts(no_data: None) -> None:
+    """AC5: the Explorer key totals are keys, not denominators or selected cohorts."""
+    counts = _text(_section(_methods_html(), "methods-counts"))
+
+    assert "1,974" in counts and "1,791" in counts
+    assert "trial ID, arm ID and ADA target" in counts
+    assert "key counts" in counts
+    assert "not tested denominators" in counts
+    assert "selected Overview cohorts" in counts
+
+
+def test_methods_links_to_the_existing_c6_diagnostics(no_data: None) -> None:
+    """AC5: the discrepancy section points at the deployed C6 panel."""
+    section = _section(_methods_html(), "methods-discrepancies")
+    discrepancies = _text(section)
+
+    assert 'href="/overview#panel-c6"' in section
+    assert "3,334" in discrepancies
+    assert "74" in discrepancies and "67" in discrepancies
+    assert "row counts, not cohort counts" in discrepancies
+    assert "0.5" in discrepancies and "2 percentage points" in discrepancies
+
+
+def test_methods_eligibility_figure_branches_from_all_source_rows(no_data: None) -> None:
+    """AC5: both branches start at 3,334 and are not chained into a total."""
+    eligibility = _section(_methods_html(), "methods-eligibility")
+
+    figure = re.search(r"<figure[^>]*>(.*?)</figure>", eligibility, re.S)
+    assert figure is not None
+    figure_html = figure.group(1)
+    caption = re.search(r"<figcaption>(.*?)</figcaption>", figure_html, re.S)
+    assert caption is not None and "3,334" in caption.group(1)
+    assert "full clinical table" in caption.group(1)
+
+    branches_html = re.search(r"<ul[^>]*>(.*?)</ul>", figure_html, re.S)
+    assert branches_html is not None
+    branches = re.findall(r"<li>(.*?)</li>", branches_html.group(1), re.S)
+    assert len(branches) == 2
+    denominator, exposure = branches
+    assert "Denominator availability" in denominator
+    assert "3,281" in denominator and "2,705" not in denominator
+    assert "Exposure status" in exposure
+    assert "2,705" in exposure and "629" in exposure
+    assert "3,281" not in exposure
+    # The original spellings stay identifiable and are not rewritten.
+    assert "628" in exposure and "Therapeutic Naive" in exposure
+    assert "Therapeutic Naïve" in exposure
+
+    after = eligibility[eligibility.index("</figure>") :]
+    assert "not a partition of the 3,281 rows" in after
+    assert "missing cohort keys" in after
+    assert "final eligible" not in _methods_html().lower()
+
+
+def test_methods_and_data_md_share_the_r3_definitions() -> None:
+    """AC5: the page and DATA.md carry the same values, units and definitions."""
+    html = _text(_methods_html())
+    data_md = _text(DATA_MD.read_text(encoding="utf-8"))
+
+    for value in R3_COUNT_VALUES:
+        assert value in html, f"Methods is missing {value}"
+        assert value in data_md, f"DATA.md is missing {value}"
+    for phrase in (
+        REPORTED_LABEL,
+        "row counts, not cohort counts",
+        "exactly 0.5 does not flag",
+    ):
+        assert phrase in html, phrase
+        assert phrase in data_md, phrase
+    # The aggregate table is recount evidence with its own published key.
+    assert "aggregated_ada_values.csv" in data_md
+    assert "cohort_group_id" in data_md
+
+
+# --- AC5: controlled fixtures for the existing parser and C6 bands -----------
+
+_CLINICAL_FIELDS = (
+    "Trial ID",
+    "IDC Row identifier",
+    "Immunogenicity testing",
+    "Molecule Assessed for ADA INN Name",
+    "Therapeutic Assessed for ADA ID",
+    "Therapeutic Exposure Status",
+    "Number of Patients analyzed for ADA",
+    "Number of ADA+ patients",
+    "Frequency of ADA+ patients",
+    "ADA detection assay used",
+    "Number of patients analyzed for nADA",
+    "Number of patients with nADAs",
+    "Frequency nADA+ patients reported",
+    "nADAs detected",
+    "Average ADA titers",
+    "Average nADA's titers",
+    "ADA interpreted to impact PK",
+    "ADA interpreted to impact Efficacy",
+)
+
+
+def _clinical_row(**overrides: str) -> dict[str, str]:
+    values = dict.fromkeys(_CLINICAL_FIELDS, "")
+    values.update(
+        {
+            "Trial ID": "CT9001",
+            "IDC Row identifier": "CT9001_A1_001",
+            "Immunogenicity testing": "Anti-Alpha Antibodies",
+            "Molecule Assessed for ADA INN Name": "Alpha",
+            "Therapeutic Assessed for ADA ID": "T1",
+            "Therapeutic Exposure Status": "Therapeutic Exposed",
+        }
+    )
+    values.update(overrides)
+    return values
+
+
+def _projected_rows(
+    cases: list[tuple[str, dict[str, str]]],
+) -> list[ProjectedRow]:
+    """Project controlled clinical rows through the existing derivation."""
+    rows = []
+    for index, (label, overrides) in enumerate(cases, start=1):
+        clinical = _clinical_row(**overrides)
+        derived = _routed_derived(clinical, None)
+        assert isinstance(derived["cohort_key"], list | None)
+        rows.append(
+            ProjectedRow(source_index=index, clinical=clinical, therapeutic=None, derived=derived)
+        )
+        rows[-1].derived["case"] = label
+    return rows
+
+
+def _snapshot(rows: list[ProjectedRow]) -> Snapshot:
+    return Snapshot(
+        dataset_version="1.0.0",
+        source_commit="f5a381206c37585b1fd2f120d9b188c86360534a",
+        rows=tuple(rows),
+        controlled_values={},
+        column_definitions={},
+    )
+
+
+def test_existing_source_percentage_parser_keeps_its_exact_grammar() -> None:
+    """AC5: the deployed parser accepts exactly the trimmed decimal grammar."""
+    assert _parse_source_percent("33.8333333333333") == Decimal("33.8333333333333")
+    assert _parse_source_percent(" 13 ") == Decimal("13")
+    assert _parse_source_percent(".5") == Decimal("0.5")
+    assert _parse_source_percent("0") == Decimal("0")
+    assert _parse_source_percent("100") == Decimal("100")
+    for invalid in ("", "5.", "+1", "-1", "1e2", "1E2", "12%", "abc", "101", "nan", "inf"):
+        assert _parse_source_percent(invalid) is None, invalid
+
+
+def test_c6_bands_use_exact_rationals_and_the_frozen_boundaries() -> None:
+    """AC5: (0.5, 2] and >2 pp are decided exactly, from the existing rule."""
+    rows = _projected_rows(
+        [
+            (
+                "just_below_half",
+                {
+                    "Number of Patients analyzed for ADA": "3",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "33.8333333333333",
+                },
+            ),
+            (
+                "exactly_half",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "13",
+                },
+            ),
+            (
+                "just_above_half",
+                {
+                    "Number of Patients analyzed for ADA": "3",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "34",
+                },
+            ),
+            (
+                "just_below_two",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "14.49",
+                },
+            ),
+            (
+                "exactly_two",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "14.5",
+                },
+            ),
+            (
+                "just_above_two",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "14.5001",
+                },
+            ),
+            (
+                "invalid_n",
+                {
+                    "Number of Patients analyzed for ADA": "0",
+                    "Number of ADA+ patients": "0",
+                    "Frequency of ADA+ patients": "90",
+                },
+            ),
+            (
+                "invalid_x",
+                {
+                    "Number of Patients analyzed for ADA": "4",
+                    "Number of ADA+ patients": "5",
+                    "Frequency of ADA+ patients": "90",
+                },
+            ),
+            (
+                "missing_source",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "",
+                },
+            ),
+            (
+                "invalid_source",
+                {
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                    "Frequency of ADA+ patients": "1e2",
+                },
+            ),
+            (
+                "missing_n",
+                {
+                    "Number of Patients analyzed for ADA": "",
+                    "Number of ADA+ patients": "",
+                    "Frequency of ADA+ patients": "95",
+                },
+            ),
+        ]
+    )
+    by_case = {row.derived["case"]: row for row in rows}
+
+    below = _exact_difference(by_case["just_below_half"])
+    half = _exact_difference(by_case["exactly_half"])
+    above = _exact_difference(by_case["just_above_half"])
+    assert isinstance(below, Fraction) and isinstance(half, Fraction)
+    assert below == abs(Fraction(100, 3) - Fraction(Decimal("33.8333333333333")))
+    assert below < Fraction(1, 2)
+    assert half == Fraction(1, 2)
+    assert isinstance(above, Fraction) and Fraction(1, 2) < above <= Fraction(2)
+    assert _exact_difference(by_case["just_below_two"]) == Fraction(199, 100)
+    assert _exact_difference(by_case["exactly_two"]) == Fraction(2)
+    assert _exact_difference(by_case["just_above_two"]) == Fraction("2.0001")
+    for missing in ("invalid_n", "invalid_x", "missing_source", "invalid_source", "missing_n"):
+        assert _exact_difference(by_case[missing]) is None, missing
+
+    filters = OverviewFilters(params={})
+    totals = _source_diagnostics(_snapshot(rows), filters)
+    # Lower band: just_above_half, just_below_two and exactly_two.
+    assert totals["discrepancy_over_0_5_through_2_pp"] == 3
+    # Upper band: just_above_two only; exactly 2 stays in the lower band.
+    assert totals["discrepancy_over_2_pp"] == 1
+    assert totals["missing_ada_n"] == 1
+
+
+def test_controlled_rows_keep_row_key_and_exposure_units_separate() -> None:
+    """AC5: a row, a key and an exposure partition are different units."""
+    rows = _projected_rows(
+        [
+            (
+                "first",
+                {"Number of Patients analyzed for ADA": "10", "Number of ADA+ patients": "2"},
+            ),
+            (
+                "same_key",
+                {
+                    "IDC Row identifier": "CT9001_A1_002",
+                    "Number of Patients analyzed for ADA": "8",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+            (
+                "other_target",
+                {
+                    "Immunogenicity testing": "Anti-Beta Antibodies",
+                    "Number of Patients analyzed for ADA": "6",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+            (
+                "other_arm",
+                {
+                    "IDC Row identifier": "CT9001_A2_001",
+                    "Number of Patients analyzed for ADA": "6",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+            (
+                "naive",
+                {
+                    "Therapeutic Exposure Status": "Therapeutic Naive",
+                    "Number of Patients analyzed for ADA": "6",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+            (
+                "naive_umlaut",
+                {
+                    "Therapeutic Exposure Status": "Therapeutic Naïve",
+                    "Number of Patients analyzed for ADA": "6",
+                    "Number of ADA+ patients": "1",
+                },
+            ),
+        ]
+    )
+    by_case = {row.derived["case"]: row for row in rows}
+
+    # One clinical row stays one source row.
+    assert [row.source_index for row in rows] == list(range(1, 7))
+    assert by_case["first"].derived["cohort_key"] == [
+        "CT9001",
+        "A1",
+        "Anti-Alpha Antibodies",
+    ]
+    assert by_case["same_key"].derived["cohort_key"] == by_case["first"].derived["cohort_key"]
+    assert by_case["other_target"].derived["cohort_key"] != by_case["first"].derived["cohort_key"]
+    assert by_case["other_arm"].derived["cohort_key"] != by_case["first"].derived["cohort_key"]
+    assert by_case["first"].derived["exposure"] == "exposed"
+    assert by_case["naive"].derived["exposure"] == "naive"
+    assert by_case["naive_umlaut"].derived["exposure"] == "naive"
