@@ -79,7 +79,7 @@ row in <code>clinical_trials.csv</code>; it is not one paper datapoint and not o
 from this data release. <strong>1,788 cohorts</strong>, <strong>727 clinical trials</strong>
 and <strong>218 therapeutics</strong>. The 1,788 is reproduced by counting distinct
 <code>cohort_group_id</code> values in <code>aggregated_ada_values.csv</code> among
-<code>Therapeutic Exposed</code> rows. <a href="#ref-1">[1]</a></dd>
+<code>Therapeutic Exposed</code> rows. <a class="methods-cite cite" href="#ref-1">[1]</a></dd>
 <dt>Recounted in the pinned release</dt>
 <dd><strong>3,334 clinical source rows</strong> (one per <code>clinical_trials.csv</code> row;
 not equivalent to paper datapoints), <strong>726 distinct <code>Trial ID</code> values</strong>,
@@ -87,9 +87,15 @@ not equivalent to paper datapoints), <strong>726 distinct <code>Trial ID</code> 
 assessed IDs with clinical rows</strong> and <strong>79 with none</strong>), and
 <strong>111 distinct assessed INNs</strong> in the clinical table.</dd>
 <dt>Explorer cohort key</dt>
-<dd><strong>1,974 unfiltered</strong> and <strong>1,791 exposed</strong> distinct keys using
-trial ID, arm ID and ADA target. These are key counts, not tested denominators, selected
-Overview cohorts or the paper's cohort definition.</dd>
+<dd><strong>1,974 unfiltered</strong> and <strong>1,791 exposed</strong> distinct keys
+recorded in <code>aggregated_ada_values.csv</code>: (<code>Trial ID</code>,
+<code>Trial Arm Identifier</code>, <code>Immunogenicity testing</code>), counted across every
+row of that aggregate file, unfiltered and restricted to <code>Therapeutic Exposed</code>.
+Three exposed rows are not valid runtime identities: two record a trial ID that disagrees
+with their clinical row and one has no ADA target, so the application's non-null runtime
+identity keys are <strong>1,973 unfiltered</strong> and <strong>1,788 exposed</strong>.
+The key is trial ID, arm ID and ADA target. These are key counts, not tested denominators,
+selected Overview cohorts or the paper's cohort definition.</dd>
 </dl>
 <p><a class="methods-evidence-link" href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md">Project notes: recount and count definitions</a></p>
 </section>

@@ -52,7 +52,7 @@ the pinned release, not the output of an on-request dataset load.
 | Active substances (INN) | 111 | distinct non-blank `Molecule Assessed for ADA INN Name` in the clinical table. |
 | Assessed therapeutics | 139 | distinct non-blank `Therapeutic Assessed for ADA ID` in `clinical_trials.csv`. |
 | Therapeutics in the catalog | 218 | rows in `therapeutics.csv`. 139 of them carry at least one clinical row; **79 carry none**. The catalog is larger than the evidence. |
-| Explorer cohort keys | 1,974 / 1,791 | distinct (`Trial ID`, `Trial Arm Identifier`, `Immunogenicity testing`) across all rows of `aggregated_ada_values.csv`, unfiltered and restricted to `Therapeutic Exposed`. These are key counts, not tested denominators, selected Overview cohorts or the paper's cohort definition. |
+| Explorer cohort keys | 1,974 / 1,791 | distinct (`Trial ID`, `Trial Arm Identifier`, `Immunogenicity testing`) recorded across every row of `aggregated_ada_values.csv`, unfiltered and restricted to `Therapeutic Exposed`. These are key counts, not tested denominators, selected Overview cohorts or the paper's cohort definition. Three exposed rows are not valid runtime identities (two record a trial ID that disagrees with their clinical row, one has no ADA target), so the application's non-null runtime identity keys are 1,973 unfiltered and 1,788 exposed. |
 | Published exposed cohorts | 1,788 | distinct `cohort_group_id` in `aggregated_ada_values.csv` restricted to `Therapeutic Exposed` rows. This is the publication's definition, see below. |
 | Exposure split | 2,705 / 629 | `Therapeutic Exposed` / naive. The naive rows carry two spellings, `Therapeutic Naive` (628) and `Therapeutic Naïve` (1); the spelling comes from the dataset and is not corrected. |
 
@@ -64,7 +64,8 @@ considerations.
 
 Of the 3,334 source rows, **74** exposed rows differ from the unrounded positive/tested source
 percentage by more than 0.5 and at most 2 percentage points, and **67** by more than 2
-percentage points, before timepoint selection and without user filters. These are row counts,
+percentage points, before timepoint selection and without user filters. The recount covers
+every exposed source row, including rows without a cohort key. These are row counts,
 not cohort counts, and the total table size is not the denominator for a discrepancy rate.
 
 A row is comparable only with valid typed counts (`n > 0`, `0 <= x <= n`) and a finite parsed
