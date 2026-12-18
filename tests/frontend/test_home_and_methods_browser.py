@@ -1226,12 +1226,24 @@ def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
     start_url = page.url
 
     # Drag across the first line of the row that follows the [4, 5] marker.
+    # The Home document is far taller than the 390 x 844 phone viewport, so the
+    # row must be scrolled into view before the drag: WebKit hit-tests mouse
+    # events in viewport coordinates, and a drag whose points lie outside the
+    # viewport selects nothing. Scroll, re-measure and require both drag points
+    # to be inside the visible viewport, then drag with intermediate moves.
     following = page.locator(".home-mechanism-copy li").nth(1)
+    following.evaluate("element => element.scrollIntoView({block: 'center'})")
     box = following.bounding_box()
     assert box is not None
-    page.mouse.move(box["x"] + 4, box["y"] + 11)
+    viewport = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
+    start = (box["x"] + 4, box["y"] + 11)
+    end = (box["x"] + min(box["width"] - 4, 220), box["y"] + 11)
+    for point in (start, end):
+        assert 0 <= point[0] <= viewport["width"], (point, viewport)
+        assert 0 <= point[1] <= viewport["height"], (point, viewport)
+    page.mouse.move(*start)
     page.mouse.down()
-    page.mouse.move(box["x"] + min(box["width"] - 4, 220), box["y"] + 11)
+    page.mouse.move(*end, steps=10)
     page.mouse.up()
     selection = page.evaluate("() => window.getSelection().toString()")
     assert "APC displays those pieces" in selection, selection
