@@ -841,11 +841,12 @@ EXPECTED_CITATIONS = {
     "#source-8": ["Source 8"],
 }
 
-#: The review-402 wrapping counterexamples, per viewport width.
+#: The review-402/405 wrapping counterexamples, per viewport width, keyed by the
+#: actual final word of the claim text before each marker.
 COUNTEREXAMPLE_TAILS = {
     320: [("#source-1", "(ADAs)."), ("#sources-1-2-3", "studies.")],
     360: [("#source-7", "ADAs.")],
-    390: [("#sources-4-5", "peptides."), ("#sources-8-13-14", ".")],
+    390: [("#sources-4-5", "peptides."), ("#sources-8-13-14", "comparable.")],
 }
 
 #: Center plus the four points one CSS px inside a centered 44 x 44 region.
@@ -872,36 +873,104 @@ HIT_REGION_SCRIPT = """marker => {
     return {points: observed, width: rect.width, height: rect.height};
 }"""
 
-#: The review-402 split detector: the tail's final character and marker tops.
+#: The review-405 actual-word split detector: the final word of the claim text
+#: before each marker, its punctuation and the marker must share one rendered
+#: line. The word comes from the preceding claim text, never from `.cite-tail`,
+#: so a tail that starts after the word cannot hide a split.
 CITATION_WRAP_SCRIPT = """() => {
-    const tails = [];
-    for (const tail of document.querySelectorAll('.cite-tail')) {
-        const marker = tail.querySelector('a.cite');
-        if (!marker) { tails.push({href: null, word: null, split: false}); continue; }
-        let node = null;
-        const walker = document.createTreeWalker(tail, NodeFilter.SHOW_TEXT);
-        let current;
-        while ((current = walker.nextNode())) {
-            if (marker.contains(current)) break;
-            if (current.textContent.trim()) node = current;
+    const characters = (nodes) => {
+        const stream = [];
+        for (const node of nodes) {
+            for (let i = 0; i < node.textContent.length; i += 1) {
+                stream.push({node, offset: i, char: node.textContent[i]});
+            }
         }
-        if (!node) { tails.push({href: marker.getAttribute('href'), word: null, split: false});
-                     continue; }
-        const end = node.textContent.trimEnd().length;
+        return stream;
+    };
+    const textOf = (items) => items.map((item) => item.char).join('');
+    const rectOf = (items) => {
+        const first = items[0];
+        const last = items[items.length - 1];
         const range = document.createRange();
-        range.setStart(node, Math.max(0, end - 1));
-        range.setEnd(node, end);
-        const wordTop = range.getBoundingClientRect().top;
+        range.setStart(first.node, first.offset);
+        range.setEnd(last.node, last.offset + 1);
+        const rect = range.getBoundingClientRect();
+        return {top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right};
+    };
+    const sameLine = (a, b) => a.top < b.bottom && b.top < a.bottom;
+    const tails = [];
+    for (const marker of document.querySelectorAll('a.cite')) {
+        const entry = {href: marker.getAttribute('href'), error: null};
+        const block = marker.closest('p, li, dd, dt');
+        if (!block) {
+            entry.error = 'citation has no text block';
+            tails.push(entry);
+            continue;
+        }
+        const before = [];
+        const after = [];
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (marker.contains(node)) continue;
+            if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
+                before.push(node);
+            } else {
+                after.push(node);
+            }
+        }
+        const leading = characters(before);
+        let end = leading.length;
+        while (end > 0 && /\\s/.test(leading[end - 1].char)) end -= 1;
+        let anchor = -1;
+        for (let i = end - 1; i >= 0; i -= 1) {
+            if (/[A-Za-z0-9]/.test(leading[i].char)) { anchor = i; break; }
+        }
+        if (anchor < 0) {
+            entry.error = 'no claim word before the citation';
+            tails.push(entry);
+            continue;
+        }
+        let wordStart = anchor;
+        while (wordStart > 0 && !/\\s/.test(leading[wordStart - 1].char)) wordStart -= 1;
+        let wordEnd = anchor + 1;
+        while (wordEnd < end && !/\\s/.test(leading[wordEnd].char)) wordEnd += 1;
+        entry.word = textOf(leading.slice(wordStart, wordEnd));
+        const wordRect = rectOf(leading.slice(wordStart, wordEnd));
+        const punctuation = leading.slice(wordEnd, end);
+        let punctStart = 0;
+        while (punctStart < punctuation.length && /\\s/.test(punctuation[punctStart].char)) {
+            punctStart += 1;
+        }
+        const punctItems = punctuation.slice(punctStart);
+        entry.punct = textOf(punctItems);
+        const trailing = characters(after);
+        let start = 0;
+        while (start < trailing.length && /\\s/.test(trailing[start].char)) start += 1;
+        let stop = start;
+        while (stop < trailing.length && !/\\s/.test(trailing[stop].char)) stop += 1;
+        const afterPunctuation = trailing.slice(start, stop);
+        if (afterPunctuation.length) {
+            if (punctItems.length) entry.error = 'punctuation on both sides of the marker';
+            for (const item of afterPunctuation) {
+                if (/[A-Za-z0-9]/.test(item.char)) entry.error = 'marker is not final';
+            }
+            entry.punct += textOf(afterPunctuation);
+        }
+        let rest = stop;
+        while (rest < trailing.length && /\\s/.test(trailing[rest].char)) rest += 1;
+        if (rest < trailing.length) entry.error = 'text after the citation';
         const markerRect = marker.getBoundingClientRect();
-        tails.push({
-            href: marker.getAttribute('href'),
-            word: node.textContent.trim(),
-            wordTop,
-            markerTop: markerRect.top,
-            markerLeft: markerRect.left,
-            markerRight: markerRect.right,
-            split: Math.abs(wordTop - markerRect.top) > 5,
-        });
+        const punctRect = punctItems.length ? rectOf(punctItems) : null;
+        const afterRect = afterPunctuation.length ? rectOf(afterPunctuation) : null;
+        entry.wordTop = wordRect.top;
+        entry.markerTop = markerRect.top;
+        entry.markerLeft = markerRect.left;
+        entry.markerRight = markerRect.right;
+        entry.split = !sameLine(wordRect, markerRect)
+            || (punctRect !== null && !sameLine(punctRect, markerRect))
+            || (afterRect !== null && !sameLine(afterRect, wordRect));
+        tails.push(entry);
     }
     return {
         tails,
@@ -1147,6 +1216,7 @@ def test_home_citation_tails_keep_word_punctuation_and_marker_together(
     tails = state["tails"]
     assert len(tails) == 16, tails
     for tail in tails:
+        assert tail["error"] is None, (width, scheme, tail)
         assert tail["href"] is not None, tail
         assert tail["word"], tail
         assert not tail["split"], (width, scheme, tail)
