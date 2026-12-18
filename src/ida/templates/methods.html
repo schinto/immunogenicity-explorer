@@ -68,6 +68,84 @@ regulatory or medical advice.
 <a class="methods-cite" href="#ref-9">[9]</a></p>
 </section>
 
+<section id="methods-counts" aria-labelledby="methods-counts-title">
+<h2 id="methods-counts-title">How we count</h2>
+<p>The counts below are version-labeled documentation of the pinned IDC release, not the
+output of an on-request dataset load or browser aggregation. One clinical source row is one
+row in <code>clinical_trials.csv</code>; it is not one paper datapoint and not one person.</p>
+<dl class="count-definitions">
+<dt>Reported by the paper</dt>
+<dd><strong>4,146 ADA-related datapoints</strong>, reported by the paper; not reconstructed
+from this data release. <strong>1,788 cohorts</strong>, <strong>727 clinical trials</strong>
+and <strong>218 therapeutics</strong>. The 1,788 is reproduced by counting distinct
+<code>cohort_group_id</code> values in <code>aggregated_ada_values.csv</code> among
+<code>Therapeutic Exposed</code> rows. <a href="#ref-1">[1]</a></dd>
+<dt>Recounted in the pinned release</dt>
+<dd><strong>3,334 clinical source rows</strong> (one per <code>clinical_trials.csv</code> row;
+not equivalent to paper datapoints), <strong>726 distinct <code>Trial ID</code> values</strong>,
+<strong>218 catalog IDs</strong> in <code>therapeutics.csv</code> (<strong>139 distinct
+assessed IDs with clinical rows</strong> and <strong>79 with none</strong>), and
+<strong>111 distinct assessed INNs</strong> in the clinical table.</dd>
+<dt>Explorer cohort key</dt>
+<dd><strong>1,974 unfiltered</strong> and <strong>1,791 exposed</strong> distinct keys using
+trial ID, arm ID and ADA target. These are key counts, not tested denominators, selected
+Overview cohorts or the paper's cohort definition.</dd>
+</dl>
+<p><a class="methods-evidence-link" href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md">Project notes: recount and count definitions</a></p>
+</section>
+
+<section id="methods-validation" aria-labelledby="methods-validation-title">
+<h2 id="methods-validation-title">What these data can and cannot validate</h2>
+<p>The observations give ADA frequency at a timepoint at the cohort level, not patient-level
+incidence. They can inform assessment at the clinical cohort level; they cannot directly
+validate an epitope predictor, and no model has been validated with this dataset.</p>
+<p>The data carry no peptide-level validation labels, no HLA typing, no patient-level
+persistence or outcomes, no structured numeric assay sensitivity, tolerance or cut-point
+values, no drug concentrations and no product quality measures.
+<a class="methods-evidence-link" href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md">Project notes: clinical interpretation</a></p>
+</section>
+
+<section id="methods-discrepancies" aria-labelledby="methods-discrepancies-title">
+<h2 id="methods-discrepancies-title">Source percentage discrepancies</h2>
+<p>Of <strong>3,334 total source rows</strong> as context, <strong>74</strong> exposed source
+rows differ from the unrounded positive/tested percentage by more than 0.5 and at most 2
+percentage points, and <strong>67</strong> by more than 2 percentage points, before timepoint
+selection and without user filters. These are row counts, not cohort counts; the total table
+size is not the denominator for a discrepancy rate.</p>
+<p>The count covers every exposed source row before selection, including rows without a
+cohort key. A row is comparable only with valid typed counts (<code>n &gt; 0</code>,
+<code>0 &le; x &le; n</code>) and a finite parsed source percentage <code>s</code> in
+<code>[0, 100]</code> from the existing pinned source-percentage parser. That parser keeps
+its trimmed, unsigned decimal grammar: digits with an optional fractional part, or a leading
+decimal point followed by digits, with no exponent and no percent sign. As in the deployed
+C6 panel, the exact decimal and <code>100 &times; x/n</code> are converted to rational
+numbers and <code>abs(s &minus; 100 &times; x/n)</code> is compared in percentage points;
+binary floating-point and rounded intermediate values are not used. Missing or invalid
+values do not flag, exactly 0.5 does not flag, and exactly 2 belongs to the lower band.
+Neither display nor wire rounding sets membership, and these flags are diagnostics, not
+exclusions.</p>
+<p><a class="methods-evidence-link" href="/overview#panel-c6">See the filterable C6 data-gap diagnostics in Overview</a></p>
+</section>
+
+<section id="methods-eligibility" aria-labelledby="methods-eligibility-title">
+<h2 id="methods-eligibility-title">Eligibility</h2>
+<figure class="eligibility" id="methods-eligibility-figure">
+<figcaption><strong>3,334 clinical source rows</strong>
+<span>Both eligibility checks start from the full clinical table.</span></figcaption>
+<ul class="eligibility-branches">
+<li><strong>Denominator availability</strong>
+<p><strong>3,281</strong> rows have a recorded ADA denominator.</p></li>
+<li><strong>Exposure status</strong>
+<p><strong>2,705</strong> exposed rows and <strong>629</strong> naive rows, including 628
+spelled <code>Therapeutic Naive</code> and one <code>Therapeutic Naïve</code>.</p></li>
+</ul>
+</figure>
+<p>The exposure counts are not a partition of the 3,281 rows with a recorded denominator.
+Missing denominators, exposure filtering and missing cohort keys are separate eligibility
+considerations, not successive subtractions of the overlapping C6 diagnostics, and no single
+eligible population is derived.</p>
+</section>
+
 <section id="methods-references" aria-labelledby="methods-references-title">
 <h2 id="methods-references-title">References</h2>
 <ol id="bibliography">
