@@ -753,7 +753,7 @@ def test_root_links_known_inns_without_changing_the_destination() -> None:
         ),
     ]
     with served(make_snapshot(catalogue_rows()), cohorts) as controlled:
-        response = controlled.get("/?inn=")
+        response = controlled.get("/cohorts?inn=")
 
     assert response.status_code == 200
     html = response.text
@@ -780,7 +780,7 @@ def test_root_stays_available_when_the_snapshot_fails() -> None:
         )
     ]
     with served(None, cohorts) as controlled:
-        response = controlled.get("/")
+        response = controlled.get("/cohorts")
 
     assert response.status_code == 200
     assert ">Adalimumab<" in response.text
@@ -859,8 +859,9 @@ def test_checkbox_controls_make_the_label_the_contiguous_hit_area(
 
 
 EXPECTED_NAV = (
+    ("Home", "/"),
     ("Overview", "/overview"),
-    ("Cohorts", "/"),
+    ("Cohorts", "/cohorts"),
     ("Therapeutics", "/therapeutics"),
     ("Methods", "/about/methods"),
 )
@@ -1125,8 +1126,8 @@ def test_root_filtered_and_paginated_states_keep_exact_links_and_navigation() ->
     snapshot = make_snapshot(catalogue_rows())
     cohorts = [_cohort(index, "Adalimumab") for index in range(1, 51)] + [_cohort(999, "Beta")]
     with served(snapshot, cohorts) as controlled:
-        filtered = controlled.get("/?inn=Adalimumab")
-        second = controlled.get("/?page=2")
+        filtered = controlled.get("/cohorts?inn=Adalimumab")
+        second = controlled.get("/cohorts?page=2")
 
     assert filtered.status_code == 200
     assert 'href="/therapeutics/adalimumab"' in filtered.text
@@ -1150,7 +1151,7 @@ def test_root_503_keeps_exact_navigation_and_no_evidence_links() -> None:
     app.dependency_overrides[get_cohorts] = unavailable
     try:
         with served(snapshot) as controlled:
-            response = controlled.get("/")
+            response = controlled.get("/cohorts")
     finally:
         if original is None:
             app.dependency_overrides.pop(get_cohorts, None)

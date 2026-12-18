@@ -195,8 +195,8 @@ def assert_page_delivers_no_script_or_diagnostic(html: str) -> None:
 
 
 def test_the_root_page_uses_only_local_assets_and_keeps_attribution() -> None:
-    """AC7: the served root HTML references the local stylesheet and no script."""
-    response = fetch_html("/")
+    """AC7: the served cohort page references the local stylesheet and no script."""
+    response = fetch_html("/cohorts")
 
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0].strip().lower() == "text/html"
@@ -219,7 +219,7 @@ def test_the_root_page_uses_only_local_assets_and_keeps_attribution() -> None:
 
 def test_the_html_503_page_keeps_notice_and_attribution_without_reset() -> None:
     """AC1/AC7: the installed 503 page is the shell, notice and attribution only."""
-    response = fetch_html("/", _unavailable)
+    response = fetch_html("/cohorts", _unavailable)
 
     assert response.status_code == 503
     html = response.text

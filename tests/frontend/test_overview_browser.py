@@ -5703,7 +5703,7 @@ def test_methods_and_navigation_work_on_every_desktop_engine(
         assert page.locator("#bibliography li").count() == 9
         page.reload(wait_until="load")
         assert page.locator("#bibliography li").count() == 9
-        page.click('#primary-navigation a[href="/"]')
+        page.click('#primary-navigation a[href="/cohorts"]')
         page.wait_for_selector("#cohorts")
         assert page.locator('#primary-navigation a[aria-current="page"]').inner_text().strip() == (
             "Cohorts"
@@ -5723,7 +5723,7 @@ def test_no_script_shell_makes_no_dashboard_requests(
     page.wait_for_selector("#no-script-notice")
     assert page.locator("#no-script-notice").is_visible()
     assert "requires JavaScript" in page.locator("#no-script-notice").inner_text()
-    assert page.locator("#cohort-table-link").get_attribute("href") == "/"
+    assert page.locator("#cohort-table-link").get_attribute("href") == "/cohorts"
     assert page.locator("#dataset-download-link").get_attribute("href") == (
         "https://codeload.github.com/Immunogenicity-Database-Collaborative/IDC-DB/zip/f5a381206c37585b1fd2f120d9b188c86360534a"
     )
@@ -5969,6 +5969,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
         },
     )
     assert keyboard_focus_ring_visible(summary_failure, "#summary-retry")
+    assert summary_failure.locator("#unavailable-cohort-link").get_attribute("href") == "/cohorts"
     summary_failure.unroute("**/overview/data*")
     focus_and_activate(summary_failure, "#summary-retry")
     wait_ready(summary_failure)
@@ -6050,9 +6051,9 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     loading_page.goto(f"{overview_server}/overview", wait_until="load")
     loading_page.wait_for_selector("#loading-overview")
     assert loading_page.locator("#loading-overview").is_visible()
-    assert loading_page.locator("#primary-navigation a").count() == 4
+    assert loading_page.locator("#primary-navigation a").count() == 5
     assert_phone_state(loading_page, {"shell": PHONE_SHELL})
-    assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/"]')
+    assert keyboard_focus_ring_visible(loading_page, '#primary-navigation a[href="/cohorts"]')
     assert held, "the held summary request was never issued"
     for route in held:
         route.abort()
@@ -6124,7 +6125,7 @@ def test_phone_profile_has_no_clipping_and_forty_four_pixel_controls(
     assert keyboard_focus_ring_visible(nojs, "#cohort-table-link")
     assert keyboard_focus_ring_visible(nojs, "#dataset-download-link")
     touch_edge_activate(nojs, "#cohort-table-link")
-    nojs.wait_for_url(f"{overview_server}/")
+    nojs.wait_for_url(f"{overview_server}/cohorts")
     assert nojs.locator("#cohorts tbody tr").count() >= 1
     nojs_context.close()
     page.context.close()
@@ -11923,3 +11924,78 @@ def test_c4_inn_evidence_links_and_all_arms_small_label(
         with page.expect_navigation(wait_until="load"):
             links.first.click()
         assert page.url.endswith("/therapeutics/alpha")
+
+
+# ---------------------------------------------------------------------------
+# Failed-summary cohort fallback activation
+# ---------------------------------------------------------------------------
+
+
+def test_failed_summary_cohort_fallback_really_reaches_the_cohorts_surface(
+    chromium_browser: Any, overview_server: str, loopback_guard: Any
+) -> None:
+    """AC3: activating the failed-summary fallback navigates straight to /cohorts.
+
+    The earlier failed-summary regression only reads the fallback ``href``.
+    This test treats the reader's activation as the contract: with JavaScript
+    enabled and the summary failing, a real click on ``#unavailable-cohort-link``
+    must produce exactly one main-frame navigation, straight to the same-origin
+    ``/cohorts`` surface with no redirect and a rendered cohort table, while
+    every request stays on the exact loopback origin from the first navigation
+    onward.
+    """
+    expected_url = f"{overview_server}/cohorts"
+    page = open_page(chromium_browser)
+    page.route("**/overview/data*", lambda route: route.abort("failed"))
+    loopback_guard.install(page.context)
+
+    main_frames: list[str] = []
+    page.on(
+        "framenavigated",
+        lambda frame: main_frames.append(frame.url) if frame is page.main_frame else None,
+    )
+    seen: list[tuple[str, str]] = []
+    page.on("request", lambda request: seen.append((request.url, request.resource_type)))
+
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-unavailable")
+    link = page.locator("#unavailable-cohort-link")
+    assert link.is_visible()
+    assert link.get_attribute("href") == "/cohorts"
+
+    # Nothing before the reader's activation has left the exact local origin.
+    assert external_requests([url for url, _kind in seen], overview_server) == []
+    assert loopback_guard.blocked == []
+    assert set(main_frames) == {f"{overview_server}/overview"}
+    start = len(seen)
+    settled_frames = len(main_frames)
+
+    with page.expect_navigation(wait_until="load") as navigation:
+        link.click()
+    response = navigation.value
+
+    # The first main-frame navigation is the fallback itself: no redirect, no
+    # intermediate document and no other path.
+    assert response is not None
+    assert response.status == 200
+    assert response.request.redirected_from is None
+    assert response.url == expected_url
+    assert page.url == expected_url
+    assert urlsplit(page.url).path == "/cohorts"
+    assert urlsplit(page.url).query == ""
+    assert urlsplit(page.url).fragment == ""
+    assert main_frames[settled_frames:] == [expected_url]
+    assert [url for url, kind in seen[start:] if kind == "document"] == [expected_url]
+    assert external_requests([url for url, _kind in seen], overview_server) == []
+    assert loopback_guard.blocked == []
+
+    # The landing really renders the cohort table, not a shell or an error.
+    page.wait_for_selector("#cohorts")
+    assert page.locator("#cohorts").is_visible()
+    assert (
+        page.locator('#primary-navigation a[aria-current="page"]').inner_text().strip() == "Cohorts"
+    )
+    assert re.fullmatch(r"\d+ results", page.locator("#total").inner_text().strip())
+    assert page.locator("#cohorts tbody tr").count() >= 1
+    assert page.locator("#cohorts thead th").count() == 7
+    page.context.close()

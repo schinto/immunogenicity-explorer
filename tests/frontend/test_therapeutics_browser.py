@@ -52,12 +52,13 @@ pytestmark = pytest.mark.browser
 PINNED_COMMIT = "f5a381206c37585b1fd2f120d9b188c86360534a"
 
 EXPECTED_NAV = [
+    "Home",
     "Overview",
     "Cohorts",
     "Therapeutics",
     "Methods",
 ]
-EXPECTED_HREFS = ["/overview", "/", "/therapeutics", "/about/methods"]
+EXPECTED_HREFS = ["/", "/overview", "/cohorts", "/therapeutics", "/about/methods"]
 
 
 def make_row(
@@ -332,7 +333,7 @@ def test_enhanced_entry_loads_only_for_rendered_detail_states(
         assert attributes.strip() == f'type="module" src="{entry_url}"'
         assert body.strip() == ""
 
-    for path in ("/therapeutics", "/therapeutics/unknown-molecule", "/", "/about/methods"):
+    for path in ("/therapeutics", "/therapeutics/unknown-molecule", "/cohorts", "/about/methods"):
         page.goto(f"{live_server}{path}", wait_until="load")
         html = page.content()
         assert "/assets/therapeutics/" not in html, path
@@ -869,7 +870,7 @@ def test_root_evidence_link_is_a_real_44_pixel_touch_target(
 ) -> None:
     """Each root evidence link is 44 x 44, disjoint, and follows its own INN."""
     page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
-    response = page.goto(f"{live_server}/", wait_until="load")
+    response = page.goto(f"{live_server}/cohorts", wait_until="load")
     assert response is not None and response.status == 200
 
     links = page.locator("a.inn-evidence-link")

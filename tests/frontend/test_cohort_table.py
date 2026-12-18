@@ -19,10 +19,10 @@ import pytest
 pytestmark = pytest.mark.browser
 
 #: A filter that matches no cohort at all: empty page 1.
-EMPTY_PAGE_ONE = "/?inn=doesnotexist"
+EMPTY_PAGE_ONE = "/cohorts?inn=doesnotexist"
 
 #: A filter that matches one page of cohorts; page 5 is an empty later page.
-EMPTY_LATER_PAGE = "/?inn=deliberately&page=5"
+EMPTY_LATER_PAGE = "/cohorts?inn=deliberately&page=5"
 
 #: Selectors whose controls must reach the 44 x 44 CSS px tap target at 390 px.
 PAGE_ONE_CONTROLS = (
@@ -260,7 +260,7 @@ def boxes_overlap(first: dict[str, float], second: dict[str, float]) -> bool:
 
 def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_server: str) -> None:
     """At 390 px the single table stacks its seven labeled fields inside each row."""
-    phone_page.goto(f"{live_server}/")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
     report = layout_report(phone_page)
@@ -349,7 +349,7 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     not be added a second time to the name the `headers` association already
     exposes.
     """
-    phone_page.goto(f"{live_server}/")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
     header_ids = phone_page.evaluate(  # type: ignore[attr-defined]
@@ -418,7 +418,7 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
 
 @pytest.mark.parametrize(
     "path",
-    ["/?inn=deliberately&page=2", EMPTY_PAGE_ONE],
+    ["/cohorts?inn=deliberately&page=2", EMPTY_PAGE_ONE],
     ids=["paginated", "empty"],
 )
 def test_ac2_phone_states_never_scroll_horizontally(
@@ -469,7 +469,7 @@ def test_ac4_empty_reset_is_keyboard_operable(
     assert focus["outlineStyle"] != "none" and focus["outlineWidth"] >= 2
 
     phone_page.keyboard.press("Enter")  # type: ignore[attr-defined]
-    phone_page.wait_for_url(re.compile(r"^http://127\.0\.0\.1:\d+/$"))  # type: ignore[attr-defined]
+    phone_page.wait_for_url(re.compile(r"^http://127\.0\.0\.1:\d+/cohorts$"))  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -482,7 +482,7 @@ def test_ac4_empty_reset_is_touch_operable_at_its_edge(
     phone_page.goto(f"{live_server}{path}")  # type: ignore[attr-defined]
     assert phone_page.evaluate("() => navigator.maxTouchPoints") >= 1  # type: ignore[attr-defined]
     tap_near_edge(phone_page, phone_page.locator("#reset-filters"))  # type: ignore[attr-defined]
-    phone_page.wait_for_url(re.compile(r"^http://127\.0\.0\.1:\d+/$"))  # type: ignore[attr-defined]
+    phone_page.wait_for_url(re.compile(r"^http://127\.0\.0\.1:\d+/cohorts$"))  # type: ignore[attr-defined]
 
 
 def test_ac4_later_empty_previous_keeps_the_filters_and_decrements(
@@ -516,7 +516,7 @@ def test_ac4_later_empty_previous_keeps_the_filters_and_decrements(
 
     tap_near_edge(phone_page, previous)
     phone_page.wait_for_url(  # type: ignore[attr-defined]
-        re.compile(r"^http://127\.0\.0\.1:\d+/\?inn=deliberately&page=4$")
+        re.compile(r"^http://127\.0\.0\.1:\d+/cohorts\?inn=deliberately&page=4$")
     )
     assert phone_page.locator("#cohorts tbody tr").count() == 0  # type: ignore[attr-defined]
     assert phone_page.locator("#empty").is_visible()  # type: ignore[attr-defined]
@@ -527,7 +527,7 @@ def test_ac4_populated_previous_after_empty_page_arrives_with_rows(
     phone_page: object, live_server: str
 ) -> None:
     """Stepping back from an empty page 3 lands on populated page 2 with its rows."""
-    phone_page.goto(f"{live_server}/?inn=deliberately&page=3")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts?inn=deliberately&page=3")  # type: ignore[attr-defined]
     previous = phone_page.locator("#pagination a").first  # type: ignore[attr-defined]
     assert previous.inner_text().strip() == "Previous"
     href = previous.get_attribute("href")
@@ -535,7 +535,7 @@ def test_ac4_populated_previous_after_empty_page_arrives_with_rows(
 
     tap_near_edge(phone_page, previous)
     phone_page.wait_for_url(  # type: ignore[attr-defined]
-        re.compile(r"^http://127\.0\.0\.1:\d+/\?inn=deliberately&page=2$")
+        re.compile(r"^http://127\.0\.0\.1:\d+/cohorts\?inn=deliberately&page=2$")
     )
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
     assert phone_page.locator("#cohorts tbody tr").count() == 10  # type: ignore[attr-defined]
@@ -571,7 +571,7 @@ def test_ac5_phone_controls_reach_forty_four_pixels_without_overlap(
     phone_page: object, live_server: str
 ) -> None:
     """Every enabled first-page control measures and occupies a distinct 44 px area."""
-    phone_page.goto(f"{live_server}/?inn=deliberately")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts?inn=deliberately")  # type: ignore[attr-defined]
     boxes = control_boxes(phone_page, PAGE_ONE_CONTROLS)
 
     for selector, box in boxes.items():
@@ -595,7 +595,7 @@ def test_ac5_phone_reset_reaches_forty_four_pixels(
 
 def test_ac5_filter_input_activates_from_its_edge(phone_page: object, live_server: str) -> None:
     """Tapping the edge of an input focuses exactly that control."""
-    phone_page.goto(f"{live_server}/")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     field = phone_page.locator("#indication")  # type: ignore[attr-defined]
     tap_near_edge(phone_page, field)
     focused = phone_page.evaluate(  # type: ignore[attr-defined]
@@ -606,14 +606,14 @@ def test_ac5_filter_input_activates_from_its_edge(phone_page: object, live_serve
 
 def test_ac5_pagination_activates_from_its_edge(phone_page: object, live_server: str) -> None:
     """Tapping the edge of `Next` still advances one page."""
-    phone_page.goto(f"{live_server}/?inn=deliberately")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts?inn=deliberately")  # type: ignore[attr-defined]
     tap_near_edge(phone_page, phone_page.locator("#pagination a").first)  # type: ignore[attr-defined]
     phone_page.wait_for_url(re.compile(r"page=2"))  # type: ignore[attr-defined]
 
 
 def test_ac6_missing_values_stay_a_dash_on_the_phone(phone_page: object, live_server: str) -> None:
     """The first controlled cohort renders the dash for its two missing values."""
-    phone_page.goto(f"{live_server}/")  # type: ignore[attr-defined]
+    phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     cells = phone_page.locator("#cohorts tbody tr:first-child td")  # type: ignore[attr-defined]
 
     assert cells.nth(5).inner_text().strip() == "\u2013"
@@ -624,7 +624,7 @@ def test_ac6_missing_values_stay_a_dash_on_the_phone(phone_page: object, live_se
 
 def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_server: str) -> None:
     """The dark scheme renders the same stacked table without horizontal scroll."""
-    phone_page_dark.goto(f"{live_server}/")  # type: ignore[attr-defined]
+    phone_page_dark.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page_dark.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
     report = layout_report(phone_page_dark)

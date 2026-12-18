@@ -309,7 +309,7 @@ def theme_token(css: str, scheme: str, name: str) -> str:
     return match.group(1)
 
 
-@pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
+@pytest.mark.parametrize("path", ["/cohorts", "/cohorts?inn=adalimumab", "/cohorts?page=2"])
 def test_ac8_root_pages_declare_one_unrestricted_viewport(
     root_client: TestClient, path: str
 ) -> None:
@@ -329,7 +329,7 @@ def test_ac8_root_pages_declare_one_unrestricted_viewport(
 
 def test_ac8_unavailable_page_declares_one_unrestricted_viewport() -> None:
     """The HTML 503 page carries the same single viewport declaration."""
-    response = client.get("/")
+    response = client.get("/cohorts")
 
     assert response.status_code == 503
     viewports = [
@@ -341,7 +341,7 @@ def test_ac8_unavailable_page_declares_one_unrestricted_viewport() -> None:
     assert viewports[0]["content"] == VIEWPORT
 
 
-@pytest.mark.parametrize("path", ["/", "/?inn=adalimumab", "/?page=2"])
+@pytest.mark.parametrize("path", ["/cohorts", "/cohorts?inn=adalimumab", "/cohorts?page=2"])
 def test_ac3_primary_navigation_has_only_cohorts_and_marks_the_root(
     root_client: TestClient, path: str
 ) -> None:
@@ -349,35 +349,49 @@ def test_ac3_primary_navigation_has_only_cohorts_and_marks_the_root(
     html = root_client.get(path).text
 
     links = navigation_links(html)
-    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Therapeutics", "Methods"]
+    assert [link["text"] for link in links] == [
+        "Home",
+        "Overview",
+        "Cohorts",
+        "Therapeutics",
+        "Methods",
+    ]
     assert [link["href"] for link in links] == [
-        "/overview",
         "/",
+        "/overview",
+        "/cohorts",
         "/therapeutics",
         "/about/methods",
     ]
-    assert [link.get("aria-current") for link in links] == [None, "page", None, None]
+    assert [link.get("aria-current") for link in links] == [None, None, "page", None, None]
 
 
 def test_ac3_unavailable_page_keeps_the_primary_landmark_current() -> None:
     """The 503 page is the root view, so `Cohorts` stays current there too."""
-    response = client.get("/")
+    response = client.get("/cohorts")
 
     assert response.status_code == 503
     links = navigation_links(response.text)
-    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Therapeutics", "Methods"]
+    assert [link["text"] for link in links] == [
+        "Home",
+        "Overview",
+        "Cohorts",
+        "Therapeutics",
+        "Methods",
+    ]
     assert [link["href"] for link in links] == [
-        "/overview",
         "/",
+        "/overview",
+        "/cohorts",
         "/therapeutics",
         "/about/methods",
     ]
-    assert [link.get("aria-current") for link in links] == [None, "page", None, None]
+    assert [link.get("aria-current") for link in links] == [None, None, "page", None, None]
 
 
 def test_ac1_root_page_has_shell_landmarks(root_client: TestClient) -> None:
     """The shell exposes one header, one main and the existing footer."""
-    html = root_client.get("/").text
+    html = root_client.get("/cohorts").text
 
     assert len(opening_tags(html, "header")) == 1
     assert len(opening_tags(html, "main")) == 1
@@ -388,7 +402,7 @@ def test_ac1_root_page_carries_notice_attribution_and_linked_doi(
     root_client: TestClient,
 ) -> None:
     """Root page: exact notice, source, license and a DOI linker."""
-    response = root_client.get("/")
+    response = root_client.get("/cohorts")
 
     assert response.status_code == 200
     assert_notice_and_attribution(response.text)
@@ -396,7 +410,7 @@ def test_ac1_root_page_carries_notice_attribution_and_linked_doi(
 
 def test_ac1_unavailable_page_carries_notice_attribution_and_linked_doi() -> None:
     """HTML 503: exact notice, source, license and a DOI linker."""
-    response = client.get("/")
+    response = client.get("/cohorts")
 
     assert response.status_code == 503
     assert_notice_and_attribution(response.text)
@@ -410,7 +424,7 @@ def test_ac19_footer_doi_link_follows_the_external_link_contract(
     root_client: TestClient,
 ) -> None:
     """The footer DOI link is the fixed resolver, opens a new tab and says so."""
-    html = without_comments(root_client.get("/").text)
+    html = without_comments(root_client.get("/cohorts").text)
     footer = re.search(r'<footer id="footer">(.*?)</footer>', html, re.S)
     assert footer is not None, "the page has no footer with id 'footer'"
     inner = footer.group(1)
@@ -449,7 +463,7 @@ def test_ac19_footer_doi_link_follows_the_external_link_contract(
 
 def test_ac1_notice_sits_between_the_filters_and_the_results(root_client: TestClient) -> None:
     """A populated root page shows the notice before any cohort row."""
-    response = root_client.get("/")
+    response = root_client.get("/cohorts")
 
     assert response.status_code == 200
     html = without_comments(response.text)
@@ -463,7 +477,7 @@ def test_ac1_notice_sits_between_the_filters_and_the_results(root_client: TestCl
 
 def test_ac1_unavailable_page_places_the_notice_inside_main() -> None:
     """The 503 page keeps exactly one notice, inside the main landmark."""
-    response = client.get("/")
+    response = client.get("/cohorts")
 
     assert response.status_code == 503
     html = without_comments(response.text)
@@ -474,7 +488,7 @@ def test_ac1_unavailable_page_places_the_notice_inside_main() -> None:
 
 def test_ac3_each_filter_label_is_grouped_with_its_control(root_client: TestClient) -> None:
     """Each visible label and its input are one layout unit with an explicit link."""
-    html = root_client.get("/").text
+    html = root_client.get("/cohorts").text
 
     form = re.search(r'<form id="filters".*?</form>', html, re.S)
     assert form is not None, "the filter form is missing"
@@ -499,7 +513,7 @@ def test_ac4_filter_inputs_render_the_approved_placeholders(root_client: TestCli
     Placeholders are static even when a filter is applied; the applied value is
     echoed separately in the `value` attribute.
     """
-    html = root_client.get("/?inn=adalimumab").text
+    html = root_client.get("/cohorts?inn=adalimumab").text
 
     inputs = {
         attributes.get("id"): attributes
@@ -573,7 +587,7 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
     populated_client: TestClient,
 ) -> None:
     """A populated later page renders its rows, its Previous link and the notice."""
-    response = populated_client.get("/?page=2")
+    response = populated_client.get("/cohorts?page=2")
 
     assert response.status_code == 200
     html = without_comments(response.text)
@@ -599,14 +613,21 @@ def test_ac3_populated_second_page_keeps_navigation_and_notice(
     assert form_end < notice < table
 
     links = navigation_links(response.text)
-    assert [link["text"] for link in links] == ["Overview", "Cohorts", "Therapeutics", "Methods"]
+    assert [link["text"] for link in links] == [
+        "Home",
+        "Overview",
+        "Cohorts",
+        "Therapeutics",
+        "Methods",
+    ]
     assert [link["href"] for link in links] == [
-        "/overview",
         "/",
+        "/overview",
+        "/cohorts",
         "/therapeutics",
         "/about/methods",
     ]
-    assert [link.get("aria-current") for link in links] == [None, "page", None, None]
+    assert [link.get("aria-current") for link in links] == [None, None, "page", None, None]
 
     pagination = element_inner(html, "nav", "pagination")
     assert 'rel="prev"' in pagination
@@ -623,7 +644,7 @@ def test_ac3_populated_page_parsing_tolerates_table_role_and_pagination_name(
     pagination landmark a distinguishing accessible name; neither may break the
     notice placement or pagination assertions.
     """
-    html = without_comments(populated_client.get("/?page=2").text)
+    html = without_comments(populated_client.get("/cohorts?page=2").text)
     table_open = re.search(r"<table\b[^>]*>", html)
     assert table_open is not None
     hardening = html.replace(table_open.group(0), table_open.group(0)[:-1] + ' role="table">', 1)
@@ -645,11 +666,11 @@ def test_ac3_populated_page_parsing_tolerates_table_role_and_pagination_name(
 def test_ac6_shell_offers_a_skip_link_to_main(cohorts_csv: Path) -> None:
     """Root and 503 start the page with a keyboard skip link to the main landmark."""
     with populated_data(cohorts_csv):
-        root = client.get("/")
+        root = client.get("/cohorts")
         assert root.status_code == 200
         root_html = root.text
 
-    unavailable = client.get("/")
+    unavailable = client.get("/cohorts")
     assert unavailable.status_code == 503
 
     for html in (root_html, unavailable.text):
@@ -733,21 +754,21 @@ def test_ac8_applied_shell_states_use_the_theme_tokens() -> None:
     assert "var(--outline)" in field
 
     dark = css_media_block(css, "@media (prefers-color-scheme: dark)")
-    assert "--shell: #0c1721" in dark
-    assert "--shell-active: #203850" in dark
+    assert "--shell: #192b39" in dark
+    assert "--shell-indicator: #75d6c6" in dark
     assert "--surface-secondary: #1d3143" in dark
-    assert css.count("#0c1721") == 1, "the dark shell value only lives in the dark scheme"
+    assert css.count("#192b39") == 1, "the dark shell value only lives in the dark scheme"
 
 
 @pytest.mark.parametrize("unavailable", [False, True], ids=["root", "unavailable"])
 def test_ac8_stylesheet_is_local_and_served(cohorts_csv: Path, unavailable: bool) -> None:
     """Both HTML states link the single local manifest stylesheet, served as CSS."""
     if unavailable:
-        response = client.get("/")
+        response = client.get("/cohorts")
         assert response.status_code == 503
     else:
         with populated_data(cohorts_csv):
-            response = client.get("/")
+            response = client.get("/cohorts")
             assert response.status_code == 200
 
     assert stylesheet(response.text).get("href") == "/assets/explorer.css"
@@ -762,11 +783,11 @@ def test_ac7_no_script_theme_control_or_external_asset_is_delivered(
 ) -> None:
     """No script, no theme control and no remote asset in either HTML state."""
     with populated_data(cohorts_csv):
-        root = client.get("/")
+        root = client.get("/cohorts")
         assert root.status_code == 200
         root_html = root.text
 
-    unavailable = client.get("/")
+    unavailable = client.get("/cohorts")
     assert unavailable.status_code == 503
 
     for html in (root_html, unavailable.text):

@@ -250,7 +250,7 @@ def test_the_cohort_page_does_not_load_the_dashboard_script() -> None:
 
     app.dependency_overrides[get_cohorts] = _controlled
     try:
-        response = client.get("/")
+        response = client.get("/cohorts")
     finally:
         app.dependency_overrides.pop(get_cohorts, None)
 

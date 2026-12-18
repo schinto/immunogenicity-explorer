@@ -586,8 +586,36 @@ def _therapeutic_detail(request: Request, slug: str, pairs: list[tuple[str, str]
     )
 
 
+#: ASCII C0 controls and DEL are never valid in a redirect `Location`; if the
+#: HTTP layer passes them through the raw query, answer 400 without a header.
+_CONTROL_QUERY_BYTES = frozenset({*range(0x00, 0x20), 0x7F})
+
+
 @app.get("/", response_class=HTMLResponse)
-def index(
+def home(request: Request) -> Response:
+    """Serve Home for a bare root, or redirect a legacy query to `/cohorts`.
+
+    A request that reaches the application with an empty query (including a
+    trailing bare `?`) renders the static Home page and never loads cohort data.
+    Any nonempty query is transported unchanged to the canonical cohort URL in
+    one 307 hop: the raw query octets follow `/cohorts?`, no scheme, authority
+    or fragment is added, and the query is never parsed, rebuilt or validated
+    here. A literal ASCII control or DEL byte that reaches the application is a
+    transport error (400) with no `Location`; percent-encoded forms pass intact.
+    """
+    raw = request.scope.get("query_string", b"")
+    if raw:
+        if any(byte in _CONTROL_QUERY_BYTES for byte in raw):
+            return Response(status_code=400)
+        return Response(
+            status_code=307,
+            headers={"location": "/cohorts?" + raw.decode("latin-1")},
+        )
+    return templates.TemplateResponse(request, "home.html", {})
+
+
+@app.get("/cohorts", response_class=HTMLResponse)
+def cohorts_page(
     request: Request,
     cohorts: Annotated[list[Cohort], Depends(get_cohorts)],
     inn: str = "",
@@ -595,7 +623,7 @@ def index(
     route: str = "",
     page: int = Query(1, ge=1),
 ) -> HTMLResponse:
-    """Render one page of the filtered cohort table."""
+    """Render one page of the filtered cohort table at the canonical URL."""
     filters = {
         "inn": inn.strip(),
         "indication": indication.strip(),

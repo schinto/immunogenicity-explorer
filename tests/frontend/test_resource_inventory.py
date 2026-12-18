@@ -200,7 +200,7 @@ def assert_offline_inventory(
     external = sorted(url for url in all_urls if not is_exact_loopback(url, origin))
     assert external == [], f"{label} made a third-party request: {external}"
     assert "script" not in by_type, f"{label} requested a script: {by_type.get('script')}"
-    assert by_type.get("document") == [f"{origin}{STATE_PATHS.get(state, '/')}"], (
+    assert by_type.get("document") == [f"{origin}{STATE_PATHS.get(state, '/cohorts')}"], (
         f"{label} document requests: {by_type.get('document')}"
     )
 
@@ -213,7 +213,7 @@ def assert_offline_inventory(
     unexpected = set(by_type) - {"document", "stylesheet", "font"}
     assert unexpected == set(), f"{label} requested other resource types: {unexpected}"
 
-    document = responses.get(f"{origin}{STATE_PATHS.get(state, '/')}")
+    document = responses.get(f"{origin}{STATE_PATHS.get(state, '/cohorts')}")
     assert document is not None, f"{label} document response is missing"
     assert document.status == document_status, (
         f"{label} document status {document.status}, expected {document_status}"
@@ -232,7 +232,7 @@ def assert_offline_inventory(
         )
 
     by_url = {resource["url"]: resource for resource in record["resources"]}
-    documented_state = f"{origin}{STATE_PATHS.get(state, '/')}"
+    documented_state = f"{origin}{STATE_PATHS.get(state, '/cohorts')}"
     assert by_url[documented_state] == {
         "url": documented_state,
         "type": "document",
@@ -282,14 +282,14 @@ def test_ac9_fresh_context_requests_only_the_manifest(
     else:
         page = page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT)
         document_status = 200
-    events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", loopback_guard)
+    events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}", loopback_guard)
     wait_for_state(page)
 
     record = inventory(events)
     assert_offline_inventory(record, live_server, state, scheme, document_status)
 
     document = record["by_type"]["document"]
-    assert document == [f"{live_server}{STATE_PATHS.get(state, '/')}"]
+    assert document == [f"{live_server}{STATE_PATHS.get(state, '/cohorts')}"]
     assert record["by_type"]["stylesheet"] == [f"{live_server}{MANIFEST_CSS}"]
 
 
@@ -309,7 +309,7 @@ def test_ac9_the_three_manifest_faces_cover_the_states(
             if state == "503"
             else page_for(browser, open_page, scheme, viewport=DESKTOP_VIEWPORT)
         )
-        events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/')}", loopback_guard)
+        events = collect(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}", loopback_guard)
         wait_for_state(page)
         record = inventory(events)
         assert_offline_inventory(record, live_server, state, scheme, 503 if state == "503" else 200)

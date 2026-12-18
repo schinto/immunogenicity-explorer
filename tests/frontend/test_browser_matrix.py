@@ -72,8 +72,8 @@ DESKTOP_STATES = list(STATE_PATHS)
 
 NAV = "#primary-navigation a"
 #: The Cohorts entry, targeted by exact href because the shared navigation is
-#: now ordered Overview, Cohorts, Therapeutics, Methods.
-COHORTS_LINK = '#primary-navigation a[href="/"]'
+#: now ordered Home, Overview, Cohorts, Therapeutics, Methods.
+COHORTS_LINK = '#primary-navigation a[href="/cohorts"]'
 FILTER_FIELDS = ("#inn", "#indication", "#route")
 SUBMIT = "#filters button"
 NEXT = '#pagination a[rel="next"]'
@@ -286,7 +286,7 @@ def test_ac2_desktop_light_states(
         page = unavailable_page(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
     else:
         page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
 
     assert_common_state(page, state, 1440)
@@ -305,7 +305,7 @@ def test_ac8_desktop_dark_states(
         page = unavailable_page(browser, open_page, "dark", viewport=DESKTOP_VIEWPORT)
     else:
         page = page_for(browser, open_page, "dark", viewport=DESKTOP_VIEWPORT)
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
 
     assert_common_state(page, state, 1440)
@@ -319,16 +319,16 @@ def test_ac3_desktop_url_reload_history_and_primary_navigation(
 ) -> None:
     """Direct URLs, reload, Back/Forward and `Cohorts` keep the URL-backed state."""
     page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
-    goto(page, f"{live_server}/?inn=deliberately&page=2")
+    goto(page, f"{live_server}/cohorts?inn=deliberately&page=2")
     wait_for_state(page)
-    assert page.url.endswith("/?inn=deliberately&page=2")
+    assert page.url.endswith("/cohorts?inn=deliberately&page=2")
     assert page.locator("#inn").input_value() == "deliberately"
     assert page.locator("#cohorts tbody tr").count() == 10
     assert page.locator('#primary-navigation a[aria-current="page"]').count() == 1
 
     page.reload(wait_until="load")
     wait_for_state(page)
-    assert page.url.endswith("/?inn=deliberately&page=2")
+    assert page.url.endswith("/cohorts?inn=deliberately&page=2")
     assert page.locator("#inn").input_value() == "deliberately"
     assert page.locator("#cohorts tbody tr").count() == 10
 
@@ -349,7 +349,7 @@ def test_ac3_desktop_url_reload_history_and_primary_navigation(
 
     page.go_back(wait_until="load")
     wait_for_state(page)
-    assert page.url.endswith("/?inn=deliberately&page=2")
+    assert page.url.endswith("/cohorts?inn=deliberately&page=2")
     assert page.locator("#inn").input_value() == "deliberately"
     assert page.locator("#cohorts tbody tr").count() == 10
 
@@ -364,14 +364,14 @@ def test_ac3_desktop_url_reload_history_and_primary_navigation(
     assert outline["focusVisible"] is True
     assert outline["outlineStyle"] != "none" and outline["outlineWidth"] >= 2
     page.keyboard.press("Enter")
-    page.wait_for_url(url_pattern("/"))
+    page.wait_for_url(url_pattern("/cohorts"))
     assert page.locator('#primary-navigation a[aria-current="page"]').count() == 1
 
 
 def test_ac8_desktop_theme_changes_in_place(open_page: Any, browser: Any, live_server: str) -> None:
     """A system scheme change repaints the page without reload, URL or state loss."""
     page = page_for(browser, open_page, "light", viewport=DESKTOP_VIEWPORT)
-    goto(page, f"{live_server}/?inn=deliberately")
+    goto(page, f"{live_server}/cohorts?inn=deliberately")
     wait_for_state(page)
     page.evaluate("() => { window.__themeProbe = 'kept'; }")
     marker = page.evaluate("() => window.__themeProbe")
@@ -405,7 +405,7 @@ def test_ac6_360_probe_geometry_and_contrast(
         page = unavailable_page(browser, open_page, scheme, viewport={"width": 360, "height": 900})
     else:
         page = page_for(browser, open_page, scheme, viewport={"width": 360, "height": 900})
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
 
     report = layout(page)
@@ -455,7 +455,7 @@ def test_ac6_320_probe_shell_geometry_and_contrast(
         page = unavailable_page(browser, open_page, scheme, viewport={"width": 320, "height": 900})
     else:
         page = page_for(browser, open_page, scheme, viewport={"width": 320, "height": 900})
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
 
     report = shell_report(page)
@@ -479,7 +479,7 @@ def test_ac6_boundary_probe_rejects_a_missing_control_boundary(
 ) -> None:
     """A control without border or fill fails even while the other controls pass."""
     page = page_for(browser, open_page, "light", viewport={"width": 320, "height": 900})
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
     assert_control_boundaries(control_boundaries(page))
 
@@ -585,7 +585,7 @@ def test_ac6_360_visible_focus_and_outline_contrast(
         page = unavailable_page(browser, open_page, scheme, viewport={"width": 360, "height": 900})
     else:
         page = page_for(browser, open_page, scheme, viewport={"width": 360, "height": 900})
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
     assert_focus_visible(page, FOCUS_CONTROLS[state], f"360/{scheme}/{state}")
 
@@ -600,7 +600,7 @@ def test_ac6_320_visible_focus_and_outline_contrast(
         page = unavailable_page(browser, open_page, scheme, viewport={"width": 320, "height": 900})
     else:
         page = page_for(browser, open_page, scheme, viewport={"width": 320, "height": 900})
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
     assert_focus_visible(page, FOCUS_CONTROLS[state], f"320/{scheme}/{state}")
 
@@ -696,7 +696,7 @@ def test_ac6_skip_link_is_the_first_tab_stop(
 ) -> None:
     """The skip link is the first Tab stop, revealed, named and outlined at 320/360."""
     page = page_for(browser, open_page, scheme, viewport={"width": width, "height": 900})
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     # Before focus the link is parked above the viewport, so a revealed box
@@ -736,7 +736,7 @@ def test_ac6_low_alpha_focus_outline_negative_control(
 ) -> None:
     """A low-alpha outline that composites to about 1.1:1 must fail the shared check."""
     page = page_for(browser, open_page, "light", viewport={"width": 320, "height": 900})
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
     page.keyboard.press("Tab")
     focused = page.evaluate("() => document.activeElement && document.activeElement.id")
@@ -784,7 +784,7 @@ def test_ac2_ac8_phone_profile_matrix(
     page = phone_page_for(
         engine_browser, playwright, open_page, engine, scheme, unavailable=state == "503"
     )
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
     label = f"{engine}/{PROFILE_DEVICES[engine]}/{scheme}/{state}"
 
@@ -857,7 +857,7 @@ def test_ac3_ac4_phone_interactions(
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     page.fill("#inn", "deliberately")
@@ -894,7 +894,7 @@ def test_ac3_ac4_phone_interactions(
     with page.expect_navigation(wait_until="load"):
         previous.tap(position={"x": 3, "y": 3})
     wait_for_state(page)
-    assert urlsplit(page.url).path == "/"
+    assert urlsplit(page.url).path == "/cohorts"
     assert query_params(page) == {
         "inn": "deliberately",
         "indication": LONG_INDICATION,
@@ -910,10 +910,10 @@ def test_ac3_ac4_phone_interactions(
     wait_for_state(page)
     assert query_params(page)["page"] == "1"
 
-    goto(page, f"{live_server}/?inn=doesnotexist")
+    goto(page, f"{live_server}/cohorts?inn=doesnotexist")
     wait_for_state(page)
     page.locator("#reset-filters").tap(position={"x": 3, "y": 3})
-    page.wait_for_url(url_pattern("/"))
+    page.wait_for_url(url_pattern("/cohorts"))
     assert query_params(page) == {}
     assert page.locator("#cohorts tbody tr").count() == 50
 
@@ -953,7 +953,7 @@ def assert_previous_navigation(page: Any, expected_query: dict[str, str]) -> Non
     filters pass. This checks the path and the complete query after the tap, so
     a dropped `inn` (or any other changed parameter) fails the test.
     """
-    assert urlsplit(page.url).path == "/", f"Previous left the root path: {page.url}"
+    assert urlsplit(page.url).path == "/cohorts", f"Previous left the root path: {page.url}"
     assert query_params(page) == expected_query, (
         f"Previous dropped or changed the URL state: {page.url}"
     )
@@ -984,7 +984,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
         if mode == "next-default":
             # A default page carries no filter, so Next must go to `/` with
             # exactly `page=2` and render the page-2 rows, not page 1.
-            assert urlsplit(page.url).path == "/", f"Next left the root path: {page.url}"
+            assert urlsplit(page.url).path == "/cohorts", f"Next left the root path: {page.url}"
             assert query_params(page) == {"page": "2"}, (
                 f"default Next invented filter state: {page.url}"
             )
@@ -995,7 +995,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
             assert first == "CT0050", f"default Next rendered {first!r} as first page-2 row"
             assert last == "CT0059", f"default Next rendered {last!r} as last page-2 row"
         else:
-            page.wait_for_url(re.compile(r"/\?inn=deliberately&page=2$"))
+            page.wait_for_url(re.compile(r"/cohorts\?inn=deliberately&page=2$"))
             wait_for_state(page)
             assert page.locator("#cohorts tbody tr").count() == 10
         return
@@ -1014,7 +1014,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
     if mode == "reset":
         with page.expect_navigation(wait_until="load"):
             page.locator(selector).first.tap(position=corner)
-        page.wait_for_url(url_pattern("/"))
+        page.wait_for_url(url_pattern("/cohorts"))
         wait_for_state(page)
         assert page.locator("#cohorts tbody tr").count() == 50
         return
@@ -1041,7 +1041,7 @@ def assert_edge_activation(page: Any, selector: str, mode: str) -> None:
     page.evaluate("() => { window.__edgeProbe = 'before'; }")
     with page.expect_navigation(wait_until="load"):
         page.locator(selector).first.tap(position=corner)
-    page.wait_for_url(url_pattern("/"))
+    page.wait_for_url(url_pattern("/cohorts"))
     assert query_params(page) == {}, f"the navigation link changed the URL state: {page.url}"
     assert page.evaluate("() => window.__edgeProbe") is None, (
         "the navigation link did not load a new document"
@@ -1065,7 +1065,7 @@ def test_ac5_phone_hit_areas_per_state(
         scheme,
         unavailable=state == "503",
     )
-    goto(page, f"{live_server}{STATE_PATHS.get(state, '/')}")
+    goto(page, f"{live_server}{STATE_PATHS.get(state, '/cohorts')}")
     wait_for_state(page)
     boxes = measure_controls(page, PHONE_STATE_CONTROLS[state])
     assert_boxes_do_not_overlap(boxes)
@@ -1127,7 +1127,7 @@ def test_ac5_phone_edge_activation(  # noqa: PLR0913
         scheme,
         unavailable=state == "503",
     )
-    path = "/?inn=deliberately" if state == "503" else STATE_PATHS[state]
+    path = "/cohorts?inn=deliberately" if state == "503" else STATE_PATHS[state]
     goto(page, f"{live_server}{path}")
     wait_for_state(page)
     assert_edge_activation(page, selector, mode)
@@ -1140,7 +1140,7 @@ def test_ac4_previous_dropped_filter_negative_control(
     engine_browser = request.getfixturevalue("browser")
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
-    goto(page, f"{live_server}/?inn=deliberately&page=5")
+    goto(page, f"{live_server}/cohorts?inn=deliberately&page=5")
     wait_for_state(page)
 
     # The unmodified link carries the full expected state.
@@ -1148,7 +1148,7 @@ def test_ac4_previous_dropped_filter_negative_control(
     assert href is not None and "inn=deliberately" in href and "page=4" in href
 
     # Break only the link's filter retention, exactly as the review probe did.
-    page.locator(PREVIOUS).evaluate("(link) => link.setAttribute('href', '/?page=4')")
+    page.locator(PREVIOUS).evaluate("(link) => link.setAttribute('href', '/cohorts?page=4')")
     with page.expect_navigation(wait_until="load"):
         page.locator(PREVIOUS).first.tap(position={"x": 3, "y": 3})
     wait_for_state(page)
@@ -1166,7 +1166,7 @@ def test_ac5_hit_area_probe_rejects_a_narrow_dark_503_target(
     page = phone_page_for(
         engine_browser, playwright, open_page, "chromium", "dark", unavailable=True
     )
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
     measure_controls(page, PHONE_STATE_CONTROLS["503"])
 
@@ -1191,7 +1191,7 @@ def test_ac2_row_geometry_probe_rejects_a_second_row_overlap(
     engine_browser = request.getfixturevalue("browser")
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     geometry = row_cell_geometry(page)
@@ -1216,7 +1216,7 @@ def test_ac2_label_probe_rejects_a_hidden_second_row_label(
     engine_browser = request.getfixturevalue("browser")
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     labels = visible_labels(page)
@@ -1245,7 +1245,7 @@ def test_ac2_label_probe_rejects_a_clipped_second_row_label(
     engine_browser = request.getfixturevalue("browser")
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, "chromium", "light")
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     labels = visible_labels(page)
@@ -1323,7 +1323,7 @@ def test_ac8_phone_theme_changes_in_place(
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/?inn=deliberately")
+    goto(page, f"{live_server}/cohorts?inn=deliberately")
     wait_for_state(page)
     page.evaluate("() => { window.__themeProbe = 'kept'; }")
     rows = page.locator("#cohorts tbody tr").count()
@@ -1333,7 +1333,7 @@ def test_ac8_phone_theme_changes_in_place(
     page.emulate_media(color_scheme=other)
     assert layout(page)["bodyBackground"] == (DARK_CANVAS if other == "dark" else LIGHT_CANVAS)
     assert page.evaluate("() => window.__themeProbe") == "kept"
-    assert page.url.endswith("/?inn=deliberately")
+    assert page.url.endswith("/cohorts?inn=deliberately")
     assert page.locator("#cohorts tbody tr").count() == rows
     assert page.locator("#inn").input_value() == "deliberately"
 
@@ -1349,7 +1349,7 @@ def test_ac4_phone_filter_names_labels_and_placeholders(
     engine_browser = engine_fixture(request, engine)
     playwright = request.getfixturevalue("playwright_session")
     page = phone_page_for(engine_browser, playwright, open_page, engine, PHONE_SCHEMES[engine])
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
     expected = {
@@ -1373,9 +1373,9 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     loopback_guard: Any,
 ) -> None:
     """AC19: shared footer and Methods anchors paint an icon and are named."""
-    for path in ("/", "/about/methods"):
+    for path in ("/cohorts", "/about/methods"):
         goto(phone_page, f"{live_server}{path}")
-        if path == "/":
+        if path == "/cohorts":
             wait_for_state(phone_page)
         else:
             phone_page.wait_for_selector("#bibliography")
@@ -1439,7 +1439,7 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
 
     # The 503 shell renders the same shared footer cue and computed name.
     page = phone_page_for(browser, playwright_session, open_page, "chromium", unavailable=True)
-    goto(page, f"{live_server}/")
+    goto(page, f"{live_server}/cohorts")
     page.wait_for_selector("#unavailable")
     assert page.locator(".doi-link svg.new-tab-icon").count() == 1
     assert page.locator(".doi-link svg.new-tab-icon").is_visible()
