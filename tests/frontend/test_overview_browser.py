@@ -12278,17 +12278,31 @@ def test_c5_sparse_summary_has_one_indicator_on_every_profile(
                 page.wait_for_function("() => document.querySelector('#c5-data').open === false")
                 _assert_one_c5_indicator(page, (*context, "reclosed-keyboard"), arrow="▸")
 
-            # Real touch: tap the inset edge, then the same edge again.
-            touch_edge_activate(page, "#c5-data > summary")
-            page.wait_for_selector("#c5-table")
-            _assert_one_c5_indicator(page, (*context, "open-touch"), arrow="▾")
-            table_text = page.locator("#c5-table").inner_text()
-            assert "Too few cohorts" in table_text, (context, table_text)
-            assert "zu wenige Kohorten" not in table_text, (context, table_text)
-            touch_edge_activate(page, "#c5-data > summary")
-            page.wait_for_function("() => document.querySelector('#c5-data').open === false")
-            _assert_one_c5_indicator(page, (*context, "reclosed-touch"), arrow="▸")
-            assert _c5_without_horizontal_overflow(page), context
+                # Real pointer activation, trusted mouse input. The desktop
+                # contexts have no touch support, so it is mouse, not tap.
+                page.locator("#c5-data > summary").click()
+                page.wait_for_selector("#c5-table")
+                _assert_one_c5_indicator(page, (*context, "open-pointer"), arrow="▾")
+                table_text = page.locator("#c5-table").inner_text()
+                assert "Too few cohorts" in table_text, (context, table_text)
+                assert "zu wenige Kohorten" not in table_text, (context, table_text)
+                assert _c5_without_horizontal_overflow(page), context
+                page.locator("#c5-data > summary").click()
+                page.wait_for_function("() => document.querySelector('#c5-data').open === false")
+                _assert_one_c5_indicator(page, (*context, "reclosed-pointer"), arrow="▸")
+            else:
+                # Real touch where the profile supports it (hasTouch is set):
+                # tap the inset edge, then the same edge again.
+                touch_edge_activate(page, "#c5-data > summary")
+                page.wait_for_selector("#c5-table")
+                _assert_one_c5_indicator(page, (*context, "open-touch"), arrow="▾")
+                table_text = page.locator("#c5-table").inner_text()
+                assert "Too few cohorts" in table_text, (context, table_text)
+                assert "zu wenige Kohorten" not in table_text, (context, table_text)
+                assert _c5_without_horizontal_overflow(page), context
+                touch_edge_activate(page, "#c5-data > summary")
+                page.wait_for_function("() => document.querySelector('#c5-data').open === false")
+                _assert_one_c5_indicator(page, (*context, "reclosed-touch"), arrow="▸")
 
             # Isolated negative control: a second indicator must be detected.
             style = page.add_style_tag(content="#c5-data > summary::after { content: '▸'; }")
