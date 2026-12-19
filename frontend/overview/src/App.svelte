@@ -3041,7 +3041,7 @@
             <span class="chart-key-item"><span class="key-bar" aria-hidden="true"></span> Cohort count (bars, left axis)</span>
             <span class="chart-key-item"><span class="key-dot" aria-hidden="true"></span> Median ADA frequency (points, right axis)</span>
           </p>
-          <p id="c5-sparse-note" class="sparse-note">* zu wenige Kohorten: years with fewer than 10 cohorts have no median point.</p>
+          <p id="c5-sparse-note" class="sparse-note">* Too few cohorts: years with fewer than 10 cohorts have no median point.</p>
           <h3>Unknown year (separate from the time axis)</h3>
           <div class="chart" id="c5-unknown-chart" use:chartHost role="img" aria-label="Cohort counts with an unknown trial start year"></div>
           <details class="chart-data" id="c5-data" bind:open={c5DataOpen}>
@@ -3056,7 +3056,7 @@
                   <th scope="row">{yearLabel(year.year)}</th>
                   <td>{year.cohorts}</td>
                   <td>{medianGap(year) ? "Not available" : formatPct(year.median_pct)}</td>
-                  <td>{medianGap(year) && year.year !== "~missing" ? "zu wenige Kohorten" : ""}</td>
+                  <td>{medianGap(year) && year.year !== "~missing" ? "Too few cohorts" : ""}</td>
                   <td>
                     <details class="c5-year-details" id={`c5-year-${year.year}-details`} data-year={year.year} open={c5YearOpen[year.year] ?? false} on:toggle={(event) => toggleC5Year(year.year, event.currentTarget.open)}>
                       <summary>{yearLabel(year.year)} cohort ADA frequencies</summary>
@@ -3730,6 +3730,15 @@
   .chart-data[open] > summary::before,
   .c5-year-details[open] > summary::before {
     content: "▾";
+  }
+  /* Spec 006 R4: the outer C5 data summary shows exactly one state indicator.
+     The custom ::before above is it; WebKit still paints its own native
+     disclosure marker beside it, so it is suppressed for this summary only. */
+  #c5-data > summary {
+    list-style: none;
+  }
+  #c5-data > summary::-webkit-details-marker {
+    display: none;
   }
   .chart-data > summary:focus-visible,
   .c5-year-details > summary:focus-visible,
