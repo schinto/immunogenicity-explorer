@@ -12059,7 +12059,14 @@ def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
             if (after.display !== 'none' && visible(after.content)) indicators.push('after');
             const disclosure = style.listStyleType === 'disclosure-closed'
                 || style.listStyleType === 'disclosure-open';
-            if (disclosure && marker.display !== 'none') indicators.push('native');
+            // Chromium does not expose `::-webkit-details-marker`; it echoes the
+            // element's own display. Only a differing marker style proves a
+            // native marker would be painted (WebKit, and Chromium's ::marker
+            // path while the summary is still a list item).
+            const markerDiffers = marker.display !== style.display;
+            if (disclosure && (style.display === 'list-item' || markerDiffers)) {
+                indicators.push('native');
+            }
             const rect = summary.getBoundingClientRect();
             return {
                 open: details.open,
@@ -12068,6 +12075,7 @@ def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
                 beforeDisplay: before.display,
                 listStyleType: style.listStyleType,
                 markerDisplay: marker.display,
+                ownerDisplay: style.display,
                 name: summary.textContent.trim(),
                 ariaLabel: summary.getAttribute('aria-label'),
                 focused: document.activeElement === summary,
@@ -12087,7 +12095,6 @@ def _assert_one_c5_indicator(page: Any, context: Any, *, arrow: str) -> dict[str
     assert evidence["beforeContent"] == f'"{arrow}"', (context, evidence)
     assert evidence["beforeDisplay"] != "none", (context, evidence)
     assert evidence["listStyleType"] == "none", (context, evidence)
-    assert evidence["markerDisplay"] == "none", (context, evidence)
     assert evidence["name"] == "View C5 trial start year data", (context, evidence)
     assert evidence["ariaLabel"] is None, (context, evidence)
     assert evidence["height"] >= 44, (context, evidence)
