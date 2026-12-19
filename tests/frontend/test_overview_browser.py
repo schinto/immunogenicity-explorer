@@ -15,6 +15,7 @@ request is asserted to stay on the exact loopback origin.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import csv
 import hashlib
@@ -12248,20 +12249,28 @@ def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
             if (disclosure && (style.display === 'list-item' || markerDiffers)) {
                 indicators.push('native');
             }
-            const labelLeft = () => {
+            const labelBox = () => {
                 const walker = document.createTreeWalker(summary, NodeFilter.SHOW_TEXT);
                 for (let node = walker.nextNode(); node; node = walker.nextNode()) {
                     if ((node.textContent || '').trim().length === 0) continue;
                     const range = document.createRange();
                     range.selectNodeContents(node);
                     const box = range.getBoundingClientRect();
-                    if (box.width > 0 && box.height > 0) return box.left;
+                    if (box.width > 0 && box.height > 0) {
+                        return {
+                            left: box.left,
+                            top: box.top,
+                            right: box.right,
+                            bottom: box.bottom,
+                        };
+                    }
                 }
                 return null;
             };
             const rect = summary.getBoundingClientRect();
             const paddingLeft = parseFloat(style.paddingLeft) || 0;
             const borderLeft = parseFloat(style.borderLeftWidth) || 0;
+            const label = labelBox();
             return {
                 open: details.open,
                 indicators,
@@ -12273,6 +12282,8 @@ def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
                 beforeFontSize: parseFloat(before.fontSize) || 0,
                 beforeClipPath: before.clipPath,
                 beforeOrder: before.order,
+                beforeTransform: before.transform,
+                beforeWidth: before.width,
                 afterContent: after.content,
                 listStyleType: style.listStyleType,
                 markerDisplay: marker.display,
@@ -12284,7 +12295,20 @@ def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
                 focusVisible: summary.matches(':focus-visible'),
                 outlineStyle: style.outlineStyle,
                 contentLeft: rect.left + borderLeft + paddingLeft,
-                labelLeft: labelLeft(),
+                labelLeft: label === null ? null : label.left,
+                labelBox: label,
+                summaryBox: {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                },
+                scrollX: window.scrollX,
+                scrollY: window.scrollY,
+                innerWidth: window.innerWidth,
+                innerHeight: window.innerHeight,
+                devicePixelRatio: window.devicePixelRatio,
+                visualScale: window.visualViewport ? window.visualViewport.scale : 1,
                 width: rect.width,
                 height: rect.height,
             };
@@ -12306,27 +12330,206 @@ def _css_alpha(color: str) -> float:
     return float(alpha)
 
 
-def _c5_indicator_visibility(page: Any, context: Any) -> dict[str, Any]:
-    """Measure whether the one indicator really paints before the label.
-
-    Two independent proofs are combined: the computed properties a visibly
-    painted in-flow cue must keep, and a pixel comparison of the summary with
-    and without the pseudo-element's content. Removing that content must also
-    move the label rightwards; a cue painted after the label, floating away
-    from it or occupying no advance keeps the label in place, so it fails.
-    """
-    summary = page.locator("#c5-data > summary")
-    before = _c5_indicator_evidence(page)
-    painted = summary.screenshot()
-    style = page.add_style_tag(content="#c5-data > summary::before { content: none !important; }")
+def _c5_transform_matrix(value: str) -> list[float] | None:
+    """Return the six components of a computed `matrix()` transform, if any."""
+    match = re.fullmatch(r"matrix\(([^)]*)\)", value.strip())
+    if match is None:
+        return None
     try:
-        without = _c5_indicator_evidence(page)
-        unpainted = summary.screenshot()
+        return [float(part) for part in match.group(1).split(",")]
+    except ValueError:
+        return None
+
+
+def _c5_mutation_holds(evidence: dict[str, Any], effect: str) -> bool:
+    """Return whether one injected paint/position mutation really took effect.
+
+    The negative controls are only evidence of the oracle when the injected
+    style actually reached the live pseudo element; otherwise a rejected
+    control could be a no-op stylesheet.
+    """
+    matrix = _c5_transform_matrix(evidence["beforeTransform"])
+    if effect == "scaled to nothing":
+        return (
+            matrix is not None and len(matrix) == 6 and max(abs(matrix[0]), abs(matrix[3])) <= 0.01
+        )
+    if effect == "translated above the summary":
+        return matrix is not None and len(matrix) == 6 and matrix[5] <= -1000
+    if effect == "collapsed to zero width":
+        return float(evidence["beforeWidth"].removesuffix("px") or 0) == 0
+    if effect == "translated right of the label":
+        return matrix is not None and len(matrix) == 6 and matrix[4] >= 399
+    raise AssertionError(f"unknown mutation effect {effect!r}")
+
+
+#: Channel difference above which two captured pixels count as different paint.
+C5_PAINT_DELTA = 24
+#: Device pixels the cue must paint inside the band before its label.
+C5_PAINT_MIN_PIXELS = 4
+#: CSS px of room a cue needs between the summary content edge and its label.
+C5_PAINT_MIN_BAND = 2.0
+
+
+def _c5_painted_pixels(
+    page: Any,
+    painted: bytes,
+    unpainted: bytes,
+    viewport_width: float,
+    regions: Sequence[dict[str, float]],
+) -> dict[str, Any]:
+    """Count changed pixels per region of two screenshots, in CSS coordinates.
+
+    The screenshots are decoded in the page against an offscreen canvas, so the
+    comparison needs no image library. Each region is a box in viewport CSS
+    pixels; the returned count and the bounding box of the changed pixels are
+    expressed in the same coordinate space as the measured label, so paint can
+    be located relative to the label without assuming where it was drawn.
+    """
+
+    def data_url(blob: bytes) -> str:
+        return "data:image/png;base64," + base64.b64encode(blob).decode("ascii")
+
+    return page.evaluate(
+        """async (payload) => {
+            const load = (src) => new Promise((resolve, reject) => {
+                const image = new Image();
+                image.onload = () => resolve(image);
+                image.onerror = () => reject(
+                    new Error('the C5 paint probe could not decode a capture')
+                );
+                image.src = src;
+            });
+            const [painted, unpainted] = await Promise.all([
+                load(payload.painted),
+                load(payload.unpainted),
+            ]);
+            if (painted.width !== unpainted.width || painted.height !== unpainted.height) {
+                return {error: 'the two captures differ in size'};
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = painted.width;
+            canvas.height = painted.height;
+            const context = canvas.getContext('2d', {willReadFrequently: true});
+            context.drawImage(painted, 0, 0);
+            const first = context.getImageData(0, 0, canvas.width, canvas.height);
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            context.drawImage(unpainted, 0, 0);
+            const second = context.getImageData(0, 0, canvas.width, canvas.height);
+            const scale = painted.width / payload.width;
+            const regions = payload.regions.map((region) => {
+                const left = Math.max(0, Math.floor(region.left * scale));
+                const top = Math.max(0, Math.floor(region.top * scale));
+                const right = Math.min(canvas.width, Math.ceil(region.right * scale));
+                const bottom = Math.min(canvas.height, Math.ceil(region.bottom * scale));
+                let count = 0;
+                let minX = null;
+                let minY = null;
+                let maxX = null;
+                let maxY = null;
+                for (let y = top; y < bottom; y += 1) {
+                    for (let x = left; x < right; x += 1) {
+                        const index = (y * canvas.width + x) * 4;
+                        const delta = Math.max(
+                            Math.abs(first.data[index] - second.data[index]),
+                            Math.abs(first.data[index + 1] - second.data[index + 1]),
+                            Math.abs(first.data[index + 2] - second.data[index + 2]),
+                            Math.abs(first.data[index + 3] - second.data[index + 3]),
+                        );
+                        if (delta <= payload.delta) continue;
+                        count += 1;
+                        minX = minX === null ? x : Math.min(minX, x);
+                        maxX = maxX === null ? x : Math.max(maxX, x);
+                        minY = minY === null ? y : Math.min(minY, y);
+                        maxY = maxY === null ? y : Math.max(maxY, y);
+                    }
+                }
+                return {
+                    count,
+                    box: minX === null
+                        ? null
+                        : {
+                            left: minX / scale,
+                            top: minY / scale,
+                            right: (maxX + 1) / scale,
+                            bottom: (maxY + 1) / scale,
+                        },
+                };
+            });
+            return {regions};
+        }""",
+        {
+            "painted": data_url(painted),
+            "unpainted": data_url(unpainted),
+            "width": viewport_width,
+            "delta": C5_PAINT_DELTA,
+            "regions": list(regions),
+        },
+    )
+
+
+def _c5_scroll_summary_into_view(page: Any) -> None:
+    """Centre the summary in the viewport so no sticky bar covers its pixels."""
+    page.evaluate(
+        """() => document.querySelector('#c5-data > summary')
+            .scrollIntoView({block: 'center', inline: 'nearest'})"""
+    )
+    page.wait_for_function(
+        """() => {
+            const rect = document.querySelector('#c5-data > summary').getBoundingClientRect();
+            return rect.top >= 8 && rect.bottom <= window.innerHeight - 4
+                && rect.left >= 0 && rect.right <= window.innerWidth;
+        }"""
+    )
+
+
+def _c5_indicator_visibility(page: Any, context: Any) -> dict[str, Any]:
+    """Measure whether the one cue really paints, before the label, as pixels.
+
+    The cue is isolated from label movement instead of inferred from it: the
+    summary is centred, one capture is taken, and then *only* the pseudo
+    element's paint is suppressed with `color: transparent`, which keeps the
+    layout identical. The two captures must keep the same measured label box,
+    scroll offsets, viewport size, device-pixel ratio and visual scale, so any
+    difference inside the band from the summary's content edge to the label is
+    the cue's own paint, and the band bounds prove that paint precedes the
+    label. Any changed pixels to the right of the label are reported as
+    misplaced paint, so a cue that merely stopped painting is distinguished
+    from one that moved after its label.
+    """
+    _c5_scroll_summary_into_view(page)
+    before = _c5_indicator_evidence(page)
+    painted = page.screenshot(animations="disabled")
+    style = page.add_style_tag(
+        content="#c5-data > summary::before { color: transparent !important; }"
+    )
+    try:
+        suppressed = _c5_indicator_evidence(page)
+        unpainted = page.screenshot(animations="disabled")
     finally:
         style.evaluate("(node) => node.remove()")
     restored = _c5_indicator_evidence(page)
     assert restored["beforeContent"] == before["beforeContent"], context
-    assert restored["labelLeft"] == before["labelLeft"], context
+    assert restored["labelBox"] == before["labelBox"], context
+
+    # Paint suppression may remove pixels; it may never reflow, rescale or
+    # scroll the page, otherwise the captures could not isolate the cue.
+    for field in (
+        "labelBox",
+        "summaryBox",
+        "contentLeft",
+        "scrollX",
+        "scrollY",
+        "innerWidth",
+        "innerHeight",
+        "devicePixelRatio",
+        "visualScale",
+    ):
+        assert suppressed[field] == before[field], (
+            context,
+            f"paint suppression changed {field}",
+            before[field],
+            suppressed[field],
+        )
 
     problems: list[str] = []
     content = before["beforeContent"]
@@ -12344,20 +12547,61 @@ def _c5_indicator_visibility(page: Any, context: Any) -> dict[str, Any]:
         problems.append("zero font size")
     if before["beforeClipPath"] not in ("none", ""):
         problems.append(f"clipped by {before['beforeClipPath']}")
-    if painted == unpainted:
-        problems.append("the cue paints no pixels on the summary")
-    advance = None
-    if before["labelLeft"] is not None and without["labelLeft"] is not None:
-        advance = before["labelLeft"] - without["labelLeft"]
-    if advance is None or advance <= 0.5:
-        problems.append(f"the cue does not precede the label (advance {advance})")
-    if before["labelLeft"] is None or before["labelLeft"] <= before["contentLeft"] + 0.5:
-        problems.append("the label does not start after the summary content edge")
+
+    label = before["labelBox"]
+    band_left = max(before["contentLeft"], before["summaryBox"]["left"], 0.0)
+    band_top = max(before["summaryBox"]["top"], 0.0)
+    band_bottom = min(before["summaryBox"]["bottom"], before["innerHeight"])
+    cue: dict[str, Any] = {"count": 0, "box": None}
+    elsewhere: dict[str, Any] = {"count": 0, "box": None}
+    band: dict[str, float] | None = None
+    if label is None:
+        problems.append("the cue has no measured label to precede")
+    else:
+        band = {
+            "left": band_left,
+            "top": band_top,
+            "right": label["left"],
+            "bottom": band_bottom,
+        }
+        after_label = {
+            "left": label["left"],
+            "top": band_top,
+            "right": min(before["summaryBox"]["right"], before["innerWidth"]),
+            "bottom": band_bottom,
+        }
+        diff = _c5_painted_pixels(
+            page, painted, unpainted, before["innerWidth"], (band, after_label)
+        )
+        if "error" in diff:
+            raise AssertionError((context, diff["error"]))
+        cue, elsewhere = diff["regions"]
+        if band["right"] - band["left"] < C5_PAINT_MIN_BAND:
+            problems.append(
+                "no room between the summary content edge and the label for the cue "
+                f"({band['right'] - band['left']:.2f} CSS px)"
+            )
+        if cue["count"] < C5_PAINT_MIN_PIXELS:
+            if elsewhere["count"] >= C5_PAINT_MIN_PIXELS:
+                problems.append(
+                    "the cue's paint is not before the label: "
+                    f"{elsewhere['count']} changed pixels right of it"
+                )
+            else:
+                problems.append("the cue paints no pixels before the label")
+        elif cue["box"] is not None and cue["box"]["right"] > label["left"] + 1:
+            problems.append("the cue's painted pixels reach past the label")
+        if label["left"] <= before["contentLeft"] + 0.5:
+            problems.append("the label does not start after the summary content edge")
+
     return {
         "problems": problems,
-        "advance": advance,
-        "painted": painted != unpainted,
-        "paint_bytes": (len(painted), len(unpainted)),
+        "cue_pixels": cue["count"],
+        "cue_box": cue["box"],
+        "other_pixels": elsewhere["count"],
+        "other_box": elsewhere["box"],
+        "band": band,
+        "label": label,
         "open": before["open"],
     }
 
@@ -12765,36 +13009,75 @@ def test_c5_sparse_summary_has_one_indicator_on_every_profile(
                 _assert_one_c5_indicator(page, (*context, "reclosed-touch"), arrow="▸")
 
             # Isolated, uncommitted negative controls: each failure class the
-            # reviewer named must be rejected, not only a duplicate indicator.
-            for failure, css, reason in (
+            # reviewer named must be rejected for its own reason, not only via
+            # a duplicate indicator or an unrelated guard. The four paint and
+            # position mutations of the review replay are confirmed to have
+            # taken effect before the rejection is asserted.
+            for failure, css, reason, effect in (
                 (
                     "hidden",
                     "#c5-data > summary::before { display: none !important; }",
                     "display: none",
+                    None,
                 ),
                 (
                     "clipped",
                     "#c5-data > summary::before { clip-path: inset(50%) !important; }",
                     "clipped",
+                    None,
                 ),
                 (
                     "transparent",
                     "#c5-data > summary::before { color: transparent !important; }",
                     "transparent colour",
+                    None,
                 ),
                 (
                     "zero-size",
                     "#c5-data > summary::before { font-size: 0 !important; }",
                     "zero font size",
+                    None,
                 ),
                 (
                     "misplaced",
                     "#c5-data > summary::before { order: 1 !important; }",
-                    "precede the label",
+                    "before the label",
+                    None,
+                ),
+                (
+                    "scaled-away",
+                    "#c5-data > summary::before { transform: scale(0) !important; }",
+                    "paints no pixels before the label",
+                    "scaled to nothing",
+                ),
+                (
+                    "translated-off-box",
+                    "#c5-data > summary::before { transform: translateY(-10000px) !important; }",
+                    "paints no pixels before the label",
+                    "translated above the summary",
+                ),
+                (
+                    "collapsed",
+                    "#c5-data > summary::before { flex: 0 0 0 !important;"
+                    " width: 0 !important; overflow: hidden !important; }",
+                    "paints no pixels before the label",
+                    "collapsed to zero width",
+                ),
+                (
+                    "painted-after",
+                    "#c5-data > summary::before { transform: translateX(400px) !important; }",
+                    "before the label",
+                    "translated right of the label",
                 ),
             ):
                 style = page.add_style_tag(content=css)
                 try:
+                    if effect is not None:
+                        assert _c5_mutation_holds(_c5_indicator_evidence(page), effect), (
+                            (*context, failure),
+                            effect,
+                            _c5_indicator_evidence(page),
+                        )
                     _assert_c5_indicator_rejected(
                         page, (*context, failure), arrow="▸", reason=reason
                     )
