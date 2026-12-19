@@ -41,36 +41,62 @@ In `clinical_trials.csv`, 3281 rows have a value in
 
 Each headline figure follows one rule. The rules are stated here so that our numbers can be
 reproduced from the pinned files, and so that they can be told apart from the figures
-published about this dataset (next section).
+published about this dataset (next section). Every count is version-labeled documentation of
+the pinned release, not the output of an on-request dataset load.
 
 | Figure | Count | Rule |
 |---|---|---|
-| Rows | 3334 | data rows in `clinical_trials.csv`. |
-| Rows with a measured value | 3281 | of those, rows with a non-blank `Number of Patients analyzed for ADA`. |
+| Rows | 3,334 | data rows in `clinical_trials.csv`. One clinical source row is not one paper datapoint and not one person. |
+| Rows with a measured value | 3,281 | of those, rows with a non-blank `Number of Patients analyzed for ADA`. |
 | Trials | 726 | distinct non-blank `Trial ID`. No row has a blank one, and `External Source Identifier` yields the same 726. |
-| Active substances (INN) | 111 | distinct non-blank `Molecule Assessed for ADA INN Name`. |
+| Active substances (INN) | 111 | distinct non-blank `Molecule Assessed for ADA INN Name` in the clinical table. |
 | Assessed therapeutics | 139 | distinct non-blank `Therapeutic Assessed for ADA ID` in `clinical_trials.csv`. |
 | Therapeutics in the catalog | 218 | rows in `therapeutics.csv`. 139 of them carry at least one clinical row; **79 carry none**. The catalog is larger than the evidence. |
-| Cohorts | 1974 | distinct (`Trial ID`, arm ID, ADA target), the cohort key used by the application. 1791 of them are `Therapeutic Exposed`. |
-| Published exposed cohorts | 1788 | distinct `cohort_group_id` in `aggregated_ada_values.csv` restricted to `Therapeutic Exposed` rows. This is the publication's definition, see below. |
-| Exposure split | 2705 / 629 | `Therapeutic Exposed` / naive. The naive rows carry two spellings, `Therapeutic Naive` (628) and `Therapeutic Naïve` (1); the spelling comes from the dataset and is not corrected. |
+| Explorer cohort keys | 1,974 / 1,791 | distinct (`Trial ID`, `Trial Arm Identifier`, `Immunogenicity testing`) recorded across every row of `aggregated_ada_values.csv`, unfiltered and restricted to `Therapeutic Exposed`. These are key counts, not tested denominators, selected Overview cohorts or the paper's cohort definition. Three exposed rows are not valid runtime identities (two record a trial ID that disagrees with their clinical row, one has no ADA target), so the application's non-null runtime identity keys are 1,973 unfiltered and 1,788 exposed. |
+| Published exposed cohorts | 1,788 | distinct `cohort_group_id` in `aggregated_ada_values.csv` restricted to `Therapeutic Exposed` rows. This is the publication's definition, see below. |
+| Exposure split | 2,705 / 629 | `Therapeutic Exposed` / naive. The naive rows carry two spellings, `Therapeutic Naive` (628) and `Therapeutic Naïve` (1); the spelling comes from the dataset and is not corrected. |
+
+The exposure split is not a partition of the 3,281 rows with a measured value. Missing
+denominators, exposure filtering and missing cohort keys are separate eligibility
+considerations.
+
+## Source percentage discrepancies
+
+Of the 3,334 source rows, **74** exposed rows differ from the unrounded positive/tested source
+percentage by more than 0.5 and at most 2 percentage points, and **67** by more than 2
+percentage points, before timepoint selection and without user filters. The recount covers
+every exposed source row, including rows without a cohort key. These are row counts,
+not cohort counts, and the total table size is not the denominator for a discrepancy rate.
+
+A row is comparable only with valid typed counts (`n > 0`, `0 <= x <= n`) and a finite parsed
+source percentage `s` in `[0, 100]` from the existing pinned source-percentage parser. That
+parser keeps its trimmed, unsigned decimal grammar: digits with an optional fractional part,
+or a leading decimal point followed by digits, with no exponent and no percent sign. As in
+the deployed C6 panel, the exact decimal and `100 * x/n` are converted to rational numbers
+and `abs(s - 100 * x/n)` is compared in percentage points, without binary floating-point or a
+rounded intermediate. Missing or invalid values do not flag, exactly 0.5 does not flag, and
+exactly 2 belongs to the lower band; display or wire rounding does not set membership. These
+flags are diagnostics, not exclusions.
 
 ## Published figures versus this release
 
 The abstract of the accompanying publication states: "The IDC DS V1 contains **4,146
 ADA-related datapoints** spanning **1,788 cohorts**, **727 clinical trials**, and **218
-therapeutics**." Three of those four figures can be checked against the pinned files, and one
-cannot. We report ours as counted and do not adjust them.
+therapeutics**." We report our own counts and do not adjust them.
 
 | Published | This release at commit `f5a3812` |
 |---|---|
-| 1,788 cohorts | **Reproduced exactly** as distinct `cohort_group_id` among `Therapeutic Exposed` rows. Counting all exposure statuses gives 2319; our own cohort key gives 1791 exposed and 1974 in total. |
+| 1,788 cohorts | **Reproduced exactly** as distinct `cohort_group_id` among `Therapeutic Exposed` rows. Counting all exposure statuses gives 2319. |
 | 218 therapeutics | **Matches**, but it is the catalog: only 139 of the 218 have a clinical row. |
 | 727 clinical trials | **One more than the release holds.** `clinical_trials.csv` has 726 distinct `Trial ID` values and no blank ones. |
-| 4,146 ADA-related datapoints | **Not reproducible.** The clinical table has 3334 rows. No combination of two or three non-blank column counts across its 43 columns sums to 4146; the closest plausible composite is ADA frequencies (3295) plus nADA frequencies (621) = 3916. The figure most likely refers to a superset or an earlier cut of the data. |
+| 4,146 ADA-related datapoints | **reported by the paper; not reconstructed from this data release.** The clinical table has 3,334 rows; we do not assert a derivation for the published figure. |
 
-Checked on 2026-12-09 against the three CSV files downloaded from the pinned commit, with all
-SHA-256 digests matching the trusted values in `scripts/fetch_data.py`.
+Checked on 2026-12-18 against the three CSV files from the pinned commit, with all SHA-256
+digests matching the trusted values in `src/ida/idc_manifest.py`:
+
+- `clinical_trials.csv`: `5b6433c2378cf1e3787253eea4b24eed7eccb2aaf5e932d69516258ad87d4c3f`
+- `aggregated_ada_values.csv`: `ff8cf45392beffebad5d4b7670285ae6c72abee917a7e478d6d325b0f55a4390`
+- `therapeutics.csv`: `6641dc2fa89fa4cebe6453658351d7a3e222f26e292a826a19e4b87741ded5d7`
 
 ## Important domain notes
 - `Frequency of ADA+ patients` is a **percentage** from 0 to 100 (median 2.36; mean 11.66).

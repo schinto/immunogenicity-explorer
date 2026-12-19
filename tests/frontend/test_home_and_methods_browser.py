@@ -12,15 +12,23 @@ origin.
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
 import pytest
 from conftest import is_exact_loopback, phone_context, unavailable_page
+
+import ida.api_v2 as api_v2
+import ida.data_v2 as data_v2
+from ida.idc_manifest import V2_RUNTIME_FILES
 
 pytestmark = pytest.mark.browser
 
@@ -1414,3 +1422,476 @@ def test_home_and_methods_document_heights_through_footer_are_recorded(
         recorded[path] = state["height"]
         print(f"RECORD height {profile} {scheme} {path} = {state['height']}")
     assert set(recorded) == {"/", "/about/methods"}
+
+
+# --- AC5: Methods recount, C6 link and responsive evidence -------------------
+
+#: The pinned project-notes destination reused from Home `[3]`.
+METHODS_NOTES_URL = (
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md"
+)
+
+#: The verified counts every profile must expose as text.
+METHODS_COUNTS = (
+    "3,334",
+    "3,281",
+    "2,705",
+    "629",
+    "726",
+    "139",
+    "79",
+    "111",
+    "1,974",
+    "1,791",
+    "74",
+    "67",
+)
+
+METHODS_SECTIONS = (
+    "#methods-selection",
+    "#methods-xn",
+    "#methods-terms",
+    "#methods-limits",
+    "#methods-counts",
+    "#methods-validation",
+    "#methods-discrepancies",
+    "#methods-eligibility",
+    "#methods-references",
+)
+
+BRANCHES_SCRIPT = """() => [...document.querySelectorAll('.eligibility-branches > li')]
+    .map((item) => {
+        const box = item.getBoundingClientRect();
+        return {left: box.left, right: box.right, top: box.top, bottom: box.bottom};
+    })"""
+
+EVIDENCE_LINKS_SCRIPT = """() => [...document.querySelectorAll('.methods-evidence-link')]
+    .map((link) => {
+        const box = link.getBoundingClientRect();
+        return {
+            href: link.getAttribute('href'),
+            width: box.width,
+            height: box.height,
+            left: box.left,
+            right: box.right,
+        };
+    })"""
+
+
+def _clinical_row(**overrides: str) -> dict[str, str]:
+    """Build one controlled clinical record for the pinned-source fixture."""
+    values = dict.fromkeys(data_v2.CLINICAL_FIELDS, "")
+    values.update(
+        {
+            "Trial ID": "CT9001",
+            "IDC Row identifier": "CT9001_A1_001",
+            "Immunogenicity testing": "Anti-Alpha Antibodies",
+            "Molecule Assessed for ADA INN Name": "Alpha",
+            "Therapeutic Assessed for ADA ID": "T1",
+            "Therapeutic Exposure Status": "Therapeutic Exposed",
+            "Disease Indication Category": "Disease A",
+            "Therapeutic Route of Administration": "Subcutaneous",
+            "Randomized or Not Randomized": "Yes",
+            "Trial Start Date": "2001-05-01",
+            "Number of Patients analyzed for ADA": "20",
+            "Number of ADA+ patients": "10",
+            "Frequency of ADA+ patients": "50",
+            "ADA detection assay used": "Assay A",
+        }
+    )
+    values.update(overrides)
+    return values
+
+
+def _csv_bytes(fields: Sequence[str], records: list[dict[str, str]]) -> bytes:
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(fields)
+    writer.writerows([[record[field] for field in fields] for record in records])
+    return buffer.getvalue().encode("utf-8")
+
+
+def _write_c6_dataset(directory: Path) -> None:
+    """Write the four verified files with rows that fill the C6 diagnostics."""
+    directory.mkdir(parents=True, exist_ok=True)
+    clinical = [
+        _clinical_row(),
+        _clinical_row(
+            **{
+                "IDC Row identifier": "CT9001_A2_001",
+                "Number of Patients analyzed for ADA": "8",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "12",
+            }
+        ),
+        _clinical_row(
+            **{
+                "Trial ID": "CT9002",
+                "IDC Row identifier": "CT9002_A1_001",
+                "Number of Patients analyzed for ADA": "6",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "20",
+            }
+        ),
+        _clinical_row(
+            **{
+                "Trial ID": "CT9003",
+                "IDC Row identifier": "CT9003_A1_001",
+                "Molecule Assessed for ADA INN Name": "Beta",
+                "Therapeutic Assessed for ADA ID": "T2",
+                "Therapeutic Exposure Status": "Therapeutic Naive",
+                "Number of Patients analyzed for ADA": "10",
+                "Number of ADA+ patients": "1",
+                "Frequency of ADA+ patients": "10",
+            }
+        ),
+        _clinical_row(
+            **{
+                "Trial ID": "CT9004",
+                "IDC Row identifier": "CT9004_A1_001",
+                "Number of Patients analyzed for ADA": "",
+                "Number of ADA+ patients": "",
+                "Frequency of ADA+ patients": "95",
+            }
+        ),
+    ]
+    therapeutics = [
+        {
+            **dict.fromkeys(data_v2.THERAPEUTIC_FIELDS, ""),
+            "Therapeutic ID": "T1",
+            "Protein Modality": "Protein",
+            "Species": "Human",
+        },
+        {
+            **dict.fromkeys(data_v2.THERAPEUTIC_FIELDS, ""),
+            "Therapeutic ID": "T2",
+            "Protein Modality": "Protein",
+            "Species": "Human",
+        },
+    ]
+    controlled = [
+        {
+            "Table": "clinical_trials",
+            "Column Header": "Disease Indication Category",
+            "Allowed Value": "Disease A",
+            "Value Order": "1",
+        },
+        {
+            "Table": "therapeutics",
+            "Column Header": "Species",
+            "Allowed Value": "Human",
+            "Value Order": "1",
+        },
+    ]
+    variables = [
+        {"Table": "clinical_trials", "Column Header": "Trial ID", "Explanation": "Trial."},
+        {"Table": "therapeutics", "Column Header": "Therapeutic ID", "Explanation": "Product."},
+    ]
+    (directory / "clinical_trials.csv").write_bytes(_csv_bytes(data_v2.CLINICAL_FIELDS, clinical))
+    (directory / "therapeutics.csv").write_bytes(
+        _csv_bytes(data_v2.THERAPEUTIC_FIELDS, therapeutics)
+    )
+    (directory / "controlled_language.csv").write_bytes(
+        _csv_bytes(["Table", "Column Header", "Allowed Value", "Value Order"], controlled)
+    )
+    (directory / "variables_explained.csv").write_bytes(
+        _csv_bytes(["Table", "Column Header", "Explanation"], variables)
+    )
+
+
+@pytest.fixture
+def c6_dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Serve a controlled pinned source so the real C6 panel can render."""
+    directory = tmp_path / "methods-c6-data"
+    _write_c6_dataset(directory)
+    digests = {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        for name in V2_RUNTIME_FILES
+    }
+    original_files = data_v2.FILES
+    data_v2.FILES = {**original_files, **digests}
+    monkeypatch.setenv("IDA_DATA_DIR", str(directory))
+    api_v2.reset_v2_cache()
+    try:
+        yield directory
+    finally:
+        data_v2.FILES = original_files
+        api_v2.reset_v2_cache()
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_documents_the_recount_without_script(
+    browser: object,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    scheme: str,
+) -> None:
+    """AC5: Methods is complete HTML without JavaScript in both themes."""
+    page = open_page(
+        browser,
+        java_script_enabled=False,
+        color_scheme=scheme,
+        viewport={"width": 1440, "height": 900},
+    )
+    response = page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    assert response is not None and response.status == 200
+    assert page.locator("h1").inner_text().strip() == "Methods"
+    assert page.locator("script").count() == 0
+    assert page.locator("#unavailable").count() == 0
+    for selector in METHODS_SECTIONS:
+        assert page.locator(selector).count() == 1, selector
+
+    prose = " ".join(page.locator("main").inner_text().split())
+    for token in METHODS_COUNTS:
+        assert token in prose, token
+    assert "reported by the paper; not reconstructed from this data release" in prose
+
+    links = page.eval_on_selector_all(".methods-evidence-link", EVIDENCE_LINKS_SCRIPT)
+    assert [link["href"] for link in links] == [
+        METHODS_NOTES_URL,
+        METHODS_NOTES_URL,
+        "/overview#panel-c6",
+    ]
+    assert_exact_navigation(page, "Methods no script", "Methods")
+
+    # Where space permits the two eligibility branches sit side by side.
+    branches = page.eval_on_selector_all(".eligibility-branches > li", BRANCHES_SCRIPT)
+    assert len(branches) == 2
+    assert abs(branches[0]["top"] - branches[1]["top"]) <= 2, branches
+    assert branches[0]["right"] <= branches[1]["left"] + 1, branches
+    state = page.evaluate(
+        """() => ({
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+        })"""
+    )
+    assert state["scrollWidth"] <= state["clientWidth"] + 1
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_phone_targets_are_usable_and_branches_stack(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7/AC7a: 390 px targets reach 44 px, the branches stack and nothing clips."""
+    page = open_page(
+        _engine(request, profile),
+        **phone_context(playwright_session, profile, scheme),
+    )
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    state = page.evaluate(
+        """() => ({
+            viewportWidth: window.innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+        })"""
+    )
+    assert state["scrollWidth"] <= state["clientWidth"] + 1
+
+    links = page.eval_on_selector_all(".methods-evidence-link", EVIDENCE_LINKS_SCRIPT)
+    assert len(links) == 3
+    for link in links:
+        assert link["height"] >= 44, link
+        assert link["width"] >= 44, link
+        assert link["left"] >= 0 and link["right"] <= state["viewportWidth"] + 1, link
+
+    branches = page.eval_on_selector_all(".eligibility-branches > li", BRANCHES_SCRIPT)
+    assert len(branches) == 2
+    assert branches[1]["top"] >= branches[0]["bottom"] - 1, branches
+
+    # The figure information is real text, not a CSS-only label.
+    assert page.evaluate(
+        """() => [...document.querySelectorAll('.eligibility-branches li')]
+            .every((item) => item.innerText.trim().length > 0)"""
+    )
+    assert page.evaluate(
+        """() => {
+            const item = document.querySelector('.eligibility-branches li');
+            const style = getComputedStyle(item, '::before');
+            return style.content === 'none' || style.content === 'normal';
+        }"""
+    )
+
+    # Keyboard traversal reaches the C6 link with a visible focus ring.
+    focused: dict[str, Any] | None = None
+    for _ in range(80):
+        page.keyboard.press("Tab")
+        candidate = page.evaluate(
+            """() => {
+                const element = document.activeElement;
+                const style = getComputedStyle(element);
+                return {
+                    href: element.getAttribute('href'),
+                    outlineStyle: style.outlineStyle,
+                    outlineWidth: style.outlineWidth,
+                };
+            }"""
+        )
+        if candidate["href"] == "/overview#panel-c6":
+            focused = candidate
+            break
+    assert focused is not None, "keyboard traversal never reached the C6 link"
+    assert focused["outlineStyle"] != "none", focused
+    assert float(focused["outlineWidth"].removesuffix("px")) > 0, focused
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_c6_link_reaches_the_visible_diagnostics_panel(
+    browser: object,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    c6_dataset: Path,
+    scheme: str,
+) -> None:
+    """AC5: the real Methods link activates the real, visible C6 target."""
+    page = open_page(browser, color_scheme=scheme, viewport={"width": 1440, "height": 900})
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    link = page.locator('a[href="/overview#panel-c6"]')
+    assert link.count() == 1
+    link.click()
+
+    page.wait_for_url(f"{live_server}/overview#panel-c6")
+    page.wait_for_selector("#panel-c6", state="attached")
+    page.wait_for_function(
+        """() => {
+            const panel = document.querySelector('#panel-c6');
+            if (!panel) return false;
+            const box = panel.getBoundingClientRect();
+            return box.height > 0 && box.top < window.innerHeight;
+        }"""
+    )
+    assert page.locator("#panel-c6").is_visible()
+    assert page.locator("#panel-c6-title").count() == 1
+    assert page.evaluate("() => location.hash") == "#panel-c6"
+    assert_exact_navigation(page, "Overview from Methods", "Overview")
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+# --- Review round 1: real citation target and the phone C6 journey -----------
+
+_COUNTS_TARGET_SCRIPT = """(element) => {
+    element.scrollIntoView({block: 'center'});
+    const rect = element.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const offsets = [
+        ['center', 0, 0],
+        ['left', -21, 0],
+        ['right', 21, 0],
+        ['above', 0, -21],
+        ['below', 0, 21],
+    ];
+    const points = {};
+    for (const [name, dx, dy] of offsets) {
+        const x = cx + dx;
+        const y = cy + dy;
+        points[name] = {x, y, hits: document.elementFromPoint(x, y) === element};
+    }
+    const collisions = [...document.querySelectorAll('#methods-counts a')]
+        .filter((anchor) => anchor !== element)
+        .filter((anchor) => {
+            const other = anchor.getBoundingClientRect();
+            return other.left < cx + 22 && other.right > cx - 22
+                && other.top < cy + 22 && other.bottom > cy - 22;
+        })
+        .map((anchor) => anchor.getAttribute('href'));
+    return {
+        width: rect.width,
+        height: rect.height,
+        points,
+        collisions,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_counts_citation_target_hits_and_activates_on_phone(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7: the new [1] paper citation has a real 44 x 44 target on both phones."""
+    page = open_page(
+        _engine(request, profile), **phone_context(playwright_session, profile, scheme)
+    )
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    marker = page.locator('#methods-counts a[href="#ref-1"]')
+    assert marker.count() == 1
+    geometry = marker.evaluate(_COUNTS_TARGET_SCRIPT)
+
+    assert geometry["height"] <= 23, geometry
+    for name, point in geometry["points"].items():
+        assert point["hits"], (profile, scheme, name, point)
+    assert geometry["collisions"] == [], (profile, scheme, geometry["collisions"])
+    assert geometry["scrollWidth"] <= geometry["clientWidth"] + 1, geometry
+
+    # Activate at the left inset, 21 px from the centre, not on the text itself.
+    point = geometry["points"]["left"]
+    page.mouse.click(point["x"], point["y"])
+    page.wait_for_url(f"{live_server}/about/methods#ref-1")
+    assert page.evaluate("() => location.hash") == "#ref-1"
+    assert page.locator("#ref-1").count() == 1
+    assert page.locator("#ref-1").is_visible()
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_methods_c6_link_reaches_the_visible_panel_on_phone_profiles(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    c6_dataset: Path,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC5/AC7: the real Methods-to-C6 journey works on both 390 px engines."""
+    page = open_page(
+        _engine(request, profile), **phone_context(playwright_session, profile, scheme)
+    )
+    page.goto(f"{live_server}/about/methods", wait_until="load")
+
+    link = page.locator('a[href="/overview#panel-c6"]')
+    assert link.count() == 1
+    link.click()
+
+    page.wait_for_url(f"{live_server}/overview#panel-c6")
+    page.wait_for_selector("#panel-c6", state="attached")
+    page.wait_for_function(
+        """() => {
+            const panel = document.querySelector('#panel-c6');
+            if (!panel) return false;
+            const box = panel.getBoundingClientRect();
+            return box.height > 0 && box.top < window.innerHeight;
+        }"""
+    )
+    assert page.locator("#panel-c6").is_visible()
+    assert page.locator("#panel-c6-title").count() == 1
+    assert page.evaluate("() => location.hash") == "#panel-c6"
+    assert_exact_navigation(page, f"Overview from Methods {profile} {scheme}", "Overview")
+    assert loopback_guard.blocked == [], loopback_guard.blocked

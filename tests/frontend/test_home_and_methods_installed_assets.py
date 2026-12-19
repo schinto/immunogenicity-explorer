@@ -265,3 +265,105 @@ def test_home_citation_tails_and_hit_region_are_delivered(unavailable: None) -> 
     assert re.search(r"height:\s*44px", pseudo.group("body"))
     clearance = re.search(r"\.home-mechanism-copy li[^{]*\{[^}]*padding-bottom:\s*12px", css)
     assert clearance is not None, "cited rows must reserve target clearance"
+
+
+# --- AC5: the installed Methods page and its stylesheet ----------------------
+
+METHODS_NOTES_URL = (
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md"
+)
+
+METHODS_COUNTS = [
+    "4,146",
+    "1,788",
+    "727",
+    "218",
+    "3,334",
+    "726",
+    "139",
+    "79",
+    "111",
+    "1,974",
+    "1,791",
+    "2,705",
+    "629",
+    "3,281",
+    "74",
+    "67",
+]
+
+METHODS_SECTION_IDS = [
+    "methods-selection",
+    "methods-xn",
+    "methods-terms",
+    "methods-limits",
+    "methods-counts",
+    "methods-validation",
+    "methods-discrepancies",
+    "methods-eligibility",
+    "methods-references",
+]
+
+
+def test_methods_is_served_from_the_installed_package_without_data(unavailable: None) -> None:
+    """AC5: the installed Methods page carries the recount while data is unavailable."""
+    response = client.get("/about/methods")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0].strip().lower() == "text/html"
+    html = response.text
+    assert "<h1" in html and ">Methods</h1>" in html
+    positions = [html.index(f'id="{section_id}"') for section_id in METHODS_SECTION_IDS]
+    assert positions == sorted(positions)
+    for number in range(1, 10):
+        assert f'id="ref-{number}"' in html
+    prose = " ".join(html.split())
+    for value in METHODS_COUNTS:
+        assert value in prose, value
+    assert "reported by the paper; not reconstructed from this data release" in prose
+    assert 'href="/overview#panel-c6"' in html
+    assert METHODS_NOTES_URL in html
+    assert "<figure" in html and "eligibility-branches" in html
+    assert "Therapeutic Naïve" in html
+    assert CONTEXT_NOTICE in html
+    assert "Source: Immunogenicity Database Collaborative" in html
+    assert "License: CC BY 4.0" in html
+    # The same unavailable dependency does fail the cohort surface.
+    assert client.get("/cohorts").status_code == 503
+
+
+def test_methods_ships_no_script_dashboard_asset_or_table() -> None:
+    """AC5/AC7: Methods loads the shared local stylesheet only."""
+    html = client.get("/about/methods").text
+
+    assert "<script" not in html.lower()
+    assert "/assets/overview/" not in html
+    assert "/assets/therapeutics/" not in html
+    assert 'id="overview-dashboard"' not in html
+    assert "<table" not in html.lower()
+    assert len(re.findall(r"<meta name=\"viewport\" ", html)) == 1
+    assert html.count('<link rel="stylesheet" href="/assets/explorer.css">') == 1
+
+
+def test_methods_styles_are_installed_within_the_css_budget() -> None:
+    """AC5: the Methods scoped rules ship inside the unchanged 24 KiB budget."""
+    response = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"})
+
+    assert response.status_code == 200
+    css = response.text
+    assert ".eligibility-branches{display:flex;flex-wrap:wrap;" in css
+    assert ".eligibility-branches>li{flex:1 1 240px;min-width:0}" in css
+    assert ".methods-evidence-link{display:inline-flex;line-height:44px}" in css
+    assert len(response.content) <= 24_576
+
+
+def test_methods_counts_citation_ships_a_bounded_hit_target() -> None:
+    """AC7: the new [1] citation reserves a content box for its 44 px target."""
+    response = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"})
+
+    assert response.status_code == 200
+    css = response.text
+    assert ".methods-cc{min-width:44px}" in css
+    assert len(response.content) <= 24_576
