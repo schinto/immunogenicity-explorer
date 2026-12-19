@@ -3580,7 +3580,7 @@ def test_c5_median_segments_only_bridge_adjacent_eligible_years(
     overlay = page.locator("svg.chart-overlay")
     assert overlay.get_attribute("data-segments") == "2001–2002"
     assert overlay.locator("line").count() == 1
-    assert "zu wenige Kohorten" in page.locator("#c5-table").inner_text()
+    assert "Too few cohorts" in page.locator("#c5-table").inner_text()
     page.unroute("**/overview/data*")
     page.context.close()
 
@@ -3667,7 +3667,7 @@ def test_c5_renders_the_server_projected_frequency_distribution(
         if year["median_pct"] is None:
             assert cells.nth(1).inner_text().strip() == "Not available"
             if year["year"] != "~missing":
-                assert cells.nth(2).inner_text().strip() == "zu wenige Kohorten"
+                assert cells.nth(2).inner_text().strip() == "Too few cohorts"
         else:
             assert cells.nth(1).inner_text().strip() == f"{year['median_pct']:.2f}%"
             assert cells.nth(2).inner_text().strip() == ""
@@ -11068,7 +11068,7 @@ def test_phone_charts_paint_axis_units_bounds_and_series_keys(
                 assert swatch.is_visible(), (*context,)
                 box = swatch.bounding_box()
                 assert box is not None and box["width"] > 0 and box["height"] > 0, (*context, box)
-            assert "* zu wenige Kohorten" in page.locator("#c5-sparse-note").inner_text()
+            assert "* Too few cohorts" in page.locator("#c5-sparse-note").inner_text()
             assert page.evaluate(
                 "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
             )
@@ -11999,3 +11999,293 @@ def test_failed_summary_cohort_fallback_really_reaches_the_cohorts_surface(
     assert page.locator("#cohorts tbody tr").count() >= 1
     assert page.locator("#cohorts thead th").count() == 7
     page.context.close()
+
+
+# ---------------------------------------------------------------------------
+# Spec 006 R4 / AC6: sparse C5 year copy and the single state indicator
+# ---------------------------------------------------------------------------
+
+#: Controlled C5 years: 10, 9 and 10 eligible cohorts plus an unknown year.
+SPARSE_C5_YEARS = (
+    {"year": "2001", "cohorts": 10, "median_pct": 30.0, "observations": []},
+    {"year": "2002", "cohorts": 9, "median_pct": None, "observations": []},
+    {"year": "2003", "cohorts": 10, "median_pct": 50.0, "observations": []},
+    {"year": "~missing", "cohorts": 4, "median_pct": None, "observations": []},
+)
+
+
+def _install_sparse_c5(route: Any, years: Any) -> None:
+    """Serve one controlled C5 year list without touching the fixture."""
+
+    def mutate(body: dict[str, Any]) -> None:
+        body["panels"]["c5"]["years"] = [dict(year) for year in years]
+
+    _mutated_summary(route, mutate)
+
+
+def _open_sparse_c5(page: Any, overview_server: str) -> None:
+    page.route("**/overview/data*", lambda route: _install_sparse_c5(route, SPARSE_C5_YEARS))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    page.wait_for_selector("#c5-chart svg path", state="attached")
+    # `renderC5Segments` writes the overlay width in the same pass that sets
+    # `data-segments`, so a non-zero width proves the segment pass has run.
+    page.wait_for_function(
+        "() => Number(document.querySelector('svg.chart-overlay')?.getAttribute('width') ?? 0) > 0"
+    )
+
+
+def _c5_indicator_evidence(page: Any) -> dict[str, Any]:
+    """Return every state indicator the outer C5 summary would paint.
+
+    The custom `::before` arrow, any `::after` content and a native disclosure
+    marker all count. A native marker only exists while the summary keeps a
+    disclosure list style and its marker pseudo-element is displayed; the
+    assertion therefore fails when a browser would paint two indicators even
+    where the pixels are hard to sample (WebKit emulation in CI).
+    """
+    return page.evaluate(
+        """() => {
+            const details = document.querySelector('#c5-data');
+            const summary = details.querySelector(':scope > summary');
+            const visible = (content) => Boolean(content)
+                && content !== 'none' && content !== 'normal' && content !== '""';
+            const before = getComputedStyle(summary, '::before');
+            const after = getComputedStyle(summary, '::after');
+            const style = getComputedStyle(summary);
+            const marker = getComputedStyle(summary, '::-webkit-details-marker');
+            const indicators = [];
+            if (before.display !== 'none' && visible(before.content)) indicators.push('before');
+            if (after.display !== 'none' && visible(after.content)) indicators.push('after');
+            const disclosure = style.listStyleType === 'disclosure-closed'
+                || style.listStyleType === 'disclosure-open';
+            if (disclosure && marker.display !== 'none') indicators.push('native');
+            const rect = summary.getBoundingClientRect();
+            return {
+                open: details.open,
+                indicators,
+                beforeContent: before.content,
+                beforeDisplay: before.display,
+                listStyleType: style.listStyleType,
+                markerDisplay: marker.display,
+                name: summary.textContent.trim(),
+                ariaLabel: summary.getAttribute('aria-label'),
+                focused: document.activeElement === summary,
+                focusVisible: summary.matches(':focus-visible'),
+                outlineStyle: style.outlineStyle,
+                width: rect.width,
+                height: rect.height,
+            };
+        }"""
+    )
+
+
+def _assert_one_c5_indicator(page: Any, context: Any, *, arrow: str) -> dict[str, Any]:
+    """Assert exactly one painted indicator before the unchanged label."""
+    evidence = _c5_indicator_evidence(page)
+    assert evidence["indicators"] == ["before"], (context, evidence)
+    assert evidence["beforeContent"] == f'"{arrow}"', (context, evidence)
+    assert evidence["beforeDisplay"] != "none", (context, evidence)
+    assert evidence["listStyleType"] == "none", (context, evidence)
+    assert evidence["markerDisplay"] == "none", (context, evidence)
+    assert evidence["name"] == "View C5 trial start year data", (context, evidence)
+    assert evidence["ariaLabel"] is None, (context, evidence)
+    assert evidence["height"] >= 44, (context, evidence)
+    return evidence
+
+
+def _c5_without_horizontal_overflow(page: Any) -> bool:
+    """Page and C5 table stay inside the viewport without a local scroll box."""
+    return page.evaluate(
+        """() => {
+            if (document.documentElement.scrollWidth > window.innerWidth + 1) return false;
+            let node = document.querySelector('#c5-table');
+            while (node) {
+                if (node.scrollWidth > node.clientWidth + 1
+                    && getComputedStyle(node).overflowX !== 'visible') return false;
+                node = node.parentElement;
+            }
+            return true;
+        }"""
+    )
+
+
+def test_c5_sparse_year_copy_keeps_bars_gap_and_unknown_year(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC6/R4: only the sparse known year says `Too few cohorts`; the gap stays."""
+    page = open_page(chromium_browser)
+    _open_sparse_c5(page, overview_server)
+
+    # The 9-cohort year has no median, so no segment bridges it: the two
+    # eligible years stay disconnected instead of being interpolated.
+    overlay = page.locator("svg.chart-overlay")
+    assert overlay.get_attribute("data-segments") == ""
+    assert overlay.locator("line").count() == 0
+
+    marks = _painted_marks(page, "#c5-chart")
+    bars = [mark for mark in marks if "Z" in mark["d"] and mark["width"] > 10]
+    points = [mark for mark in marks if "A" in mark["d"]]
+    assert len(bars) == 3, marks
+    assert len(points) == 2, marks
+    heights = [round(mark["height"]) for mark in bars]
+    assert heights[0] > heights[1] and heights[2] > heights[1], heights
+    assert abs(heights[0] - heights[2]) <= 1, heights
+    assert [mark["cx"] for mark in bars] == sorted(mark["cx"] for mark in bars)
+    # The median points sit on the eligible years 2001 and 2003, never on the
+    # sparse middle year, and 30% is painted below 50% on the rate axis.
+    assert abs(points[0]["cx"] - bars[0]["cx"]) <= 1, (points, bars)
+    assert abs(points[1]["cx"] - bars[2]["cx"]) <= 1, (points, bars)
+    assert points[0]["cy"] > points[1]["cy"], points
+
+    note = page.locator("#c5-sparse-note")
+    assert note.is_visible()
+    note_text = note.inner_text()
+    assert "* Too few cohorts" in note_text, note_text
+    assert "fewer than 10 cohorts" in note_text, note_text
+    assert "zu wenige Kohorten" not in note_text, note_text
+
+    open_chart_data(page, "c5-data")
+    page.wait_for_selector("#c5-table")
+    rows = page.locator("#c5-table tbody tr")
+    assert rows.count() == len(SPARSE_C5_YEARS)
+    assert [row.get_attribute("data-year") for row in rows.all()] == [
+        year["year"] for year in SPARSE_C5_YEARS
+    ]
+    expected = {
+        "2001": ("10", "30.00%", ""),
+        "2002": ("9", "Not available", "Too few cohorts"),
+        "2003": ("10", "50.00%", ""),
+        "~missing": ("4", "Not available", ""),
+    }
+    for row, year in zip(rows.all(), SPARSE_C5_YEARS, strict=True):
+        cells = row.locator(":scope > td")
+        cohorts, median, label = expected[year["year"]]
+        assert cells.nth(0).inner_text().strip() == cohorts, year
+        assert cells.nth(1).inner_text().strip() == median, year
+        assert cells.nth(2).inner_text().strip() == label, year
+        heading = row.locator("th").inner_text().strip()
+        assert heading == ("Unknown year" if year["year"] == "~missing" else year["year"]), year
+    # The unknown year keeps its separate chart and is not labelled sparse.
+    assert "Unknown year" not in page.locator("#c5-chart").inner_text()
+    unknown_marks = [
+        mark
+        for mark in _painted_marks(page, "#c5-unknown-chart")
+        if "Z" in mark["d"] and mark["width"] > 10
+    ]
+    assert len(unknown_marks) == 1, unknown_marks
+
+    # Existing per-year controls and details stay available and unchanged.
+    actions = page.locator("#c5-table button")
+    assert actions.count() == len(SPARSE_C5_YEARS)
+    labels = [action.get_attribute("aria-label") for action in actions.all()]
+    assert labels == [
+        "Filter trial start year 2001",
+        "Filter trial start year 2002",
+        "Filter trial start year 2003",
+        "Filter trial start year Unknown year",
+    ], labels
+    year_details = page.locator("#c5-year-2002-details")
+    year_details.locator(":scope > summary").click()
+    year_details.locator("#c5-year-2002-status").wait_for(state="visible")
+    assert year_details.get_attribute("open") is not None
+
+    assert "Too few cohorts" in page.locator("#c5-table").inner_text()
+    assert "zu wenige Kohorten" not in page.locator("#overview-content").inner_text()
+    assert _c5_without_horizontal_overflow(page)
+    page.context.close()
+
+
+def test_c5_sparse_label_follows_the_missing_median_not_the_row(
+    chromium_browser: Any, overview_server: str
+) -> None:
+    """AC6: the label tracks the median gap, never a row index or cohort count."""
+    years = (
+        {"year": "2001", "cohorts": 10, "median_pct": None, "observations": []},
+        {"year": "2002", "cohorts": 9, "median_pct": 40.0, "observations": []},
+        {"year": "~missing", "cohorts": 10, "median_pct": None, "observations": []},
+    )
+    page = open_page(chromium_browser)
+    page.route("**/overview/data*", lambda route: _install_sparse_c5(route, years))
+    page.goto(f"{overview_server}/overview", wait_until="load")
+    page.wait_for_selector("#overview-content", state="attached")
+    open_chart_data(page, "c5-data")
+    page.wait_for_selector("#c5-table")
+    rows = page.locator("#c5-table tbody tr")
+    notes = [row.locator(":scope > td").nth(2).inner_text().strip() for row in rows.all()]
+    # A sparse known year with a median keeps no label; the unknown-year record
+    # stays distinct even when its median is absent.
+    assert notes == ["Too few cohorts", "", ""], notes
+    page.context.close()
+
+
+def test_c5_sparse_summary_has_one_indicator_on_every_profile(
+    playwright_instance: Any,
+    chromium_browser: Any,
+    webkit_browser: Any,
+    overview_server: str,
+    loopback_guard: Any,
+) -> None:
+    """AC6/AC7: one indicator, unchanged name, focus, keyboard and touch."""
+    profiles = (
+        ("desktop-chromium", chromium_browser, "desktop"),
+        ("phone-chromium", chromium_browser, "phone"),
+        ("phone-webkit", webkit_browser, "phone"),
+    )
+    for name, engine, kind in profiles:
+        for scheme in ("light", "dark"):
+            if kind == "desktop":
+                page = open_page(engine, scheme=scheme)
+            else:
+                page = phone_page(playwright_instance, engine, name.split("-")[1], scheme=scheme)
+            loopback_guard.install(page.context)
+            context = (name, scheme)
+            _open_sparse_c5(page, overview_server)
+
+            closed = _assert_one_c5_indicator(page, (*context, "closed"), arrow="▸")
+            assert closed["open"] is False, (context, closed)
+
+            if kind == "desktop":
+                # A real keyboard path: Tab until the summary owns focus.
+                page.evaluate("() => document.activeElement?.blur()")
+                focused = False
+                for _ in range(400):
+                    page.keyboard.press("Tab")
+                    if page.evaluate(
+                        "() => document.activeElement === "
+                        "document.querySelector('#c5-data > summary')"
+                    ):
+                        focused = True
+                        break
+                assert focused, (context, "the C5 summary is unreachable by Tab")
+                focused_report = _c5_indicator_evidence(page)
+                assert focused_report["focusVisible"], (context, focused_report)
+                assert focused_report["outlineStyle"] not in ("none", ""), (
+                    context,
+                    focused_report,
+                )
+                page.keyboard.press("Enter")
+                page.wait_for_selector("#c5-table")
+                _assert_one_c5_indicator(page, (*context, "open-keyboard"), arrow="▾")
+                page.keyboard.press("Space")
+                page.wait_for_function("() => document.querySelector('#c5-data').open === false")
+                _assert_one_c5_indicator(page, (*context, "reclosed-keyboard"), arrow="▸")
+
+            # Real touch: tap the inset edge, then the same edge again.
+            touch_edge_activate(page, "#c5-data > summary")
+            page.wait_for_selector("#c5-table")
+            _assert_one_c5_indicator(page, (*context, "open-touch"), arrow="▾")
+            table_text = page.locator("#c5-table").inner_text()
+            assert "Too few cohorts" in table_text, (context, table_text)
+            assert "zu wenige Kohorten" not in table_text, (context, table_text)
+            touch_edge_activate(page, "#c5-data > summary")
+            page.wait_for_function("() => document.querySelector('#c5-data').open === false")
+            _assert_one_c5_indicator(page, (*context, "reclosed-touch"), arrow="▸")
+            assert _c5_without_horizontal_overflow(page), context
+
+            # Isolated negative control: a second indicator must be detected.
+            style = page.add_style_tag(content="#c5-data > summary::after { content: '▸'; }")
+            assert _c5_indicator_evidence(page)["indicators"] == ["before", "after"], context
+            style.evaluate("(node) => node.remove()")
+            _assert_one_c5_indicator(page, (*context, "after-negative-control"), arrow="▸")
+            page.context.close()
