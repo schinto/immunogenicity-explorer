@@ -1370,18 +1370,28 @@ CITATION_NEIGHBOUR_SCRIPT = """(marker) => {
     if (!block) return {error: 'citation has no text block'};
     marker.scrollIntoView({block: 'center'});
     const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-    let previous = null;
+    const preceding = [];
     let node;
     while ((node = walker.nextNode())) {
         if (marker.contains(node)) continue;
         if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
-            previous = node;
+            preceding.push(node);
         }
     }
-    if (!previous) return {error: 'no text before the citation'};
-    let charIndex = previous.textContent.length - 1;
-    while (charIndex >= 0 && /\\s/.test(previous.textContent[charIndex])) charIndex -= 1;
-    if (charIndex < 0) return {error: 'no visible character before the citation'};
+    // Walk the rendered text backwards so a punctuation element of its own
+    // still yields the immediate visible character before the citation.
+    let previous = null;
+    let charIndex = -1;
+    for (let index = preceding.length - 1; index >= 0 && previous === null; index -= 1) {
+        const candidate = preceding[index];
+        let last = candidate.textContent.length - 1;
+        while (last >= 0 && /\\s/.test(candidate.textContent[last])) last -= 1;
+        if (last >= 0) {
+            previous = candidate;
+            charIndex = last;
+        }
+    }
+    if (!previous) return {error: 'no visible character before the citation'};
     const range = document.createRange();
     range.setStart(previous, charIndex);
     range.setEnd(previous, charIndex + 1);
@@ -1451,8 +1461,6 @@ def test_home_citation_targets_leave_preceding_text_selectable(
 CITATION_FOOTPRINT_SCRIPT = """(index) => {
     const marker = [...document.querySelectorAll('a.cite')][index];
     const block = marker.closest('p, li, dd, dt');
-    const tailText = marker.previousSibling;
-    const approvedText = tailText.textContent;
     const hit = (x, y) => {
         const element = document.elementFromPoint(x, y);
         return element === marker || (element !== null && marker.contains(element));
@@ -1551,17 +1559,17 @@ CITATION_FOOTPRINT_SCRIPT = """(index) => {
     marker.scrollIntoView({block: 'center'});
     const approved = measure();
     // The pre-change state is the pre-change copy with the base `.cite`
-    // geometry: dropping the marker's repair hook reverts it to that geometry,
-    // so the comparison does not depend on the repair's own constants.
-    const hook = marker.getAttribute('data-cite-region');
-    marker.removeAttribute('data-cite-region');
-    tailText.textContent = approvedText.replace('.', '');
+    // geometry: dropping the zero-advance period and putting the period after
+    // the marker restores the copy the comparison head served.
+    const period = block.querySelector('.cite-period');
+    const periodParent = period.parentNode;
+    const periodNext = period.nextSibling;
+    period.remove();
     const dot = document.createTextNode('.');
     marker.after(dot);
     const previous = measure();
-    tailText.textContent = approvedText;
     dot.remove();
-    if (hook !== null) marker.setAttribute('data-cite-region', hook);
+    periodParent.insertBefore(period, periodNext);
     return {
         href: marker.getAttribute('href'),
         approved, previous,
@@ -3695,20 +3703,32 @@ INTERPRETING_PERIOD_SCRIPT = r"""() => {
         const r = element.getBoundingClientRect();
         return {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
     };
-    const before = marker ? marker.previousSibling : null;
-    let period = null;
-    if (before && before.nodeType === Node.TEXT_NODE) {
-        const text = before.textContent;
-        let index = text.length - 1;
-        while (index >= 0 && /\s/.test(text[index])) index -= 1;
-        if (index >= 0) {
-            const range = document.createRange();
-            range.setStart(before, index);
-            range.setEnd(before, index + 1);
-            const rect = range.getBoundingClientRect();
-            period = {char: text[index], left: rect.left, right: rect.right,
-                      top: rect.top, bottom: rect.bottom};
+    // The text before the marker is measured as its rendered stream, because
+    // the repair sets the sentence period in its own zero-advance element.
+    const stream = [];
+    if (tail) {
+        const walker = document.createTreeWalker(tail, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (marker && marker.contains(node)) break;
+            const text = node.textContent;
+            for (let offset = 0; offset < text.length; offset += 1) {
+                stream.push({node, offset, char: text[offset]});
+            }
         }
+    }
+    const beforeText = stream.map((item) => item.char).join('');
+    let period = null;
+    let index = stream.length - 1;
+    while (index >= 0 && /\s/.test(stream[index].char)) index -= 1;
+    if (index >= 0) {
+        const item = stream[index];
+        const range = document.createRange();
+        range.setStart(item.node, item.offset);
+        range.setEnd(item.node, item.offset + 1);
+        const rect = range.getBoundingClientRect();
+        period = {char: item.char, left: rect.left, right: rect.right,
+                  top: rect.top, bottom: rect.bottom};
     }
     return {
         paragraphText: paragraph.innerText,
@@ -3718,7 +3738,7 @@ INTERPRETING_PERIOD_SCRIPT = r"""() => {
         markerLabel: marker ? marker.getAttribute('aria-label') : null,
         markerInTail: tail !== null,
         markerIsLastChild: tail ? tail.lastElementChild === marker : null,
-        beforeText: before ? before.textContent : null,
+        beforeText,
         period,
         marker: marker ? box(marker) : null,
     };
