@@ -204,16 +204,32 @@
 .home-specialists a,
 .home-bibliography a { color: var(--home-accent); }
 /* Approved r6 inline reference: small, bold, underlined, with a 44 x 44 hit
-   region painted out of flow so the marker never grows the line box. */
+   region painted out of flow so the marker never grows the line box. The
+   region is pushed to the marker's own left edge, and the anchor's transparent
+   27px right border keeps the region over the empty line tail instead of the
+   sentence's glyphs, so text selection over the preceding word is never
+   intercepted. */
 .cite {
   display: inline;
   position: relative;
+  border-right: 27px solid transparent;
   color: var(--home-accent);
   font-size: 0.81em;
   font-weight: 720;
   line-height: 0;
   text-decoration: underline;
   text-underline-offset: 0.18em;
+}
+/* Re-centre the 44px region on the widened box: half the transparent border
+   (13.5px) minus the region's half width (22px) is -8.5px. */
+.cite::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - 8.5px);
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translateY(-50%);
 }
 .cite:focus-visible {
   outline: 2px solid currentColor;
@@ -581,7 +597,6 @@
 </div>
 </div>
 <p class="home-frequency-example">In the illustrative group, 20 people were studied: 4 tested positive, 12 tested negative and 4 were not tested. Of the 16 tested, 4 were positive, so 4 / 16 = 25%. Untested people are not counted as negative, and this is not an over-study incidence.</p>
-</div>
 <ul>
 <li>Untested is not negative.</li>
 <li>This is not the share who ever tested positive.</li>

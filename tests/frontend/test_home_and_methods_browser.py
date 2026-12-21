@@ -1361,6 +1361,86 @@ def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
         assert state["left"] >= -0.5 and state["right"] <= 390 + 1, (href, state)
 
 
+#: Review round 1 blocker: locate the last visible character of the text that
+#: precedes a citation and prove the 44 x 44 citation target does not sit over
+#: it. Returns the drag points and whether the pointer over that glyph already
+#: resolves to the citation's anchor.
+CITATION_NEIGHBOUR_SCRIPT = """(marker) => {
+    const block = marker.closest('p, li, dd, dt');
+    if (!block) return {error: 'citation has no text block'};
+    marker.scrollIntoView({block: 'center'});
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let previous = null;
+    let node;
+    while ((node = walker.nextNode())) {
+        if (marker.contains(node)) continue;
+        if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
+            previous = node;
+        }
+    }
+    if (!previous) return {error: 'no text before the citation'};
+    let charIndex = previous.textContent.length - 1;
+    while (charIndex >= 0 && /\\s/.test(previous.textContent[charIndex])) charIndex -= 1;
+    if (charIndex < 0) return {error: 'no visible character before the citation'};
+    const range = document.createRange();
+    range.setStart(previous, charIndex);
+    range.setEnd(previous, charIndex + 1);
+    const charRect = range.getBoundingClientRect();
+    const markerRect = marker.getBoundingClientRect();
+    const x = (charRect.left + charRect.right) / 2;
+    const y = (charRect.top + charRect.bottom) / 2;
+    const hit = document.elementFromPoint(x, y);
+    return {
+        href: marker.getAttribute('href'),
+        char: previous.textContent[charIndex],
+        start: {x, y},
+        end: {x: Math.max(2, x - 55), y},
+        hitIsCitation: hit === marker || marker.contains(hit),
+        charRect: {left: charRect.left, right: charRect.right,
+                   top: charRect.top, bottom: charRect.bottom},
+        markerRect: {left: markerRect.left, right: markerRect.right,
+                     top: markerRect.top, bottom: markerRect.bottom},
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_citation_targets_leave_preceding_text_selectable(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: the 44 x 44 citation target never intercepts neighbouring text."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    start_url = page.url
+    markers = page.locator("a.cite")
+    assert markers.count() == 17
+
+    for index in range(markers.count()):
+        state = markers.nth(index).evaluate(CITATION_NEIGHBOUR_SCRIPT)
+        assert "error" not in state, (index, state)
+        assert state["char"] not in " ", state
+        assert not state["hitIsCitation"], (state["href"], state)
+        for point in (state["start"], state["end"]):
+            assert 0 <= point["x"] <= state["viewport"]["width"], (state, point)
+            assert 0 <= point["y"] <= state["viewport"]["height"], (state, point)
+
+        page.mouse.move(state["start"]["x"], state["start"]["y"])
+        page.mouse.down()
+        page.mouse.move(state["end"]["x"], state["end"]["y"], steps=10)
+        page.mouse.up()
+        selection = page.evaluate("() => window.getSelection().toString()")
+        assert selection.strip(), (state["href"], state, selection)
+        assert page.url == start_url, (state["href"], page.url)
+
+
 @pytest.mark.parametrize("profile", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width", [390, 1440])
