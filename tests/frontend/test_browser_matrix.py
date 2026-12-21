@@ -17,6 +17,7 @@ header relations.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -1449,3 +1450,219 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     assert node is not None and node["name"].endswith("(opens in a new tab)")
     assert page.locator(".doi-link .methods-new-tab").count() == 1
     page.context.close()
+
+
+# --- AC20: every external Methods anchor opens in a new tab ------------------
+
+#: The unchanged literal destination of both `Project notes` evidence links.
+METHODS_NOTES_HREF = (
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md"
+)
+
+#: The nine bibliography entries, exact href and visible title, in DOM order.
+METHODS_BIBLIOGRAPHY = (
+    (
+        "https://doi.org/10.3389/fimmu.2026.1816949",
+        "Agnihotri et al. (2026), Immunogenicity Database Collaborative dataset paper",
+    ),
+    (
+        "https://public-pages-files-2025.frontiersin.org/articles/1816949/file/"
+        "Data_Sheet_1.pdf/1816949_data-sheet_1/1",
+        "IDC paper, Data Sheet 1 (dataset design and maximum-frequency convention)",
+    ),
+    (
+        "https://www.fda.gov/media/119788/download",
+        "FDA (2019), Immunogenicity Testing of Therapeutic Protein Products",
+    ),
+    (
+        "https://www.ema.europa.eu/en/documents/scientific-guideline/"
+        "guideline-immunogenicity-assessment-therapeutic-proteins-revision-1_en.pdf",
+        "EMA (2017), Guideline on immunogenicity assessment of therapeutic proteins",
+    ),
+    (
+        "https://www.fda.gov/media/155871/download",
+        "FDA draft labeling guidance (source of the comparison caveat)",
+    ),
+    (
+        "https://doi.org/10.1093/rheumatology/key309",
+        "Leu et al. (2019), golimumab assay re-test",
+    ),
+    (
+        "https://pmc.ncbi.nlm.nih.gov/articles/PMC4906211/",
+        "Song et al. (2016), review of therapeutic antibody immunogenicity",
+    ),
+    (
+        "https://projecteuclid.org/euclid.ss/1009213286",
+        "Brown, Cai and DasGupta (2001), Interval Estimation for a Binomial Proportion",
+    ),
+    (
+        "https://doi.org/10.1208/s12248-015-9857-y",
+        "Wang et al. (2016), review of reported immunogenicity and pharmacokinetic information",
+    ),
+)
+
+#: The shared external footer link, whose destination equals bibliography [1].
+METHODS_FOOTER_HREF = "https://doi.org/10.3389/fimmu.2026.1816949"
+
+#: Every rendered anchor with its external classification and new-tab evidence.
+#: Classification is independent of `target`, so a missing policy cannot hide a
+#: link from the census.
+METHODS_EXTERNAL_ANCHORS_SCRIPT = """() => [...document.querySelectorAll('a[href]')]
+    .map((anchor, index) => {
+        const resolved = new URL(anchor.getAttribute('href'), window.location.href);
+        const external = (resolved.protocol === 'http:' || resolved.protocol === 'https:')
+            && resolved.origin !== window.location.origin;
+        const icon = anchor.querySelector('svg.new-tab-icon');
+        const cue = anchor.querySelector('.methods-new-tab');
+        const iconBox = icon ? icon.getBoundingClientRect() : null;
+        const iconStyle = icon ? getComputedStyle(icon) : null;
+        const cueBox = cue ? cue.getBoundingClientRect() : null;
+        return {
+            index,
+            href: anchor.getAttribute('href'),
+            resolved: resolved.href,
+            external,
+            classes: anchor.className,
+            text: anchor.textContent,
+            target: anchor.getAttribute('target'),
+            rel: anchor.getAttribute('rel'),
+            iconCount: anchor.querySelectorAll('svg.new-tab-icon').length,
+            iconVisible: Boolean(iconBox) && iconBox.width > 0 && iconBox.height > 0
+                && iconStyle.display !== 'none' && iconStyle.visibility !== 'hidden',
+            iconAriaHidden: icon ? icon.getAttribute('aria-hidden') : null,
+            iconFocusable: icon ? icon.getAttribute('focusable') : null,
+            cueCount: anchor.querySelectorAll('.methods-new-tab').length,
+            cueText: cue ? cue.textContent : null,
+            cueWidth: cueBox ? cueBox.width : null,
+            cueHeight: cueBox ? cueBox.height : null,
+        };
+    })
+    .filter((entry) => entry.external)"""
+
+
+def test_ac20_methods_external_anchors_open_in_a_new_tab(
+    phone_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+) -> None:
+    """AC20: every external Methods anchor keeps identity and its new-tab policy."""
+    goto(phone_page, f"{live_server}/about/methods")
+    phone_page.wait_for_selector("#methods-title")
+
+    external = phone_page.eval_on_selector_all("a[href]", METHODS_EXTERNAL_ANCHORS_SCRIPT)
+    for entry in external:
+        entry["text"] = " ".join(entry["text"].split())
+        if entry["cueText"] is not None:
+            entry["cueText"] = " ".join(entry["cueText"].split())
+    expected_destinations = Counter(
+        [
+            METHODS_NOTES_HREF,
+            METHODS_NOTES_HREF,
+            *(href for href, _ in METHODS_BIBLIOGRAPHY),
+            METHODS_FOOTER_HREF,
+        ]
+    )
+    observed_destinations = Counter(entry["resolved"] for entry in external)
+    assert observed_destinations == expected_destinations, (
+        "external anchor census changed",
+        observed_destinations - expected_destinations,
+        expected_destinations - observed_destinations,
+    )
+
+    def identity(entry: dict[str, Any]) -> str:
+        return entry["text"].removesuffix("(opens in a new tab)").strip()
+
+    # Both separately named project notes keep their destination and class.
+    note_labels = (
+        "Project notes: recount and count definitions",
+        "Project notes: clinical interpretation",
+    )
+    note_entries = []
+    for label in note_labels:
+        matches = [entry for entry in external if identity(entry) == label]
+        assert len(matches) == 1, (label, [entry["text"] for entry in external])
+        note = matches[0]
+        assert note["href"] == METHODS_NOTES_HREF, (label, note["href"])
+        assert note["resolved"] == METHODS_NOTES_HREF, (label, note["resolved"])
+        assert note["classes"] == "methods-evidence-link", (label, note["classes"])
+        note_entries.append(note)
+
+    # The nine bibliography entries keep their exact destinations, order and titles.
+    bibliography = phone_page.locator("#bibliography a")
+    assert bibliography.count() == len(METHODS_BIBLIOGRAPHY)
+    assert bibliography.evaluate_all(
+        "(nodes) => nodes.map((node) => node.getAttribute('href'))"
+    ) == [href for href, _ in METHODS_BIBLIOGRAPHY]
+    for href, title in METHODS_BIBLIOGRAPHY:
+        matches = [
+            entry for entry in external if entry["resolved"] == href and identity(entry) == title
+        ]
+        assert len(matches) == 1, (href, title, [entry["text"] for entry in external])
+        assert matches[0]["href"] == href, (href, matches[0]["href"])
+
+    # The shared footer link is part of the census and keeps its source identity.
+    footer = phone_page.locator("#footer .doi-link")
+    assert footer.count() == 1
+    assert footer.get_attribute("href") == METHODS_FOOTER_HREF
+    footer_entries = [
+        entry for entry in external if identity(entry) == "10.3389/fimmu.2026.1816949"
+    ]
+    assert len(footer_entries) == 1, [entry["text"] for entry in external]
+    assert footer_entries[0]["href"] == METHODS_FOOTER_HREF
+
+    for entry in external:
+        label = (entry["text"], entry["href"])
+        assert entry["target"] == "_blank", label
+        assert entry["rel"] == "noopener noreferrer", label
+        assert entry["iconCount"] == 1, label
+        assert entry["iconVisible"], label
+        assert entry["iconAriaHidden"] == "true", label
+        assert entry["iconFocusable"] == "false", label
+        assert entry["cueCount"] == 1, label
+        assert entry["cueText"] == "(opens in a new tab)", label
+        assert entry["cueWidth"] is not None and entry["cueWidth"] <= 1, label
+        assert entry["cueHeight"] is not None and entry["cueHeight"] <= 1, label
+        text = entry["text"]
+        assert text.endswith("(opens in a new tab)"), label
+        assert text != "(opens in a new tab)", label
+        assert identity(entry), label
+        node = aria_node(phone_page, "a[href]", entry["index"])
+        assert node is not None and node["role"] == "link", (label, node)
+        assert node["name"].endswith("(opens in a new tab)"), (label, node)
+        assert identity(entry) in node["name"], (label, node)
+
+    # The two notes anchors keep a phone-usable target and keyboard focus.
+    for note in note_entries:
+        anchor = phone_page.locator("a[href]").nth(note["index"])
+        box = anchor.bounding_box()
+        assert box is not None and box["height"] >= 44 and box["width"] >= 44, (note["text"], box)
+        anchor.focus()
+        assert anchor.evaluate("(node) => document.activeElement === node"), note["text"]
+    assert_no_horizontal_scroll(layout(phone_page), "Methods external links")
+
+    # Activate both notes anchors against a locally fulfilled exact destination.
+    parts = urlsplit(METHODS_NOTES_HREF)
+    phone_page.context.route(
+        f"{parts.scheme}://{parts.netloc}/**",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="text/html",
+            body="<title>Stubbed project notes</title>",
+        ),
+    )
+    original_route = phone_page.url
+    for note in note_entries:
+        anchor = phone_page.locator("a[href]").nth(note["index"])
+        anchor.scroll_into_view_if_needed()
+        with phone_page.context.expect_page() as popup_info:
+            anchor.tap()
+        popup = popup_info.value
+        popup.wait_for_load_state()
+        assert popup.url == METHODS_NOTES_HREF, (note["text"], popup.url)
+        assert popup.title() == "Stubbed project notes", note["text"]
+        popup.close()
+        assert phone_page.url == original_route, (note["text"], phone_page.url)
+        assert phone_page.locator("#methods-title").count() == 1, note["text"]
+    assert loopback_guard.blocked == [], loopback_guard.blocked
