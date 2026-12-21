@@ -379,7 +379,14 @@
   color: var(--home-accent);
   overflow-wrap: anywhere;
 }
+/* The reference must read as one continuous inline flow: the source key and
+   the italic journal stay in the same text run instead of becoming separate
+   flex items (and therefore separate side-by-side columns). `display:
+   contents` drops their boxes while keeping the inherited font styles, so the
+   link's computed display and its 44 x 44 target are unchanged. */
+.home-source-list a em { display: contents; }
 .home-bibliography .source-key {
+  display: contents;
   flex: 0 0 2.15em;
   align-self: flex-start;
   margin-top: 3px;

@@ -2813,3 +2813,145 @@ def test_home_layout_breakpoint_at_850_and_851(
     assert questions[0]["borderTopColor"] == line
     assert state["mechanismKicker"]["textTransform"] == "uppercase"
     assert state["mechanismKicker"]["color"] == HOME_TEAL[scheme]
+
+
+# --- Spec 006 bibliography reading-order fix ---------------------------------
+
+#: Bibliography entries with an italic journal title followed by trailing data.
+BIBLIOGRAPHY_FLOW_SCRIPT = r"""() => {
+    const lineBoxes = (anchor) => {
+        const range = document.createRange();
+        range.selectNodeContents(anchor);
+        const rects = [...range.getClientRects()]
+            .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+        const lefts = new Map();
+        for (const rect of rects) {
+            const top = Math.round(rect.top * 100) / 100;
+            const seen = lefts.get(top);
+            if (seen === undefined || rect.left < seen) lefts.set(top, rect.left);
+        }
+        return [...lefts.entries()].map(([top, left]) => ({top, left}));
+    };
+    const textRuns = (anchor) => {
+        const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+        const runs = [];
+        let node;
+        while ((node = walker.nextNode())) {
+            if (!node.textContent.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rects = [...range.getClientRects()]
+                .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+            if (!rects.length) continue;
+            runs.push({
+                text: node.textContent.trim(),
+                firstTop: rects[0].top,
+                firstLeft: rects[0].left,
+                lastTop: rects[rects.length - 1].top,
+            });
+        }
+        return runs;
+    };
+    return [...document.querySelectorAll('.home-source-list a')].map((anchor) => {
+        const style = getComputedStyle(anchor);
+        const box = anchor.getBoundingClientRect();
+        const contentLeft = box.left + parseFloat(style.paddingLeft);
+        const journal = anchor.querySelector('em');
+        const after = journal ? journal.nextSibling : null;
+        return {
+            id: anchor.parentElement.id,
+            display: style.display,
+            box: {left: box.left, right: box.right, width: box.width, height: box.height},
+            contentLeft,
+            lines: lineBoxes(anchor),
+            runs: textRuns(anchor),
+            journal: journal ? journal.textContent.trim() : null,
+            trailing: after && after.nodeType === Node.TEXT_NODE
+                ? after.textContent.trim() : '',
+        };
+    });
+}"""
+
+#: The italic-journal entries whose citation continues with volume/page data.
+BIBLIOGRAPHY_JOURNAL_ENTRIES = [
+    "source-1",
+    "source-2",
+    "source-4",
+    "source-5",
+    "source-6",
+    "source-7",
+    "source-10",
+    "source-11",
+    "source-12",
+    "source-13",
+    "source-14",
+    "source-15",
+]
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_bibliography_entries_read_as_one_continuous_text_flow(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 8: an entry with an italic journal wraps as one readable flow.
+
+    It is not enough that every part of the citation is present in the DOM:
+    the parts must occupy one continuous column, in reading order. When each
+    child of the link is laid out as its own flex item, the number, title,
+    italic journal and trailing volume data sit in side-by-side columns whose
+    lines start at different left edges and run back upwards out of reading
+    order. Both properties below are measured on painted line boxes, so a
+    purely structural test cannot pass while the reference is fragmented.
+    """
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    entries = {entry["id"]: entry for entry in page.evaluate(BIBLIOGRAPHY_FLOW_SCRIPT)}
+    assert list(entries) == [f"source-{index}" for index in range(1, 19)]
+
+    journal_entries = [
+        entry
+        for entry in entries.values()
+        if entry["journal"] and re.search(r"\d", entry["trailing"])
+    ]
+    assert [entry["id"] for entry in journal_entries] == BIBLIOGRAPHY_JOURNAL_ENTRIES, label
+    for entry in journal_entries:
+        assert entry["display"] == "flex", (label, entry["id"], entry["display"])
+        assert entry["box"]["height"] >= 44, (label, entry, entry["box"])
+        assert entry["box"]["left"] >= -0.5, (label, entry["id"], entry["box"])
+
+        # One continuous column: every painted line of the reference starts at
+        # the entry's content edge instead of inside a side-by-side column.
+        assert len(entry["lines"]) >= 1, (label, entry["id"])
+        tops = [line["top"] for line in entry["lines"]]
+        assert tops == sorted(tops), (label, entry["id"], entry["lines"])
+        for line in entry["lines"]:
+            assert abs(line["left"] - entry["contentLeft"]) <= 1.5, (
+                label,
+                entry["id"],
+                entry["contentLeft"],
+                entry["lines"],
+            )
+
+        # Reading order: a text run may continue the previous run's last line
+        # or move below it, never start back up while the previous run is
+        # still being laid out.
+        assert len(entry["runs"]) >= 3, (label, entry["id"], entry["runs"])
+        for previous, following in zip(entry["runs"], entry["runs"][1:], strict=False):
+            assert following["firstTop"] >= previous["lastTop"] - 1.5, (
+                label,
+                entry["id"],
+                previous,
+                following,
+            )
+            assert following["firstLeft"] >= entry["contentLeft"] - 1.5, (
+                label,
+                entry["id"],
+                previous,
+                following,
+            )
