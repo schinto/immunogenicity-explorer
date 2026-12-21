@@ -1666,3 +1666,34 @@ def test_ac20_methods_external_anchors_open_in_a_new_tab(
         assert phone_page.url == original_route, (note["text"], phone_page.url)
         assert phone_page.locator("#methods-title").count() == 1, note["text"]
     assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+# --- Public regression: aria_names reads YAML single-quoted snapshot keys -----
+
+
+def test_aria_names_parses_yaml_single_quoted_snapshot_keys() -> None:
+    """The shared parser reads a quoted colon-space node key and keeps the control.
+
+    Playwright serializes a node key that contains a colon followed by a space
+    as a YAML single-quoted scalar, so a link named `Project notes: ...` renders
+    as `- 'link "Project notes: ..."'`. The starting parser only matched an
+    unquoted key, so the quoted link produced no node. An unquoted link stays a
+    passing control and the corrected parser reads both in document order.
+    """
+    unquoted = '- link "Cohorts"'
+    quoted = "- 'link \"Project notes: recount and count definitions (opens in a new tab)\"'"
+    snapshot = "\n".join((unquoted, quoted))
+
+    # The starting parser (no key unwrapping) cannot read the quoted key, while
+    # the unquoted control keeps parsing — this is the defect the fix corrects.
+    starting_parser = re.compile(r'^(?P<role>[a-z]+)(?: "(?P<name>[^"]*)")?')
+    assert starting_parser.match(quoted[2:]) is None
+    assert starting_parser.match(unquoted[2:]) is not None
+
+    assert aria_names(snapshot) == [
+        {"role": "link", "name": "Cohorts"},
+        {
+            "role": "link",
+            "name": "Project notes: recount and count definitions (opens in a new tab)",
+        },
+    ]
