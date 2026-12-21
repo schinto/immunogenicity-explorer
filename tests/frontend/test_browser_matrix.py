@@ -1672,22 +1672,31 @@ def test_ac20_methods_external_anchors_open_in_a_new_tab(
 
 
 def test_aria_names_parses_yaml_single_quoted_snapshot_keys() -> None:
-    """The shared parser reads a quoted colon-space node key and keeps the control.
+    """The shared parser reads quoted colon-space node keys and decodes YAML escapes.
 
     Playwright serializes a node key that contains a colon followed by a space
     as a YAML single-quoted scalar, so a link named `Project notes: ...` renders
     as `- 'link "Project notes: ..."'`. The starting parser only matched an
     unquoted key, so the quoted link produced no node. An unquoted link stays a
-    passing control and the corrected parser reads both in document order.
+    passing control and the corrected parser reads all keys in document order.
+
+    YAML escapes a literal apostrophe inside a single-quoted scalar by doubling
+    it, so `Project notes: author's work` serializes as
+    `- 'link "Project notes: author''s work"'`. Dropping the escape instead of
+    decoding it would silently corrupt that accessible name, so this regression
+    pins the exact decoded name rather than only the presence of a node.
     """
     unquoted = '- link "Cohorts"'
     quoted = "- 'link \"Project notes: recount and count definitions (opens in a new tab)\"'"
-    snapshot = "\n".join((unquoted, quoted))
+    quoted_escaped = "- 'link \"Project notes: author''s work\"'"
+    snapshot = "\n".join((unquoted, quoted, quoted_escaped))
 
-    # The starting parser (no key unwrapping) cannot read the quoted key, while
-    # the unquoted control keeps parsing — this is the defect the fix corrects.
+    # The starting parser (no key unwrapping) cannot read either quoted key,
+    # while the unquoted control keeps parsing — this is the defect the fix
+    # corrects.
     starting_parser = re.compile(r'^(?P<role>[a-z]+)(?: "(?P<name>[^"]*)")?')
     assert starting_parser.match(quoted[2:]) is None
+    assert starting_parser.match(quoted_escaped[2:]) is None
     assert starting_parser.match(unquoted[2:]) is not None
 
     assert aria_names(snapshot) == [
@@ -1696,4 +1705,5 @@ def test_aria_names_parses_yaml_single_quoted_snapshot_keys() -> None:
             "role": "link",
             "name": "Project notes: recount and count definitions (opens in a new tab)",
         },
+        {"role": "link", "name": "Project notes: author's work"},
     ]
