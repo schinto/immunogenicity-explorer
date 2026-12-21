@@ -237,17 +237,32 @@
 }
 /* The approved copy moves the sentence's period in front of the `[12]` marker.
    The 44 x 44 region is centred on the marker box, so letting the period's
-   advance displace the box would move the region onto text points on the
-   preceding visual line that were free to select before, and an equal-sized
-   translation is explicitly not allowed. Setting the period in a zero-advance
-   inline box keeps the marker, and therefore its region, on exactly its
-   pre-change footprint in every engine, independent of font metrics. The period
-   glyph still paints immediately after "estimate"; the following space is
-   unchanged, so the visible gap between the period and the marker is narrower
-   than the period's own advance would make it. */
+   advance displace the box would move the region onto preceding-line text
+   points that were free to select before; an equal-sized translation is not
+   allowed. Two cooperating declarations keep the box, and therefore the
+   region, on exactly its pre-change footprint in every engine, independently
+   of font metrics:
+   - the period is set in a zero-advance inline box, so the marker box does not
+     move;
+   - the marker gets a transparent 3px left border and 3px less right border,
+     so its border box keeps the previous width and centre while the glyph sits
+     3px further right, at about its natural position after the period.
+   The `::after` region is offset by the width of that left border to stay on
+   the previous centre, because the region's percentage is resolved against the
+   padding box, which the left border moves. Whole CSS pixels are used so no
+   engine can round a fractional border and change the footprint. The period
+   glyph paints immediately after "estimate" and the following space is
+   unchanged. */
 .cite-period {
   display: inline-block;
   width: 0;
+}
+.cite-offset {
+  border-left: 3px solid transparent;
+  border-right-width: 24px;
+}
+.cite-offset::after {
+  left: calc(50% - 11.5px);
 }
 .home-frequency {
   box-sizing: border-box;
@@ -706,7 +721,7 @@
 <div>
 <h3>Interpreting ADA findings</h3>
 <div class="home-claims">
-<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate<span class="cite-period">.</span> <a class="cite" href="#source-12" aria-label="Source 12">[12]</a></span></p>
+<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate<span class="cite-period">.</span> <a class="cite cite-offset" href="#source-12" aria-label="Source 12">[12]</a></span></p>
 <p>Titers are assay-dependent relative measures; one-tier and three-tier frequencies are not directly <span class="cite-tail">comparable. <span class="cite-source"><a class="cite" href="#sources-8-13-14" aria-label="Sources 8, 13 and 14">[8, 13, 14]</a></span></span></p>
 <p>Interpret findings with drug exposure, efficacy and safety, and do not infer a clinical action or causality from a positive <span class="cite-tail">result. <span class="cite-source"><a class="cite" href="#sources-8-9-15" aria-label="Sources 8, 9 and 15">[8, 9, 15]</a></span></span></p>
 <p>ICH M10 &sect;1.3 excludes immunogenicity, and the FDA biomarker guidance is not the ADA-specific FDA <span class="cite-tail">guidance. <span class="cite-source"><a class="cite" href="#sources-8-17-18" aria-label="Sources 8, 17 and 18">[8, 17, 18]</a></span></span></p>
