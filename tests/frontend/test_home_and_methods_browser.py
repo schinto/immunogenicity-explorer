@@ -1895,3 +1895,1063 @@ def test_methods_c6_link_reaches_the_visible_panel_on_phone_profiles(
     assert page.evaluate("() => location.hash") == "#panel-c6"
     assert_exact_navigation(page, f"Overview from Methods {profile} {scheme}", "Overview")
     assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+# --- Spec 006 r6 Home body layout restoration --------------------------------
+
+#: The approved r6 Home body tokens, resolved to computed sRGB strings.
+HOME_TEAL = {"light": "rgb(0, 107, 101)", "dark": "rgb(117, 214, 198)"}
+HOME_BUTTON = {"light": "rgb(0, 99, 93)", "dark": "rgb(136, 223, 207)"}
+HOME_ON_BUTTON = {"light": "rgb(255, 255, 255)", "dark": "rgb(15, 48, 46)"}
+HOME_TINT = {"light": "rgb(226, 242, 239)", "dark": "rgb(35, 70, 64)"}
+HOME_SHEET = {"light": "rgb(255, 255, 255)", "dark": "rgb(25, 43, 57)"}
+HOME_LINE = {"light": "rgb(181, 198, 210)", "dark": "rgb(88, 114, 132)"}
+HOME_FOCUS = {"light": "rgb(133, 64, 175)", "dark": "rgb(229, 172, 255)"}
+HOME_MUTED = {"light": "rgb(70, 97, 117)", "dark": "rgb(182, 204, 217)"}
+HOME_INK = {"light": "rgb(22, 48, 70)", "dark": "rgb(230, 240, 245)"}
+
+#: Desktop Chromium at 1440 x 900 and the two existing 390 CSS px phone profiles.
+HOME_LAYOUT_PROFILES = [
+    pytest.param("chromium", "light", 1440, id="chromium-desktop-light"),
+    pytest.param("chromium", "dark", 1440, id="chromium-desktop-dark"),
+    pytest.param("chromium", "light", 390, id="chromium-phone-light"),
+    pytest.param("chromium", "dark", 390, id="chromium-phone-dark"),
+    pytest.param("webkit", "light", 390, id="webkit-phone-light"),
+    pytest.param("webkit", "dark", 390, id="webkit-phone-dark"),
+]
+
+HOME_LAYOUT_SCRIPT = r"""() => {
+    const box = (element) => {
+        if (!element) return null;
+        const r = element.getBoundingClientRect();
+        return {left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                width: r.width, height: r.height};
+    };
+    const info = (selector) => {
+        const element = document.querySelector(selector);
+        if (!element) return null;
+        const s = getComputedStyle(element);
+        return {
+            box: box(element),
+            display: s.display,
+            fontSize: s.fontSize,
+            fontWeight: s.fontWeight,
+            lineHeight: s.lineHeight,
+            color: s.color,
+            backgroundColor: s.backgroundColor,
+            borderTopWidth: s.borderTopWidth,
+            borderTopStyle: s.borderTopStyle,
+            borderTopColor: s.borderTopColor,
+            borderBottomWidth: s.borderBottomWidth,
+            borderBottomStyle: s.borderBottomStyle,
+            borderBottomColor: s.borderBottomColor,
+            borderRadius: s.borderRadius,
+            padding: s.padding,
+            paddingTop: s.paddingTop,
+            paddingRight: s.paddingRight,
+            paddingBottom: s.paddingBottom,
+            paddingLeft: s.paddingLeft,
+            maxWidth: s.maxWidth,
+            fontFamily: s.fontFamily,
+            textTransform: s.textTransform,
+            letterSpacing: s.letterSpacing,
+            gridTemplateColumns: s.gridTemplateColumns,
+            gap: s.gap,
+            justifyContent: s.justifyContent,
+            textDecorationLine: s.textDecorationLine,
+            whiteSpace: s.whiteSpace,
+            outlineStyle: s.outlineStyle,
+            outlineWidth: s.outlineWidth,
+            outlineColor: s.outlineColor,
+            text: element.textContent.trim(),
+        };
+    };
+    const boxes = (selector) => [...document.querySelectorAll(selector)].map(box);
+    const visible = (element) => getComputedStyle(element).display !== 'none'
+        && element.getClientRects().length > 0;
+    const taskLinks = [...document.querySelectorAll('.home-task-list a')].map((link) => {
+        const arrow = link.querySelector('svg.home-task-arrow');
+        return {
+            text: link.textContent.trim(),
+            href: link.getAttribute('href'),
+            box: box(link),
+            color: getComputedStyle(link).color,
+            display: getComputedStyle(link).display,
+            justifyContent: getComputedStyle(link).justifyContent,
+            textDecorationLine: getComputedStyle(link).textDecorationLine,
+            arrow: arrow ? {
+                box: box(arrow),
+                pathBox: box(arrow.querySelector('path')),
+                ariaHidden: arrow.getAttribute('aria-hidden'),
+                focusable: arrow.getAttribute('focusable'),
+                strokeAttribute: arrow.getAttribute('stroke'),
+                stroke: getComputedStyle(arrow).stroke,
+                strokeWidth: getComputedStyle(arrow).strokeWidth,
+                parentIsLink: arrow.parentElement === link,
+            } : null,
+        };
+    });
+    const taskItems = [...document.querySelectorAll('.home-task-list li')].map((item) => {
+        const s = getComputedStyle(item);
+        return {
+            box: box(item),
+            borderTopWidth: s.borderTopWidth,
+            borderTopStyle: s.borderTopStyle,
+            borderTopColor: s.borderTopColor,
+            borderBottomWidth: s.borderBottomWidth,
+            borderBottomStyle: s.borderBottomStyle,
+            borderBottomColor: s.borderBottomColor,
+        };
+    });
+    const questions = [...document.querySelectorAll('.home-question')].map((article) => {
+        const s = getComputedStyle(article);
+        const heading = article.querySelector('h3');
+        return {
+            box: box(article),
+            heading: heading ? heading.textContent.trim() : null,
+            headingBox: box(heading),
+            borderTopWidth: s.borderTopWidth,
+            borderTopStyle: s.borderTopStyle,
+            borderTopColor: s.borderTopColor,
+            paragraphs: [...article.querySelectorAll('p')]
+                .filter((paragraph) => !paragraph.closest('.home-frequency'))
+                .map((paragraph) => ({
+                    box: box(paragraph),
+                    maxWidth: getComputedStyle(paragraph).maxWidth,
+                })),
+        };
+    });
+    const frequencyBody = document.querySelector('.home-frequency-body');
+    const frequencyChildren = frequencyBody
+        ? [...frequencyBody.children]
+            .filter((child) => getComputedStyle(child).display !== 'none'
+                && child.getClientRects().length > 0)
+            .map((child) => box(child))
+        : [];
+    const spectrum = [...document.querySelectorAll('#mechanism-figure .illus')]
+        .filter(visible)
+        .map((element) => {
+            const svg = element.querySelector('svg');
+            return {classes: String(element.className), box: box(element), svg: box(svg)};
+        });
+    const specialist = document.querySelector('.home-specialists');
+    const specialistGrid = document.querySelector('.home-specialist-grid');
+    const specialistChildren = specialistGrid
+        ? [...specialistGrid.children].map((child) => {
+            const s = getComputedStyle(child);
+            return {
+                box: box(child),
+                borderTopWidth: s.borderTopWidth,
+                borderTopStyle: s.borderTopStyle,
+                borderTopColor: s.borderTopColor,
+            };
+        }) : [];
+    const sourceItems = [...document.querySelectorAll('.home-source-list li')].map((item) => {
+        const s = getComputedStyle(item);
+        return {
+            id: item.id,
+            box: box(item),
+            borderTopWidth: s.borderTopWidth,
+            borderTopStyle: s.borderTopStyle,
+            borderTopColor: s.borderTopColor,
+            borderBottomWidth: s.borderBottomWidth,
+        };
+    });
+    const sourceLinks = [...document.querySelectorAll('.home-source-list a')].map((link) => ({
+        href: link.getAttribute('href'),
+        box: box(link),
+        display: getComputedStyle(link).display,
+        color: getComputedStyle(link).color,
+        height: link.getBoundingClientRect().height,
+        width: link.getBoundingClientRect().width,
+    }));
+    const groupSpans = [...document.querySelectorAll('.home-source-groups > span')].map((span) => ({
+        id: span.id,
+        box: box(span),
+        display: getComputedStyle(span).display,
+        visibility: getComputedStyle(span).visibility,
+        hiddenAncestor: getComputedStyle(span).display === 'none',
+    }));
+    const groupLinks = [...document.querySelectorAll('.home-source-groups a')].map((link) => ({
+        href: link.getAttribute('href'),
+        box: box(link),
+        display: getComputedStyle(link).display,
+        visibility: getComputedStyle(link).visibility,
+        color: getComputedStyle(link).color,
+    }));
+    const sourceKeys = [...document.querySelectorAll('.home-bibliography .source-key')]
+        .map((key) => ({fontFamily: getComputedStyle(key).fontFamily}));
+    const citeLink = document.querySelector('.home-understand a.cite');
+    const methodLink = document.querySelector('.home-method-link a');
+    return {
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+        overflow: {
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+        },
+        hero: info('.home-hero'),
+        heroMain: info('.home-hero-main'),
+        heroTasks: info('.home-tasks'),
+        h1: info('.home-hero h1'),
+        lead: info('.home-lead'),
+        actions: info('.home-actions'),
+        primary: info('.home-action-primary'),
+        secondary: info('.home-action-secondary'),
+        taskTitle: info('.home-task-title'),
+        taskItems,
+        taskLinks,
+        notice: info('.home-notice'),
+        noticeStrong: info('.home-notice strong'),
+        noticeParagraph: info('.home-notice p'),
+        understand: info('.home-understand'),
+        framing: info('.home-framing'),
+        questions,
+        citeColor: citeLink ? getComputedStyle(citeLink).color : null,
+        methodLinkColor: methodLink ? getComputedStyle(methodLink).color : null,
+        frequency: info('.home-frequency'),
+        frequencyH4: info('.home-frequency h4'),
+        frequencyCaption: info('.home-frequency figcaption p'),
+        frequencyBody: info('.home-frequency-body'),
+        frequencyChildren,
+        frequencyIllus: box(document.querySelector('.home-frequency-body .illus')),
+        equation: info('.home-equation'),
+        frequencyItems: [...document.querySelectorAll('.home-frequency li')]
+            .map((item) => item.textContent.trim()),
+        mechanism: info('.home-mechanism'),
+        mechanismKicker: info('.home-mechanism .home-kicker'),
+        mechanismH2: info('.home-mechanism h2'),
+        mechanismLayout: info('.home-mechanism-layout'),
+        mechanismFigure: info('.home-mechanism-figure'),
+        mechanismArt: spectrum,
+        mechanismCopy: info('.home-mechanism-copy'),
+        mechanismCaption: info('.home-mechanism-figure figcaption'),
+        specialists: info('.home-specialists'),
+        specialistsKicker: info('.home-specialists .home-kicker'),
+        specialistsH2: info('.home-specialists h2'),
+        specialistGrid: info('.home-specialist-grid'),
+        specialistChildren,
+        specialistParagraphs: [...document.querySelectorAll('.home-specialists p')].map((p) => ({
+            box: box(p),
+            maxWidth: getComputedStyle(p).maxWidth,
+            width: p.getBoundingClientRect().width,
+        })),
+        specialistDefinitions: [...document.querySelectorAll('.home-specialists dd')].map((dd) => ({
+            box: box(dd),
+            maxWidth: getComputedStyle(dd).maxWidth,
+            width: dd.getBoundingClientRect().width,
+        })),
+        context: info('.home-context'),
+        bibliography: info('.home-bibliography'),
+        bibliographyH2: info('.home-bibliography h2'),
+        sourceList: info('.home-source-list'),
+        sourceItems,
+        sourceLinks,
+        sourceKeys,
+        sourceGroupContainer: info('.home-source-groups'),
+        groupSpans,
+        groupLinks,
+        bibliographyDetails: document.querySelectorAll('.home-bibliography details').length,
+    };
+}"""
+
+
+def _px(value: str) -> float:
+    """Return a computed CSS pixel value as a float."""
+    return float(value.removesuffix("px"))
+
+
+def _track_pixels(value: str) -> list[float]:
+    """Return the computed pixel track sizes of one CSS grid."""
+    return [float(part.removesuffix("px")) for part in value.split() if part.endswith("px")]
+
+
+def _layout_scale(width: int, minimum: float, preferred: float, maximum: float) -> float:
+    """Return the expected clamp() value of the approved Home stylesheet."""
+    return max(minimum, min(preferred, maximum))
+
+
+def _home_focus_style(page: Any, selector: str, limit: int = 80) -> dict[str, Any]:
+    """Tab to `selector` by keyboard and return its visible focus outline."""
+    for _ in range(limit):
+        page.keyboard.press("Tab")
+        focused = page.evaluate(
+            """sel => {
+                const element = document.activeElement;
+                if (!element || !element.matches(sel)) return null;
+                const style = getComputedStyle(element);
+                return {outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth,
+                        outlineColor: style.outlineColor};
+            }""",
+            selector,
+        )
+        if focused is not None:
+            return focused
+    raise AssertionError(f"keyboard focus never reached {selector}")
+
+
+def _assert_home_no_overflow(state: dict[str, Any], label: str) -> None:
+    """Assert there is no horizontal page overflow in the measured page."""
+    overflow = state["overflow"]
+    assert overflow["scrollWidth"] <= overflow["clientWidth"] + 1, (label, overflow)
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_hero_scale_split_and_teal_actions(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 1: hero scale/spacing/columns and teal primary/secondary actions."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    label = f"{profile}-{scheme}-{width}"
+    _assert_home_no_overflow(state, label)
+
+    hero = state["hero"]
+    assert hero["display"] == "grid"
+    assert hero["borderRadius"] == "5px"
+    assert abs(_px(hero["paddingLeft"]) - _expected_hero_padding(width)) <= 0.6, hero["padding"]
+    tracks = _track_pixels(hero["gridTemplateColumns"])
+    if width >= 851:
+        assert len(tracks) == 2, tracks
+        assert 1.65 <= tracks[0] / tracks[1] <= 1.85, tracks
+        assert state["heroMain"]["box"]["right"] < state["heroTasks"]["box"]["left"] - 40
+        assert abs(state["heroMain"]["box"]["bottom"] - state["heroTasks"]["box"]["bottom"]) <= 1.5
+    else:
+        assert len(tracks) == 1, tracks
+        assert state["heroMain"]["box"]["bottom"] <= state["heroTasks"]["box"]["top"]
+        assert state["primary"]["box"]["bottom"] <= state["secondary"]["box"]["top"]
+
+    h1 = state["h1"]
+    expected_h1 = _layout_scale(width, 2.2 * 16, 0.042 * width, 3.8 * 16)
+    assert abs(_px(h1["fontSize"]) - expected_h1) <= 0.5, (width, h1["fontSize"])
+    assert int(h1["fontWeight"]) >= 650, h1["fontWeight"]
+    assert float(h1["letterSpacing"].removesuffix("px")) < 0, h1["letterSpacing"]
+    assert abs(_px(h1["lineHeight"]) / _px(h1["fontSize"]) - 1.04) <= 0.05
+    lead = state["lead"]
+    expected_lead = _layout_scale(width, 1.13 * 16, 0.02 * width, 1.37 * 16)
+    assert abs(_px(lead["fontSize"]) - expected_lead) <= 0.5, (width, lead["fontSize"])
+    assert lead["color"] == HOME_MUTED[scheme]
+
+    teal = HOME_TEAL[scheme]
+    primary = state["primary"]
+    secondary = state["secondary"]
+    assert primary["backgroundColor"] == HOME_BUTTON[scheme]
+    assert primary["color"] == HOME_ON_BUTTON[scheme]
+    assert secondary["color"] == teal
+    assert secondary["borderTopColor"] == teal
+    assert secondary["backgroundColor"] == "rgba(0, 0, 0, 0)"
+    assert primary["backgroundColor"] != secondary["backgroundColor"]
+    assert primary["color"] != secondary["color"]
+    assert primary["borderRadius"] == "5px"
+    assert primary["box"]["height"] >= 48
+    assert secondary["box"]["height"] >= 48
+    for link in state["taskLinks"]:
+        assert link["color"] == teal
+    assert state["citeColor"] == teal
+    assert state["methodLinkColor"] == teal
+    assert state["sourceLinks"][0]["color"] == teal
+    assert state["groupLinks"][0]["color"] == teal
+    assert contrast_ratio(primary["color"], primary["backgroundColor"]) >= 4.5
+    assert contrast_ratio(secondary["color"], hero["backgroundColor"]) >= 4.5
+    assert contrast_ratio(teal, hero["backgroundColor"]) >= 4.5
+    assert contrast_ratio(state["notice"]["color"], state["notice"]["backgroundColor"]) >= 4.5
+
+    focused = _home_focus_style(page, ".home-action-primary")
+    assert focused["outlineStyle"] != "none"
+    assert float(focused["outlineWidth"].removesuffix("px")) >= 2
+    assert focused["outlineColor"] == HOME_FOCUS[scheme]
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+def _expected_hero_padding(width: int) -> float:
+    """Return the approved hero padding at a CSS width."""
+    if width <= 520:
+        return 20.0
+    return max(24.0, min(0.042 * width, 60.0))
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_task_links_render_as_separated_list_with_arrows(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 2: the three exact task links form a ruled list with visible arrows."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    links = state["taskLinks"]
+    assert [(link["text"], link["href"]) for link in links] == [
+        ("Understand ADA", "#ada"),
+        ("Investigate cohorts", "/cohorts"),
+        ("Review methods", "/about/methods"),
+    ]
+    assert len(state["taskItems"]) == 3
+    line = HOME_LINE[scheme]
+    for index, item in enumerate(state["taskItems"]):
+        assert item["borderTopWidth"] == "1px"
+        assert item["borderTopStyle"] == "solid"
+        assert item["borderTopColor"] == line
+        bottom = item["borderBottomWidth"] == "1px"
+        assert bottom is (index == 2), (index, item)
+        if bottom:
+            assert item["borderBottomColor"] == line
+        assert item["box"]["height"] >= 44
+        if index:
+            assert state["taskItems"][index - 1]["box"]["bottom"] <= item["box"]["top"] + 0.5
+    for link in links:
+        assert link["display"] == "flex"
+        assert link["justifyContent"] == "space-between"
+        assert link["color"] == HOME_TEAL[scheme]
+        arrow = link["arrow"]
+        assert arrow is not None, link["text"]
+        assert arrow["parentIsLink"] is True
+        assert arrow["ariaHidden"] == "true"
+        assert arrow["focusable"] == "false"
+        assert arrow["strokeAttribute"] == "currentColor"
+        assert arrow["stroke"] == HOME_TEAL[scheme]
+        assert _px(arrow["strokeWidth"]) > 0
+        assert 16 <= arrow["box"]["width"] <= 20, arrow["box"]
+        assert 16 <= arrow["box"]["height"] <= 20, arrow["box"]
+        assert arrow["pathBox"]["width"] > 0 and arrow["pathBox"]["height"] > 0
+        assert abs(arrow["box"]["right"] - link["box"]["right"]) <= 1.5
+        assert arrow["box"]["left"] > link["box"]["left"] + link["box"]["width"] / 2
+        centre = (arrow["box"]["top"] + arrow["box"]["bottom"]) / 2
+        link_centre = (link["box"]["top"] + link["box"]["bottom"]) / 2
+        assert abs(centre - link_centre) <= 2
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_research_notice_is_exact_and_tinted(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 3: the exact research notice sits in the approved tinted surface."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    notice = state["notice"]
+    assert state["noticeStrong"]["text"] == "For research only"
+    assert state["noticeParagraph"]["text"] == (
+        "ADA rates of different therapeutics are not comparable without their clinical context. "
+        "This page serves research only and makes no medical or regulatory statement."
+    )
+    assert notice["backgroundColor"] == HOME_TINT[scheme]
+    assert notice["color"] == HOME_MUTED[scheme]
+    assert state["noticeStrong"]["color"] == HOME_INK[scheme]
+    assert notice["borderTopWidth"] == "0px"
+    assert notice["borderRadius"] == "5px"
+    assert notice["display"] == "grid"
+    if width <= 520:
+        assert len(_track_pixels(notice["gridTemplateColumns"])) == 1
+        assert state["noticeStrong"]["box"]["bottom"] <= state["noticeParagraph"]["box"]["top"] + 1
+    else:
+        assert len(_track_pixels(notice["gridTemplateColumns"])) == 2
+        assert state["noticeStrong"]["box"]["right"] <= state["noticeParagraph"]["box"]["left"]
+    assert notice["box"]["height"] >= 44
+    assert contrast_ratio(notice["color"], notice["backgroundColor"]) >= 4.5
+    assert contrast_ratio(state["noticeStrong"]["color"], notice["backgroundColor"]) >= 4.5
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_understand_ada_columns_separators_and_line_lengths(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 4: desktop two-column explainer, narrow reading order, bounded lines."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    framing = state["framing"]
+    questions = state["questions"]
+    assert len(questions) == 4
+    assert [question["heading"] for question in questions] == [
+        "What is immunogenicity?",
+        "How is it measured?",
+        "Why does it matter?",
+        "What can this dataset show?",
+    ]
+    expected_framing = _layout_scale(width, 2.0 * 16, 0.032 * width, 2.9 * 16)
+    assert abs(_px(framing["fontSize"]) - expected_framing) <= 0.5
+    assert state["understand"]["display"] == "grid"
+    tracks = _track_pixels(state["understand"]["gridTemplateColumns"])
+    if width >= 851:
+        assert len(tracks) == 2, tracks
+        assert 1.95 <= tracks[1] / tracks[0] <= 2.25, tracks
+        assert framing["box"]["right"] < questions[0]["box"]["left"] - 40
+        assert abs(framing["box"]["top"] - questions[0]["box"]["top"]) <= 2
+        assert abs(questions[0]["box"]["left"] - framing["box"]["right"] - 56) <= 3
+    else:
+        assert len(tracks) == 1, tracks
+        assert framing["box"]["bottom"] <= questions[0]["box"]["top"]
+        assert abs(framing["box"]["left"] - questions[0]["box"]["left"]) <= 1
+        previous = framing["box"]
+        for question in questions:
+            assert question["box"]["top"] >= previous["bottom"] - 1
+            assert abs(question["box"]["left"] - previous["left"]) <= 1
+            previous = question["box"]
+    line = HOME_LINE[scheme]
+    for question in questions:
+        assert question["borderTopWidth"] == "1px"
+        assert question["borderTopStyle"] == "solid"
+        assert question["borderTopColor"] == line
+        assert question["box"]["width"] > 100
+        for paragraph in question["paragraphs"]:
+            assert paragraph["maxWidth"] != "none", paragraph
+            maximum = _px(paragraph["maxWidth"])
+            assert paragraph["box"]["width"] <= maximum + 1, paragraph
+            if width >= 851:
+                assert maximum < question["box"]["width"] - 40, (maximum, question["box"]["width"])
+    if width >= 851:
+        assert questions[0]["box"]["right"] > framing["box"]["right"] + 300
+    assert abs(state["understand"]["box"]["top"] - framing["box"]["top"]) <= 20
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_frequency_example_is_compact_card_with_large_teal_ui_equation(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 5: compact worked-example card with exact large teal UI-font equation."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    card = state["frequency"]
+    assert card["backgroundColor"] == HOME_SHEET[scheme]
+    assert card["borderTopWidth"] == "1px"
+    assert card["borderTopStyle"] == "solid"
+    assert card["borderTopColor"] == HOME_LINE[scheme]
+    assert card["borderRadius"] == "12px"
+    assert _px(card["paddingLeft"]) == 18
+    assert _px(card["paddingTop"]) == 16
+    assert _px(card["paddingBottom"]) == 9
+    assert card["maxWidth"] == "740px"
+    assert card["box"]["width"] <= 741
+    assert state["frequencyH4"]["text"] == "Reading one ADA frequency"
+    assert state["frequencyCaption"]["text"] == "Week 24 · Illustrative example, not study data"
+    assert state["frequencyCaption"]["color"] == HOME_MUTED[scheme]
+
+    equation = state["equation"]
+    assert equation["text"] == "4 / 16 = 25%"
+    expected = _layout_scale(width, 1.75 * 16, 0.04 * width, 2.4 * 16)
+    assert abs(_px(equation["fontSize"]) - expected) <= 0.5, (width, equation["fontSize"])
+    assert _px(equation["fontSize"]) >= 28
+    assert equation["color"] == HOME_TEAL[scheme]
+    assert equation["fontFamily"].startswith("LedgerSans")
+    assert "JetBrains" not in equation["fontFamily"]
+    assert int(equation["fontWeight"]) >= 700
+    assert equation["whiteSpace"] == "nowrap"
+    assert abs(_px(equation["lineHeight"]) / _px(equation["fontSize"]) - 1.15) <= 0.05
+    assert state["frequencyItems"] == [
+        "Untested is not negative.",
+        "This is not the share who ever tested positive.",
+        "Different tests can give different results. Check the study context before comparing.",
+    ]
+    children = state["frequencyChildren"]
+    assert len(children) == 2
+    if width >= 601:
+        assert children[0]["right"] < children[1]["left"]
+        assert abs(children[0]["width"] - 248) <= 1
+    else:
+        assert children[0]["bottom"] <= children[1]["top"]
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_mechanism_spans_width_with_steps_below_and_styled_kickers(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 6: full-width desktop illustration, steps below, approved narrow layout."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    layout = state["mechanismLayout"]
+    figure = state["mechanismFigure"]
+    copy = state["mechanismCopy"]
+    art = state["mechanismArt"]
+    assert len(art) == 1, art
+    if width >= 851:
+        assert art[0]["classes"].endswith("home-art-wide"), art[0]["classes"]
+        assert abs(figure["box"]["width"] - layout["box"]["width"]) <= 1
+        assert abs(art[0]["svg"]["width"] - layout["box"]["width"]) <= 1.5
+        assert abs(copy["box"]["width"] - (layout["box"]["width"] - 44) / 2) <= 2
+    else:
+        assert art[0]["classes"].endswith("home-art-signals"), art[0]["classes"]
+        assert figure["box"]["width"] <= 460 + 1
+        assert figure["box"]["width"] <= layout["box"]["width"] + 1
+        assert abs(art[0]["svg"]["width"] - figure["box"]["width"]) <= 1.5
+        assert copy["box"]["width"] <= layout["box"]["width"] + 1
+    assert copy["box"]["top"] >= figure["box"]["bottom"] - 0.5
+    assert copy["box"]["left"] <= figure["box"]["right"]
+
+    for kicker, expected_text in (
+        (state["mechanismKicker"], "ADA illustrated · Two signals meet"),
+        (state["specialistsKicker"], "Dataset & methods"),
+    ):
+        assert kicker["text"] == expected_text
+        assert kicker["textTransform"] == "uppercase"
+        assert kicker["color"] == HOME_TEAL[scheme]
+        assert int(kicker["fontWeight"]) >= 700
+        assert abs(_px(kicker["fontSize"]) - 0.85 * 16) <= 0.3
+        spacing = _px(kicker["letterSpacing"])
+        assert 0.5 <= spacing <= 1.5, spacing
+    assert state["mechanism"]["borderTopWidth"] == "1px"
+    assert state["mechanism"]["borderTopColor"] == HOME_LINE[scheme]
+    assert state["mechanismH2"]["text"] == "How anti-drug antibodies can form"
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_specialists_is_bordered_area_with_bounded_lines(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 7: separate bordered specialist area with bounded measure."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    specialists = state["specialists"]
+    assert specialists["backgroundColor"] == HOME_SHEET[scheme]
+    assert specialists["borderTopWidth"] == "1px"
+    assert specialists["borderTopStyle"] == "solid"
+    assert specialists["borderTopColor"] == HOME_LINE[scheme]
+    assert specialists["borderRadius"] == "16px"
+    expected_padding = _layout_scale(width, 20, 0.04 * width, 36)
+    assert abs(_px(specialists["paddingLeft"]) - expected_padding) <= 0.6
+    assert state["specialistsH2"]["text"] == "For specialists"
+    assert state["context"]["backgroundColor"] == "rgba(0, 0, 0, 0)"
+    assert _px(state["context"]["paddingLeft"]) == 0
+
+    bounded = state["specialistParagraphs"] + state["specialistDefinitions"]
+    assert bounded
+    for item in bounded:
+        assert item["maxWidth"] != "none", item
+        assert item["width"] <= _px(item["maxWidth"]) + 1, item
+        if width >= 851:
+            assert _px(item["maxWidth"]) < specialists["box"]["width"] - 100
+
+    children = state["specialistChildren"]
+    assert len(children) == 4
+    if width >= 851:
+        assert abs(children[0]["box"]["top"] - children[1]["box"]["top"]) <= 1
+        assert children[0]["box"]["right"] < children[1]["box"]["left"]
+        for index in (2, 3):
+            assert abs(children[index]["box"]["left"] - children[0]["box"]["left"]) <= 1
+            assert abs(children[index]["box"]["right"] - children[1]["box"]["right"]) <= 1
+            assert children[index]["borderTopWidth"] == "1px"
+            assert children[index]["borderTopColor"] == HOME_LINE[scheme]
+    else:
+        for index in range(1, 4):
+            assert children[index]["box"]["top"] >= children[index - 1]["box"]["bottom"] - 1
+            assert abs(children[index]["box"]["left"] - children[index - 1]["box"]["left"]) <= 1
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_bibliography_is_organized_quiet_and_fully_reachable(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 8: coherent, quiet bibliography; every group and entry stays visible."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
+
+    assert state["bibliographyDetails"] == 0
+    assert _px(state["bibliography"]["fontSize"]) < 15
+    assert state["bibliographyH2"]["text"] == "Sources and study references"
+    assert state["sourceGroupContainer"]["display"] == "grid"
+    tracks = _track_pixels(state["sourceGroupContainer"]["gridTemplateColumns"])
+    spans = state["groupSpans"]
+    assert len(spans) == 8
+    assert len(state["groupLinks"]) == 21
+    if width >= 851:
+        assert len(tracks) == 2, tracks
+        assert abs(spans[0]["box"]["top"] - spans[1]["box"]["top"]) <= 1
+        assert spans[0]["box"]["right"] < spans[1]["box"]["left"]
+        assert abs(spans[2]["box"]["left"] - spans[0]["box"]["left"]) <= 1
+    else:
+        assert len(tracks) == 1, tracks
+        for index in range(1, len(spans)):
+            assert spans[index]["box"]["top"] >= spans[index - 1]["box"]["bottom"] - 1
+            assert abs(spans[index]["box"]["left"] - spans[index - 1]["box"]["left"]) <= 1
+    for span in spans:
+        assert span["display"] != "none", span
+        assert span["visibility"] not in ("hidden", "collapse"), span
+    for link in state["groupLinks"]:
+        assert link["display"] not in ("none", None), link
+        assert link["visibility"] not in ("hidden", "collapse"), link
+        assert link["box"]["width"] >= 44, link
+        assert link["box"]["height"] >= 44, link
+        assert link["box"]["left"] >= -0.5, link
+        assert link["box"]["right"] <= state["viewport"]["width"] + 1, link
+        assert link["color"] == HOME_TEAL[scheme]
+
+    items = state["sourceItems"]
+    assert len(items) == 18
+    assert [item["id"] for item in items] == [f"source-{index}" for index in range(1, 19)]
+    line = HOME_LINE[scheme]
+    for index, item in enumerate(items):
+        assert item["borderBottomWidth"] == "0px"
+        if index:
+            assert item["borderTopWidth"] == "1px", item
+            assert item["borderTopStyle"] == "solid"
+            assert item["borderTopColor"] == line
+        else:
+            assert item["borderTopWidth"] == "0px"
+    for link in state["sourceLinks"]:
+        assert link["display"] == "flex"
+        assert link["href"].startswith("https://")
+        assert link["height"] >= 44, link
+        assert link["box"]["left"] >= -0.5, link
+        assert link["box"]["right"] <= state["viewport"]["width"] + 1, link
+        assert link["color"] == HOME_TEAL[scheme]
+    assert state["sourceKeys"]
+    for key in state["sourceKeys"]:
+        assert key["fontFamily"].startswith("LedgerSans")
+    assert contrast_ratio(state["bibliography"]["color"], HOME_SHEET[scheme]) >= 4.5
+
+
+def test_home_layout_predicates_reject_isolated_style_mutations(
+    browser: object,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+) -> None:
+    """Inherited subproperties that pass the base stay guarded against regressions."""
+    page = open_page(
+        browser,
+        viewport={"width": 1440, "height": 900},
+        color_scheme="light",
+    )
+    page.goto(f"{live_server}/", wait_until="load")
+    page.evaluate("document.fonts.ready")
+
+    # Exact task link order itself already passes the base; the predicate must
+    # still fail when one destination is mutated in isolation.
+    original = page.evaluate(
+        "() => [...document.querySelectorAll('.home-task-list a')]"
+        ".map((a) => [a.textContent.trim(), a.getAttribute('href')])"
+    )
+    assert original == [
+        ["Understand ADA", "#ada"],
+        ["Investigate cohorts", "/cohorts"],
+        ["Review methods", "/about/methods"],
+    ]
+    mutated = page.evaluate(
+        """() => {
+            const first = document.querySelector('.home-task-list a');
+            const before = first.getAttribute('href');
+            first.setAttribute('href', '/not-the-destination');
+            const after = [...document.querySelectorAll('.home-task-list a')]
+                .map((a) => [a.textContent.trim(), a.getAttribute('href')]);
+            first.setAttribute('href', before);
+            return after;
+        }"""
+    )
+    assert mutated != original
+
+    # Primary/secondary distinction already passes the base; prove the visual
+    # predicate detects both a filled-state collision and a colour collision.
+    primary = page.locator(".home-action-primary")
+    secondary = page.locator(".home-action-secondary")
+    assert primary.evaluate(
+        "el => getComputedStyle(el).backgroundColor !== getComputedStyle("
+        "document.querySelector('.home-action-secondary')).backgroundColor"
+    )
+    assert primary.evaluate(
+        "el => getComputedStyle(el).color !== getComputedStyle("
+        "document.querySelector('.home-action-secondary')).color"
+    )
+    collision = page.evaluate(
+        """() => {
+            const primary = document.querySelector('.home-action-primary');
+            const secondary = document.querySelector('.home-action-secondary');
+            const original = primary.getAttribute('style') || '';
+            primary.style.background = getComputedStyle(secondary).backgroundColor;
+            const sameBackground = getComputedStyle(primary).backgroundColor
+                === getComputedStyle(secondary).backgroundColor;
+            primary.style.background = '';
+            primary.style.color = getComputedStyle(secondary).color;
+            const sameColour = getComputedStyle(primary).color
+                === getComputedStyle(secondary).color;
+            primary.setAttribute('style', original);
+            return {sameBackground, sameColour};
+        }"""
+    )
+    assert collision == {"sameBackground": True, "sameColour": True}
+
+    # Contrast already passes the base; a text/background collision must fail it.
+    colours = primary.evaluate(
+        "el => ({color: getComputedStyle(el).color, "
+        "background: getComputedStyle(el).backgroundColor})"
+    )
+    assert contrast_ratio(colours["color"], colours["background"]) >= 4.5
+    collapsed = page.evaluate(
+        """() => {
+            const primary = document.querySelector('.home-action-primary');
+            const original = primary.getAttribute('style') || '';
+            primary.style.color = getComputedStyle(primary).backgroundColor;
+            const colour = getComputedStyle(primary).color;
+            const background = getComputedStyle(primary).backgroundColor;
+            primary.setAttribute('style', original);
+            return {colour, background};
+        }"""
+    )
+    assert contrast_ratio(collapsed["colour"], collapsed["background"]) < 4.5
+
+    # Focus visibility already passes the base; removing the outline must fail.
+    focused = _home_focus_style(page, ".home-action-primary")
+    assert focused["outlineStyle"] != "none"
+    assert float(focused["outlineWidth"].removesuffix("px")) > 0
+    removed = page.evaluate(
+        """() => {
+            const element = document.activeElement;
+            const original = element.getAttribute('style') || '';
+            element.style.outline = 'none';
+            const style = getComputedStyle(element);
+            const result = {outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth};
+            element.setAttribute('style', original);
+            return result;
+        }"""
+    )
+    assert removed["outlineStyle"] == "none"
+    assert float(removed["outlineWidth"].removesuffix("px")) == 0
+    assert secondary.is_visible()
+    assert loopback_guard.blocked == [], loopback_guard.blocked
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [850, 851])
+def test_home_layout_breakpoint_at_850_and_851(
+    browser: object,
+    open_page: Any,
+    live_server: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Items 4 and 6 switch at the exact 850/851 CSS px boundary."""
+    page = open_page(
+        browser,
+        viewport={"width": width, "height": 900},
+        color_scheme=scheme,
+    )
+    page.goto(f"{live_server}/", wait_until="load")
+    page.evaluate("document.fonts.ready")
+    state = page.evaluate(HOME_LAYOUT_SCRIPT)
+    _assert_home_no_overflow(state, f"chromium-{scheme}-{width}")
+
+    framing = state["framing"]
+    questions = state["questions"]
+    understand_tracks = _track_pixels(state["understand"]["gridTemplateColumns"])
+    art = state["mechanismArt"]
+    assert len(art) == 1
+    figure = state["mechanismFigure"]
+    layout = state["mechanismLayout"]
+    copy = state["mechanismCopy"]
+    if width == 851:
+        assert len(understand_tracks) == 2, understand_tracks
+        assert framing["box"]["right"] < questions[0]["box"]["left"] - 40
+        assert abs(framing["box"]["top"] - questions[0]["box"]["top"]) <= 2
+        assert art[0]["classes"].endswith("home-art-wide"), art[0]["classes"]
+        assert abs(figure["box"]["width"] - layout["box"]["width"]) <= 1
+        assert abs(art[0]["svg"]["width"] - layout["box"]["width"]) <= 1.5
+    else:
+        assert len(understand_tracks) == 1, understand_tracks
+        assert framing["box"]["bottom"] <= questions[0]["box"]["top"]
+        assert abs(framing["box"]["left"] - questions[0]["box"]["left"]) <= 1
+        assert art[0]["classes"].endswith("home-art-signals"), art[0]["classes"]
+        assert figure["box"]["width"] <= 460 + 1
+        assert abs(art[0]["svg"]["width"] - figure["box"]["width"]) <= 1.5
+    assert copy["box"]["top"] >= figure["box"]["bottom"] - 0.5
+    line = HOME_LINE[scheme]
+    assert questions[0]["borderTopWidth"] == "1px"
+    assert questions[0]["borderTopColor"] == line
+    assert state["mechanismKicker"]["textTransform"] == "uppercase"
+    assert state["mechanismKicker"]["color"] == HOME_TEAL[scheme]
+
+
+# --- Spec 006 bibliography reading-order fix ---------------------------------
+
+#: Bibliography entries with an italic journal title followed by trailing data.
+BIBLIOGRAPHY_FLOW_SCRIPT = r"""() => {
+    const lineBoxes = (anchor) => {
+        const range = document.createRange();
+        range.selectNodeContents(anchor);
+        const rects = [...range.getClientRects()]
+            .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+        const lefts = new Map();
+        for (const rect of rects) {
+            const top = Math.round(rect.top * 100) / 100;
+            const seen = lefts.get(top);
+            if (seen === undefined || rect.left < seen) lefts.set(top, rect.left);
+        }
+        return [...lefts.entries()].map(([top, left]) => ({top, left}));
+    };
+    const textRuns = (anchor) => {
+        const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+        const runs = [];
+        let node;
+        while ((node = walker.nextNode())) {
+            if (!node.textContent.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rects = [...range.getClientRects()]
+                .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+            if (!rects.length) continue;
+            runs.push({
+                text: node.textContent.trim(),
+                firstTop: rects[0].top,
+                firstLeft: rects[0].left,
+                lastTop: rects[rects.length - 1].top,
+            });
+        }
+        return runs;
+    };
+    return [...document.querySelectorAll('.home-source-list a')].map((anchor) => {
+        const style = getComputedStyle(anchor);
+        const box = anchor.getBoundingClientRect();
+        const contentLeft = box.left + parseFloat(style.paddingLeft);
+        const journal = anchor.querySelector('em');
+        const after = journal ? journal.nextSibling : null;
+        return {
+            id: anchor.parentElement.id,
+            display: style.display,
+            box: {left: box.left, right: box.right, width: box.width, height: box.height},
+            contentLeft,
+            lines: lineBoxes(anchor),
+            runs: textRuns(anchor),
+            journal: journal ? journal.textContent.trim() : null,
+            trailing: after && after.nodeType === Node.TEXT_NODE
+                ? after.textContent.trim() : '',
+        };
+    });
+}"""
+
+#: The italic-journal entries whose citation continues with volume/page data.
+BIBLIOGRAPHY_JOURNAL_ENTRIES = [
+    "source-1",
+    "source-2",
+    "source-4",
+    "source-5",
+    "source-6",
+    "source-7",
+    "source-10",
+    "source-11",
+    "source-12",
+    "source-13",
+    "source-14",
+    "source-15",
+]
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_bibliography_entries_read_as_one_continuous_text_flow(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Item 8: an entry with an italic journal wraps as one readable flow.
+
+    It is not enough that every part of the citation is present in the DOM:
+    the parts must occupy one continuous column, in reading order. When each
+    child of the link is laid out as its own flex item, the number, title,
+    italic journal and trailing volume data sit in side-by-side columns whose
+    lines start at different left edges and run back upwards out of reading
+    order. Both properties below are measured on painted line boxes, so a
+    purely structural test cannot pass while the reference is fragmented.
+    """
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    entries = {entry["id"]: entry for entry in page.evaluate(BIBLIOGRAPHY_FLOW_SCRIPT)}
+    assert list(entries) == [f"source-{index}" for index in range(1, 19)]
+
+    journal_entries = [
+        entry
+        for entry in entries.values()
+        if entry["journal"] and re.search(r"\d", entry["trailing"])
+    ]
+    assert [entry["id"] for entry in journal_entries] == BIBLIOGRAPHY_JOURNAL_ENTRIES, label
+    for entry in journal_entries:
+        assert entry["display"] == "flex", (label, entry["id"], entry["display"])
+        assert entry["box"]["height"] >= 44, (label, entry, entry["box"])
+        assert entry["box"]["left"] >= -0.5, (label, entry["id"], entry["box"])
+
+        # One continuous column: every painted line of the reference starts at
+        # the entry's content edge instead of inside a side-by-side column.
+        assert len(entry["lines"]) >= 1, (label, entry["id"])
+        tops = [line["top"] for line in entry["lines"]]
+        assert tops == sorted(tops), (label, entry["id"], entry["lines"])
+        for line in entry["lines"]:
+            assert abs(line["left"] - entry["contentLeft"]) <= 1.5, (
+                label,
+                entry["id"],
+                entry["contentLeft"],
+                entry["lines"],
+            )
+
+        # Reading order: a text run may continue the previous run's last line
+        # or move below it, never start back up while the previous run is
+        # still being laid out.
+        assert len(entry["runs"]) >= 3, (label, entry["id"], entry["runs"])
+        for previous, following in zip(entry["runs"], entry["runs"][1:], strict=False):
+            assert following["firstTop"] >= previous["lastTop"] - 1.5, (
+                label,
+                entry["id"],
+                previous,
+                following,
+            )
+            assert following["firstLeft"] >= entry["contentLeft"] - 1.5, (
+                label,
+                entry["id"],
+                previous,
+                following,
+            )
