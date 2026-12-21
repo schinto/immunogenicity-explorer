@@ -1671,6 +1671,97 @@ def test_home_source_12_preceding_line_text_stays_selectable_and_inactive(
         assert page.url == start_url, (width, scheme, point, page.url)
 
 
+#: Reviewer run 441 counterexample: at 1440 CSS px the `l` of the preceding visual
+#: line's word `baseline` sat just past the [12] region's right edge, and after the
+#: approved period move a region that followed the marker there intercepted it.
+#: The point at 60% of the character's width and 85% of its height was free to
+#: select and did not activate the citation. This replays that exact point.
+CITATION_COUNTEREXAMPLE_SCRIPT = """(index) => {
+    const marker = [...document.querySelectorAll('a.cite')][index];
+    marker.scrollIntoView({block: 'center'});
+    const block = marker.closest('p, li, dd, dt');
+    const rect = marker.getBoundingClientRect();
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    const chars = [];
+    let node;
+    while ((node = walker.nextNode())) {
+        if (marker.contains(node)) continue;
+        const text = node.textContent;
+        for (let offset = 0; offset < text.length; offset += 1) {
+            if (/\\s/.test(text[offset])) continue;
+            const range = document.createRange();
+            range.setStart(node, offset);
+            range.setEnd(node, offset + 1);
+            const r = range.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            chars.push({char: text[offset], r});
+        }
+    }
+    const ownLine = chars.filter((c) => c.r.top < rect.bottom && c.r.bottom > rect.top);
+    const lineTop = Math.min(...ownLine.map((c) => c.r.top));
+    const above = chars.filter((c) => c.r.bottom <= lineTop + 0.5);
+    const lowest = Math.max(...above.map((c) => c.r.bottom), -Infinity);
+    const previous = above.filter((c) => c.r.bottom > lowest - 1);
+    const text = previous.map((c) => c.char).join('');
+    let start = -1;
+    for (let i = 0; i + 8 <= text.length; i += 1) {
+        if (text.slice(i, i + 8) === 'baseline') { start = i; break; }
+    }
+    if (start < 0) return {error: 'baseline is not on the preceding line', text};
+    const target = previous[start + 4];
+    if (target.char !== 'l') return {error: 'unexpected character', char: target.char, text};
+    const x = target.r.left + (target.r.right - target.r.left) * 0.6;
+    const y = target.r.top + (target.r.bottom - target.r.top) * 0.85;
+    const element = document.elementFromPoint(x, y);
+    return {
+        href: marker.getAttribute('href'),
+        text,
+        point: {x, y},
+        char: target.char,
+        rect: {left: target.r.left, right: target.r.right,
+               top: target.r.top, bottom: target.r.bottom},
+        hit: element === marker || (element !== null && marker.contains(element)),
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile", ["chromium"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [1440])
+def test_home_source_12_reviewer_counterexample_point_stays_free(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: the reviewer's preceding-line point stays selectable and inert."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    start_url = page.url
+    state = page.evaluate(CITATION_COUNTEREXAMPLE_SCRIPT, _citation_index(page, "#source-12"))
+    assert state.get("error") is None, (width, scheme, state)
+    assert state["href"] == "#source-12"
+    assert state["char"] == "l"
+    assert not state["hit"], (width, scheme, state)
+    point = state["point"]
+    viewport = state["viewport"]
+    assert 0 <= point["x"] <= viewport["width"] and 0 <= point["y"] <= viewport["height"]
+
+    page.mouse.move(point["x"], point["y"])
+    page.mouse.down()
+    page.mouse.move(point["x"] - 45, point["y"], steps=10)
+    page.mouse.up()
+    selection = page.evaluate("() => window.getSelection().toString()")
+    assert selection.strip(), (width, scheme, point, selection)
+    assert page.url == start_url, (width, scheme, point, page.url)
+
+    page.mouse.click(point["x"], point["y"])
+    assert page.url == start_url, (width, scheme, point, page.url)
+
+
 @pytest.mark.parametrize("profile", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width", [390, 1440])
