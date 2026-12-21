@@ -837,13 +837,34 @@ def table_header_exposure(page: Any) -> dict[str, Any]:
 
 
 def aria_names(snapshot: str) -> list[dict[str, str]]:
-    """Return role/name pairs of the nodes of an ARIA snapshot in document order."""
+    """Return role/name pairs of the nodes of an ARIA snapshot in document order.
+
+    Playwright's serializer single-quotes a node key that contains a colon
+    followed by a space, so a link named `Project notes: ...` appears as
+    `- 'link "Project notes: ..."'`. Only the surrounding YAML key quoting is
+    removed here, with its `''` escape decoded, before the unchanged role/name
+    pattern runs. Unquoted keys are read exactly as before, in the same order.
+    """
     nodes = []
     for line in snapshot.splitlines():
         stripped = line.strip()
         if not stripped.startswith("- "):
             continue
         node = stripped[2:]
+        if node.startswith("'"):
+            unquoted: list[str] = []
+            index = 1
+            while index < len(node):
+                character = node[index]
+                if character == "'":
+                    if node[index + 1 : index + 2] == "'":
+                        unquoted.append("'")
+                        index += 2
+                        continue
+                    node = "".join(unquoted) + node[index + 1 :]
+                    break
+                unquoted.append(character)
+                index += 1
         match = re.match(r'^(?P<role>[a-z]+)(?: "(?P<name>[^"]*)")?', node)
         if match:
             nodes.append({"role": match.group("role"), "name": match.group("name") or ""})
