@@ -358,9 +358,11 @@
   margin: 0;
   padding-left: 22px;
 }
+/* The shared stylesheet gives every step item 12px bottom padding; the approved
+   r6 list has no such padding, so the 16px sibling margin is the whole gap. */
 .home-mechanism-copy li {
   margin: 0 0 3px;
-  padding-left: 3px;
+  padding: 0 0 0 3px;
 }
 .home-mechanism-copy li + li { margin-top: 16px; }
 .home-specialists {
@@ -380,7 +382,8 @@
 .home-specialists > p:not(.home-kicker) { color: var(--home-ink); }
 .home-specialists p,
 .home-specialists dd { max-width: 82ch; }
-.home-specialists h3 { margin-top: 0; }
+/* Approved r6 specialist headings carry no margins, so the text follows directly. */
+.home-specialists h3 { margin: 0; }
 .home-specialists .home-context {
   margin: 1.1rem 0 1.6rem;
   padding: 0;
@@ -388,6 +391,10 @@
   border-radius: 0;
 }
 .home-specialists .home-method-link { margin-top: 16px; }
+/* The shared stylesheet makes this link an inline-flex row, which drops the
+   literal space before the decorative arrow. The column gap restores a
+   perceptible space without touching the accessible name or the target size. */
+.home-specialists .home-method-link a { column-gap: 0.3em; }
 .home-specialist-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -685,7 +692,7 @@
 <div>
 <h3>Interpreting ADA findings</h3>
 <div class="home-claims">
-<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate <a class="cite" href="#source-12" aria-label="Source 12">[12]</a>.</span></p>
+<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate. <a class="cite" href="#source-12" aria-label="Source 12">[12]</a></span></p>
 <p>Titers are assay-dependent relative measures; one-tier and three-tier frequencies are not directly <span class="cite-tail">comparable. <span class="cite-source"><a class="cite" href="#sources-8-13-14" aria-label="Sources 8, 13 and 14">[8, 13, 14]</a></span></span></p>
 <p>Interpret findings with drug exposure, efficacy and safety, and do not infer a clinical action or causality from a positive <span class="cite-tail">result. <span class="cite-source"><a class="cite" href="#sources-8-9-15" aria-label="Sources 8, 9 and 15">[8, 9, 15]</a></span></span></p>
 <p>ICH M10 &sect;1.3 excludes immunogenicity, and the FDA biomarker guidance is not the ADA-specific FDA <span class="cite-tail">guidance. <span class="cite-source"><a class="cite" href="#sources-8-17-18" aria-label="Sources 8, 17 and 18">[8, 17, 18]</a></span></span></p>

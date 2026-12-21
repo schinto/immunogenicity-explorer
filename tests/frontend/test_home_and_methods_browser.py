@@ -3359,3 +3359,276 @@ def test_home_context_of_use_adds_exactly_one_native_source_16_marker(
     marker.click()
     page.wait_for_url(f"{live_server}/#source-16")
     assert page.evaluate("() => location.hash") == "#source-16"
+
+
+# --- Round-2 owner corrections (four Home fixes) -----------------------------
+
+#: The corrected sentence tail: the period sits before the marker.
+INTERPRETING_PERIOD_SCRIPT = r"""() => {
+    const paragraph = [...document.querySelectorAll('.home-claims p')]
+        .find((p) => p.textContent.includes('population-wide estimate'));
+    if (!paragraph) return null;
+    const marker = paragraph.querySelector('a.cite');
+    const tail = marker ? marker.closest('.cite-tail') : null;
+    const box = (element) => {
+        const r = element.getBoundingClientRect();
+        return {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
+    };
+    const before = marker ? marker.previousSibling : null;
+    let period = null;
+    if (before && before.nodeType === Node.TEXT_NODE) {
+        const text = before.textContent;
+        let index = text.length - 1;
+        while (index >= 0 && /\s/.test(text[index])) index -= 1;
+        if (index >= 0) {
+            const range = document.createRange();
+            range.setStart(before, index);
+            range.setEnd(before, index + 1);
+            const rect = range.getBoundingClientRect();
+            period = {char: text[index], left: rect.left, right: rect.right,
+                      top: rect.top, bottom: rect.bottom};
+        }
+    }
+    return {
+        paragraphText: paragraph.innerText,
+        tailText: tail ? tail.textContent : null,
+        markerText: marker ? marker.textContent.trim() : null,
+        markerHref: marker ? marker.getAttribute('href') : null,
+        markerLabel: marker ? marker.getAttribute('aria-label') : null,
+        markerInTail: tail !== null,
+        markerIsLastChild: tail ? tail.lastElementChild === marker : null,
+        beforeText: before ? before.textContent : null,
+        period,
+        marker: marker ? box(marker) : null,
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_interpreting_sentence_period_precedes_the_source_12_marker(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Correction 1: `population-wide estimate. [12]`, period before the marker."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(INTERPRETING_PERIOD_SCRIPT)
+
+    assert state is not None, label
+    assert state["paragraphText"].endswith("not a population-wide estimate. [12]"), (label, state)
+    assert "[12] ." not in state["paragraphText"], (label, state)
+    assert state["tailText"] == "estimate. [12]", (label, state)
+    assert state["markerText"] == "[12]", (label, state)
+    assert state["markerHref"] == "#source-12", (label, state)
+    assert state["markerLabel"] == "Source 12", (label, state)
+    # The word, its sentence period and the marker still share one nowrap tail.
+    assert state["markerInTail"] is True, (label, state)
+    assert state["markerIsLastChild"] is True, (label, state)
+    assert state["beforeText"].endswith("estimate. "), (label, state)
+    # Real geometry: the period is painted to the left of the marker on its line.
+    period = state["period"]
+    marker = state["marker"]
+    assert period is not None and period["char"] == ".", (label, state)
+    assert period["right"] <= marker["left"] + 0.5, (label, period, marker)
+    assert period["top"] < marker["bottom"] and marker["top"] < period["bottom"], (
+        label,
+        period,
+        marker,
+    )
+
+
+SPECIALIST_HEADING_SCRIPT = r"""() => {
+    const box = (element) => {
+        const r = element.getBoundingClientRect();
+        return {left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                width: r.width, height: r.height};
+    };
+    return [...document.querySelectorAll('.home-specialists h3')].map((heading) => {
+        const style = getComputedStyle(heading);
+        const next = heading.nextElementSibling;
+        const nested = next ? next.querySelector('p') : null;
+        const following = next && next.tagName === 'P'
+            ? next
+            : (nested || next);
+        return {
+            text: heading.textContent.trim(),
+            marginTop: style.marginTop,
+            marginBottom: style.marginBottom,
+            heading: box(heading),
+            nextTag: next ? next.tagName : null,
+            following: following ? box(following) : null,
+            nextMarginTop: next ? getComputedStyle(next).marginTop : null,
+            gap: following ? box(following).top - box(heading).bottom : null,
+        };
+    });
+}"""
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_specialists_heading_to_text_spacing_matches_the_mockup(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Correction 2: no leftover UA heading margin; text follows the heading."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    headings = page.evaluate(SPECIALIST_HEADING_SCRIPT)
+
+    assert [heading["text"] for heading in headings] == [
+        "How studies define a positive result",
+        "Suggested dataset citation",
+        "Interpreting ADA findings",
+        "Lab methods behind the illustration",
+    ], (label, headings)
+    for heading in headings:
+        assert heading["marginTop"] == "0px", (label, heading)
+        assert heading["marginBottom"] == "0px", (label, heading)
+        if heading["nextTag"] == "DL":
+            # The reference leaves the definition list its own user-agent margin.
+            assert heading["nextMarginTop"] == "17px", (label, heading)
+            assert heading["gap"] == pytest.approx(17.0, abs=0.6), (label, heading)
+        else:
+            assert heading["gap"] == pytest.approx(0.0, abs=0.6), (label, heading)
+
+
+METHOD_ARROW_SPACE_SCRIPT = r"""() => {
+    const link = document.querySelector('.home-method-link a');
+    const arrow = link.querySelector('.home-method-arrow');
+    const before = arrow.previousSibling;
+    let lastCharacter = null;
+    if (before && before.nodeType === Node.TEXT_NODE) {
+        const text = before.textContent;
+        let index = text.length - 1;
+        while (index >= 0 && /\s/.test(text[index])) index -= 1;
+        if (index >= 0) {
+            const range = document.createRange();
+            range.setStart(before, index);
+            range.setEnd(before, index + 1);
+            const rect = range.getBoundingClientRect();
+            lastCharacter = {char: text[index], right: rect.right,
+                             top: rect.top, bottom: rect.bottom};
+        }
+    }
+    const arrowRect = arrow.getBoundingClientRect();
+    return {
+        text: link.textContent.trim(),
+        href: link.getAttribute('href'),
+        beforeText: before ? before.textContent : null,
+        lastCharacter,
+        arrowLeft: arrowRect.left,
+        arrowTop: arrowRect.top,
+        arrowBottom: arrowRect.bottom,
+        gap: lastCharacter ? arrowRect.left - lastCharacter.right : null,
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_method_arrow_is_separated_from_its_text(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Correction 3: a perceptible space before the visible arrow."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(METHOD_ARROW_SPACE_SCRIPT)
+
+    assert state["text"] == "Read the Methods →", (label, state)
+    assert state["href"] == "/about/methods", (label, state)
+    assert state["beforeText"].endswith("Methods"), (label, state)
+    assert state["lastCharacter"]["char"] == "s", (label, state)
+    # Perceptible, but still one label: roughly a third of an em and no more.
+    assert state["gap"] >= 2.4, (label, state)
+    assert state["gap"] <= 8.0, (label, state)
+    assert state["lastCharacter"]["top"] < state["arrowBottom"], (label, state)
+    assert state["arrowTop"] < state["lastCharacter"]["bottom"], (label, state)
+    assert page.get_by_role("link", name="Read the Methods", exact=True).count() == 1
+
+
+IMMUNE_STEPS_SCRIPT = r"""() => {
+    const box = (element) => {
+        const r = element.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, height: r.height};
+    };
+    const lineCount = (element) => {
+        // Cluster painted character tops: the citation marker is set smaller and
+        // sits on the same line, so exact tops differ by a fraction of a pixel.
+        const tops = [];
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (!node.textContent.trim()) continue;
+            for (let i = 0; i < node.textContent.length; i += 1) {
+                if (/\s/.test(node.textContent[i])) continue;
+                const range = document.createRange();
+                range.setStart(node, i);
+                range.setEnd(node, i + 1);
+                tops.push(range.getBoundingClientRect().top);
+            }
+        }
+        tops.sort((a, b) => a - b);
+        let lines = 0;
+        let previous = null;
+        for (const top of tops) {
+            if (previous === null || top - previous > 5) lines += 1;
+            previous = top;
+        }
+        return lines;
+    };
+    const items = [...document.querySelectorAll('.home-mechanism-copy li')];
+    return items.map((item, index) => {
+        const style = getComputedStyle(item);
+        const next = items[index + 1];
+        return {
+            paddingTop: style.paddingTop,
+            paddingBottom: style.paddingBottom,
+            lineHeight: parseFloat(style.lineHeight),
+            lines: lineCount(item),
+            height: box(item).height,
+            gap: next ? box(next).top - box(item).bottom : null,
+        };
+    });
+}"""
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_immune_steps_drop_the_inherited_item_padding(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Correction 4: no extra item height; the 16px sibling gap stays."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    steps = page.evaluate(IMMUNE_STEPS_SCRIPT)
+
+    assert len(steps) == 4, (label, steps)
+    for step in steps:
+        assert step["paddingTop"] == "0px", (label, step)
+        assert step["paddingBottom"] == "0px", (label, step)
+        # The item is exactly its rendered lines: no inherited 12px of height.
+        assert step["height"] == pytest.approx(step["lines"] * step["lineHeight"], abs=1.0), (
+            label,
+            step,
+        )
+    for index in range(len(steps) - 1):
+        assert steps[index]["gap"] == pytest.approx(16.0, abs=0.6), (label, steps[index])
