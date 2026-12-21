@@ -251,7 +251,7 @@ def test_home_citation_tails_and_hit_region_are_delivered(unavailable: None) -> 
     response = client.get("/")
     parser = _CitationTailParser()
     parser.feed(response.text)
-    assert parser.citations == 16
+    assert parser.citations == 17
     assert parser.in_tail == parser.citations
 
     stylesheet = client.get("/assets/explorer.css")

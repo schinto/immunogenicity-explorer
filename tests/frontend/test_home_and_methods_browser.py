@@ -840,6 +840,7 @@ EXPECTED_CITATIONS = {
     "#sources-4-5": ["Sources 4 and 5"],
     "#sources-8-10": ["Sources 8 and 10"],
     "#source-12": ["Source 12"],
+    "#source-16": ["Source 16"],
     "#sources-8-13-14": ["Sources 8, 13 and 14"],
     "#sources-8-9-15": ["Sources 8, 9 and 15"],
     "#sources-8-17-18": ["Sources 8, 17 and 18"],
@@ -1173,7 +1174,7 @@ def test_home_citations_activate_across_their_full_hit_region(
     """AC7a: every citation's center and inset edges hit and activate its anchor."""
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     markers = page.locator("a.cite")
-    assert markers.count() == 16
+    assert markers.count() == 17
 
     destinations = [marker.get_attribute("href") for marker in markers.all()]
     labels = [marker.get_attribute("aria-label") for marker in markers.all()]
@@ -1222,7 +1223,7 @@ def test_home_citation_tails_keep_word_punctuation_and_marker_together(
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     state = page.evaluate(CITATION_WRAP_SCRIPT)
     tails = state["tails"]
-    assert len(tails) == 16, tails
+    assert len(tails) == 17, tails
     for tail in tails:
         assert tail["error"] is None, (width, scheme, tail)
         assert tail["href"] is not None, tail
@@ -1252,7 +1253,7 @@ def test_home_citation_regions_clear_neighbours_and_keep_line_boxes(
     """AC7a: no collision or clipping, and the marker does not grow the line box."""
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     report = page.evaluate(CITATION_CLEARANCE_SCRIPT)
-    assert len(report) == 16, len(report)
+    assert len(report) == 17, len(report)
 
     seen = set()
     for entry in report:
@@ -2602,7 +2603,9 @@ def test_home_bibliography_is_organized_quiet_and_fully_reachable(
     _assert_home_no_overflow(state, f"{profile}-{scheme}-{width}")
 
     assert state["bibliographyDetails"] == 0
-    assert _px(state["bibliography"]["fontSize"]) < 15
+    assert abs(_px(state["bibliography"]["fontSize"]) - 16) <= 0.1, state["bibliography"][
+        "fontSize"
+    ]
     assert state["bibliographyH2"]["text"] == "Sources and study references"
     assert state["sourceGroupContainer"]["display"] == "grid"
     tracks = _track_pixels(state["sourceGroupContainer"]["gridTemplateColumns"])
@@ -2832,8 +2835,8 @@ BIBLIOGRAPHY_FLOW_SCRIPT = r"""() => {
         }
         return [...lefts.entries()].map(([top, left]) => ({top, left}));
     };
-    const textRuns = (anchor) => {
-        const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+    const textRuns = (element) => {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
         const runs = [];
         let node;
         while ((node = walker.nextNode())) {
@@ -2855,16 +2858,22 @@ BIBLIOGRAPHY_FLOW_SCRIPT = r"""() => {
     return [...document.querySelectorAll('.home-source-list a')].map((anchor) => {
         const style = getComputedStyle(anchor);
         const box = anchor.getBoundingClientRect();
-        const contentLeft = box.left + parseFloat(style.paddingLeft);
-        const journal = anchor.querySelector('em');
+        const key = anchor.querySelector('.source-key');
+        const body = anchor.querySelector('.source-body');
+        const keyBox = key ? key.getBoundingClientRect() : null;
+        const bodyBox = body ? body.getBoundingClientRect() : null;
+        const journal = body ? body.querySelector('em') : null;
         const after = journal ? journal.nextSibling : null;
         return {
             id: anchor.parentElement.id,
             display: style.display,
             box: {left: box.left, right: box.right, width: box.width, height: box.height},
-            contentLeft,
-            lines: lineBoxes(anchor),
-            runs: textRuns(anchor),
+            keyRight: keyBox ? keyBox.right : null,
+            // The number is its own column; the entry text is measured from
+            // that text column, never from the anchor's padding edge.
+            contentLeft: bodyBox ? bodyBox.left : box.left + parseFloat(style.paddingLeft),
+            lines: body ? lineBoxes(body) : [],
+            runs: body ? textRuns(body) : [],
             journal: journal ? journal.textContent.trim() : null,
             trailing: after && after.nodeType === Node.TEXT_NODE
                 ? after.textContent.trim() : '',
@@ -2924,6 +2933,13 @@ def test_home_bibliography_entries_read_as_one_continuous_text_flow(
         assert entry["display"] == "flex", (label, entry["id"], entry["display"])
         assert entry["box"]["height"] >= 44, (label, entry, entry["box"])
         assert entry["box"]["left"] >= -0.5, (label, entry["id"], entry["box"])
+        # The number is a separate leading column, clear of the text column.
+        assert entry["keyRight"] <= entry["contentLeft"] + 0.5, (
+            label,
+            entry["id"],
+            entry["keyRight"],
+            entry["contentLeft"],
+        )
 
         # One continuous column: every painted line of the reference starts at
         # the entry's content edge instead of inside a side-by-side column.
@@ -2955,3 +2971,311 @@ def test_home_bibliography_entries_read_as_one_continuous_text_flow(
                 previous,
                 following,
             )
+
+
+# --- Spec 006 r6 typography and spacing alignment ----------------------------
+
+#: The exact worked-example sentence; it must stay literally unchanged.
+FREQUENCY_EXAMPLE_TEXT = (
+    "In the illustrative group, 20 people were studied: 4 tested positive, "
+    "12 tested negative and 4 were not tested. Of the 16 tested, 4 were "
+    "positive, so 4 / 16 = 25%. Untested people are not counted as negative, "
+    "and this is not an over-study incidence."
+)
+
+#: The divisor gloss that now sits immediately under the equation.
+FREQUENCY_DIVISOR_TEXT = "positive ÷ tested at that time point"
+
+R6_TYPOGRAPHY_SCRIPT = r"""() => {
+    const px = (value) => parseFloat(value);
+    const style = (element) => getComputedStyle(element);
+    const box = (element) => {
+        const r = element.getBoundingClientRect();
+        return {left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                width: r.width, height: r.height};
+    };
+    const questions = [...document.querySelectorAll('.home-question')];
+    const questionGaps = [];
+    for (const article of questions) {
+        const paragraphs = [...article.querySelectorAll(':scope > p')];
+        for (let index = 1; index < paragraphs.length; index += 1) {
+            questionGaps.push({
+                heading: article.querySelector('h3').textContent.trim(),
+                gap: box(paragraphs[index]).top - box(paragraphs[index - 1]).bottom,
+            });
+        }
+    }
+    const claims = [...document.querySelectorAll('.home-claims p')];
+    const claimGaps = [];
+    for (let index = 1; index < claims.length; index += 1) {
+        claimGaps.push(box(claims[index]).top - box(claims[index - 1]).bottom);
+    }
+    const rowGaps = [];
+    for (let index = 1; index < questions.length; index += 1) {
+        rowGaps.push(box(questions[index]).top - box(questions[index - 1]).bottom);
+    }
+    const figure = document.querySelector('.home-frequency');
+    const figureStyle = style(figure);
+    const body = figure.querySelector('.home-frequency-body');
+    const equation = body.querySelector('.home-equation');
+    const note = [...body.querySelectorAll('div > p')]
+        .find((paragraph) => !paragraph.classList.contains('home-equation')) || null;
+    const example = figure.querySelector('.home-frequency-example');
+    const boxOf = (element) => (element ? box(element) : null);
+    const contentWidth = figure.clientWidth - px(figureStyle.paddingLeft)
+        - px(figureStyle.paddingRight);
+    const specialists = document.querySelector('.home-specialists');
+    const intro = specialists.querySelector('h2 ~ p');
+    const definition = specialists.querySelector('dd');
+    const methodLink = document.querySelector('.home-method-link a');
+    const arrow = methodLink.querySelector('.home-method-arrow');
+    const cite = document.querySelector('.home-understand a.cite');
+    const citeParagraph = cite.closest('p');
+    const bibliography = {
+        listLeft: box(document.querySelector('.home-source-list')).left,
+        headingLeft: box(document.querySelector('.home-bibliography h2')).left,
+        questionLeft: box(questions[0]).left,
+        framingLeft: box(document.querySelector('.home-framing')).left,
+    };
+    return {
+        main: {fontSize: style(document.querySelector('#main')).fontSize,
+               lineHeight: style(document.querySelector('#main')).lineHeight},
+        actionFontSize: style(document.querySelector('.home-action-primary')).fontSize,
+        taskFontSize: style(document.querySelector('.home-task-list a')).fontSize,
+        questionGaps,
+        claimGaps,
+        rowGaps,
+        frequency: {
+            noteIsNextSibling: note ? note.previousElementSibling === equation : null,
+            equationBottom: boxOf(equation) ? boxOf(equation).bottom : null,
+            noteTop: boxOf(note) ? boxOf(note).top : null,
+            noteText: note ? note.textContent.trim() : null,
+            exampleText: example ? example.textContent.trim() : null,
+            exampleTop: boxOf(example) ? boxOf(example).top : null,
+            bodyBottom: boxOf(body) ? boxOf(body).bottom : null,
+            exampleWidth: boxOf(example) ? boxOf(example).width : null,
+            contentWidth,
+            exampleIsCardChild: example ? example.parentElement === figure : null,
+            rowChildren: [...body.children]
+                .filter((child) => style(child).display !== 'none').length,
+        },
+        specialists: {
+            introColor: style(intro).color,
+            headingGap: box(intro).top - box(specialists.querySelector('h2')).bottom,
+            definitionIndent: style(definition).marginInlineStart,
+        },
+        methodLink: {
+            text: methodLink.textContent.trim(),
+            href: methodLink.getAttribute('href'),
+            arrowText: arrow ? arrow.textContent.trim() : null,
+            arrowAriaHidden: arrow ? arrow.getAttribute('aria-hidden') : null,
+            arrowRight: arrow ? box(arrow).right : null,
+            linkRight: box(methodLink).right,
+        },
+        cite: {
+            fontSize: px(style(cite).fontSize),
+            paragraphFontSize: px(style(citeParagraph).fontSize),
+            fontWeight: style(cite).fontWeight,
+            textDecorationLine: style(cite).textDecorationLine,
+            href: cite.getAttribute('href'),
+        },
+        bibliography,
+    };
+}"""
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_body_typography_matches_the_approved_r6_scale(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Body copy, buttons and the task list are 17 px on a 1.48 line height.
+
+    The unchanged base inherits the 15 px / 1.5 shell body; this measures the
+    computed size on the rendered page instead of trusting the Home style block.
+    """
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(R6_TYPOGRAPHY_SCRIPT)
+
+    assert _px(state["main"]["fontSize"]) == pytest.approx(17, abs=0.1), (label, state["main"])
+    ratio = _px(state["main"]["lineHeight"]) / _px(state["main"]["fontSize"])
+    assert ratio == pytest.approx(1.48, abs=0.02), (label, state["main"], ratio)
+    assert _px(state["actionFontSize"]) == pytest.approx(17, abs=0.1), (
+        label,
+        state["actionFontSize"],
+    )
+    assert _px(state["taskFontSize"]) == pytest.approx(17, abs=0.1), (label, state["taskFontSize"])
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_paragraph_claim_and_question_spacing_match_the_r6_targets(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Successive paragraphs sit 14 px apart, claims 22 px, question rows 0 px."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(R6_TYPOGRAPHY_SCRIPT)
+
+    assert state["questionGaps"], "no question exposes successive paragraphs"
+    for entry in state["questionGaps"]:
+        assert entry["gap"] == pytest.approx(14, abs=0.6), (label, entry)
+    assert len(state["claimGaps"]) == 3
+    for gap in state["claimGaps"]:
+        assert gap == pytest.approx(22, abs=0.6), (label, gap)
+    # The four question rows carry their own rule and padding; the grid adds
+    # no extra gap between them.
+    assert len(state["rowGaps"]) == 3
+    for gap in state["rowGaps"]:
+        assert gap == pytest.approx(0, abs=0.6), (label, gap)
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_frequency_example_places_the_divisor_gloss_and_full_width_paragraph(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """The gloss follows the formula; the worked example spans the card width."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    frequency = page.evaluate(R6_TYPOGRAPHY_SCRIPT)["frequency"]
+
+    assert frequency["noteIsNextSibling"] is True, frequency
+    assert frequency["noteText"] == FREQUENCY_DIVISOR_TEXT, frequency["noteText"]
+    assert frequency["equationBottom"] <= frequency["noteTop"] + 0.5, frequency
+    assert frequency["noteTop"] - frequency["equationBottom"] == pytest.approx(4.8, abs=1.0), (
+        frequency
+    )
+    assert frequency["exampleText"] == FREQUENCY_EXAMPLE_TEXT, frequency["exampleText"]
+    assert frequency["exampleIsCardChild"] is True, frequency
+    assert frequency["exampleTop"] >= frequency["bodyBottom"] - 0.5, frequency
+    assert frequency["exampleWidth"] == pytest.approx(frequency["contentWidth"], abs=1.0), frequency
+    # The illustration/formula row keeps exactly its two children.
+    assert frequency["rowChildren"] == 2, frequency
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_specialists_use_text_colour_mockup_heading_spacing_and_no_phone_indent(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """The specialist introduction is body text, so it uses the normal ink."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    specialists = page.evaluate(R6_TYPOGRAPHY_SCRIPT)["specialists"]
+
+    assert specialists["introColor"] == HOME_INK[scheme], (label, specialists)
+    assert specialists["headingGap"] == pytest.approx(10.4, abs=0.6), (label, specialists)
+    if width <= 700:
+        assert _px(specialists["definitionIndent"]) == 0, (label, specialists)
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_inline_reference_style_and_method_arrow_are_visible_and_named(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """Inline markers are 0.81em / 720 / underlined; the Methods arrow is decorative."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(R6_TYPOGRAPHY_SCRIPT)
+
+    cite = state["cite"]
+    assert cite["fontSize"] == pytest.approx(cite["paragraphFontSize"] * 0.81, abs=0.05), (
+        label,
+        cite,
+    )
+    assert cite["fontWeight"] == "720", (label, cite)
+    assert "underline" in cite["textDecorationLine"], (label, cite)
+
+    link = state["methodLink"]
+    assert link["href"] == "/about/methods", link
+    assert link["text"] == "Read the Methods →", link
+    assert link["arrowText"] == "→", link
+    assert link["arrowAriaHidden"] == "true", link
+    assert link["arrowRight"] == pytest.approx(link["linkRight"], abs=1.0), link
+    # The arrow is excluded from the accessible name, which stays exact.
+    assert page.get_by_role("link", name="Read the Methods", exact=True).count() == 1
+
+
+@pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
+def test_home_bibliography_list_aligns_with_the_understand_ada_content_column(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """The reference list sits in the right column with its heading on the left."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    bibliography = page.evaluate(R6_TYPOGRAPHY_SCRIPT)["bibliography"]
+
+    if width >= 851:
+        assert bibliography["listLeft"] == pytest.approx(bibliography["questionLeft"], abs=1.0), (
+            label,
+            bibliography,
+        )
+        assert bibliography["headingLeft"] == pytest.approx(bibliography["framingLeft"], abs=1.0), (
+            label,
+            bibliography,
+        )
+        assert bibliography["headingLeft"] < bibliography["listLeft"]
+    else:
+        assert bibliography["listLeft"] == pytest.approx(bibliography["headingLeft"], abs=1.0), (
+            label,
+            bibliography,
+        )
+
+
+def test_home_context_of_use_adds_exactly_one_native_source_16_marker(
+    browser: object, open_page: Any, live_server: str
+) -> None:
+    """The new marker is a native inline [16] that names and reaches source 16."""
+    page = open_page(browser, color_scheme="light", viewport={"width": 1440, "height": 900})
+    page.goto(f"{live_server}/", wait_until="load")
+
+    context = page.locator(".home-context")
+    assert context.inner_text().strip() == (
+        "Context of use: The Explorer is for exploring reported immunogenicity data, not for "
+        "individual patient decisions or choosing or ranking therapeutics. [16]"
+    )
+    markers = context.locator("a.cite")
+    assert markers.count() == 1
+    marker = markers.first
+    assert marker.get_attribute("href") == "#source-16"
+    assert marker.get_attribute("aria-label") == "Source 16"
+    assert marker.inner_text().strip() == "[16]"
+    assert marker.evaluate("element => element.closest('.cite-tail') !== null")
+    assert page.locator("#source-16").count() == 1
+
+    marker.click()
+    page.wait_for_url(f"{live_server}/#source-16")
+    assert page.evaluate("() => location.hash") == "#source-16"
