@@ -1441,6 +1441,236 @@ def test_home_citation_targets_leave_preceding_text_selectable(
         assert page.url == start_url, (state["href"], page.url)
 
 
+#: Owner round 3: the approved copy moves the sentence period in front of the
+#: `[12]` marker, which advances that anchor three CSS px along its line. The
+#: 44 x 44 hit region must keep the footprint it had while the period followed
+#: the marker, so no point on the preceding visual line that was free for text
+#: selection becomes intercepted. The script measures the region and the hit
+#: state of a fine sample grid over that line in the approved copy and in the
+#: pre-change copy restored in place, then restores the approved copy.
+CITATION_FOOTPRINT_SCRIPT = """(index) => {
+    const marker = [...document.querySelectorAll('a.cite')][index];
+    const block = marker.closest('p, li, dd, dt');
+    const tailText = marker.previousSibling;
+    const approvedText = tailText.textContent;
+    const hit = (x, y) => {
+        const element = document.elementFromPoint(x, y);
+        return element === marker || (element !== null && marker.contains(element));
+    };
+    const region = () => {
+        const rect = marker.getBoundingClientRect();
+        const yProbe = rect.top - 4;
+        let left = null;
+        let right = null;
+        for (let x = Math.floor(rect.left) - 80; x <= Math.ceil(rect.right) + 80; x += 1) {
+            if (hit(x, yProbe)) { if (left === null) left = x; right = x; }
+        }
+        if (left === null) return null;
+        const regionLeft = bisect(left - 1.5, left + 0.5, (x) => hit(x, yProbe));
+        const regionRight = bisect(right + 1.5, right - 0.5, (x) => hit(x, yProbe));
+        const cx = (regionLeft + regionRight) / 2;
+        let top = null;
+        let bottom = null;
+        for (let y = Math.floor(rect.top) - 40; y <= Math.ceil(rect.bottom) + 40; y += 1) {
+            if (hit(cx, y)) { if (top === null) top = y; bottom = y; }
+        }
+        const regionTop = bisect(top - 1.5, top + 0.5, (y) => hit(cx, y));
+        const regionBottom = bisect(bottom + 1.5, bottom - 0.5, (y) => hit(cx, y));
+        return {left: regionLeft, right: regionRight,
+                top: regionTop, bottom: regionBottom};
+    };
+    const bisect = (outside, inside, contains) => {
+        for (let step = 0; step < 20; step += 1) {
+            const middle = (outside + inside) / 2;
+            if (contains(middle)) inside = middle; else outside = middle;
+        }
+        return (outside + inside) / 2;
+    };
+    const characters = () => {
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        const found = [];
+        let node;
+        let nodeIndex = -1;
+        while ((node = walker.nextNode())) {
+            nodeIndex += 1;
+            const text = node.textContent;
+            for (let offset = 0; offset < text.length; offset += 1) {
+                if (/\\s/.test(text[offset])) continue;
+                const range = document.createRange();
+                range.setStart(node, offset);
+                range.setEnd(node, offset + 1);
+                const rect = range.getBoundingClientRect();
+                if (rect.width === 0 && rect.height === 0) continue;
+                found.push({
+                    char: text[offset],
+                    key: `${nodeIndex}:${offset}`,
+                    inMarker: marker.contains(node),
+                    left: rect.left, right: rect.right,
+                    top: rect.top, bottom: rect.bottom,
+                });
+            }
+        }
+        return found;
+    };
+    const measure = () => {
+        const rect = marker.getBoundingClientRect();
+        const hitRegion = region();
+        const chars = characters();
+        const ownLine = chars.filter((item) => !item.inMarker
+            && item.top < rect.bottom && item.bottom > rect.top);
+        const lineTop = Math.min(...ownLine.map((item) => item.top));
+        const above = chars.filter((item) => !item.inMarker
+            && item.bottom <= lineTop + 0.5);
+        const lowest = Math.max(...above.map((item) => item.bottom), -Infinity);
+        const previousLine = above.filter((item) => item.bottom > lowest - 1);
+        const sampled = {};
+        const free = [];
+        for (const item of previousLine) {
+            for (let step = 1; step <= 19; step += 1) {
+                const fx = step / 20;
+                const x = item.left + (item.right - item.left) * fx;
+                for (const fy of [0.15, 0.5, 0.85]) {
+                    const y = item.top + (item.bottom - item.top) * fy;
+                    const key = `${item.key}@${fx.toFixed(2)},${fy}`;
+                    const inside = hit(x, y);
+                    sampled[key] = inside;
+                    if (!inside) free.push({key, x, y});
+                }
+            }
+        }
+        const sameLineFree = ownLine.every((item) => [0.5, 0.85].every((fy) => {
+            const x = (item.left + item.right) / 2;
+            return !hit(x, item.top + (item.bottom - item.top) * fy);
+        }));
+        return {
+            region: hitRegion,
+            previousLineText: previousLine.map((item) => item.char).join(''),
+            sampled, free, sameLineFree,
+        };
+    };
+    marker.scrollIntoView({block: 'center'});
+    const approved = measure();
+    // The pre-change state is the pre-change copy with the base `.cite`
+    // geometry: dropping the marker's repair hook reverts it to that geometry,
+    // so the comparison does not depend on the repair's own constants.
+    const hook = marker.getAttribute('data-cite-region');
+    marker.removeAttribute('data-cite-region');
+    tailText.textContent = approvedText.replace('.', '');
+    const dot = document.createTextNode('.');
+    marker.after(dot);
+    const previous = measure();
+    tailText.textContent = approvedText;
+    dot.remove();
+    if (hook !== null) marker.setAttribute('data-cite-region', hook);
+    return {
+        href: marker.getAttribute('href'),
+        approved, previous,
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+    };
+}"""
+
+
+def _citation_index(page: Any, href: str) -> int:
+    """Return the document-order index of the first citation with `href`."""
+    markers = page.locator("a.cite")
+    destinations = [markers.nth(index).get_attribute("href") for index in range(markers.count())]
+    return destinations.index(href)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_source_12_hit_region_keeps_its_pre_change_footprint(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: the [12] marker intercepts no text point it did not intercept before."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(CITATION_FOOTPRINT_SCRIPT, _citation_index(page, "#source-12"))
+    assert state["href"] == "#source-12"
+    approved = state["approved"]
+    previous = state["previous"]
+    assert approved["region"] is not None and previous["region"] is not None
+    assert approved["previousLineText"] == previous["previousLineText"]
+    assert approved["previousLineText"], state
+
+    # Still a fully usable 44 x 44 region (one device px of hit-test rounding is
+    # allowed), and never larger than the pre-change footprint it stays inside.
+    assert 43.5 <= approved["region"]["right"] - approved["region"]["left"] <= 45.5, approved
+    assert 43.5 <= approved["region"]["bottom"] - approved["region"]["top"] <= 45.5, approved
+    assert approved["region"]["right"] <= previous["region"]["right"] + 0.1, (
+        approved["region"],
+        previous["region"],
+    )
+    assert approved["region"]["left"] >= previous["region"]["left"] - 0.1, (
+        approved["region"],
+        previous["region"],
+    )
+
+    # Every sampled point of the preceding visual line that was free with the
+    # pre-change copy must still be free with the approved copy.
+    assert set(approved["sampled"]) == set(previous["sampled"])
+    newly = sorted(
+        key
+        for key, intercepted in approved["sampled"].items()
+        if intercepted and not previous["sampled"][key]
+    )
+    assert newly == [], (width, scheme, newly)
+    # The waived pre-change overlap exists, so the comparison is not vacuous.
+    assert any(previous["sampled"].values()), (width, scheme)
+    # The word directly before the marker stays free in both copies.
+    assert previous["sameLineFree"], (width, scheme, state)
+    assert approved["sameLineFree"], (width, scheme, state)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_source_12_preceding_line_text_stays_selectable_and_inactive(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: text points free before the [12] period move select and stay inert."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    start_url = page.url
+    state = page.evaluate(CITATION_FOOTPRINT_SCRIPT, _citation_index(page, "#source-12"))
+    viewport = state["viewport"]
+    # Text points just past the region's right edge are the ones a region that
+    # shifted along with the moved period would newly obscure; the pre-change
+    # copy leaves each of them free for text selection.
+    right = state["previous"]["region"]["right"]
+    points = sorted(
+        (point for point in state["previous"]["free"] if right + 0.4 <= point["x"] <= right + 2.9),
+        key=lambda point: point["x"],
+    )[:3]
+    assert points, (width, scheme, state["previous"]["region"])
+
+    for point in points:
+        assert 0 <= point["x"] <= viewport["width"], (point, viewport)
+        assert 0 <= point["y"] <= viewport["height"], (point, viewport)
+        page.mouse.move(point["x"], point["y"])
+        page.mouse.down()
+        page.mouse.move(max(2.0, point["x"] - 45), point["y"], steps=10)
+        page.mouse.up()
+        selection = page.evaluate("() => window.getSelection().toString()")
+        assert selection.strip(), (width, scheme, point, selection)
+        assert page.url == start_url, (width, scheme, point, page.url)
+
+    for point in points:
+        page.mouse.click(point["x"], point["y"])
+        assert page.url == start_url, (width, scheme, point, page.url)
+
+
 @pytest.mark.parametrize("profile", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width", [390, 1440])

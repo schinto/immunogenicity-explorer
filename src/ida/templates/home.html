@@ -235,6 +235,15 @@
   outline: 2px solid currentColor;
   outline-offset: 3px;
 }
+/* The approved copy moves this sentence's period in front of the marker, which
+   advances the anchor by the period's 3 CSS px along its line. A hit region
+   centred on that moved box would reach 3px further into the preceding text
+   line and intercept points that were free to select before, so a point that
+   was free would stop being free. Six fewer pixels of the invisible right tail
+   border and a matching region offset keep this marker's region on exactly its
+   previous footprint, while the 44 x 44 region still centres on the box. */
+.cite[data-cite-region="pre-change"] { border-right-width: 21px; }
+.cite[data-cite-region="pre-change"]::after { left: calc(50% - 11.5px); }
 .home-frequency {
   box-sizing: border-box;
   max-width: 740px;
@@ -692,7 +701,7 @@
 <div>
 <h3>Interpreting ADA findings</h3>
 <div class="home-claims">
-<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate. <a class="cite" href="#source-12" aria-label="Source 12">[12]</a></span></p>
+<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate. <a class="cite" href="#source-12" aria-label="Source 12" data-cite-region="pre-change">[12]</a></span></p>
 <p>Titers are assay-dependent relative measures; one-tier and three-tier frequencies are not directly <span class="cite-tail">comparable. <span class="cite-source"><a class="cite" href="#sources-8-13-14" aria-label="Sources 8, 13 and 14">[8, 13, 14]</a></span></span></p>
 <p>Interpret findings with drug exposure, efficacy and safety, and do not infer a clinical action or causality from a positive <span class="cite-tail">result. <span class="cite-source"><a class="cite" href="#sources-8-9-15" aria-label="Sources 8, 9 and 15">[8, 9, 15]</a></span></span></p>
 <p>ICH M10 &sect;1.3 excludes immunogenicity, and the FDA biomarker guidance is not the ADA-specific FDA <span class="cite-tail">guidance. <span class="cite-source"><a class="cite" href="#sources-8-17-18" aria-label="Sources 8, 17 and 18">[8, 17, 18]</a></span></span></p>
