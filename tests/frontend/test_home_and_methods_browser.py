@@ -17,6 +17,7 @@ import hashlib
 import io
 import re
 import threading
+import time
 import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4210,7 +4211,21 @@ def test_home_hero_heading_wraps_while_the_heading_font_is_pending(
                     && h1.getBoundingClientRect().height > 0;
             }"""
         )
-        assert held.font_requested.wait(20), (label, held.requests)
+        # Wait for the proxy's evidence with the same 20 s deadline, but keep
+        # the Playwright sync dispatcher running: every request of this context
+        # is routed through `LoopbackGuard`, so a font request that arrives
+        # after `goto` returned can only reach the proxy while a Playwright call
+        # is dispatching. A blocking `Event.wait` stalls that dispatcher and
+        # would turn a merely late request into a spurious timeout.
+        deadline = time.monotonic() + 20.0
+        while not held.font_requested.is_set():
+            if time.monotonic() >= deadline:
+                pytest.fail(
+                    f"{label}: the held font request did not reach the proxy within "
+                    f"20s; requests={held.requests!r} blocked={guard.blocked!r}",
+                    pytrace=False,
+                )
+            page.wait_for_timeout(50)
 
         pending = page.evaluate(PENDING_HERO_SCRIPT)
 
