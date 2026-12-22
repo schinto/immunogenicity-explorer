@@ -14,6 +14,9 @@
   --home-on-button: #ffffff;
   --home-radius: 5px;
   color: var(--home-ink);
+  /* Approved r6 body size: body copy, buttons and the task list inherit this. */
+  font-size: 17px;
+  line-height: 1.48;
 }
 @media (prefers-color-scheme: dark) {
   #main {
@@ -149,9 +152,26 @@
 .home-understand {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr);
-  gap: 16px 56px;
+  column-gap: 56px;
+  row-gap: 0;
   align-items: start;
   margin-top: 56px;
+}
+/* The four question rows are separated by their own rules and padding only:
+   the grid contributes no extra gap between successive rows. */
+.home-question > p + p,
+.home-specialists p + p { margin-top: 14px; }
+.home-claims p + p { margin-top: 22px; }
+.home-question p,
+.home-mechanism > p:not(.home-kicker),
+.home-mechanism-copy dd,
+.home-mechanism-figure figcaption,
+.home-specialists p,
+.home-frequency figcaption p,
+.home-frequency-body p,
+.home-frequency-example {
+  margin: 0;
+  padding-bottom: 0;
 }
 .home-framing {
   grid-column: 1;
@@ -183,6 +203,67 @@
 .home-mechanism a,
 .home-specialists a,
 .home-bibliography a { color: var(--home-accent); }
+/* Approved r6 inline reference: small, bold, underlined, with a 44 x 44 hit
+   region painted out of flow so the marker never grows the line box. The
+   region is pushed to the marker's own left edge, and the anchor's transparent
+   27px right border keeps the region over the empty line tail instead of the
+   sentence's glyphs, so text selection over the preceding word is never
+   intercepted. */
+.cite {
+  display: inline;
+  position: relative;
+  border-right: 27px solid transparent;
+  color: var(--home-accent);
+  font-size: 0.81em;
+  font-weight: 720;
+  line-height: 0;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+/* Re-centre the 44px region on the widened box: half the transparent border
+   (13.5px) minus the region's half width (22px) is -8.5px. */
+.cite::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - 8.5px);
+  top: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translateY(-50%);
+}
+.cite:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+/* The approved copy moves the sentence's period in front of the `[12]` marker.
+   The 44 x 44 region is centred on the marker box, so letting the period's
+   advance displace the box would move the region onto preceding-line text
+   points that were free to select before; an equal-sized translation is not
+   allowed. Two cooperating declarations keep the box, and therefore the
+   region, on exactly its pre-change footprint in every engine, independently
+   of font metrics:
+   - the period is set in a zero-advance inline box, so the marker box does not
+     move;
+   - the marker gets a transparent 3px left border and 3px less right border,
+     so its border box keeps the previous width and centre while the glyph sits
+     3px further right, at about its natural position after the period.
+   The `::after` region is offset by the width of that left border to stay on
+   the previous centre, because the region's percentage is resolved against the
+   padding box, which the left border moves. Whole CSS pixels are used so no
+   engine can round a fractional border and change the footprint. The period
+   glyph paints immediately after "estimate" and the following space is
+   unchanged. */
+.cite-period {
+  display: inline-block;
+  width: 0;
+}
+.cite[data-cite-offset] {
+  border-left: 3px solid transparent;
+  border-right-width: 24px;
+}
+.cite[data-cite-offset]::after {
+  left: calc(50% - 11.5px);
+}
 .home-frequency {
   box-sizing: border-box;
   max-width: 740px;
@@ -229,6 +310,13 @@
   line-height: 1.15;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+/* The divisor gloss sits immediately under the equation; the worked example
+   follows the two-child illustration/formula row across the card width. */
+.home-frequency .home-frequency-example {
+  max-width: none;
+  margin: 0;
+  padding-bottom: 0;
 }
 .home-frequency ul {
   margin: 0.5rem 0 0.2rem;
@@ -299,9 +387,11 @@
   margin: 0;
   padding-left: 22px;
 }
+/* The shared stylesheet gives every step item 12px bottom padding; the approved
+   r6 list has no such padding, so the 16px sibling margin is the whole gap. */
 .home-mechanism-copy li {
   margin: 0 0 3px;
-  padding-left: 3px;
+  padding: 0 0 0 3px;
 }
 .home-mechanism-copy li + li { margin-top: 16px; }
 .home-specialists {
@@ -318,10 +408,11 @@
   line-height: 1.04;
   text-wrap: balance;
 }
-.home-specialists > p:not(.home-kicker) { color: var(--home-muted); }
+.home-specialists > p:not(.home-kicker) { color: var(--home-ink); }
 .home-specialists p,
 .home-specialists dd { max-width: 82ch; }
-.home-specialists h3 { margin-top: 0; }
+/* Approved r6 specialist headings carry no margins, so the text follows directly. */
+.home-specialists h3 { margin: 0; }
 .home-specialists .home-context {
   margin: 1.1rem 0 1.6rem;
   padding: 0;
@@ -329,6 +420,10 @@
   border-radius: 0;
 }
 .home-specialists .home-method-link { margin-top: 16px; }
+/* The shared stylesheet makes this link an inline-flex row, which drops the
+   literal space before the decorative arrow. The column gap restores a
+   perceptible space without touching the accessible name or the target size. */
+.home-specialists .home-method-link a { column-gap: 0.3em; }
 .home-specialist-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -343,20 +438,26 @@
   border-top: 1px solid var(--home-line);
 }
 .home-bibliography {
-  max-width: 820px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr);
+  column-gap: 56px;
+  row-gap: 16px;
+  align-items: start;
   margin: 42px 0 0;
   padding-top: 24px;
   border-top: 1px solid var(--home-line);
   color: var(--home-muted);
-  font-size: 0.9rem;
+  font-size: 16px;
 }
 .home-bibliography h2 {
-  margin: 0 0 0.45rem;
+  grid-column: 1;
+  margin: 0;
   color: var(--home-ink);
   font-size: 1.18rem;
   line-height: 1.2;
 }
 .home-source-list {
+  grid-column: 2;
   display: block;
   margin: 0;
   padding: 0;
@@ -379,14 +480,16 @@
   color: var(--home-accent);
   overflow-wrap: anywhere;
 }
-/* The reference must read as one continuous inline flow: the source key and
-   the italic journal stay in the same text run instead of becoming separate
-   flex items (and therefore separate side-by-side columns). `display:
-   contents` drops their boxes while keeping the inherited font styles, so the
-   link's computed display and its 44 x 44 target are unchanged. */
-.home-source-list a em { display: contents; }
+/* A separate number column, then one continuous text column: the title, the
+   italic journal and the trailing volume data wrap inside the body span
+   instead of becoming side-by-side flex items. */
+.home-source-list a .source-body {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .home-bibliography .source-key {
-  display: contents;
+  display: block;
   flex: 0 0 2.15em;
   align-self: flex-start;
   margin-top: 3px;
@@ -399,6 +502,7 @@
   outline-offset: 3px;
 }
 .home-source-groups {
+  grid-column: 2;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px 24px;
@@ -437,13 +541,21 @@
   .home-hero h1 { max-width: 19ch; }
   .home-understand {
     grid-template-columns: minmax(0, 1fr);
-    gap: 20px;
+    gap: 0;
   }
   .home-framing {
     grid-column: 1;
     grid-row: auto;
+    margin-bottom: 20px;
   }
   .home-question { grid-column: 1; }
+  .home-bibliography {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 4px;
+  }
+  .home-bibliography h2,
+  .home-source-list,
+  .home-source-groups { grid-column: 1; }
   .home-mechanism-figure { width: min(100%, 460px); }
 }
 @media (max-width: 700px) {
@@ -452,6 +564,8 @@
     gap: 14px;
   }
   .home-source-groups { grid-template-columns: minmax(0, 1fr); }
+  /* No definition indentation on phone. */
+  .home-specialists dd { margin-inline-start: 0; }
 }
 @media (max-width: 600px) {
   .home-frequency-body { grid-template-columns: minmax(0, 1fr); gap: 12px; }
@@ -515,10 +629,10 @@
 <div class="illus illus-dark home-art-week24"><svg xmlns="http://www.w3.org/2000/svg" width="248" height="144" viewBox="0 0 248 144" role="img" aria-labelledby="art-week24-dark-title art-week24-dark-desc"><title id="art-week24-dark-title">ADA test results at week 24</title><desc id="art-week24-dark-desc">Illustrative group of 20 people: four solid icons for positive, twelve outlined icons for negative, and four dashed icons for not tested.</desc><path d="M7 29H241M7 110H241" stroke="#587284"/><g data-status="positive" transform="translate(22 15)" fill="#75d6c6" stroke="#75d6c6" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="positive" transform="translate(56 15)" fill="#75d6c6" stroke="#75d6c6" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="positive" transform="translate(90 15)" fill="#75d6c6" stroke="#75d6c6" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="positive" transform="translate(124 15)" fill="#75d6c6" stroke="#75d6c6" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(22 42)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(56 42)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(90 42)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(124 42)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(22 69)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(56 69)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(90 69)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(124 69)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(22 96)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(56 96)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(90 96)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="negative" transform="translate(124 96)" fill="none" stroke="#b6ccd9" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="untested" transform="translate(22 123)" fill="none" stroke="#b6ccd9" stroke-dasharray="3 2.5" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="untested" transform="translate(56 123)" fill="none" stroke="#b6ccd9" stroke-dasharray="3 2.5" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="untested" transform="translate(90 123)" fill="none" stroke="#b6ccd9" stroke-dasharray="3 2.5" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><g data-status="untested" transform="translate(124 123)" fill="none" stroke="#b6ccd9" stroke-dasharray="3 2.5" stroke-width="1.7" stroke-linejoin="round"><circle cy="-5.8" r="3.6"/><path d="M-7 9v-1.6a7 6.7 0 0 1 14 0V9Z"/></g><text x="149" y="20" style="font:15.5px var(--font-body);fill:#e6f0f5">4 positive</text><text x="149" y="74" style="font:15.5px var(--font-body);fill:#e6f0f5">12 negative</text><text x="149" y="128" style="font:15.5px var(--font-body);fill:#e6f0f5">4 not tested</text></svg></div>
 <div>
 <p class="home-equation">4 / 16 = 25%</p>
-<p>In the illustrative group, 20 people were studied: 4 tested positive, 12 tested negative and 4 were not tested. Of the 16 tested, 4 were positive, so 4 / 16 = 25%. Untested people are not counted as negative, and this is not an over-study incidence.</p>
 <p>positive &divide; tested at that time point</p>
 </div>
 </div>
+<p class="home-frequency-example">In the illustrative group, 20 people were studied: 4 tested positive, 12 tested negative and 4 were not tested. Of the 16 tested, 4 were positive, so 4 / 16 = 25%. Untested people are not counted as negative, and this is not an over-study incidence.</p>
 <ul>
 <li>Untested is not negative.</li>
 <li>This is not the share who ever tested positive.</li>
@@ -592,7 +706,7 @@
 <p class="home-kicker">Dataset &amp; methods</p>
 <h2 id="specialists-title">For specialists</h2>
 <p>IDC Dataset V1 (Explorer snapshot 1.0.0) gathers published clinical observations of anti-drug antibodies by therapeutic, study group and measurement <span class="cite-tail">time. <a class="cite" href="#source-1" aria-label="Source 1">[1]</a></span></p>
-<p class="home-context"><strong>Context of use:</strong> The Explorer is for exploring reported immunogenicity data, not for individual patient decisions or choosing or ranking therapeutics.</p>
+<p class="home-context"><strong>Context of use:</strong> The Explorer is for exploring reported immunogenicity data, not for individual patient decisions or choosing or ranking <span class="cite-tail">therapeutics. <a class="cite" href="#source-16" aria-label="Source 16">[16]</a></span></p>
 <div class="home-specialist-grid">
 <div>
 <h3>How studies define a positive result</h3>
@@ -602,12 +716,12 @@
 <h3>Suggested dataset citation</h3>
 <p>Immunogenicity Database Collaborative. <cite>IDC Dataset V1</cite> [dataset]. Explorer snapshot 1.0.0.</p>
 <p>The accompanying publication is named separately: Agnihotri et al. <span class="cite-tail">(2026). <a class="cite" href="#source-1" aria-label="Source 1">[1]</a></span></p>
-<p class="home-method-link"><a href="/about/methods">Read the Methods</a></p>
+<p class="home-method-link"><a href="/about/methods">Read the Methods<span class="home-method-arrow" aria-hidden="true"> &rarr;</span></a></p>
 </div>
 <div>
 <h3>Interpreting ADA findings</h3>
 <div class="home-claims">
-<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate <a class="cite" href="#source-12" aria-label="Source 12">[12]</a>.</span></p>
+<p>A high frequency is not automatically unfavorable. In the CMP-001-010 vidutolimod example, ADAs are part of the investigated mechanism and more than 70% initially tested positive at baseline in that study's one-tier singlicate assay, not a population-wide <span class="cite-tail">estimate<span class="cite-period">.</span> <a class="cite" href="#source-12" data-cite-offset aria-label="Source 12">[12]</a></span></p>
 <p>Titers are assay-dependent relative measures; one-tier and three-tier frequencies are not directly <span class="cite-tail">comparable. <span class="cite-source"><a class="cite" href="#sources-8-13-14" aria-label="Sources 8, 13 and 14">[8, 13, 14]</a></span></span></p>
 <p>Interpret findings with drug exposure, efficacy and safety, and do not infer a clinical action or causality from a positive <span class="cite-tail">result. <span class="cite-source"><a class="cite" href="#sources-8-9-15" aria-label="Sources 8, 9 and 15">[8, 9, 15]</a></span></span></p>
 <p>ICH M10 &sect;1.3 excludes immunogenicity, and the FDA biomarker guidance is not the ADA-specific FDA <span class="cite-tail">guidance. <span class="cite-source"><a class="cite" href="#sources-8-17-18" aria-label="Sources 8, 17 and 18">[8, 17, 18]</a></span></span></p>
@@ -627,24 +741,24 @@
 <section class="home-bibliography" aria-labelledby="references-title">
 <h2 id="references-title">Sources and study references</h2>
 <ol class="home-source-list">
-<li id="source-1"><a href="https://doi.org/10.3389/fimmu.2026.1816949"><span class="source-key">[1]</span> Agnihotri et al. (2026). The immunogenicity database collaborative. <em>Front Immunol.</em> 17:1816949.</a></li>
-<li id="source-2"><a href="https://doi.org/10.1002/psp4.70184"><span class="source-key">[2]</span> Tascedda et al. (2026). Immunogenicity Publication Bias and Its Consequences for Predictive Models. <em>CPT Pharmacometrics Syst Pharmacol.</em> 15:e70184.</a></li>
-<li id="source-3"><a href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md"><span class="source-key">[3]</span> Immunogenicity Explorer (2026). Lessons for the Immunogenicity Explorer. Project research notes, sections B2, C1, C2, E and F.</a></li>
-<li id="source-4"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/"><span class="source-key">[4]</span> Alberts et al. (2002). T Cells and MHC Proteins. <em>Molecular Biology of the Cell</em>, 4th ed.</a></li>
-<li id="source-5"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/"><span class="source-key">[5]</span> Janeway et al. (2001). B-cell activation by armed helper T cells. <em>Immunobiology</em>, 5th ed.</a></li>
-<li id="source-6"><a href="https://doi.org/10.26508/lsa.202302095"><span class="source-key">[6]</span> Di Ianni et al. (2024). Assessing MAPPs assay as a tool to predict the immunogenicity potential of protein therapeutics. <em>Life Sci Alliance</em> 7:e202302095.</a></li>
-<li id="source-7"><a href="https://doi.org/10.3389/fimmu.2023.1215939"><span class="source-key">[7]</span> De Groot et al. (2023). Does human homology reduce the potential immunogenicity of non-antibody scaffolds? <em>Front Immunol.</em> 14:1215939.</a></li>
-<li id="source-8"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/immunogenicity-testing-therapeutic-protein-products-developing-and-validating-assays-anti-drug"><span class="source-key">[8]</span> FDA (2019). Immunogenicity Testing of Therapeutic Protein Products &mdash; Developing and Validating Assays for Anti-Drug Antibody Detection.</a></li>
-<li id="source-9"><a href="https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf"><span class="source-key">[9]</span> FDA (2014). Immunogenicity Assessment for Therapeutic Protein Products.</a></li>
-<li id="source-10"><a href="https://doi.org/10.3389/fimmu.2024.1457993"><span class="source-key">[10]</span> Tourdot et al. (2025). Antidrug antibodies to adalimumab do not associate with immunologically related adverse events. <em>Front Immunol.</em> 15 (2024 volume):1457993.</a></li>
-<li id="source-11"><a href="https://doi.org/10.3389/fimmu.2017.00500"><span class="source-key">[11]</span> Hamze et al. (2017). Characterization of CD4 T Cell Epitopes of Infliximab and Rituximab Identified from Healthy Donors. <em>Front Immunol.</em> 8:500.</a></li>
-<li id="source-12"><a href="https://doi.org/10.3389/fimmu.2026.1751717"><span class="source-key">[12]</span> Valentine et al. (2026). Immunogenicity assessment for vidutolimod. <em>Front Immunol.</em> 17:1751717.</a></li>
-<li id="source-13"><a href="https://doi.org/10.1080/17576180.2026.2677736"><span class="source-key">[13]</span> Stevenson (2026). Immunogenicity assays are biomarker assays. <em>Bioanalysis</em> 18(5&ndash;6):503&ndash;516.</a></li>
-<li id="source-14"><a href="https://doi.org/10.1080/17576180.2026.2672455"><span class="source-key">[14]</span> Stevenson (2026). From tiers to truth. <em>Bioanalysis</em> 18(4):403&ndash;413.</a></li>
-<li id="source-15"><a href="https://doi.org/10.1080/17576180.2026.2667854"><span class="source-key">[15]</span> Mehta et al. (2026). PK/PD impact of pre-existing and drug-sustaining ADA. <em>Bioanalysis</em> 18(4):367&ndash;381.</a></li>
-<li id="source-16"><a href="https://www.ncbi.nlm.nih.gov/books/NBK338448/"><span class="source-key">[16]</span> FDA&ndash;NIH Biomarker Working Group (2016&ndash;). BEST Resource. Glossary.</a></li>
-<li id="source-17"><a href="https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7"><span class="source-key">[17]</span> ICH (2022). M10: Bioanalytical Method Validation and Study Sample Analysis. &sect;1.3.</a></li>
-<li id="source-18"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/bioanalytical-method-validation-biomarkers"><span class="source-key">[18]</span> FDA (April 2026). Bioanalytical Method Validation for Biomarkers.</a></li>
+<li id="source-1"><a href="https://doi.org/10.3389/fimmu.2026.1816949"><span class="source-key">[1]</span><span class="source-body">Agnihotri et al. (2026). The immunogenicity database collaborative. <em>Front Immunol.</em> 17:1816949.</span></a></li>
+<li id="source-2"><a href="https://doi.org/10.1002/psp4.70184"><span class="source-key">[2]</span><span class="source-body">Tascedda et al. (2026). Immunogenicity Publication Bias and Its Consequences for Predictive Models. <em>CPT Pharmacometrics Syst Pharmacol.</em> 15:e70184.</span></a></li>
+<li id="source-3"><a href="https://github.com/schinto/immunogenicity-explorer/blob/79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/lessons_for_immunogenicity_explorer.md"><span class="source-key">[3]</span><span class="source-body">Immunogenicity Explorer (2026). Lessons for the Immunogenicity Explorer. Project research notes, sections B2, C1, C2, E and F.</span></a></li>
+<li id="source-4"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/"><span class="source-key">[4]</span><span class="source-body">Alberts et al. (2002). T Cells and MHC Proteins. <em>Molecular Biology of the Cell</em>, 4th ed.</span></a></li>
+<li id="source-5"><a href="https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/"><span class="source-key">[5]</span><span class="source-body">Janeway et al. (2001). B-cell activation by armed helper T cells. <em>Immunobiology</em>, 5th ed.</span></a></li>
+<li id="source-6"><a href="https://doi.org/10.26508/lsa.202302095"><span class="source-key">[6]</span><span class="source-body">Di Ianni et al. (2024). Assessing MAPPs assay as a tool to predict the immunogenicity potential of protein therapeutics. <em>Life Sci Alliance</em> 7:e202302095.</span></a></li>
+<li id="source-7"><a href="https://doi.org/10.3389/fimmu.2023.1215939"><span class="source-key">[7]</span><span class="source-body">De Groot et al. (2023). Does human homology reduce the potential immunogenicity of non-antibody scaffolds? <em>Front Immunol.</em> 14:1215939.</span></a></li>
+<li id="source-8"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/immunogenicity-testing-therapeutic-protein-products-developing-and-validating-assays-anti-drug"><span class="source-key">[8]</span><span class="source-body">FDA (2019). Immunogenicity Testing of Therapeutic Protein Products &mdash; Developing and Validating Assays for Anti-Drug Antibody Detection.</span></a></li>
+<li id="source-9"><a href="https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf"><span class="source-key">[9]</span><span class="source-body">FDA (2014). Immunogenicity Assessment for Therapeutic Protein Products.</span></a></li>
+<li id="source-10"><a href="https://doi.org/10.3389/fimmu.2024.1457993"><span class="source-key">[10]</span><span class="source-body">Tourdot et al. (2025). Antidrug antibodies to adalimumab do not associate with immunologically related adverse events. <em>Front Immunol.</em> 15 (2024 volume):1457993.</span></a></li>
+<li id="source-11"><a href="https://doi.org/10.3389/fimmu.2017.00500"><span class="source-key">[11]</span><span class="source-body">Hamze et al. (2017). Characterization of CD4 T Cell Epitopes of Infliximab and Rituximab Identified from Healthy Donors. <em>Front Immunol.</em> 8:500.</span></a></li>
+<li id="source-12"><a href="https://doi.org/10.3389/fimmu.2026.1751717"><span class="source-key">[12]</span><span class="source-body">Valentine et al. (2026). Immunogenicity assessment for vidutolimod. <em>Front Immunol.</em> 17:1751717.</span></a></li>
+<li id="source-13"><a href="https://doi.org/10.1080/17576180.2026.2677736"><span class="source-key">[13]</span><span class="source-body">Stevenson (2026). Immunogenicity assays are biomarker assays. <em>Bioanalysis</em> 18(5&ndash;6):503&ndash;516.</span></a></li>
+<li id="source-14"><a href="https://doi.org/10.1080/17576180.2026.2672455"><span class="source-key">[14]</span><span class="source-body">Stevenson (2026). From tiers to truth. <em>Bioanalysis</em> 18(4):403&ndash;413.</span></a></li>
+<li id="source-15"><a href="https://doi.org/10.1080/17576180.2026.2667854"><span class="source-key">[15]</span><span class="source-body">Mehta et al. (2026). PK/PD impact of pre-existing and drug-sustaining ADA. <em>Bioanalysis</em> 18(4):367&ndash;381.</span></a></li>
+<li id="source-16"><a href="https://www.ncbi.nlm.nih.gov/books/NBK338448/"><span class="source-key">[16]</span><span class="source-body">FDA&ndash;NIH Biomarker Working Group (2016&ndash;). BEST Resource. Glossary.</span></a></li>
+<li id="source-17"><a href="https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7"><span class="source-key">[17]</span><span class="source-body">ICH (2022). M10: Bioanalytical Method Validation and Study Sample Analysis. &sect;1.3.</span></a></li>
+<li id="source-18"><a href="https://www.fda.gov/regulatory-information/search-fda-guidance-documents/bioanalytical-method-validation-biomarkers"><span class="source-key">[18]</span><span class="source-body">FDA (April 2026). Bioanalytical Method Validation for Biomarkers.</span></a></li>
 </ol>
 <div class="home-source-groups" aria-label="Citation groups">
 <span id="sources-1-3" tabindex="-1">Sources [1, 3] <a href="#source-1" aria-label="Go to reference 1">[1]</a> <a href="#source-3" aria-label="Go to reference 3">[3]</a></span>
