@@ -4227,7 +4227,14 @@ def test_home_hero_heading_wraps_while_the_heading_font_is_pending(
             pending["headingFamily"],
         )
         faces = _pending_font_status(pending)
-        assert [face[2] for face in faces] == ["loading"], (label, faces)
+        # Chromium reports the withheld face as `loading`; the pinned WebKit 26
+        # reports the same still-withheld face as `error` (the pinned base
+        # preflight recorded both). The face must therefore still be listed and
+        # must not be `loaded`; the delivery assertions below prove the request
+        # was made and its response had not arrived while this layout was
+        # measured, so this is neither a missing face nor a failed request.
+        pending_status = "loading" if profile == "chromium" else "error"
+        assert [face[2] for face in faces] == [pending_status], (label, faces)
         assert "/assets/source-sans-3.woff2" in held.requests, (label, held.requests)
         assert held.font_responses == [], (label, held.font_responses)
 
