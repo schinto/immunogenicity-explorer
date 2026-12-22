@@ -17,14 +17,15 @@ import hashlib
 import io
 import re
 import threading
+import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import pytest
-from conftest import is_exact_loopback, phone_context, unavailable_page
+from conftest import LoopbackGuard, is_exact_loopback, phone_context, unavailable_page
 
 import ida.api_v2 as api_v2
 import ida.data_v2 as data_v2
@@ -4013,3 +4014,288 @@ def test_home_immune_steps_drop_the_inherited_item_padding(
         )
     for index in range(len(steps) - 1):
         assert steps[index]["gap"] == pytest.approx(16.0, abs=0.6), (label, steps[index])
+
+
+# --- Spec 006 AC7a: the Home hero heading reflows while its webfont loads ----
+
+
+class HoldingFontOrigin:
+    """Serve the real app on loopback and hold one font response until released.
+
+    The browser talks only to this proxy, so every request still stays on one
+    exact loopback origin and can be guarded by the suite's `LoopbackGuard`.
+    Every request is forwarded to the real application; the held webfont is
+    fetched from the application but its response is withheld until the test
+    releases it. `font_requested` therefore proves the browser asked for the
+    real local heading font, and an empty `font_responses` proves that response
+    had not been delivered when the pending layout was sampled.
+    """
+
+    def __init__(self, upstream: str, held_path: str) -> None:
+        self.upstream = upstream.rstrip("/")
+        self.held_path = held_path
+        self.font_requested = threading.Event()
+        self.font_release = threading.Event()
+        self.requests: list[str] = []
+        self.font_responses: list[tuple[str, int]] = []
+        self.origin = ""
+
+    def start(self) -> None:
+        """Start the proxy on an ephemeral loopback port."""
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler protocol
+                path = urlsplit(self.path).path
+                owner.requests.append(path)
+                held = path == owner.held_path
+                if held:
+                    owner.font_requested.set()
+                    owner.font_release.wait(timeout=60)
+                request = urllib.request.Request(
+                    owner.upstream + self.path,
+                    headers={"Accept": self.headers.get("Accept", "*/*")},
+                )
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    body = response.read()
+                    status = response.status
+                    headers = list(response.headers.items())
+                if held:
+                    owner.font_responses.append((path, status))
+                self.send_response(status)
+                for name, value in headers:
+                    if name.lower() in {
+                        "connection",
+                        "keep-alive",
+                        "transfer-encoding",
+                        "content-length",
+                    }:
+                        continue
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                """Keep the test output free of proxy access logs."""
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        port = self.server.server_address[1]
+        self.origin = f"http://127.0.0.1:{port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        """Release any waiter, stop the proxy and close its socket."""
+        self.font_release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=30)
+
+
+PENDING_HERO_SCRIPT = r"""() => {
+    const h1 = document.querySelector('#page-title');
+    const node = h1.firstChild;
+    const range = document.createRange();
+    range.selectNodeContents(h1);
+    const rects = [...range.getClientRects()].map((rect) => ({
+        left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+    }));
+    const doc = document.documentElement;
+    const h1Style = getComputedStyle(h1);
+    const htmlStyle = getComputedStyle(doc);
+    const bodyStyle = getComputedStyle(document.body);
+    return {
+        path: location.pathname,
+        heading: h1.textContent.trim(),
+        innerWidth: window.innerWidth,
+        clientWidth: doc.clientWidth,
+        scrollWidth: doc.scrollWidth,
+        headingFamily: h1Style.fontFamily,
+        headingRects: rects,
+        htmlOverflowX: htmlStyle.overflowX,
+        bodyOverflowX: bodyStyle.overflowX,
+        h1OverflowX: h1Style.overflowX,
+        fonts: [...document.fonts].map((face) => [face.family, face.style, face.status]),
+    };
+}"""
+
+
+HEADING_LINES_SCRIPT = r"""() => {
+    const h1 = document.querySelector('#page-title');
+    const node = h1.firstChild;
+    const text = node.data;
+    const chars = [];
+    for (let index = 0; index < text.length; index += 1) {
+        const range = document.createRange();
+        range.setStart(node, index);
+        range.setEnd(node, index + 1);
+        const rects = range.getClientRects();
+        chars.push({ch: text[index], top: rects.length ? rects[0].top : null});
+    }
+    const lines = [];
+    let current = null;
+    let currentTop = null;
+    for (const item of chars) {
+        if (item.top === null) continue;
+        if (currentTop === null || Math.abs(item.top - currentTop) > 0.5) {
+            if (current !== null) lines.push(current.trim());
+            current = item.ch;
+            currentTop = item.top;
+        } else {
+            current += item.ch;
+        }
+    }
+    if (current !== null) lines.push(current.trim());
+    const doc = document.documentElement;
+    return {
+        heading: text.trim(),
+        innerWidth: window.innerWidth,
+        clientWidth: doc.clientWidth,
+        scrollWidth: doc.scrollWidth,
+        fontFamily: getComputedStyle(h1).fontFamily,
+        fonts: [...document.fonts].map((face) => [face.family, face.style, face.status]),
+        lines,
+    };
+}"""
+
+#: Heading line membership measured from text-range geometry on the pinned
+#: base d08ffe1 with the local heading webfont loaded and layout settled. The
+#: base rows were recorded for Chromium at 320, 390 and 1440 CSS px in both
+#: schemes (identical membership at every width), and the 320 CSS px WebKit 26
+#: preflight row of the base agrees with the same membership. Only the
+#: `overflow-wrap` declaration changes, so a correct fix must keep these splits.
+BASE_HEADING_LINES = {
+    320: ["Explore clinical", "immunogenicity", "evidence"],
+    390: ["Explore clinical", "immunogenicity", "evidence"],
+    1440: ["Explore clinical", "immunogenicity", "evidence"],
+}
+
+
+def _pending_font_status(state: dict[str, Any]) -> list[list[str]]:
+    """Return the pending LedgerSans faces that the heading depends on."""
+    return [face for face in state["fonts"] if face[0] == "LedgerSans" and face[1] == "normal"]
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_home_hero_heading_wraps_while_the_heading_font_is_pending(
+    request: pytest.FixtureRequest,
+    live_server: str,
+    profile: str,
+    scheme: str,
+) -> None:
+    """AC7a: at 320 CSS px the pending WebFont must not overflow the viewport."""
+    engine = _engine(request, profile)
+    held = HoldingFontOrigin(live_server, "/assets/source-sans-3.woff2")
+    held.start()
+    guard = LoopbackGuard(held.origin)
+    context = engine.new_context(viewport={"width": 320, "height": 900}, color_scheme=scheme)
+    guard.install(context)
+    label = f"{profile}-{scheme}-320-pending"
+    try:
+        page = context.new_page()
+        # Commit returns before subresources finish, so the pending state is
+        # sampled without waiting for document load or `document.fonts.ready`.
+        page.goto(held.origin + "/", wait_until="commit")
+        page.wait_for_selector("#page-title", state="attached")
+        page.wait_for_function(
+            """() => {
+                const h1 = document.querySelector('#page-title');
+                return h1 !== null
+                    && getComputedStyle(h1).fontSize === '35.2px'
+                    && h1.getBoundingClientRect().height > 0;
+            }"""
+        )
+        assert held.font_requested.wait(20), (label, held.requests)
+
+        pending = page.evaluate(PENDING_HERO_SCRIPT)
+
+        # The intended document and heading, at the actual CSS viewport.
+        assert pending["path"] == "/", (label, pending["path"])
+        assert pending["heading"] == "Explore clinical immunogenicity evidence", pending
+        assert pending["innerWidth"] == 320, (label, pending["innerWidth"])
+        assert pending["clientWidth"] == 320, (label, pending["clientWidth"])
+
+        # The heading depends on the real local webfont, and that request was
+        # made but not delivered while this layout was measured.
+        assert pending["headingFamily"].split(",")[0].strip().strip('"') == "LedgerSans", (
+            label,
+            pending["headingFamily"],
+        )
+        faces = _pending_font_status(pending)
+        assert [face[2] for face in faces] == ["loading"], (label, faces)
+        assert "/assets/source-sans-3.woff2" in held.requests, (label, held.requests)
+        assert held.font_responses == [], (label, held.font_responses)
+
+        # No horizontal document overflow and no heading text rectangle leaves
+        # the viewport, with no clipping applied to conceal an overflow.
+        assert pending["scrollWidth"] <= pending["clientWidth"] + 1, (label, pending)
+        assert pending["headingRects"], (label, pending["headingRects"])
+        for rect in pending["headingRects"]:
+            assert rect["left"] >= -0.5, (label, rect)
+            assert rect["right"] <= pending["innerWidth"] + 0.5, (label, rect)
+        for key in ("htmlOverflowX", "bodyOverflowX", "h1OverflowX"):
+            assert pending[key] not in {"hidden", "clip"}, (label, key, pending[key])
+
+        # Then the withheld font is delivered and actually loads.
+        held.font_release.set()
+        page.wait_for_function(
+            """() => [...document.fonts]
+                .filter((face) => face.family === 'LedgerSans' && face.style === 'normal')
+                .every((face) => face.status === 'loaded')""",
+            timeout=30000,
+        )
+        page.evaluate("document.fonts.ready")
+        settled = page.evaluate(PENDING_HERO_SCRIPT)
+        assert held.font_responses == [("/assets/source-sans-3.woff2", 200)], (
+            label,
+            held.font_responses,
+        )
+        assert [face[2] for face in _pending_font_status(settled)] == ["loaded"], (
+            label,
+            settled["fonts"],
+        )
+        assert settled["scrollWidth"] <= settled["clientWidth"] + 1, (label, settled)
+        assert guard.blocked == [], (label, guard.blocked)
+        assert all(is_exact_loopback(f"{held.origin}{path}", held.origin) for path in held.requests)
+    finally:
+        held.stop()
+        context.close()
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [320, 390, 1440])
+def test_home_heading_line_membership_matches_the_pinned_base(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    loopback_guard: Any,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC7a: the loaded-font heading keeps the pinned base line breaks."""
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(HEADING_LINES_SCRIPT)
+    label = f"{profile}-{scheme}-{width}"
+
+    assert state["innerWidth"] == width, (label, state["innerWidth"])
+    faces = _pending_font_status(state)
+    assert [face[2] for face in faces] == ["loaded"], (label, state["fonts"])
+    assert state["fontFamily"].split(",")[0].strip().strip('"') == "LedgerSans", (
+        label,
+        state["fontFamily"],
+    )
+
+    # The lines come from per-character text-range geometry, and joining them
+    # must reproduce the whole heading: membership, not a static string.
+    assert " ".join(state["lines"]) == state["heading"], (label, state["lines"])
+    assert state["lines"] == BASE_HEADING_LINES[width], (label, state["lines"])
+    assert state["scrollWidth"] <= state["clientWidth"] + 1, (label, state)
+    assert loopback_guard.blocked == [], (label, loopback_guard.blocked)
