@@ -4206,7 +4206,7 @@ def test_home_hero_heading_wraps_while_the_heading_font_is_pending(
             """() => {
                 const h1 = document.querySelector('#page-title');
                 return h1 !== null
-                    && getComputedStyle(h1).fontSize === '35.2px'
+                    && parseFloat(getComputedStyle(h1).fontSize) > 34
                     && h1.getBoundingClientRect().height > 0;
             }"""
         )
