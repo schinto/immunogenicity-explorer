@@ -3703,6 +3703,22 @@ INTERPRETING_PERIOD_SCRIPT = r"""() => {
         const r = element.getBoundingClientRect();
         return {left: r.left, right: r.right, top: r.top, bottom: r.bottom};
     };
+    // The marker's visible glyphs are measured with a Range over the anchor's
+    // text, because the anchor's border box also carries the transparent
+    // leading border that preserves the 44 x 44 hit region's footprint. That
+    // border is hit geometry, not paint: the glyphs start at the anchor's
+    // content box, `border-left` further right.
+    const glyphNodes = [...marker.childNodes].filter(
+        (node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim() !== ''
+    );
+    const glyphRange = glyphNodes.length ? document.createRange() : null;
+    if (glyphRange) glyphRange.selectNodeContents(marker);
+    const glyphs = glyphRange
+        ? ((r) => ({left: r.left, right: r.right, top: r.top, bottom: r.bottom}))(
+              glyphRange.getBoundingClientRect()
+          )
+        : null;
+    const markerStyle = marker ? getComputedStyle(marker) : null;
     // The text before the marker is measured as its rendered stream, because
     // the repair sets the sentence period in its own zero-advance element.
     const stream = [];
@@ -3741,6 +3757,9 @@ INTERPRETING_PERIOD_SCRIPT = r"""() => {
         beforeText,
         period,
         marker: marker ? box(marker) : null,
+        markerGlyphs: glyphs,
+        markerBorderLeft: markerStyle ? markerStyle.borderLeftWidth : null,
+        markerPaddingLeft: markerStyle ? markerStyle.paddingLeft : null,
     };
 }"""
 
@@ -3771,15 +3790,36 @@ def test_home_interpreting_sentence_period_precedes_the_source_12_marker(
     assert state["markerInTail"] is True, (label, state)
     assert state["markerIsLastChild"] is True, (label, state)
     assert state["beforeText"].endswith("estimate. "), (label, state)
-    # Real geometry: the period is painted to the left of the marker on its line.
+    # Real paint geometry: the period is painted to the left of the marker's
+    # visible glyphs. The glyphs are measured with a Range over the anchor's
+    # text, not with the anchor's border box: the anchor carries a transparent
+    # 3px leading border that keeps the 44 x 44 hit region on its pre-change
+    # footprint (`.cite[data-cite-offset]`), so its border box starts over the
+    # preceding space and, in an engine with a narrower space advance, fractionally
+    # before the period's right edge although no ink moves.
     period = state["period"]
     marker = state["marker"]
+    glyphs = state["markerGlyphs"]
     assert period is not None and period["char"] == ".", (label, state)
-    assert period["right"] <= marker["left"] + 0.5, (label, period, marker)
-    assert period["top"] < marker["bottom"] and marker["top"] < period["bottom"], (
+    assert glyphs is not None, (label, state)
+    assert period["right"] <= glyphs["left"] + 0.5, (label, period, glyphs)
+    # What reaches back over the period is only the declared transparent leading
+    # border: the period never enters the anchor's content box, where the glyphs
+    # paint, and the glyph box starts at that content box.
+    assert state["markerPaddingLeft"] == "0px", (label, state)
+    border_left = float(state["markerBorderLeft"].removesuffix("px"))
+    assert border_left > 0, (label, state)
+    assert period["right"] <= marker["left"] + border_left, (label, period, marker)
+    assert glyphs["left"] >= marker["left"] + border_left - 0.5, (
+        label,
+        glyphs,
+        marker,
+        border_left,
+    )
+    assert period["top"] < glyphs["bottom"] and glyphs["top"] < period["bottom"], (
         label,
         period,
-        marker,
+        glyphs,
     )
 
 
