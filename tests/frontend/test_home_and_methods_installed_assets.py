@@ -149,12 +149,37 @@ def test_home_navigation_is_the_exact_five_pairs_with_home_current() -> None:
 
 # --- Checkpoint 2: figure names, paints and separated claim rows -------------
 
-#: The four independently sourced interpreting claims and their source groups.
+#: The four independently sourced interpreting claims and their source links.
 INTERPRETING_CLAIMS = [
-    ("A high frequency is not automatically unfavorable.", "#source-12"),
-    ("Titers are assay-dependent relative measures", "#sources-8-13-14"),
-    ("Interpret findings with drug exposure", "#sources-8-9-15"),
-    ("ICH M10", "#sources-8-17-18"),
+    ("A high frequency is not automatically unfavorable.", ["#source-12"]),
+    (
+        "Titers are assay-dependent relative measures",
+        ["#source-8", "#source-13", "#source-14"],
+    ),
+    ("Interpret findings with drug exposure", ["#source-8", "#source-9", "#source-15"]),
+    ("ICH M10", ["#source-8", "#source-17", "#source-18"]),
+]
+
+#: Every Home citation tail in document order: 22 tails, 38 individual links.
+EXPECTED_TAILS = [
+    ["#source-1"],
+    ["#source-1", "#source-3"],
+    ["#source-1", "#source-3"],
+    ["#source-1", "#source-2", "#source-3"],
+    ["#source-9"],
+    *[["#source-4", "#source-5"]] * 5,
+    ["#source-1"],
+    ["#source-16"],
+    ["#source-8", "#source-10"],
+    ["#source-1"],
+    ["#source-12"],
+    ["#source-8", "#source-13", "#source-14"],
+    ["#source-8", "#source-9", "#source-15"],
+    ["#source-8", "#source-17", "#source-18"],
+    ["#source-7"],
+    ["#source-6"],
+    ["#source-11"],
+    ["#source-8"],
 ]
 
 
@@ -214,10 +239,10 @@ def test_home_interpreting_claims_are_separate_rows(unavailable: None) -> None:
     assert group is not None
     rows = re.findall(r"<p>(.*?)</p>", group.group(1), re.S)
     assert len(rows) == len(INTERPRETING_CLAIMS)
-    for row, (lead, href) in zip(rows, INTERPRETING_CLAIMS, strict=True):
+    for row, (lead, hrefs) in zip(rows, INTERPRETING_CLAIMS, strict=True):
         assert lead in row
         markers = re.findall(r'<a class="cite" href="([^"]+)"', row)
-        assert markers == [href]
+        assert markers == hrefs
 
 
 class _CitationTailParser(HTMLParser):
@@ -228,20 +253,28 @@ class _CitationTailParser(HTMLParser):
         self.stack: list[tuple[str, set[str]]] = []
         self.citations = 0
         self.in_tail = 0
+        self.open_tails: list[list[str]] = []
+        self.tails: list[list[str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
         classes = set((attributes.get("class") or "").split())
+        if "cite-tail" in classes:
+            self.open_tails.append([])
         if tag == "a" and "cite" in classes:
             self.citations += 1
             if any("cite-tail" in entry for _, entry in self.stack):
                 self.in_tail += 1
+                self.open_tails[-1].append(attributes.get("href") or "")
         if tag not in {"br", "img", "meta", "link", "input", "hr"}:
             self.stack.append((tag, classes))
 
     def handle_endtag(self, tag: str) -> None:
         for index in range(len(self.stack) - 1, -1, -1):
             if self.stack[index][0] == tag:
+                for _, classes in self.stack[index:]:
+                    if "cite-tail" in classes:
+                        self.tails.append(self.open_tails.pop())
                 del self.stack[index:]
                 return
 
@@ -251,8 +284,13 @@ def test_home_citation_tails_and_hit_region_are_delivered(unavailable: None) -> 
     response = client.get("/")
     parser = _CitationTailParser()
     parser.feed(response.text)
-    assert parser.citations == 17
+    assert parser.citations == 38
     assert parser.in_tail == parser.citations
+    assert parser.tails == EXPECTED_TAILS
+    assert 'class="home-source-groups"' not in response.text
+    assert 'href="#sources-' not in response.text
+    # Cluster members carry no enlarged pseudo-region; the singleton keeps it.
+    assert ".cite-cluster .cite::after { content: none; }" in response.text
 
     stylesheet = client.get("/assets/explorer.css")
     assert stylesheet.status_code == 200
