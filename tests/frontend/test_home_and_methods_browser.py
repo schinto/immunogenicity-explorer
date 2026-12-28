@@ -525,11 +525,12 @@ FIGURE_STATE_SCRIPT = r"""() => {
                 background = getComputedStyle(ancestor).backgroundColor;
                 ancestor = ancestor.parentElement;
             }
-            const texts = [...svg.querySelectorAll('text')].map((node) => ({
+            const texts = [...svg.querySelectorAll('text, text tspan')].map((node) => ({
                 text: node.textContent.trim(),
                 fill: getComputedStyle(node).fill,
             }));
             return {
+                classes: String(element.className),
                 labelledBy: tokens,
                 resolved: tokens.every((token) => svg.querySelector('#' + token) !== null),
                 background: background,
@@ -537,6 +538,28 @@ FIGURE_STATE_SCRIPT = r"""() => {
                 box: box(svg),
             };
         }),
+        mechanismVariants: [...document.querySelectorAll('#mechanism-figure .illus')].map(
+            (element) => {
+                const svg = element.querySelector('svg');
+                return {
+                    classes: String(element.className),
+                    text: svg
+                        ? svg.textContent.replace(/\s+/g, ' ').trim()
+                        : '',
+                };
+            }),
+        mechanismAlternative: (() => {
+            const node = document.querySelector('#mechanism-alt');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
+        mechanismEffects: (() => {
+            const node = document.querySelector('#mechanism-figure .possible');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
+        mechanismCaveat: (() => {
+            const node = document.querySelector('#mechanism-figure figcaption');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
         viewportWidth: window.innerWidth,
         scrollWidth: document.documentElement.scrollWidth,
         clientWidth: document.documentElement.clientWidth,
@@ -655,7 +678,9 @@ def test_home_paints_exactly_one_variant_of_each_figure(
     assert len(week24) == 1, visible
     assert theme in week24[0] and other not in week24[0]
     assert len(mechanism) == 1, visible
-    assert theme in mechanism[0] and other not in mechanism[0]
+    # The mechanism picture is one theme-aware SVG per layout, not duplicated
+    # light/dark DOM nodes.
+    assert "illus-light" not in mechanism[0] and "illus-dark" not in mechanism[0]
     expected = "home-art-signals" if width < 851 else "home-art-wide"
     assert mechanism[0].endswith(expected), mechanism[0]
 
@@ -665,6 +690,44 @@ def test_home_paints_exactly_one_variant_of_each_figure(
         assert svg["box"]["width"] > 0 and svg["box"]["height"] > 0
         assert svg["box"]["left"] >= -0.5, svg["box"]
         assert svg["box"]["right"] <= state["viewportWidth"] + 1, svg["box"]
+    active = [svg for svg in state["svgs"] if svg["classes"] == mechanism[0]]
+    assert len(active) == 1, state["svgs"]
+    text_paint = {"light": "rgb(23, 40, 58)", "dark": "rgb(237, 245, 252)"}
+    muted_paint = {"light": "rgb(69, 94, 113)", "dark": "rgb(180, 200, 216)"}
+    assert text_paint[scheme] in active[0]["textFills"], active[0]["textFills"]
+    assert muted_paint[scheme] in active[0]["textFills"], active[0]["textFills"]
+
+    # Both mechanism layouts, the paired accessible alternative and the shared
+    # conditional effects carry the frozen five steps and both signals.
+    variants = {variant["classes"]: variant["text"] for variant in state["mechanismVariants"]}
+    assert len(variants) == 2, state["mechanismVariants"]
+    wide = [text for name, text in variants.items() if name.endswith("home-art-wide")]
+    stacked = [text for name, text in variants.items() if name.endswith("home-art-signals")]
+    assert len(wide) == 1 and len(stacked) == 1
+    for picture in (wide[0], stacked[0]):
+        for number in range(1, 6):
+            assert f"{number} ·" in picture, (number, picture)
+        assert "Signal 1" in picture and "Signal 2" in picture
+        assert picture.index("Signal 1") < picture.index("4 · B cell") < picture.index("Signal 2")
+        for label in (
+            "Protein drug",
+            "APC",
+            "Helper T cell",
+            "B cell",
+            "Plasma cell",
+            "Memory B cell",
+            "CD40L–CD40 contact",
+            "Cytokines",
+        ):
+            assert label in picture, (label, picture)
+    effects = (
+        "Anti-drug antibodies may reduce the drug’s activity, speed up its removal, "
+        "or be associated with allergic-type reactions."
+    )
+    assert "Possible effects" in state["mechanismEffects"]
+    assert effects in state["mechanismEffects"]
+    assert effects in state["mechanismAlternative"]
+    assert "Not every therapeutic or individual follows this path." in state["mechanismCaveat"]
     assert state["scrollWidth"] <= state["clientWidth"] + 1
     assert loopback_guard.blocked == [], loopback_guard.blocked
 

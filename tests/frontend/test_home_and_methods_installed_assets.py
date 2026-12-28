@@ -192,7 +192,11 @@ def test_home_figure_names_reference_their_own_text_alternatives(unavailable: No
     """AC1a/AC7a: every figure names itself with its own unique title and desc."""
     blocks = artwork_blocks(client.get("/").text)
 
-    assert len(blocks) == 6
+    # Two measurement variants plus the wide and stacked theme-aware mechanism
+    # pictures.
+    assert len(blocks) == 4
+    assert sum("art-week24-" in block for block in blocks) == 2
+    assert sum("im-w-" in block or "im-p-" in block for block in blocks) == 2
     seen: set[str] = set()
     for block in blocks:
         labelled = re.search(r'aria-labelledby="([^"]+)"', block)
@@ -214,8 +218,18 @@ def test_home_artwork_paints_are_defined_locally(unavailable: None) -> None:
     for undefined in ("--paper", "--line", "--accent"):
         assert f"var({undefined})" not in html
     blocks = artwork_blocks(html)
-    assert len(blocks) == 6
+    assert len(blocks) == 4
     for block in blocks:
+        if "mechanism-art" in block:
+            # The mechanism pictures paint theme-aware labels from the Home
+            # tokens, not duplicated light/dark inline colours.
+            assert "style=" not in block
+            assert re.search(r'(?:fill|stroke)="#[0-9a-fA-F]{6}"', block) is None
+            classes = re.findall(r'<text\b[^>]*class="(art-(?:heading|sub))"', block)
+            assert "art-heading" in classes and "art-sub" in classes, block[:80]
+            for text_tag in re.findall(r"<text\b[^>]*>", block):
+                assert re.search(r'class="art-(?:heading|sub)"', text_tag), text_tag
+            continue
         inherited = re.search(r'<g fill="(#[0-9a-fA-F]{6})">', block)
         text_paints: list[str] = []
         for tag in re.findall(r"<text\b[^>]*>", block):
@@ -230,6 +244,27 @@ def test_home_artwork_paints_are_defined_locally(unavailable: None) -> None:
             for value in text_paints:
                 channels = [int(value[1 + index : 3 + index], 16) for index in (0, 2, 4)]
                 assert sum(channels) / 3 > 100, f"dark figure text {value} is too dark"
+
+    css = client.get("/assets/explorer.css").text
+    assert re.search(r"\.mechanism-art\s*\{[^}]*color:\s*var\(--text-secondary\)", css)
+    assert re.search(
+        r"\.art-ground\s*\{[^}]*fill:\s*var\(--home-sheet\)[^}]*stroke:\s*var\(--home-line\)",
+        css,
+    )
+    assert re.search(r"\.mechanism-art text\s*\{[^}]*fill:\s*var\(--text\)", css)
+    assert re.search(r"\.mechanism-art \.art-sub\s*\{[^}]*fill:\s*var\(--text-secondary\)", css)
+    assert re.search(
+        r"\.art-flow\.warm,\s*\.art-drug,\s*\.art-peptide\s*\{[^}]*stroke:\s*#995023", css
+    )
+    assert re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*"
+        r"\.art-flow\.warm,\s*\.art-drug,\s*\.art-peptide\s*\{[^}]*stroke:\s*#f3b582",
+        css,
+    )
+    for token in ("--home-sheet", "--home-line", "--home-accent", "--home-tint"):
+        assert re.search(rf"{re.escape(token)}:\s*#[0-9a-fA-F]{{6}}", html), token
+    for token in ("--text", "--text-secondary"):
+        assert re.search(rf"{re.escape(token)}:\s*#[0-9a-fA-F]{{6}}", css), token
 
 
 def test_home_interpreting_claims_are_separate_rows(unavailable: None) -> None:

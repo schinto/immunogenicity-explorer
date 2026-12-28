@@ -221,9 +221,20 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
 .illus-dark { display: none; }
 @media (prefers-color-scheme:dark){.illus-light{display:none}.illus-dark{display:block}}
 .illus-wide{display:none}
-@media (min-width: 851px) { .illus-signals { display: none; } }
-@media (min-width: 851px) and (prefers-color-scheme: light) { .illus-wide.illus-light { display: block; } }
-@media (min-width: 851px) and (prefers-color-scheme:dark) { .illus-wide.illus-dark { display: block; } }
+@media (min-width: 851px) { .illus-signals { display: none; } .illus-wide{display:block} }
+.mechanism-art{display:block;width:100%;height:auto;color:var(--text-secondary);font-family:var(--font-body)}
+.art-ground{fill:var(--home-sheet);stroke:var(--home-line)}
+.mechanism-art text{fill:var(--text);font-size:16px}
+.mechanism-art .art-heading{font-weight:700}
+.mechanism-art .art-sub{fill:var(--text-secondary);font-size:14px}
+.art-flow{fill:none;stroke:currentColor;stroke-width:1.75}
+.art-flow.warm,.art-drug,.art-peptide{stroke:#995023}
+.art-drug,.art-ada,.art-receptor,.art-peptide{fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.art-ada,.art-receptor,.art-cell,.art-cell .nucleus,.art-cell .organelles{stroke:var(--home-accent)}
+.art-cell{fill:var(--home-tint);stroke-width:2}
+.art-cell .nucleus{fill:var(--home-line);stroke-width:1.15}
+.mechanism-art .granule{fill:var(--home-accent)}
+@media (prefers-color-scheme:dark){.art-flow.warm,.art-drug,.art-peptide{stroke:#f3b582}}
 .eligibility-branches{display:flex;flex-wrap:wrap;gap:1rem;margin:0;padding:0;list-style:none}
 .eligibility-branches>li{flex:1 1 240px;min-width:0}
 .methods-evidence-link{display:inline-flex;line-height:44px}
