@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import math
 import re
 import threading
 import time
@@ -944,11 +945,13 @@ def test_home_no_script_citation_marker_arrives_and_keeps_history(
         assert box is not None
         viewport = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
         assert box["y"] >= 0 and box["y"] + box["height"] <= viewport["height"], (number, box)
-        marker.click()
-        page.wait_for_url(f"{live_server}/#source-{number}")
-        assert page.url.endswith(f"/#source-{number}")
-        assert page.locator(f"#source-{number}").bounding_box() is not None
-        focus = page.evaluate(
+        # The inline marker itself shows visible keyboard focus before it is
+        # activated. The bibliography rows keep `tabindex="-1"` (approved
+        # layout), so after activation the browser moves focus to the exact
+        # target entry, which carries the landing outline.
+        page.keyboard.press("Tab")
+        marker.focus()
+        before = page.evaluate(
             """() => {
                 const element = document.activeElement;
                 const style = getComputedStyle(element);
@@ -957,7 +960,26 @@ def test_home_no_script_citation_marker_arrives_and_keeps_history(
                         outlineWidth: style.outlineWidth};
             }"""
         )
-        assert focus["href"] == f"#source-{number}", (number, focus)
+        assert before["href"] == f"#source-{number}", (number, before)
+        assert before["outlineStyle"] != "none" and before["outlineWidth"] != "0px", (
+            number,
+            before,
+        )
+        marker.click()
+        page.wait_for_url(f"{live_server}/#source-{number}")
+        assert page.url.endswith(f"/#source-{number}")
+        assert page.locator(f"#source-{number}").bounding_box() is not None
+        focus = page.evaluate(
+            """() => {
+                const element = document.activeElement;
+                const style = getComputedStyle(element);
+                return {id: element.id,
+                        tag: element.tagName,
+                        outlineStyle: style.outlineStyle,
+                        outlineWidth: style.outlineWidth};
+            }"""
+        )
+        assert focus["tag"] == "LI" and focus["id"] == f"source-{number}", (number, focus)
         assert focus["outlineStyle"] != "none" and focus["outlineWidth"] != "0px", focus
         page.go_back()
         page.wait_for_url(f"{live_server}/{previous}")
@@ -4407,10 +4429,20 @@ def test_home_immune_steps_drop_the_inherited_item_padding(
         assert step["paddingTop"] == "0px", (label, step)
         assert step["paddingBottom"] == "0px", (label, step)
         # The item is exactly its rendered lines: no inherited 12px of height.
-        assert step["height"] == pytest.approx(step["lines"] * step["lineHeight"], abs=1.0), (
-            label,
-            step,
-        )
+        if profile == "webkit":
+            # WebKit rounds every line box down to a whole pixel: measured
+            # line-to-line spacing is floor(25.16) = 25 px in both themes, so
+            # the item is either the exact or the floored line total.
+            exact = step["lines"] * step["lineHeight"]
+            rounded = step["lines"] * math.floor(step["lineHeight"])
+            assert step["height"] == pytest.approx(exact, abs=1.0) or step[
+                "height"
+            ] == pytest.approx(rounded, abs=1.0), (label, step)
+        else:
+            assert step["height"] == pytest.approx(step["lines"] * step["lineHeight"], abs=1.0), (
+                label,
+                step,
+            )
     for index in range(len(steps) - 1):
         assert steps[index]["gap"] == pytest.approx(16.0, abs=0.6), (label, steps[index])
 
