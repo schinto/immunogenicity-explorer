@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterator
 from decimal import Decimal
 from fractions import Fraction
+from html import unescape as html_unescape
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,66 @@ NOTES_URL = (
     "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
     "lessons_for_immunogenicity_explorer.md"
 )
+
+BASELINE_SOURCE_HREFS = [
+    "https://doi.org/10.3389/fimmu.2026.1816949",
+    "https://doi.org/10.1002/psp4.70184",
+    NOTES_URL,
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/",
+    "https://doi.org/10.26508/lsa.202302095",
+    "https://doi.org/10.3389/fimmu.2023.1215939",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "immunogenicity-testing-therapeutic-protein-products-developing-and-validating-"
+    "assays-anti-drug",
+    "https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/"
+    "Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf",
+    "https://doi.org/10.3389/fimmu.2024.1457993",
+    "https://doi.org/10.3389/fimmu.2017.00500",
+    "https://doi.org/10.3389/fimmu.2026.1751717",
+    "https://doi.org/10.1080/17576180.2026.2677736",
+    "https://doi.org/10.1080/17576180.2026.2672455",
+    "https://doi.org/10.1080/17576180.2026.2667854",
+    "https://www.ncbi.nlm.nih.gov/books/NBK338448/",
+    "https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "bioanalytical-method-validation-biomarkers",
+]
+
+# Every inline citation link in document order: 38 individual links in 22
+# claim tails (16 prose tails with 27 links, the possible-effects tail and the
+# five mechanism steps with two links each).
+EXPECTED_CITE_HREFS = (
+    ["#source-1"]
+    + ["#source-1", "#source-3"]
+    + ["#source-1", "#source-3"]
+    + ["#source-1", "#source-2", "#source-3"]
+    + ["#source-9"]
+    + ["#source-4", "#source-5"] * 5
+    + ["#source-1"]
+    + ["#source-16"]
+    + ["#source-8", "#source-10"]
+    + ["#source-1"]
+    + ["#source-12"]
+    + ["#source-8", "#source-13", "#source-14"]
+    + ["#source-8", "#source-9", "#source-15"]
+    + ["#source-8", "#source-17", "#source-18"]
+    + ["#source-7"]
+    + ["#source-6"]
+    + ["#source-11"]
+    + ["#source-8"]
+)
+
+LEGACY_ALIASES = {
+    "sources-1-3": "source-1",
+    "sources-1-2-3": "source-1",
+    "sources-4-5": "source-4",
+    "sources-8-10": "source-8",
+    "sources-8-12-13": "source-8",
+    "sources-8-13-14": "source-8",
+    "sources-8-9-15": "source-8",
+    "sources-8-17-18": "source-8",
+}
 
 EXPECTED_NAV = [
     ("Home", "/"),
@@ -143,11 +204,20 @@ def test_home_puts_ada_anchor_on_the_first_question(no_data: None) -> None:
 def test_home_lists_all_eighteen_sources_in_order(no_data: None) -> None:
     html = client.get("/").text
 
-    positions = [html.index(f'id="source-{n}"') for n in range(1, 19)]
-    assert positions == sorted(positions)
-    for n in range(1, 19):
-        assert f"[{n}]" in html
-    assert NOTES_URL in html
+    bibliography = re.search(r'<ol[^>]*class="home-source-list"[^>]*>(.*?)</ol>', html, re.S)
+    assert bibliography is not None
+    items = re.findall(r'<li id="source-(\d+)"[^>]*>(.*?)</li>', bibliography.group(1), re.S)
+    assert [int(number) for number, _ in items] == list(range(1, 19))
+    hrefs = []
+    for _, body in items:
+        link = re.search(r'<a href="([^"]+)"', body)
+        assert link is not None
+        hrefs.append(link.group(1))
+    assert hrefs == BASELINE_SOURCE_HREFS
+    assert hrefs[2] == NOTES_URL
+    # The ordered list renders the visible numbers; the entries carry no
+    # bracketed marker text of their own.
+    assert all(re.search(r"\[\d", body) is None for _, body in items)
 
 
 def test_home_has_illustrations_with_text_equivalents(no_data: None) -> None:
@@ -155,9 +225,25 @@ def test_home_has_illustrations_with_text_equivalents(no_data: None) -> None:
 
     assert "Reading one ADA frequency" in html
     assert "4 / 16 = 25%" in html
-    assert "Two signals meet" in html
     assert "How anti-drug antibodies can form" in html
     assert "For specialists" in html
+
+    # The paired accessible equivalent carries the same five numbered steps and
+    # both named B-cell signals, in the frozen copy's order.
+    alternative = re.search(r'<p[^>]*id="mechanism-alt"[^>]*>(.*?)</p>', html, re.S)
+    assert alternative is not None
+    text = html_unescape(re.sub(r"<[^>]+>", "", alternative.group(1)))
+    steps = [
+        "Show pieces of the drug",
+        "Recognize the pieces",
+        "Bind the intact drug",
+        "Show pieces and get help",
+        "Make antibodies or remember",
+    ]
+    positions = [text.index(f"{number}. {step}") for number, step in enumerate(steps, 1)]
+    assert positions == sorted(positions)
+    assert positions[2] < text.index("Signal 1") < positions[3]
+    assert positions[3] < text.index("Signal 2") < positions[4]
 
 
 def test_home_citation_targets_resolve_on_the_page(no_data: None) -> None:
@@ -165,6 +251,35 @@ def test_home_citation_targets_resolve_on_the_page(no_data: None) -> None:
     targets = set(re.findall(r'href="#(source-[0-9]+)"', html))
     ids = set(re.findall(r'id="(source-[0-9]+)"', html))
     assert targets and targets <= ids
+
+    # No grouped block or grouped link survives; every inline marker is an
+    # individual link with its own accessible name, in the frozen order.
+    assert "home-source-groups" not in html
+    assert 'href="#sources-' not in html
+    links = re.findall(
+        r'<a class="cite" href="(#source-\d+)"[^>]*aria-label="(Source \d+)">\[(\d+)\]</a>',
+        html,
+    )
+    assert len(links) == 38
+    assert [href for href, _, _ in links] == EXPECTED_CITE_HREFS
+    assert len(re.findall(r'<span class="cite-tail">', html)) == 22
+    for href, name, number in links:
+        assert href == f"#source-{number}"
+        assert name == f"Source {number}"
+
+    # The eight legacy fragment aliases exist once each, in flow, at the mapped
+    # numbered entry, and are not links.
+    for alias in LEGACY_ALIASES:
+        assert html.count(f'id="{alias}"') == 1
+    bibliography = re.search(r'<ol[^>]*class="home-source-list"[^>]*>(.*?)</ol>', html, re.S)
+    assert bibliography is not None
+    for number, body in re.findall(
+        r'<li id="source-(\d+)"[^>]*>(.*?)</li>', bibliography.group(1), re.S
+    ):
+        for alias, owner in LEGACY_ALIASES.items():
+            if owner != f"source-{number}":
+                assert f'id="{alias}"' not in body
+    assert 'href="#sources-' not in bibliography.group(0)
 
 
 # --- AC2: legacy query redirect ----------------------------------------------
