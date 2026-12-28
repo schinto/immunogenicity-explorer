@@ -1365,6 +1365,35 @@ def test_ac4_phone_filter_names_labels_and_placeholders(
         assert locator.get_attribute("name") == field
 
 
+#: The exact outbound destinations of the 18 numbered Home references, in order.
+HOME_NEW_TAB_URLS = (
+    "https://doi.org/10.3389/fimmu.2026.1816949",
+    "https://doi.org/10.1002/psp4.70184",
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/",
+    "https://doi.org/10.26508/lsa.202302095",
+    "https://doi.org/10.3389/fimmu.2023.1215939",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "immunogenicity-testing-therapeutic-protein-products-developing-and-validating-"
+    "assays-anti-drug",
+    "https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/"
+    "Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf",
+    "https://doi.org/10.3389/fimmu.2024.1457993",
+    "https://doi.org/10.3389/fimmu.2017.00500",
+    "https://doi.org/10.3389/fimmu.2026.1751717",
+    "https://doi.org/10.1080/17576180.2026.2677736",
+    "https://doi.org/10.1080/17576180.2026.2672455",
+    "https://doi.org/10.1080/17576180.2026.2667854",
+    "https://www.ncbi.nlm.nih.gov/books/NBK338448/",
+    "https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "bioanalytical-method-validation-biomarkers",
+)
+
+
 def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     phone_page: Any,
     open_page: Any,
@@ -1373,15 +1402,25 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     live_server: str,
     loopback_guard: Any,
 ) -> None:
-    """AC19: shared footer and Methods anchors paint an icon and are named."""
-    for path in ("/cohorts", "/about/methods"):
+    """AC19: shared footer, Home references and Methods anchors paint an icon and are named."""
+    for path in ("/", "/cohorts", "/about/methods"):
         goto(phone_page, f"{live_server}{path}")
         if path == "/cohorts":
             wait_for_state(phone_page)
+        elif path == "/":
+            phone_page.wait_for_selector("#home-bibliography")
         else:
             phone_page.wait_for_selector("#bibliography")
         anchors = phone_page.locator("a[target='_blank']")
         assert anchors.count() >= 1, path
+        if path == "/":
+            references = phone_page.locator("#home-bibliography a[target='_blank']")
+            assert references.count() == 18, path
+            assert [references.nth(index).get_attribute("href") for index in range(18)] == list(
+                HOME_NEW_TAB_URLS
+            ), path
+            # Eighteen numbered references plus the shared footer DOI link.
+            assert anchors.count() == 19, path
         for index in range(anchors.count()):
             anchor = anchors.nth(index)
             href = anchor.get_attribute("href")
@@ -1436,6 +1475,29 @@ def test_ac19_new_tab_cue_is_visible_and_named_on_shell_pages(
     popup.wait_for_load_state()
     assert popup.url == destination
     popup.close()
+    assert loopback_guard.blocked == []
+
+    # The same controlled activation on Home: a numbered reference opens its
+    # exact destination in a new tab without escaping the local stub.
+    goto(phone_page, f"{live_server}/")
+    phone_page.wait_for_selector("#home-bibliography")
+    home_first = phone_page.locator("#home-bibliography a[target='_blank']").first
+    home_first.scroll_into_view_if_needed()
+    home_destination = home_first.get_attribute("href")
+    assert home_destination == HOME_NEW_TAB_URLS[0]
+    home_parts = urlsplit(home_destination)
+    phone_page.context.route(
+        f"{home_parts.scheme}://{home_parts.netloc}/**",
+        lambda route: route.fulfill(
+            status=200, content_type="text/html", body="<title>Stubbed source</title>"
+        ),
+    )
+    with phone_page.context.expect_page() as home_popup_info:
+        home_first.tap()
+    home_popup = home_popup_info.value
+    home_popup.wait_for_load_state()
+    assert home_popup.url == home_destination
+    home_popup.close()
     assert loopback_guard.blocked == []
 
     # The 503 shell renders the same shared footer cue and computed name.
