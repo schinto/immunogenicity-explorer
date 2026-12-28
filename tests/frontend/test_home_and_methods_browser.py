@@ -271,6 +271,14 @@ def test_home_action_and_task_links_reach_their_destinations(
     assert_exact_navigation(page, "Home action secondary", "Overview")
 
     page.goto(f"{live_server}/", wait_until="load")
+    assert (
+        page.locator('.home-task-list a[href="#ada"]').text_content().strip()
+        == "Understand anti-drug antibodies (ADA)"
+    )
+    assert (
+        page.get_by_role("link", name="Understand anti-drug antibodies (ADA)", exact=True).count()
+        == 1
+    )
     page.click('.home-task-list a[href="#ada"]')
     assert page.evaluate("() => location.pathname") == "/"
     assert page.evaluate("() => location.hash") == "#ada"
@@ -2705,7 +2713,7 @@ def test_home_task_links_render_as_separated_list_with_arrows(
 
     links = state["taskLinks"]
     assert [(link["text"], link["href"]) for link in links] == [
-        ("Understand ADA", "#ada"),
+        ("Understand anti-drug antibodies (ADA)", "#ada"),
         ("Investigate cohorts", "/cohorts"),
         ("Review methods", "/about/methods"),
     ]
@@ -2800,6 +2808,11 @@ def test_home_understand_ada_columns_separators_and_line_lengths(
     framing = state["framing"]
     questions = state["questions"]
     assert len(questions) == 4
+    assert framing["text"] == "Understand anti-drug antibodies (ADA)"
+    assert (
+        page.locator("section.home-understand").get_attribute("aria-label")
+        == "Understand anti-drug antibodies (ADA)"
+    )
     assert [question["heading"] for question in questions] == [
         "What is immunogenicity?",
         "How is it measured?",
@@ -3092,7 +3105,7 @@ def test_home_layout_predicates_reject_isolated_style_mutations(
         ".map((a) => [a.textContent.trim(), a.getAttribute('href')])"
     )
     assert original == [
-        ["Understand ADA", "#ada"],
+        ["Understand anti-drug antibodies (ADA)", "#ada"],
         ["Investigate cohorts", "/cohorts"],
         ["Review methods", "/about/methods"],
     ]

@@ -123,7 +123,7 @@ def test_home_has_ordered_actions_and_task_links(no_data: None) -> None:
     assert primary < secondary
 
     tasks = [
-        html.index('href="#ada">Understand ADA'),
+        html.index('href="#ada">Understand anti-drug antibodies (ADA)'),
         html.index('href="/cohorts">Investigate cohorts'),
         html.index('href="/about/methods">Review methods'),
     ]
@@ -135,7 +135,7 @@ def test_home_puts_ada_anchor_on_the_first_question(no_data: None) -> None:
 
     # The fragment lands on the first question, not the framing heading.
     assert re.search(r'<h3[^>]*id="ada"[^>]*>What is immunogenicity\?</h3>', html)
-    framing = re.search(r"<h2[^>]*>Understand ADA</h2>", html)
+    framing = re.search(r"<h2[^>]*>Understand anti-drug antibodies \(ADA\)</h2>", html)
     assert framing is not None
     assert 'id="ada"' not in framing.group(0)
 
