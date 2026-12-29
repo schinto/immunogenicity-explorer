@@ -674,6 +674,34 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
         (21, "TRIAL-0001", "Zetamab", "A", "0", 60.0),
         (22, "TRIAL-0002", "", "A", "0", 70.0),
         (23, "TRIAL-0001", "   ", "A", "0", 71.0),
+        # Trial key: NFC-equivalent identifiers must tie, so the horizon decides.
+        # A key without NFC normalization orders the decomposed form first.
+        (30, "TRIAL-\u00c5", "Betamab", "Arm A", "4", 80.0),
+        (31, "TRIAL-A\u030a", "Betamab", "Arm A", "6", 81.0),
+        # Trial key: casefold-equivalent identifiers must tie, so the horizon
+        # decides. A key using lower() only orders "TRIAL-SS" first.
+        (32, "TRIAL-\u00df", "Betamab", "Arm A", "1", 82.0),
+        (33, "TRIAL-SS", "Betamab", "Arm A", "2", 83.0),
+        # Horizon key: both values collapse to float 2.0; only exact decimals
+        # separate them, and the larger value is earlier in source order.
+        (34, "TRIAL-0800", "Deltamab", "Arm A", "2.0000000000000001", 84.0),
+        (35, "TRIAL-0800", "Deltamab", "Arm A", "2.0", 85.0),
+        # Arm key: casefold-equivalent arms must tie, so the horizon decides.
+        # A key using lower() only orders "ARM-SS" first.
+        (36, "TRIAL-0700", "Gammamab", "ARM-SS", "3", 86.0),
+        (37, "TRIAL-0700", "Gammamab", "ARM-\u00df", "2", 87.0),
+        # Arm key: NFC-equivalent arms must tie, so the horizon decides. A key
+        # without NFC normalization orders the decomposed form first.
+        (38, "TRIAL-0700", "Gammamab", "A\u030arm", "9", 88.0),
+        (39, "TRIAL-0700", "Gammamab", "\u00c5rm", "1", 89.0),
+        # Substance key: casefold-equivalent names must tie, so the trial
+        # decides. A key using lower() only orders "STRASSE" first.
+        (40, "TRIAL-0600", "Stra\u00dfe", "Arm A", "0", 90.0),
+        (41, "TRIAL-0601", "STRASSE", "Arm A", "0", 91.0),
+        # Substance key: NFC-equivalent names must tie, so the trial decides. A
+        # key without NFC normalization orders the decomposed form first.
+        (42, "TRIAL-0400", "\u00c5dalimumab", "Arm A", "0", 92.0),
+        (43, "TRIAL-0500", "A\u030adalimumab", "Arm A", "0", 93.0),
     ]
     special_rows = [
         measured_row(
@@ -722,7 +750,7 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
 
     first = use_cohorts(cohorts).get("/cohorts", params=params)
     assert first.status_code == 200
-    assert text_of(first.text, "total") == "75 results"
+    assert text_of(first.text, "total") == "89 results"
     first_rows = table_body_rows(first.text)
     assert len(first_rows) == 50
     assert [row_cells(row)[0] for row in first_rows] == [
@@ -739,9 +767,9 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
 
     second = use_cohorts(cohorts).get("/cohorts", params={**params, "page": "2"})
     assert second.status_code == 200
-    assert text_of(second.text, "total") == "75 results"
+    assert text_of(second.text, "total") == "89 results"
     second_rows = table_body_rows(second.text)
-    assert len(second_rows) == 25
+    assert len(second_rows) == 39
     second_links = pagination_links(second.text)
     assert second_links["Previous"] == "?indication=Healthy+volunteers&route=Subcutaneous&page=1"
     assert "Next" not in second_links
@@ -767,7 +795,21 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
         20,
         17,
         18,
+        32,
+        33,
+        30,
+        31,
+        35,
+        34,
+        37,
+        36,
+        39,
+        38,
+        40,
+        41,
         21,
+        42,
+        43,
         23,
         22,
     ]
