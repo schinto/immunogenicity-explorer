@@ -71,6 +71,7 @@ uv run uvicorn ida.app:app --reload   # start locally
    TestClient. Browser tests authorized by a frozen UI spec use a runner-managed
    test application with readiness and teardown; loopback access is allowed for
    those browser tests, external network access is not.
+   After focus, scroll or click, browser tests wait with a timeout for the expected state before measuring. Tests that check an interim state on purpose are exempt.
 7. **At most 3 attempts** for the same command. Then change approach or block.
 8. **No external network access in tests.** Python tests use `tests/fixtures/`;
    browser tests use test-controlled fixtures and the local application only.
