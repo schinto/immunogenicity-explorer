@@ -964,6 +964,35 @@ def focus_outline(page: Any, selector: str) -> dict[str, Any]:
     )
 
 
+def focus_and_wait_in_viewport(page: Any, locator: Any) -> Any:
+    """Focus `locator` once and wait until that same element is focused and in view.
+
+    WebKit reveals the focused element with its own asynchronous scroll, so a
+    measurement taken right after `focus()` races that scroll. This helper
+    focuses exactly once and never scrolls, retries, sleeps or suppresses the
+    timeout: it waits up to 5,000 ms until the given element itself is the
+    active element (identity, not whatever happens to hold focus) and its
+    positive-height bounds lie entirely inside the vertical viewport, and it
+    lets a Playwright wait timeout propagate to the caller. Returns the focused
+    element handle, so a test can assert the same node afterwards.
+    """
+    element = locator.element_handle()
+    assert element is not None, f"{locator} has no DOM element to focus"
+    element.evaluate("(node) => node.focus()")
+    page.wait_for_function(
+        """(element) => {
+            if (document.activeElement !== element) return false;
+            const rect = element.getBoundingClientRect();
+            return rect.height > 0
+                && rect.top >= -0.5
+                && rect.bottom <= window.innerHeight + 0.5;
+        }""",
+        arg=element,
+        timeout=5000,
+    )
+    return element
+
+
 def focus_by_keyboard(page: Any, selector: str, limit: int = 60) -> None:
     """Press Tab until the first match of `selector` holds focus."""
     for _ in range(limit):
