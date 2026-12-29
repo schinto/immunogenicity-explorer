@@ -94,6 +94,57 @@ and `Therapeutic Dosing Schedule Description` are free text, and both Spec 005 a
 a dose conversion ("No derived observation day, dose or interval: register these as follow-up work
 only"). Any use of this finding is a sentence, not a chart.
 
+**B1a. Measured: why a numeric dose axis is not available, and what is.** **[check]** Run against the
+pinned IDC release fetched with `scripts/fetch_data.py`, which verified all SHA-256 digests against
+the trusted values before loading; `clinical_trials.csv`, 3,334 rows. The raw data is gitignored and
+not committed.
+
+`Dosing Description` is prose, not a field: 99.2% filled, 1,681 distinct values, median 199
+characters, p90 655, maximum 1,757. `Therapeutic Dosing Schedule Description` is more compact — 93.3%
+filled, median 64 characters — but is a regimen narrative rather than a quantity:
+
+| Property of the schedule cell | Share of 3,109 nonblank cells |
+|---|---|
+| two or more numbers | 84.7% |
+| four or more numbers | 48.7% |
+| contains a newline (several drugs or phases in one cell) | 34.6% |
+| mg, flat | 54.4% |
+| mg/kg | 27.7% |
+| mg/m² | 14.8% |
+| **mixes two or three of those unit systems in the same cell** | **16.7%** |
+| no recognised unit at all | 19.6% |
+
+Three incompatible unit systems coexist, and one cell in six carries more than one. Converting mg to
+mg/kg needs a body weight; mg/m² to mg/kg needs weight and height. That is exactly the computation
+PIPELINE.md declines to store as `Dose for a 70 kg person`, "because it is a rule over these two
+values and belongs in code that can be re-run".
+
+The decisive finding is attribution rather than units: **the assessed INN appears in the schedule
+cell in only 72.6% of rows that name an INN.** In more than one row in four it is not possible to say
+which of the listed doses belongs to the molecule whose ADA rate the row reports. With cells such as
+"Atezolizumab 840 mg / lenalidomide 10 mg od orally / obinutuzumab 1000 mg", combination therapy is
+the ordinary case in this corpus, not an edge case. A numeric dose axis would therefore manufacture
+values where the source gives prose. **[project]** Spec 005 line 97, "do not parse dose, schedule or
+assay prose", is supported by the data and not merely a cautious default.
+
+An **ordinal** comparison inside one trial needs no conversion at all — only the same drug, the same
+unit, the same trial and different numbers. Of **474** trial × assessed-INN groups with at least two
+arms, **74 (15.6%)** are dose-orderable on those terms, and they are dose-ranging studies:
+ofatumumab 0.3 / 3 / 30 / 60 / 100 mg; tanezumab 1 / 2.5 / 10 / 20 mg; otelixizumab 1.5 / 3 / 4.5 mg;
+ustekinumab 45 / 90 mg. That is the only configuration in which the published dose finding is
+testable at all, since neither source claims anything about milligrams across products.
+**[project]** It is also already the `within-trial contrast` design tier that Spec 004 C4 defines; it
+is the dose dimension that is absent, not the form.
+
+Two limits of this measurement. The 15.6% is a floor, not a ceiling: the test required the INN to be
+named in the cell and exactly one distinct number per arm, so curation would recover more, for
+instance where the assessed drug is the trial's only drug and therefore goes unnamed. And the
+grouping used `Trial Arm Description`, because `clinical_trials.csv` carries no arm ID column while
+Spec 004 refers to a parsed arm ID obtained elsewhere; the secukinumab group reads
+"150 mg, 150 mg, 300 mg, 300 mg", where that description is not unique. Whether 74 groups justify a
+spec is a judgement and not a measurement, and **[project]** Spec 004 owner decision 4 places
+curation in a follow-up spec with co-medication first in any case.
+
 **B2. Route of administration, including a published dissent.** **[paper]** Kuriakose et al. rank
 the probability of an immune response as subcutaneous > intramuscular > intranasal > intravenous,
 with a mechanism (SC localises and prolongs exposure near lymph nodes and antigen-presenting cells).
