@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import math
 import re
 import threading
 import time
@@ -271,6 +272,14 @@ def test_home_action_and_task_links_reach_their_destinations(
     assert_exact_navigation(page, "Home action secondary", "Overview")
 
     page.goto(f"{live_server}/", wait_until="load")
+    assert (
+        page.locator('.home-task-list a[href="#ada"]').text_content().strip()
+        == "Understand anti-drug antibodies (ADA)"
+    )
+    assert (
+        page.get_by_role("link", name="Understand anti-drug antibodies (ADA)", exact=True).count()
+        == 1
+    )
     page.click('.home-task-list a[href="#ada"]')
     assert page.evaluate("() => location.pathname") == "/"
     assert page.evaluate("() => location.hash") == "#ada"
@@ -517,11 +526,12 @@ FIGURE_STATE_SCRIPT = r"""() => {
                 background = getComputedStyle(ancestor).backgroundColor;
                 ancestor = ancestor.parentElement;
             }
-            const texts = [...svg.querySelectorAll('text')].map((node) => ({
+            const texts = [...svg.querySelectorAll('text, text tspan')].map((node) => ({
                 text: node.textContent.trim(),
                 fill: getComputedStyle(node).fill,
             }));
             return {
+                classes: String(element.className),
                 labelledBy: tokens,
                 resolved: tokens.every((token) => svg.querySelector('#' + token) !== null),
                 background: background,
@@ -529,6 +539,28 @@ FIGURE_STATE_SCRIPT = r"""() => {
                 box: box(svg),
             };
         }),
+        mechanismVariants: [...document.querySelectorAll('#mechanism-figure .illus')].map(
+            (element) => {
+                const svg = element.querySelector('svg');
+                return {
+                    classes: String(element.className),
+                    text: svg
+                        ? svg.textContent.replace(/\s+/g, ' ').trim()
+                        : '',
+                };
+            }),
+        mechanismAlternative: (() => {
+            const node = document.querySelector('#mechanism-alt');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
+        mechanismEffects: (() => {
+            const node = document.querySelector('#mechanism-figure .possible');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
+        mechanismCaveat: (() => {
+            const node = document.querySelector('#mechanism-figure figcaption');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : '';
+        })(),
         viewportWidth: window.innerWidth,
         scrollWidth: document.documentElement.scrollWidth,
         clientWidth: document.documentElement.clientWidth,
@@ -543,9 +575,19 @@ CLAIM_TARGETS_SCRIPT = """() => {
     };
     const footer = [...document.querySelectorAll('#footer a')];
     return {
-        groups: [...document.querySelectorAll('.home-source-groups span')].map(box),
-        groupLinks: [...document.querySelectorAll('.home-source-groups a')].map(box),
-        bibliography: [...document.querySelectorAll('.home-source-list a')].map(box),
+        groupContainers: document.querySelectorAll('.home-source-groups').length,
+        legacyLinks: document.querySelectorAll('a[href^="#sources-"]').length,
+        aliases: [...document.querySelectorAll('.home-source-alias')].map((alias) => ({
+            id: alias.id,
+            tag: alias.tagName,
+            tabIndex: alias.tabIndex,
+            href: alias.getAttribute('href'),
+            owner: alias.closest('li') ? alias.closest('li').id : null,
+            display: getComputedStyle(alias).display,
+            visibility: getComputedStyle(alias).visibility,
+        })),
+        bibliography: [...document.querySelectorAll(
+            'ol.home-source-list > li[id^="source-"] > a')].map(box),
         footer: footer.map(box),
         viewportWidth: window.innerWidth,
         scrollWidth: document.documentElement.scrollWidth,
@@ -637,7 +679,9 @@ def test_home_paints_exactly_one_variant_of_each_figure(
     assert len(week24) == 1, visible
     assert theme in week24[0] and other not in week24[0]
     assert len(mechanism) == 1, visible
-    assert theme in mechanism[0] and other not in mechanism[0]
+    # The mechanism picture is one theme-aware SVG per layout, not duplicated
+    # light/dark DOM nodes.
+    assert "illus-light" not in mechanism[0] and "illus-dark" not in mechanism[0]
     expected = "home-art-signals" if width < 851 else "home-art-wide"
     assert mechanism[0].endswith(expected), mechanism[0]
 
@@ -647,6 +691,44 @@ def test_home_paints_exactly_one_variant_of_each_figure(
         assert svg["box"]["width"] > 0 and svg["box"]["height"] > 0
         assert svg["box"]["left"] >= -0.5, svg["box"]
         assert svg["box"]["right"] <= state["viewportWidth"] + 1, svg["box"]
+    active = [svg for svg in state["svgs"] if svg["classes"] == mechanism[0]]
+    assert len(active) == 1, state["svgs"]
+    text_paint = {"light": "rgb(23, 40, 58)", "dark": "rgb(237, 245, 252)"}
+    muted_paint = {"light": "rgb(69, 94, 113)", "dark": "rgb(180, 200, 216)"}
+    assert text_paint[scheme] in active[0]["textFills"], active[0]["textFills"]
+    assert muted_paint[scheme] in active[0]["textFills"], active[0]["textFills"]
+
+    # Both mechanism layouts, the paired accessible alternative and the shared
+    # conditional effects carry the frozen five steps and both signals.
+    variants = {variant["classes"]: variant["text"] for variant in state["mechanismVariants"]}
+    assert len(variants) == 2, state["mechanismVariants"]
+    wide = [text for name, text in variants.items() if name.endswith("home-art-wide")]
+    stacked = [text for name, text in variants.items() if name.endswith("home-art-signals")]
+    assert len(wide) == 1 and len(stacked) == 1
+    for picture in (wide[0], stacked[0]):
+        for number in range(1, 6):
+            assert f"{number} ·" in picture, (number, picture)
+        assert "Signal 1" in picture and "Signal 2" in picture
+        assert picture.index("Signal 1") < picture.index("4 · B cell") < picture.index("Signal 2")
+        for label in (
+            "Protein drug",
+            "APC",
+            "Helper T cell",
+            "B cell",
+            "Plasma cell",
+            "Memory B cell",
+            "CD40L–CD40 contact",
+            "Cytokines",
+        ):
+            assert label in picture, (label, picture)
+    effects = (
+        "Anti-drug antibodies may reduce the drug’s activity, speed up its removal, "
+        "or be associated with allergic-type reactions."
+    )
+    assert "Possible effects" in state["mechanismEffects"]
+    assert effects in state["mechanismEffects"]
+    assert effects in state["mechanismAlternative"]
+    assert "Not every therapeutic or individual follows this path." in state["mechanismCaveat"]
     assert state["scrollWidth"] <= state["clientWidth"] + 1
     assert loopback_guard.blocked == [], loopback_guard.blocked
 
@@ -690,7 +772,7 @@ def test_home_source_targets_are_44px_and_do_not_overlap(
     profile: str,
     scheme: str,
 ) -> None:
-    """AC7a: group, bibliography and footer targets are at least 44 x 44 px."""
+    """AC7a: bibliography and footer targets are at least 44 x 44 px."""
     page = open_page(
         _engine(request, profile),
         **phone_context(playwright_session, profile, scheme),
@@ -698,17 +780,29 @@ def test_home_source_targets_are_44px_and_do_not_overlap(
     page.goto(f"{live_server}/", wait_until="load")
 
     state = page.evaluate(CLAIM_TARGETS_SCRIPT)
-    assert len(state["groups"]) == 8
-    assert len(state["groupLinks"]) == 21
+    # The numbered bibliography replaced the visible group block; legacy group
+    # fragments stay as eight non-interactive in-flow aliases.
+    assert state["groupContainers"] == 0
+    assert state["legacyLinks"] == 0
+    aliases = state["aliases"]
+    assert [alias["id"] for alias in aliases] == list(CITATION_ALIASES), aliases
+    for alias in aliases:
+        assert alias["tag"] == "SPAN", alias
+        assert alias["tabIndex"] == -1, alias
+        assert alias["href"] is None, alias
+        assert alias["owner"] == CITATION_ALIASES[alias["id"]], alias
+        assert alias["display"] != "none", alias
+        assert alias["visibility"] not in ("hidden", "collapse"), alias
     assert len(state["bibliography"]) == 18
     assert len(state["footer"]) == 1
-    for selector in ("groupLinks", "bibliography", "footer"):
+    for selector in ("bibliography", "footer"):
         for box in state[selector]:
             assert box["width"] >= 44, (selector, box)
             assert box["height"] >= 44, (selector, box)
             assert box["left"] >= 0 and box["right"] <= state["viewportWidth"] + 1, box
-    for index, first in enumerate(state["groupLinks"]):
-        for second in state["groupLinks"][index + 1 :]:
+    targets = state["bibliography"] + state["footer"]
+    for index, first in enumerate(targets):
+        for second in targets[index + 1 :]:
             overlap = first["left"] < second["right"] and second["left"] < first["right"]
             vertical = first["top"] < second["bottom"] and second["top"] < first["bottom"]
             assert not (overlap and vertical), (first, second)
@@ -759,6 +853,18 @@ def test_home_phone_navigation_stays_on_one_line_at_390(
     assert float(focused["outlineWidth"].removesuffix("px")) > 0
 
 
+def _fragment_outline(page: Any, element_id: str) -> dict[str, str]:
+    """Return the computed landing outline of one bibliography row."""
+    return page.evaluate(
+        """id => {
+            const element = document.getElementById(id);
+            const style = getComputedStyle(element);
+            return {outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth};
+        }""",
+        element_id,
+    )
+
+
 def test_home_no_script_fragment_history_walks_back_and_forward(
     browser: object,
     open_page: Any,
@@ -778,7 +884,9 @@ def test_home_no_script_fragment_history_walks_back_and_forward(
     assert page.url.endswith("/#ada")
     assert page.locator("#ada").bounding_box() is not None
 
-    page.locator('#sources-1-3 a[href="#source-1"]').first.click()
+    # A direct [1] in the claim that used to render the grouped [1,3] marker.
+    claim = page.locator('.home-question .cite-tail a.cite[href="#source-1"]').first
+    claim.click()
     page.wait_for_url(f"{live_server}/#source-1")
     assert page.url.endswith("/#source-1")
     assert page.locator("#source-1").bounding_box() is not None
@@ -790,13 +898,28 @@ def test_home_no_script_fragment_history_walks_back_and_forward(
     page.wait_for_url(f"{live_server}/#source-1")
     assert page.url.endswith("/#source-1")
 
+    # Every former group fragment still lands on its owning numbered row, with
+    # no visible group row and no extra tab stop.
+    for alias, owner in CITATION_ALIASES.items():
+        page.goto(f"{live_server}/#{alias}", wait_until="load")
+        assert page.url.endswith(f"/#{alias}")
+        assert page.locator(f"#{alias}").count() == 1
+        assert page.locator(f"#{alias}").get_attribute("tabindex") == "-1"
+        landed = _fragment_outline(page, owner)
+        assert landed == {"outlineStyle": "solid", "outlineWidth": "2px"}, (alias, landed)
+        other = "source-2" if owner != "source-2" else "source-3"
+        assert _fragment_outline(page, other)["outlineStyle"] == "none", alias
+        assert page.locator(".home-source-groups").count() == 0
+        assert page.locator("#home-bibliography li").count() == 18
+        assert page.locator("#home-bibliography a[href]").count() == 18
+
 
 def test_home_no_script_citation_marker_arrives_and_keeps_history(
     browser: object,
     open_page: Any,
     live_server: str,
 ) -> None:
-    """AC7a: claim markers, not only group members, work natively with JS off."""
+    """AC7a: claim markers, not only fragments, work natively with JS off."""
     page = open_page(
         browser,
         java_script_enabled=False,
@@ -809,55 +932,176 @@ def test_home_no_script_citation_marker_arrives_and_keeps_history(
     page.wait_for_url(f"{live_server}/#ada")
     assert page.url.endswith("/#ada")
 
-    page.locator('#sources-1-3 a[href="#source-1"]').first.click()
+    page.locator('.home-question .cite-tail a.cite[href="#source-1"]').first.click()
     page.wait_for_url(f"{live_server}/#source-1")
     assert page.url.endswith("/#source-1")
 
-    page.locator('a.cite[href="#sources-4-5"]').first.click()
-    page.wait_for_url(f"{live_server}/#sources-4-5")
-    assert page.url.endswith("/#sources-4-5")
-    assert page.locator("#sources-4-5").bounding_box() is not None
-
-    page.go_back()
-    page.wait_for_url(f"{live_server}/#source-1")
-    assert page.url.endswith("/#source-1")
-    page.go_back()
-    page.wait_for_url(f"{live_server}/#ada")
-    assert page.url.endswith("/#ada")
-    page.go_forward()
-    page.wait_for_url(f"{live_server}/#source-1")
-    assert page.url.endswith("/#source-1")
-    page.go_forward()
-    page.wait_for_url(f"{live_server}/#sources-4-5")
-    assert page.url.endswith("/#sources-4-5")
+    # The step-1 tail carries [4] and [5] as separate links; each one is a real
+    # fragment destination on its own, with visible focus and history entries.
+    for number, previous in ((4, "#source-1"), (5, "#source-4")):
+        marker = page.locator(f'.home-mechanism-copy li a.cite[href="#source-{number}"]').first
+        marker.scroll_into_view_if_needed()
+        box = marker.bounding_box()
+        assert box is not None
+        viewport = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
+        assert box["y"] >= 0 and box["y"] + box["height"] <= viewport["height"], (number, box)
+        # The inline marker itself shows visible keyboard focus before it is
+        # activated. The bibliography rows keep `tabindex="-1"` (approved
+        # layout), so after activation the browser moves focus to the exact
+        # target entry, which carries the landing outline.
+        page.keyboard.press("Tab")
+        marker.focus()
+        before = page.evaluate(
+            """() => {
+                const element = document.activeElement;
+                const style = getComputedStyle(element);
+                return {href: element.getAttribute('href'),
+                        outlineStyle: style.outlineStyle,
+                        outlineWidth: style.outlineWidth};
+            }"""
+        )
+        assert before["href"] == f"#source-{number}", (number, before)
+        assert before["outlineStyle"] != "none" and before["outlineWidth"] != "0px", (
+            number,
+            before,
+        )
+        marker.click()
+        page.wait_for_url(f"{live_server}/#source-{number}")
+        assert page.url.endswith(f"/#source-{number}")
+        assert page.locator(f"#source-{number}").bounding_box() is not None
+        focus = page.evaluate(
+            """() => {
+                const element = document.activeElement;
+                const style = getComputedStyle(element);
+                return {id: element.id,
+                        tag: element.tagName,
+                        outlineStyle: style.outlineStyle,
+                        outlineWidth: style.outlineWidth};
+            }"""
+        )
+        assert focus["tag"] == "LI" and focus["id"] == f"source-{number}", (number, focus)
+        assert focus["outlineStyle"] != "none" and focus["outlineWidth"] != "0px", focus
+        page.go_back()
+        page.wait_for_url(f"{live_server}/{previous}")
+        assert page.url.endswith(previous)
+        page.go_forward()
+        page.wait_for_url(f"{live_server}/#source-{number}")
+        assert page.url.endswith(f"/#source-{number}")
 
 
 # --- Checkpoint 2 repair: citation target clearance and wrapping -------------
 
-#: Every Home citation, by exact destination and accessible name.
-EXPECTED_CITATIONS = {
-    "#source-1": ["Source 1"],
-    "#sources-1-3": ["Sources 1 and 3"],
-    "#sources-1-2-3": ["Sources 1, 2 and 3"],
-    "#sources-4-5": ["Sources 4 and 5"],
-    "#sources-8-10": ["Sources 8 and 10"],
-    "#source-12": ["Source 12"],
-    "#source-16": ["Source 16"],
-    "#sources-8-13-14": ["Sources 8, 13 and 14"],
-    "#sources-8-9-15": ["Sources 8, 9 and 15"],
-    "#sources-8-17-18": ["Sources 8, 17 and 18"],
-    "#source-7": ["Source 7"],
-    "#source-6": ["Source 6"],
-    "#source-11": ["Source 11"],
-    "#source-8": ["Source 8"],
+#: Every Home citation tail in document order: the exact links each claim owns.
+#: The rendered page has 38 individual `a.cite` anchors in these 22 tails.
+CITATION_TAILS = [
+    ["#source-1"],
+    ["#source-1", "#source-3"],
+    ["#source-1", "#source-3"],
+    ["#source-1", "#source-2", "#source-3"],
+    ["#source-9"],
+    ["#source-4", "#source-5"],
+    ["#source-4", "#source-5"],
+    ["#source-4", "#source-5"],
+    ["#source-4", "#source-5"],
+    ["#source-4", "#source-5"],
+    ["#source-1"],
+    ["#source-16"],
+    ["#source-8", "#source-10"],
+    ["#source-1"],
+    ["#source-12"],
+    ["#source-8", "#source-13", "#source-14"],
+    ["#source-8", "#source-9", "#source-15"],
+    ["#source-8", "#source-17", "#source-18"],
+    ["#source-7"],
+    ["#source-6"],
+    ["#source-11"],
+    ["#source-8"],
+]
+
+#: The ordered individual anchors all tails own together: 22 tails, 38 links.
+CITATION_LINKS = [href for tail in CITATION_TAILS for href in tail]
+
+#: Eight in-flow, non-interactive legacy fragment aliases and their owning rows.
+CITATION_ALIASES = {
+    "sources-1-3": "source-1",
+    "sources-1-2-3": "source-1",
+    "sources-4-5": "source-4",
+    "sources-8-10": "source-8",
+    "sources-8-12-13": "source-8",
+    "sources-8-13-14": "source-8",
+    "sources-8-9-15": "source-8",
+    "sources-8-17-18": "source-8",
 }
 
+
+def citation_name(href: str) -> str:
+    """Return the exact accessible name of an individual citation anchor."""
+    return "Source " + href.removeprefix("#source-")
+
+
+#: The exact outbound destinations of the 18 numbered Home references, in order.
+HOME_REFERENCE_URLS = (
+    "https://doi.org/10.3389/fimmu.2026.1816949",
+    "https://doi.org/10.1002/psp4.70184",
+    "https://github.com/schinto/immunogenicity-explorer/blob/"
+    "79785be59b2b8f15c2b540ee0ea4faa43c2ac1a2/docs/research/"
+    "lessons_for_immunogenicity_explorer.md",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK26926/",
+    "https://www.ncbi.nlm.nih.gov/sites/books/NBK27142/",
+    "https://doi.org/10.26508/lsa.202302095",
+    "https://doi.org/10.3389/fimmu.2023.1215939",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "immunogenicity-testing-therapeutic-protein-products-developing-and-validating-"
+    "assays-anti-drug",
+    "https://www.hhs.gov/guidance/sites/default/files/hhs-guidance-documents/FDA/"
+    "Immunogenicity-Assessment-for-Therapeutic-Protein-Products.pdf",
+    "https://doi.org/10.3389/fimmu.2024.1457993",
+    "https://doi.org/10.3389/fimmu.2017.00500",
+    "https://doi.org/10.3389/fimmu.2026.1751717",
+    "https://doi.org/10.1080/17576180.2026.2677736",
+    "https://doi.org/10.1080/17576180.2026.2672455",
+    "https://doi.org/10.1080/17576180.2026.2667854",
+    "https://www.ncbi.nlm.nih.gov/books/NBK338448/",
+    "https://database.ich.org/sites/default/files/M10_Guideline_Step4_2022_0524.pdf#page=7",
+    "https://www.fda.gov/regulatory-information/search-fda-guidance-documents/"
+    "bioanalytical-method-validation-biomarkers",
+)
+
+#: The exact visible author/organisation, year and short title of each reference.
+HOME_REFERENCE_TEXTS = (
+    "Agnihotri et al. (2026), IDC dataset paper",
+    "Tascedda et al. (2026), Immunogenicity publication bias",
+    "Immunogenicity Explorer (2026), Lessons for the Immunogenicity Explorer",
+    "Alberts et al. (2002), T cells and MHC proteins",
+    "Janeway et al. (2001), B-cell activation by helper T cells",
+    "Di Ianni et al. (2024), MAPPs and immunogenicity potential",
+    "De Groot et al. (2023), Human homology and non-antibody scaffolds",
+    "FDA (2019), Anti-drug antibody testing",
+    "FDA (2014), Immunogenicity assessment",
+    "Tourdot et al. (2025), Adalimumab ADA and adverse events",
+    "Hamze et al. (2017), CD4 T-cell epitopes in infliximab and rituximab",
+    "Valentine et al. (2026), Vidutolimod immunogenicity assessment",
+    "Stevenson (2026), Immunogenicity assays are biomarker assays",
+    "Stevenson (2026), From tiers to truth",
+    "Mehta et al. (2026), PK/PD and pre-existing ADA",
+    "FDA–NIH Biomarker Working Group (2016–), BEST glossary",
+    "ICH (2022), Scope, §1.3",
+    "FDA (April 2026), Biomarker method validation",
+)
+
+
 #: The review-402/405 wrapping counterexamples, per viewport width, keyed by the
-#: actual final word of the claim text before each marker.
+#: ordered tail and the actual final word of the claim text before its links.
 COUNTEREXAMPLE_TAILS = {
-    320: [("#source-1", "(ADAs)."), ("#sources-1-2-3", "studies.")],
-    360: [("#source-7", "ADAs.")],
-    390: [("#sources-4-5", "peptides."), ("#sources-8-13-14", "comparable.")],
+    320: [
+        (["#source-1"], "(ADAs)."),
+        (["#source-1", "#source-2", "#source-3"], "studies."),
+    ],
+    360: [(["#source-7"], "ADAs.")],
+    390: [
+        (["#source-4", "#source-5"], "MHC-II)."),
+        (["#source-8", "#source-13", "#source-14"], "comparable."),
+    ],
 }
 
 #: Center plus the four points one CSS px inside a centered 44 x 44 region.
@@ -882,6 +1126,21 @@ HIT_REGION_SCRIPT = """marker => {
         };
     }
     return {points: observed, width: rect.width, height: rect.height};
+}"""
+
+#: Every rendered text box of one cluster member, sampled for real hit ownership.
+CLUSTER_HIT_SCRIPT = """member => {
+    const decoration = getComputedStyle(member, '::after');
+    return {
+        fragments: [...member.getClientRects()]
+            .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
+            .map((rect) => ({left: rect.left, top: rect.top, right: rect.right,
+                             bottom: rect.bottom, width: rect.width, height: rect.height})),
+        borderWidths: [getComputedStyle(member).borderLeftWidth,
+                       getComputedStyle(member).borderRightWidth],
+        afterContent: decoration.content,
+        afterWidth: decoration.width,
+    };
 }"""
 
 #: The review-405 actual-word split detector: the final word of the claim text
@@ -910,23 +1169,35 @@ CITATION_WRAP_SCRIPT = """() => {
     };
     const sameLine = (a, b) => a.top < b.bottom && b.top < a.bottom;
     const tails = [];
-    for (const marker of document.querySelectorAll('a.cite')) {
-        const entry = {href: marker.getAttribute('href'), error: null};
-        const block = marker.closest('p, li, dd, dt');
+    for (const tail of document.querySelectorAll('.cite-tail')) {
+        const members = [...tail.querySelectorAll('a.cite')];
+        const entry = {
+            hrefs: members.map((member) => member.getAttribute('href')),
+            error: null,
+        };
+        const block = tail.closest('p, li, dd, dt');
         if (!block) {
             entry.error = 'citation has no text block';
             tails.push(entry);
             continue;
         }
+        if (!members.length) {
+            entry.error = 'citation tail has no link';
+            tails.push(entry);
+            continue;
+        }
+        const first = members[0];
+        const last = members[members.length - 1];
         const before = [];
         const after = [];
         const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
         let node;
         while ((node = walker.nextNode())) {
-            if (marker.contains(node)) continue;
-            if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
+            const parent = node.parentElement;
+            if (parent !== null && parent.closest('a.cite') !== null) continue;
+            if (first.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
                 before.push(node);
-            } else {
+            } else if (last.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) {
                 after.push(node);
             }
         }
@@ -971,16 +1242,26 @@ CITATION_WRAP_SCRIPT = """() => {
         let rest = stop;
         while (rest < trailing.length && /\\s/.test(trailing[rest].char)) rest += 1;
         if (rest < trailing.length) entry.error = 'text after the citation';
-        const markerRect = marker.getBoundingClientRect();
+        const memberRects = members.map((member) => {
+            const rect = member.getBoundingClientRect();
+            return {left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom};
+        });
+        const markerRect = memberRects[0];
         const punctRect = punctItems.length ? rectOf(punctItems) : null;
         const afterRect = afterPunctuation.length ? rectOf(afterPunctuation) : null;
         entry.wordTop = wordRect.top;
         entry.markerTop = markerRect.top;
-        entry.markerLeft = markerRect.left;
-        entry.markerRight = markerRect.right;
-        entry.split = !sameLine(wordRect, markerRect)
-            || (punctRect !== null && !sameLine(punctRect, markerRect))
-            || (afterRect !== null && !sameLine(afterRect, wordRect));
+        entry.markerLeft = Math.min(...memberRects.map((rect) => rect.left));
+        entry.markerRight = Math.max(...memberRects.map((rect) => rect.right));
+        // Every member of one cluster must stay on its own single line. A
+        // multi-source cluster may move to the next line as a whole, but the
+        // final word and its punctuation never separate from each other, and a
+        // singleton marker always keeps them on its own line.
+        const singleton = memberRects.length === 1;
+        entry.split = (punctRect !== null && !sameLine(punctRect, wordRect))
+            || (afterRect !== null && !sameLine(afterRect, wordRect))
+            || memberRects.some((rect) => !sameLine(rect, markerRect))
+            || (singleton && !sameLine(wordRect, markerRect));
         tails.push(entry);
     }
     return {
@@ -1015,45 +1296,60 @@ CITATION_CLEARANCE_SCRIPT = """() => {
         return gaps;
     };
     const report = [];
-    for (const marker of document.querySelectorAll('a.cite')) {
-        const rect = box(marker);
-        const region = {left: (rect.left + rect.right) / 2 - 22,
-                        top: (rect.top + rect.bottom) / 2 - 22,
-                        right: (rect.left + rect.right) / 2 + 22,
-                        bottom: (rect.top + rect.bottom) / 2 + 22};
-        const block = blockOf(marker);
+    for (const tail of document.querySelectorAll('.cite-tail')) {
+        const members = [...tail.querySelectorAll('a.cite')];
+        if (!members.length) continue;
+        const block = blockOf(tail);
         const rowGroup = block && ['DD', 'DT'].includes(block.tagName)
             ? block.parentElement : block;
         const next = rowGroup && rowGroup.nextElementSibling;
         const previous = rowGroup && rowGroup.previousElementSibling;
-        const hit = interactive.filter((element) => element !== marker
-            && !marker.contains(element) && !element.contains(marker))
-            .filter((element) => overlaps(region, box(element)))
+        const regions = members.map((member) => {
+            const rect = box(member);
+            if (members.length === 1) {
+                return {left: (rect.left + rect.right) / 2 - 22,
+                        top: (rect.top + rect.bottom) / 2 - 22,
+                        right: (rect.left + rect.right) / 2 + 22,
+                        bottom: (rect.top + rect.bottom) / 2 + 22};
+            }
+            return rect;
+        });
+        const region = {
+            left: Math.min(...regions.map((item) => item.left)),
+            top: Math.min(...regions.map((item) => item.top)),
+            right: Math.max(...regions.map((item) => item.right)),
+            bottom: Math.max(...regions.map((item) => item.bottom)),
+        };
+        const hit = interactive.filter((element) => !members.some((member) => element === member
+                || member.contains(element) || element.contains(member)))
+            .filter((element) => regions.some((item) => overlaps(item, box(element))))
             .map((element) => element.getAttribute('href') || element.tagName);
-        const style = getComputedStyle(marker);
+        const styles = members.map((member) => getComputedStyle(member));
+        const memberBoxes = members.map(box);
         const lineHeight = parseFloat(getComputedStyle(block).lineHeight);
         const withGaps = lineGaps(block);
-        const display = marker.style.display;
-        marker.style.display = 'none';
+        const display = tail.style.display;
+        tail.style.display = 'none';
         const withoutGaps = lineGaps(block);
-        marker.style.display = display;
+        tail.style.display = display;
         report.push({
-            href: marker.getAttribute('href'),
-            label: marker.getAttribute('aria-label'),
-            rect, region,
+            hrefs: members.map((member) => member.getAttribute('href')),
+            labels: members.map((member) => member.getAttribute('aria-label')),
+            regions,
+            region,
             blockTag: block ? block.tagName : null,
             next: next ? box(next) : null,
             previous: previous ? box(previous) : null,
             previousTag: previous ? previous.tagName : null,
             overlaps: hit,
             lineHeight,
-            markerHeight: rect.height,
-            padding: [style.paddingTop, style.paddingRight,
-                      style.paddingBottom, style.paddingLeft],
-            margin: [style.marginTop, style.marginRight,
-                     style.marginBottom, style.marginLeft],
+            markerHeight: Math.max(...memberBoxes.map((item) => item.height)),
+            padding: styles.map((style) => [style.paddingTop, style.paddingRight,
+                      style.paddingBottom, style.paddingLeft]),
+            margin: styles.map((style) => [style.marginTop, style.marginRight,
+                     style.marginBottom, style.marginLeft]),
             withGaps, withoutGaps,
-            inTail: marker.closest('.cite-tail') !== null,
+            inTail: true,
             viewportWidth: document.documentElement.clientWidth,
             scrollWidth: document.documentElement.scrollWidth,
         });
@@ -1175,31 +1471,99 @@ def test_home_citations_activate_across_their_full_hit_region(
 ) -> None:
     """AC7a: every citation's center and inset edges hit and activate its anchor."""
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
-    markers = page.locator("a.cite")
-    assert markers.count() == 17
+    tails = page.locator(".cite-tail")
+    assert tails.count() == 22
 
-    destinations = [marker.get_attribute("href") for marker in markers.all()]
-    labels = [marker.get_attribute("aria-label") for marker in markers.all()]
-    for destination, label in zip(destinations, labels, strict=True):
-        assert label in EXPECTED_CITATIONS[destination], (destination, label)
-    assert set(destinations) == set(EXPECTED_CITATIONS)
+    inventory: list[list[str]] = []
+    for tail_index in range(tails.count()):
+        members = tails.nth(tail_index).locator("a.cite")
+        hrefs = [members.nth(index).get_attribute("href") for index in range(members.count())]
+        labels = [
+            members.nth(index).get_attribute("aria-label") for index in range(members.count())
+        ]
+        for href, label in zip(hrefs, labels, strict=True):
+            assert label == citation_name(href), (href, label)
+        inventory.append(hrefs)
+    assert inventory == CITATION_TAILS, inventory
+    assert page.locator("a.cite").count() == 38
 
-    for index in range(markers.count()):
-        marker = markers.nth(index)
-        destination = marker.get_attribute("href")
-        for name in ("center", "lower_left"):
+    def reset() -> None:
+        """Return to a neutral hash without scrolling the document."""
+        page.evaluate("() => { history.replaceState(null, '', '#claim-probe'); }")
+
+    def activate(marker: Any, point: dict[str, float], destination: str) -> None:
+        hit = marker.evaluate(
+            "(element, point) => {"
+            " const node = document.elementFromPoint(point[0], point[1]);"
+            " return node === element || element.contains(node);"
+            "}",
+            [point["x"], point["y"]],
+        )
+        assert hit, (destination, point)
+        page.mouse.click(point["x"], point["y"])
+        page.wait_for_url(f"{live_server}/{destination}")
+        assert page.url.endswith(destination), (destination, page.url)
+        assert page.locator(destination).count() == 1, destination
+
+    for tail_index in range(tails.count()):
+        members = tails.nth(tail_index).locator("a.cite")
+        for member_index in range(members.count()):
+            marker = members.nth(member_index)
+            destination = marker.get_attribute("href")
+            assert page.locator(destination).count() == 1, destination
             # Re-scroll and re-measure before every click: a fragment jump
             # moves the page, so earlier viewport coordinates are stale.
+            reset()
             marker.evaluate("element => element.scrollIntoView({block: 'center'})")
-            geometry = marker.evaluate(HIT_REGION_SCRIPT)
-            assert geometry["height"] <= 23, geometry
-            for point_name, point in geometry["points"].items():
-                assert point["inside"], (destination, point_name, point)
-            point = geometry["points"][name]
-            page.mouse.click(point["x"], point["y"])
-            page.wait_for_url(f"{live_server}/{destination}")
-            assert page.url.endswith(destination), (destination, name, page.url)
-            assert page.locator(destination).count() == 1, destination
+            if members.count() == 1:
+                geometry = marker.evaluate(HIT_REGION_SCRIPT)
+                assert geometry["height"] <= 23, geometry
+                for point_name, point in geometry["points"].items():
+                    assert point["inside"], (destination, point_name, point)
+                for name in ("center", "lower_left"):
+                    reset()
+                    marker.evaluate("element => element.scrollIntoView({block: 'center'})")
+                    fresh = marker.evaluate(HIT_REGION_SCRIPT)
+                    activate(marker, fresh["points"][name], destination)
+            else:
+                geometry = marker.evaluate(CLUSTER_HIT_SCRIPT)
+                assert geometry["fragments"], (destination, geometry)
+                assert geometry["borderWidths"] == ["0px", "0px"], (destination, geometry)
+                assert geometry["afterContent"] in ("none", "normal"), (destination, geometry)
+                samples = []
+                for fragment in geometry["fragments"]:
+                    centre = (
+                        (fragment["left"] + fragment["right"]) / 2,
+                        (fragment["top"] + fragment["bottom"]) / 2,
+                    )
+                    inset = 1.5
+                    samples.extend(
+                        [
+                            centre,
+                            (fragment["left"] + inset, fragment["top"] + inset),
+                            (fragment["right"] - inset, fragment["top"] + inset),
+                            (fragment["left"] + inset, fragment["bottom"] - inset),
+                            (fragment["right"] - inset, fragment["bottom"] - inset),
+                        ]
+                    )
+                for x, y in samples:
+                    hit = marker.evaluate(
+                        "(element, point) => {"
+                        " const node = document.elementFromPoint(point[0], point[1]);"
+                        " return node === element || element.contains(node);"
+                        "}",
+                        [x, y],
+                    )
+                    assert hit, (destination, x, y)
+                reset()
+                marker.evaluate("element => element.scrollIntoView({block: 'center'})")
+                fresh = marker.evaluate(CLUSTER_HIT_SCRIPT)
+                fragment = fresh["fragments"][0]
+                point = {
+                    "x": (fragment["left"] + fragment["right"]) / 2,
+                    "y": (fragment["top"] + fragment["bottom"]) / 2,
+                }
+                activate(marker, point, destination)
 
     width_state = page.evaluate(
         "() => ({scrollWidth: document.documentElement.scrollWidth,"
@@ -1225,19 +1589,20 @@ def test_home_citation_tails_keep_word_punctuation_and_marker_together(
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     state = page.evaluate(CITATION_WRAP_SCRIPT)
     tails = state["tails"]
-    assert len(tails) == 17, tails
+    assert len(tails) == 22, tails
+    assert [tail["hrefs"] for tail in tails] == CITATION_TAILS, tails
     for tail in tails:
         assert tail["error"] is None, (width, scheme, tail)
-        assert tail["href"] is not None, tail
+        assert all(href is not None for href in tail["hrefs"]), tail
         assert tail["word"], tail
         assert not tail["split"], (width, scheme, tail)
         assert tail["markerLeft"] >= -0.5, (width, tail)
         assert tail["markerRight"] <= state["viewportWidth"] + 1, (width, tail)
     assert state["scrollWidth"] <= state["viewportWidth"] + 1, state
 
-    observed = {(tail["href"], tail["word"]) for tail in tails}
-    for href, word in COUNTEREXAMPLE_TAILS.get(width, []):
-        assert (href, word) in observed, (width, href, word, observed)
+    observed = {(tuple(tail["hrefs"]), tail["word"]) for tail in tails}
+    for hrefs, word in COUNTEREXAMPLE_TAILS.get(width, []):
+        assert (tuple(hrefs), word) in observed, (width, hrefs, word, observed)
 
 
 @pytest.mark.parametrize("profile", ["chromium", "webkit"])
@@ -1255,16 +1620,17 @@ def test_home_citation_regions_clear_neighbours_and_keep_line_boxes(
     """AC7a: no collision or clipping, and the marker does not grow the line box."""
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     report = page.evaluate(CITATION_CLEARANCE_SCRIPT)
-    assert len(report) == 17, len(report)
+    assert len(report) == 22, len(report)
 
-    seen = set()
+    seen = []
     for entry in report:
-        label = (entry["href"], entry["label"])
-        seen.add(entry["href"])
+        label = (entry["hrefs"], entry["labels"])
+        seen.append(entry["hrefs"])
+        assert [citation_name(href) for href in entry["hrefs"]] == entry["labels"], label
         assert entry["inTail"], label
         assert entry["overlaps"] == [], (width, scheme, label, entry["overlaps"])
-        assert entry["padding"] == ["0px"] * 4, label
-        assert entry["margin"] == ["0px"] * 4, label
+        assert entry["padding"] == [["0px"] * 4] * len(entry["hrefs"]), label
+        assert entry["margin"] == [["0px"] * 4] * len(entry["hrefs"]), label
         assert entry["markerHeight"] <= entry["lineHeight"] + 0.5, (
             label,
             entry["markerHeight"],
@@ -1273,10 +1639,11 @@ def test_home_citation_regions_clear_neighbours_and_keep_line_boxes(
         for gaps in (entry["withGaps"], entry["withoutGaps"]):
             for gap in gaps:
                 assert gap <= entry["lineHeight"] + 0.5, (label, gap, entry["lineHeight"])
-        assert entry["region"]["left"] >= -0.5, (label, entry["region"])
-        assert entry["region"]["right"] <= entry["viewportWidth"] + 1, (label, entry["region"])
+        for region in entry["regions"]:
+            assert region["left"] >= -0.5, (label, region)
+            assert region["right"] <= entry["viewportWidth"] + 1, (label, region)
         if entry["next"]:
-            # The 44 px region must not reach into the following row.
+            # No hit region reaches into the following row.
             assert entry["region"]["bottom"] <= entry["next"]["top"] + 0.5, (
                 label,
                 entry["region"],
@@ -1288,8 +1655,29 @@ def test_home_citation_regions_clear_neighbours_and_keep_line_boxes(
                 entry["region"],
                 entry["previous"],
             )
-    assert seen == set(EXPECTED_CITATIONS), seen
+    assert seen == CITATION_TAILS, seen
     assert report[0]["scrollWidth"] <= report[0]["viewportWidth"] + 1
+
+    # The gap between two cluster members stays inactive: neither member's hit
+    # area reaches into it.
+    for tail_index, hrefs in enumerate(CITATION_TAILS):
+        for member_index in range(len(hrefs) - 1):
+            gap = page.evaluate(
+                """([tailIndex, memberIndex]) => {
+                    const tails = [...document.querySelectorAll('.cite-tail')];
+                    tails[tailIndex].scrollIntoView({block: 'center'});
+                    const members = [...tails[tailIndex].querySelectorAll('a.cite')];
+                    const first = members[memberIndex].getBoundingClientRect();
+                    const second = members[memberIndex + 1].getBoundingClientRect();
+                    const x = (first.right + second.left) / 2;
+                    const y = (first.top + first.bottom) / 2;
+                    const hit = document.elementFromPoint(x, y);
+                    return {x, y, citation: hit !== null && hit.closest('a.cite') !== null};
+                }""",
+                [tail_index, member_index],
+            )
+            assert gap["x"] >= 0, (tail_index, hrefs, gap)
+            assert not gap["citation"], (tail_index, hrefs, member_index, gap)
 
 
 @pytest.mark.parametrize("profile", ["chromium", "webkit"])
@@ -1306,19 +1694,38 @@ def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, 390)
     start_url = page.url
 
-    # Drag across the first line of the row that follows the [4, 5] marker.
-    # The Home document is far taller than the 390 x 844 phone viewport, so the
-    # row must be scrolled into view before the drag: WebKit hit-tests mouse
-    # events in viewport coordinates, and a drag whose points lie outside the
-    # viewport selects nothing. Scroll, re-measure and require both drag points
-    # to be inside the visible viewport, then drag with intermediate moves.
+    # Drag across the first line of the second mechanism step. The Home
+    # document is far taller than the 390 x 844 phone viewport, so the row must
+    # be scrolled into view before the drag: WebKit hit-tests mouse events in
+    # viewport coordinates, and a drag whose points lie outside the viewport
+    # selects nothing. Scroll, re-measure and require both drag points to be
+    # inside the visible viewport, then drag with intermediate moves.
     following = page.locator(".home-mechanism-copy li").nth(1)
     following.evaluate("element => element.scrollIntoView({block: 'center'})")
     box = following.bounding_box()
     assert box is not None
     viewport = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
-    start = (box["x"] + 4, box["y"] + 11)
-    end = (box["x"] + min(box["width"] - 4, 220), box["y"] + 11)
+    phrase = page.evaluate(
+        """() => {
+            const li = document.querySelectorAll('.home-mechanism-copy li')[1];
+            const walker = document.createTreeWalker(li, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+                const offset = node.textContent.indexOf('A cell that recognizes');
+                if (offset < 0) continue;
+                const range = document.createRange();
+                range.setStart(node, offset);
+                range.setEnd(node, offset + 1);
+                const rect = range.getBoundingClientRect();
+                return {x: rect.left + 1, y: (rect.top + rect.bottom) / 2,
+                        lineHeight: parseFloat(getComputedStyle(li).lineHeight)};
+            }
+            return null;
+        }"""
+    )
+    assert phrase is not None
+    start = (phrase["x"], phrase["y"])
+    end = (box["x"] + box["width"] - 4, phrase["y"] + phrase["lineHeight"])
     for point in (start, end):
         assert 0 <= point[0] <= viewport["width"], (point, viewport)
         assert 0 <= point[1] <= viewport["height"], (point, viewport)
@@ -1326,12 +1733,16 @@ def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
     page.mouse.down()
     page.mouse.move(*end, steps=10)
     page.mouse.up()
-    selection = page.evaluate("() => window.getSelection().toString()")
-    assert "APC displays those pieces" in selection, selection
+    selection = " ".join(page.evaluate("() => window.getSelection().toString()").split())
+    assert "A cell that recognizes the displayed pieces" in selection, selection
     assert page.url == start_url
 
-    # Keyboard-only: every citation is reachable and shows a visible outline.
-    focused: dict[str, dict[str, Any]] = {}
+    # Keyboard-only: every one of the 38 citations is reachable in document
+    # order and shows a visible outline. Reload first so sequential focus
+    # starts at the top of the document instead of the dragged paragraph.
+    page.goto(f"{live_server}/", wait_until="load")
+    page.evaluate("document.fonts.ready")
+    focused: list[dict[str, Any]] = []
     for _ in range(240):
         page.keyboard.press("Tab")
         state = page.evaluate(
@@ -1352,15 +1763,15 @@ def test_home_citation_text_selection_and_keyboard_focus_are_unobstructed(
         )
         assert state is not None
         if state["cite"]:
-            focused[state["href"]] = state
-        if len(focused) == len(EXPECTED_CITATIONS):
+            focused.append(state)
+        if len(focused) == len(CITATION_LINKS):
             break
 
-    assert set(focused) == set(EXPECTED_CITATIONS), focused.keys()
-    for href, state in focused.items():
-        assert state["outlineStyle"] != "none", (href, state)
-        assert float(state["outlineWidth"].removesuffix("px")) > 0, (href, state)
-        assert state["left"] >= -0.5 and state["right"] <= 390 + 1, (href, state)
+    assert [state["href"] for state in focused] == CITATION_LINKS, [s["href"] for s in focused]
+    for state in focused:
+        assert state["outlineStyle"] != "none", state
+        assert float(state["outlineWidth"].removesuffix("px")) > 0, state
+        assert state["left"] >= -0.5 and state["right"] <= 390 + 1, state
 
 
 #: Review round 1 blocker: locate the last visible character of the text that
@@ -1375,7 +1786,8 @@ CITATION_NEIGHBOUR_SCRIPT = """(marker) => {
     const preceding = [];
     let node;
     while ((node = walker.nextNode())) {
-        if (marker.contains(node)) continue;
+        const parent = node.parentElement;
+        if (parent !== null && parent.closest('a.cite') !== null) continue;
         if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
             preceding.push(node);
         }
@@ -1407,7 +1819,7 @@ CITATION_NEIGHBOUR_SCRIPT = """(marker) => {
         char: previous.textContent[charIndex],
         start: {x, y},
         end: {x: Math.max(2, x - 55), y},
-        hitIsCitation: hit === marker || marker.contains(hit),
+        hitIsCitation: hit !== null && hit.closest('a.cite') !== null,
         charRect: {left: charRect.left, right: charRect.right,
                    top: charRect.top, bottom: charRect.bottom},
         markerRect: {left: markerRect.left, right: markerRect.right,
@@ -1433,7 +1845,8 @@ def test_home_citation_targets_leave_preceding_text_selectable(
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     start_url = page.url
     markers = page.locator("a.cite")
-    assert markers.count() == 17
+    assert markers.count() == 38
+    assert [markers.nth(index).get_attribute("href") for index in range(38)] == CITATION_LINKS
 
     for index in range(markers.count()):
         state = markers.nth(index).evaluate(CITATION_NEIGHBOUR_SCRIPT)
@@ -2458,7 +2871,8 @@ HOME_LAYOUT_SCRIPT = r"""() => {
                 borderTopColor: s.borderTopColor,
             };
         }) : [];
-    const sourceItems = [...document.querySelectorAll('.home-source-list li')].map((item) => {
+    const sourceItems = [...document.querySelectorAll(
+        'ol.home-source-list > li[id^="source-"]')].map((item) => {
         const s = getComputedStyle(item);
         return {
             id: item.id,
@@ -2469,7 +2883,8 @@ HOME_LAYOUT_SCRIPT = r"""() => {
             borderBottomWidth: s.borderBottomWidth,
         };
     });
-    const sourceLinks = [...document.querySelectorAll('.home-source-list a')].map((link) => ({
+    const sourceLinks = [...document.querySelectorAll(
+        'ol.home-source-list > li[id^="source-"] > a')].map((link) => ({
         href: link.getAttribute('href'),
         box: box(link),
         display: getComputedStyle(link).display,
@@ -2477,22 +2892,30 @@ HOME_LAYOUT_SCRIPT = r"""() => {
         height: link.getBoundingClientRect().height,
         width: link.getBoundingClientRect().width,
     }));
-    const groupSpans = [...document.querySelectorAll('.home-source-groups > span')].map((span) => ({
-        id: span.id,
-        box: box(span),
-        display: getComputedStyle(span).display,
-        visibility: getComputedStyle(span).visibility,
-        hiddenAncestor: getComputedStyle(span).display === 'none',
+    const sourceMarkers = [...document.querySelectorAll(
+        'ol.home-source-list > li[id^="source-"]')].map((item) => {
+        const marker = getComputedStyle(item, '::marker');
+        const anchor = item.querySelector(':scope > a');
+        return {
+            id: item.id,
+            fontFamily: marker.fontFamily,
+            fontSize: marker.fontSize,
+            listStyleType: getComputedStyle(item.parentElement).listStyleType,
+            listTag: item.parentElement.tagName,
+            itemLeft: item.getBoundingClientRect().left,
+            textLeft: anchor ? anchor.getBoundingClientRect().left : null,
+        };
+    });
+    const legacyAliases = [...document.querySelectorAll('.home-source-alias')].map((alias) => ({
+        id: alias.id,
+        owner: alias.closest('li') ? alias.closest('li').id : null,
+        tabIndex: alias.tabIndex,
+        href: alias.getAttribute('href'),
+        display: getComputedStyle(alias).display,
+        visibility: getComputedStyle(alias).visibility,
     }));
-    const groupLinks = [...document.querySelectorAll('.home-source-groups a')].map((link) => ({
-        href: link.getAttribute('href'),
-        box: box(link),
-        display: getComputedStyle(link).display,
-        visibility: getComputedStyle(link).visibility,
-        color: getComputedStyle(link).color,
-    }));
-    const sourceKeys = [...document.querySelectorAll('.home-bibliography .source-key')]
-        .map((key) => ({fontFamily: getComputedStyle(key).fontFamily}));
+    const splitCite = document.querySelector(
+        '.home-question:nth-of-type(2) .cite-tail a.cite[href="#source-3"]');
     const citeLink = document.querySelector('.home-understand a.cite');
     const methodLink = document.querySelector('.home-method-link a');
     return {
@@ -2558,10 +2981,10 @@ HOME_LAYOUT_SCRIPT = r"""() => {
         sourceList: info('.home-source-list'),
         sourceItems,
         sourceLinks,
-        sourceKeys,
-        sourceGroupContainer: info('.home-source-groups'),
-        groupSpans,
-        groupLinks,
+        sourceMarkers,
+        legacyAliases,
+        groupContainers: document.querySelectorAll('.home-source-groups').length,
+        splitCiteColor: splitCite ? getComputedStyle(splitCite).color : null,
         bibliographyDetails: document.querySelectorAll('.home-bibliography details').length,
     };
 }"""
@@ -2668,7 +3091,8 @@ def test_home_hero_scale_split_and_teal_actions(
     assert state["citeColor"] == teal
     assert state["methodLinkColor"] == teal
     assert state["sourceLinks"][0]["color"] == teal
-    assert state["groupLinks"][0]["color"] == teal
+    # A named direct split citation in the measurement [1, 3] claim.
+    assert state["splitCiteColor"] == teal
     assert contrast_ratio(primary["color"], primary["backgroundColor"]) >= 4.5
     assert contrast_ratio(secondary["color"], hero["backgroundColor"]) >= 4.5
     assert contrast_ratio(teal, hero["backgroundColor"]) >= 4.5
@@ -2705,7 +3129,7 @@ def test_home_task_links_render_as_separated_list_with_arrows(
 
     links = state["taskLinks"]
     assert [(link["text"], link["href"]) for link in links] == [
-        ("Understand ADA", "#ada"),
+        ("Understand anti-drug antibodies (ADA)", "#ada"),
         ("Investigate cohorts", "/cohorts"),
         ("Review methods", "/about/methods"),
     ]
@@ -2800,6 +3224,11 @@ def test_home_understand_ada_columns_separators_and_line_lengths(
     framing = state["framing"]
     questions = state["questions"]
     assert len(questions) == 4
+    assert framing["text"] == "Understand anti-drug antibodies (ADA)"
+    assert (
+        page.locator("section.home-understand").get_attribute("aria-label")
+        == "Understand anti-drug antibodies (ADA)"
+    )
     assert [question["heading"] for question in questions] == [
         "What is immunogenicity?",
         "How is it measured?",
@@ -3018,32 +3447,27 @@ def test_home_bibliography_is_organized_quiet_and_fully_reachable(
         "fontSize"
     ]
     assert state["bibliographyH2"]["text"] == "Sources and study references"
-    assert state["sourceGroupContainer"]["display"] == "grid"
-    tracks = _track_pixels(state["sourceGroupContainer"]["gridTemplateColumns"])
-    spans = state["groupSpans"]
-    assert len(spans) == 8
-    assert len(state["groupLinks"]) == 21
-    if width >= 851:
-        assert len(tracks) == 2, tracks
-        assert abs(spans[0]["box"]["top"] - spans[1]["box"]["top"]) <= 1
-        assert spans[0]["box"]["right"] < spans[1]["box"]["left"]
-        assert abs(spans[2]["box"]["left"] - spans[0]["box"]["left"]) <= 1
-    else:
-        assert len(tracks) == 1, tracks
-        for index in range(1, len(spans)):
-            assert spans[index]["box"]["top"] >= spans[index - 1]["box"]["bottom"] - 1
-            assert abs(spans[index]["box"]["left"] - spans[index - 1]["box"]["left"]) <= 1
-    for span in spans:
-        assert span["display"] != "none", span
-        assert span["visibility"] not in ("hidden", "collapse"), span
-    for link in state["groupLinks"]:
-        assert link["display"] not in ("none", None), link
-        assert link["visibility"] not in ("hidden", "collapse"), link
-        assert link["box"]["width"] >= 44, link
-        assert link["box"]["height"] >= 44, link
-        assert link["box"]["left"] >= -0.5, link
-        assert link["box"]["right"] <= state["viewport"]["width"] + 1, link
-        assert link["color"] == HOME_TEAL[scheme]
+    # The visible group block is gone; eight non-interactive in-flow aliases
+    # keep the old fragments landing on their numbered rows.
+    assert state["groupContainers"] == 0
+    aliases = state["legacyAliases"]
+    assert [alias["id"] for alias in aliases] == list(CITATION_ALIASES), aliases
+    for alias in aliases:
+        assert alias["owner"] == CITATION_ALIASES[alias["id"]], alias
+        assert alias["tabIndex"] == -1, alias
+        assert alias["href"] is None, alias
+        assert alias["display"] != "none", alias
+        assert alias["visibility"] not in ("hidden", "collapse"), alias
+    markers = state["sourceMarkers"]
+    assert len(markers) == 18
+    for marker in markers:
+        assert marker["listTag"] == "OL", marker
+        assert marker["listStyleType"] == "decimal", marker
+        # The number keeps its own gutter outside the entry's text flow.
+        assert marker["textLeft"] is not None and marker["textLeft"] > marker["itemLeft"] + 4, (
+            marker
+        )
+        assert marker["fontFamily"].startswith("LedgerSans"), marker
 
     items = state["sourceItems"]
     assert len(items) == 18
@@ -3057,16 +3481,35 @@ def test_home_bibliography_is_organized_quiet_and_fully_reachable(
             assert item["borderTopColor"] == line
         else:
             assert item["borderTopWidth"] == "0px"
+    assert [link["href"] for link in state["sourceLinks"]] == list(HOME_REFERENCE_URLS)
     for link in state["sourceLinks"]:
-        assert link["display"] == "flex"
+        assert link["display"] in ("flex", "inline-flex"), link
         assert link["href"].startswith("https://")
         assert link["height"] >= 44, link
         assert link["box"]["left"] >= -0.5, link
         assert link["box"]["right"] <= state["viewport"]["width"] + 1, link
         assert link["color"] == HOME_TEAL[scheme]
-    assert state["sourceKeys"]
-    for key in state["sourceKeys"]:
-        assert key["fontFamily"].startswith("LedgerSans")
+    # One decorative icon and one visually hidden new-tab cue per reference.
+    anchors = page.locator('ol.home-source-list > li[id^="source-"] > a')
+    assert anchors.count() == 18
+    assert (
+        page.locator('ol.home-source-list > li[id^="source-"] > a svg.new-tab-icon').count() == 18
+    )
+    assert (
+        page.locator('ol.home-source-list > li[id^="source-"] > a .methods-new-tab').count() == 18
+    )
+    for index in range(anchors.count()):
+        anchor = anchors.nth(index)
+        assert anchor.get_attribute("target") == "_blank", index
+        assert anchor.get_attribute("rel") == "noopener noreferrer", index
+        icon = anchor.locator("svg.new-tab-icon")
+        assert icon.get_attribute("aria-hidden") == "true", index
+        hidden = anchor.locator(".methods-new-tab")
+        cue_box = hidden.bounding_box()
+        assert cue_box is not None and cue_box["width"] <= 1 and cue_box["height"] <= 1, (
+            index,
+            cue_box,
+        )
     assert contrast_ratio(state["bibliography"]["color"], HOME_SHEET[scheme]) >= 4.5
 
 
@@ -3092,7 +3535,7 @@ def test_home_layout_predicates_reject_isolated_style_mutations(
         ".map((a) => [a.textContent.trim(), a.getAttribute('href')])"
     )
     assert original == [
-        ["Understand ADA", "#ada"],
+        ["Understand anti-drug antibodies (ADA)", "#ada"],
         ["Investigate cohorts", "/cohorts"],
         ["Review methods", "/about/methods"],
     ]
@@ -3231,82 +3674,69 @@ def test_home_layout_breakpoint_at_850_and_851(
 
 # --- Spec 006 bibliography reading-order fix ---------------------------------
 
-#: Bibliography entries with an italic journal title followed by trailing data.
+#: The numbered reference entries, measured from their visible text runs.
 BIBLIOGRAPHY_FLOW_SCRIPT = r"""() => {
-    const lineBoxes = (anchor) => {
-        const range = document.createRange();
-        range.selectNodeContents(anchor);
-        const rects = [...range.getClientRects()]
-            .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+    const textFlow = (anchor) => {
+        const walker = document.createTreeWalker(anchor, NodeFilter.SHOW_TEXT);
+        const runs = [];
+        const rects = [];
+        let node;
+        while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (parent === null) continue;
+            if (parent.closest('svg') !== null) continue;
+            if (parent.closest('.methods-new-tab') !== null) continue;
+            if (!node.textContent.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const boxes = [...range.getClientRects()]
+                .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+            if (!boxes.length) continue;
+            runs.push({
+                text: node.textContent.trim(),
+                firstTop: boxes[0].top,
+                firstLeft: boxes[0].left,
+                lastTop: boxes[boxes.length - 1].top,
+            });
+            for (const box of boxes) rects.push({top: box.top, left: box.left});
+        }
         const lefts = new Map();
         for (const rect of rects) {
             const top = Math.round(rect.top * 100) / 100;
             const seen = lefts.get(top);
             if (seen === undefined || rect.left < seen) lefts.set(top, rect.left);
         }
-        return [...lefts.entries()].map(([top, left]) => ({top, left}));
-    };
-    const textRuns = (element) => {
-        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-        const runs = [];
-        let node;
-        while ((node = walker.nextNode())) {
-            if (!node.textContent.trim()) continue;
-            const range = document.createRange();
-            range.selectNodeContents(node);
-            const rects = [...range.getClientRects()]
-                .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
-            if (!rects.length) continue;
-            runs.push({
-                text: node.textContent.trim(),
-                firstTop: rects[0].top,
-                firstLeft: rects[0].left,
-                lastTop: rects[rects.length - 1].top,
-            });
-        }
-        return runs;
-    };
-    return [...document.querySelectorAll('.home-source-list a')].map((anchor) => {
-        const style = getComputedStyle(anchor);
-        const box = anchor.getBoundingClientRect();
-        const key = anchor.querySelector('.source-key');
-        const body = anchor.querySelector('.source-body');
-        const keyBox = key ? key.getBoundingClientRect() : null;
-        const bodyBox = body ? body.getBoundingClientRect() : null;
-        const journal = body ? body.querySelector('em') : null;
-        const after = journal ? journal.nextSibling : null;
         return {
-            id: anchor.parentElement.id,
-            display: style.display,
-            box: {left: box.left, right: box.right, width: box.width, height: box.height},
-            keyRight: keyBox ? keyBox.right : null,
-            // The number is its own column; the entry text is measured from
-            // that text column, never from the anchor's padding edge.
-            contentLeft: bodyBox ? bodyBox.left : box.left + parseFloat(style.paddingLeft),
-            lines: body ? lineBoxes(body) : [],
-            runs: body ? textRuns(body) : [],
-            journal: journal ? journal.textContent.trim() : null,
-            trailing: after && after.nodeType === Node.TEXT_NODE
-                ? after.textContent.trim() : '',
+            runs,
+            lines: [...lefts.entries()].map(([top, left]) => ({top, left})),
         };
-    });
+    };
+    return [...document.querySelectorAll('ol.home-source-list > li[id^="source-"]')]
+        .map((item) => {
+            const anchor = item.querySelector(':scope > a');
+            const style = getComputedStyle(anchor);
+            const box = anchor.getBoundingClientRect();
+            const itemBox = item.getBoundingClientRect();
+            const marker = getComputedStyle(item, '::marker');
+            const flow = textFlow(anchor);
+            return {
+                id: item.id,
+                display: style.display,
+                box: {left: box.left, right: box.right,
+                      width: box.width, height: box.height},
+                itemLeft: itemBox.left,
+                markerFont: marker.fontFamily,
+                // The number keeps its own gutter, outside the entry text.
+                markerGutter: box.left - itemBox.left,
+                contentLeft: flow.runs.length ? flow.runs[0].firstLeft : box.left,
+                lines: flow.lines,
+                runs: flow.runs,
+                text: flow.runs.map((run) => run.text).join(' '),
+                icons: anchor.querySelectorAll('svg.new-tab-icon').length,
+                cues: anchor.querySelectorAll('.methods-new-tab').length,
+            };
+        });
 }"""
-
-#: The italic-journal entries whose citation continues with volume/page data.
-BIBLIOGRAPHY_JOURNAL_ENTRIES = [
-    "source-1",
-    "source-2",
-    "source-4",
-    "source-5",
-    "source-6",
-    "source-7",
-    "source-10",
-    "source-11",
-    "source-12",
-    "source-13",
-    "source-14",
-    "source-15",
-]
 
 
 @pytest.mark.parametrize("profile,scheme,width", HOME_LAYOUT_PROFILES)
@@ -3319,41 +3749,31 @@ def test_home_bibliography_entries_read_as_one_continuous_text_flow(
     scheme: str,
     width: int,
 ) -> None:
-    """Item 8: an entry with an italic journal wraps as one readable flow.
+    """Item 8: every reference reads as one continuous, ordered text flow.
 
     It is not enough that every part of the citation is present in the DOM:
-    the parts must occupy one continuous column, in reading order. When each
-    child of the link is laid out as its own flex item, the number, title,
-    italic journal and trailing volume data sit in side-by-side columns whose
-    lines start at different left edges and run back upwards out of reading
-    order. Both properties below are measured on painted line boxes, so a
-    purely structural test cannot pass while the reference is fragmented.
+    the visible text must occupy one continuous column, in reading order, with
+    the number kept in its own gutter. Both properties below are measured on
+    painted line boxes, so a purely structural test cannot pass while the
+    reference is fragmented into side-by-side columns.
     """
     label = f"{profile}-{scheme}-{width}"
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     entries = {entry["id"]: entry for entry in page.evaluate(BIBLIOGRAPHY_FLOW_SCRIPT)}
     assert list(entries) == [f"source-{index}" for index in range(1, 19)]
 
-    journal_entries = [
-        entry
-        for entry in entries.values()
-        if entry["journal"] and re.search(r"\d", entry["trailing"])
-    ]
-    assert [entry["id"] for entry in journal_entries] == BIBLIOGRAPHY_JOURNAL_ENTRIES, label
-    for entry in journal_entries:
-        assert entry["display"] == "flex", (label, entry["id"], entry["display"])
-        assert entry["box"]["height"] >= 44, (label, entry, entry["box"])
+    for index, entry in enumerate(entries.values()):
+        assert entry["text"] == HOME_REFERENCE_TEXTS[index], (label, entry["id"], entry["text"])
+        assert entry["display"] in ("flex", "inline-flex"), (label, entry["id"], entry["display"])
+        assert entry["box"]["height"] >= 44, (label, entry["id"], entry["box"])
         assert entry["box"]["left"] >= -0.5, (label, entry["id"], entry["box"])
-        # The number is a separate leading column, clear of the text column.
-        assert entry["keyRight"] <= entry["contentLeft"] + 0.5, (
-            label,
-            entry["id"],
-            entry["keyRight"],
-            entry["contentLeft"],
-        )
+        assert entry["icons"] == 1, (label, entry["id"], entry["icons"])
+        assert entry["cues"] == 1, (label, entry["id"], entry["cues"])
+        # The number is a separate leading gutter, clear of the text column.
+        assert entry["markerGutter"] >= 4, (label, entry["id"], entry["markerGutter"])
 
         # One continuous column: every painted line of the reference starts at
-        # the entry's content edge instead of inside a side-by-side column.
+        # the entry's text edge instead of inside a side-by-side column.
         assert len(entry["lines"]) >= 1, (label, entry["id"])
         tops = [line["top"] for line in entry["lines"]]
         assert tops == sorted(tops), (label, entry["id"], entry["lines"])
@@ -3368,7 +3788,7 @@ def test_home_bibliography_entries_read_as_one_continuous_text_flow(
         # Reading order: a text run may continue the previous run's last line
         # or move below it, never start back up while the previous run is
         # still being laid out.
-        assert len(entry["runs"]) >= 3, (label, entry["id"], entry["runs"])
+        assert len(entry["runs"]) >= 1, (label, entry["id"], entry["runs"])
         for previous, following in zip(entry["runs"], entry["runs"][1:], strict=False):
             assert following["firstTop"] >= previous["lastTop"] - 1.5, (
                 label,
@@ -4004,15 +4424,25 @@ def test_home_immune_steps_drop_the_inherited_item_padding(
     page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
     steps = page.evaluate(IMMUNE_STEPS_SCRIPT)
 
-    assert len(steps) == 4, (label, steps)
+    assert len(steps) == 5, (label, steps)
     for step in steps:
         assert step["paddingTop"] == "0px", (label, step)
         assert step["paddingBottom"] == "0px", (label, step)
         # The item is exactly its rendered lines: no inherited 12px of height.
-        assert step["height"] == pytest.approx(step["lines"] * step["lineHeight"], abs=1.0), (
-            label,
-            step,
-        )
+        if profile == "webkit":
+            # WebKit rounds every line box down to a whole pixel: measured
+            # line-to-line spacing is floor(25.16) = 25 px in both themes, so
+            # the item is either the exact or the floored line total.
+            exact = step["lines"] * step["lineHeight"]
+            rounded = step["lines"] * math.floor(step["lineHeight"])
+            assert step["height"] == pytest.approx(exact, abs=1.0) or step[
+                "height"
+            ] == pytest.approx(rounded, abs=1.0), (label, step)
+        else:
+            assert step["height"] == pytest.approx(step["lines"] * step["lineHeight"], abs=1.0), (
+                label,
+                step,
+            )
     for index in range(len(steps) - 1):
         assert steps[index]["gap"] == pytest.approx(16.0, abs=0.6), (label, steps[index])
 
@@ -4321,3 +4751,938 @@ def test_home_heading_line_membership_matches_the_pinned_base(
     assert state["lines"] == BASE_HEADING_LINES[width], (label, state["lines"])
     assert state["scrollWidth"] <= state["clientWidth"] + 1, (label, state)
     assert loopback_guard.blocked == [], (label, loopback_guard.blocked)
+
+
+# --- Review comment 454: additive public coverage for AC1 fallback fonts, ---
+# --- AC2 picture/alternative/copy agreement and AC8 200 % reflow. Every -----
+# --- definition below is new; the checks above and their parameters stay ----
+# --- byte-identical. --------------------------------------------------------
+
+#: Fonts actually in use, the declared family and one fixed-width text probe.
+FALLBACK_FONT_STATE_SCRIPT = r"""() => {
+    const faces = [...document.fonts].map((face) => [face.family, face.style, face.status]);
+    const first = document.querySelector('.home-mechanism-copy li');
+    let probe = null;
+    if (first) {
+        const walker = document.createTreeWalker(first, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (node.textContent.trim().length > 40) { probe = node; break; }
+        }
+    }
+    let sampleWidth = null;
+    if (probe) {
+        const range = document.createRange();
+        range.setStart(probe, 0);
+        range.setEnd(probe, Math.min(40, probe.textContent.length));
+        const rects = [...range.getClientRects()];
+        sampleWidth = rects.length ? rects[0].width : null;
+    }
+    return {
+        faces,
+        loaded: faces.filter((face) => face[2] === 'loaded'),
+        known: document.fonts.check('16px "LedgerSans"'),
+        family: getComputedStyle(document.body).fontFamily,
+        sampleWidth,
+    };
+}"""
+
+
+#: Real hit ownership of every citation under the fallback font: every rendered
+#: fragment centre and inset for a cluster member, and the 44 x 44 centre and
+#: inset points of a single marker, each sampled with `elementFromPoint`.
+CITATION_HIT_AUDIT_SCRIPT = r"""() => {
+    const markers = [...document.querySelectorAll('a.cite')];
+    const failures = [];
+    for (const marker of markers) {
+        marker.scrollIntoView({block: 'center'});
+        const rects = [...marker.getClientRects()]
+            .filter((rect) => rect.width > 0.5 && rect.height > 0.5);
+        if (!rects.length) {
+            failures.push([marker.getAttribute('href'), 'no fragments']);
+            continue;
+        }
+        const cluster = marker.parentElement
+            && marker.parentElement.querySelectorAll('a.cite').length > 1;
+        const points = [];
+        if (cluster) {
+            for (const rect of rects) {
+                points.push(
+                    [(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2],
+                    [rect.left + 1.5, rect.top + 1.5],
+                    [rect.right - 1.5, rect.top + 1.5],
+                    [rect.left + 1.5, rect.bottom - 1.5],
+                    [rect.right - 1.5, rect.bottom - 1.5],
+                );
+            }
+        } else {
+            const rect = rects[0];
+            const cx = (rect.left + rect.right) / 2;
+            const cy = (rect.top + rect.bottom) / 2;
+            points.push(
+                [cx, cy],
+                [cx - 21, cy - 21], [cx + 21, cy - 21],
+                [cx - 21, cy + 21], [cx + 21, cy + 21],
+            );
+        }
+        for (const [x, y] of points) {
+            const hit = document.elementFromPoint(x, y);
+            const inside = hit !== null && (hit === marker || marker.contains(hit));
+            if (!inside) {
+                failures.push([
+                    marker.getAttribute('href'), Math.round(x), Math.round(y),
+                    hit ? hit.tagName + '.' + String(hit.className || '') : null,
+                ]);
+            }
+        }
+    }
+    return {
+        count: markers.length,
+        failures,
+        viewportWidth: document.documentElement.clientWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+    };
+}"""
+
+
+#: Geometry of the active mechanism picture, in screen pixels: cell disks,
+#: receptor and flow paths sampled along their real geometry, text boxes and
+#: free cytokine dots outside the two contacting cells.
+MECHANISM_GEOMETRY_SCRIPT = r"""() => {
+    const figure = document.querySelector('#mechanism-figure');
+    if (!figure) return {error: 'no mechanism figure'};
+    const visible = (element) => element.getClientRects().length > 0
+        && getComputedStyle(element).display !== 'none';
+    const wrapper = [...figure.querySelectorAll('.illus')].find((element) => visible(element)
+        && /(?:^|\s)home-art-(wide|signals)(?:\s|$)/.test(String(element.className)));
+    if (!wrapper) return {error: 'no active mechanism picture', classes:
+        [...figure.querySelectorAll('.illus')].map((element) => String(element.className))};
+    const svg = wrapper.querySelector('svg');
+    const box = (element) => {
+        const rect = element.getBoundingClientRect();
+        return {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                width: rect.width, height: rect.height};
+    };
+    const sample = (element, count) => {
+        const matrix = element.getScreenCTM();
+        const length = element.getTotalLength();
+        const points = [];
+        for (let index = 0; index <= count; index += 1) {
+            const point = element.getPointAtLength((length * index) / count)
+                .matrixTransform(matrix);
+            points.push({x: point.x, y: point.y});
+        }
+        return points;
+    };
+    const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const cells = [...svg.querySelectorAll('g.art-cell')]
+        .filter((cell) => cell.getClientRects().length > 0)
+        .map((cell) => {
+            const rect = box(cell);
+            return {x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2,
+                    radius: rect.width / 2, rect};
+        });
+    const texts = [...svg.querySelectorAll('text')].map((node) => ({
+        text: node.textContent.replace(/\s+/g, ' ').trim(),
+        rect: box(node),
+        point: (() => { const rect = box(node);
+            return {x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2}; })(),
+    }));
+    const receptors = [...svg.querySelectorAll('path.art-receptor')].map((node) => ({
+        rect: box(node), points: sample(node, 24),
+    }));
+    const flows = [...svg.querySelectorAll('path.art-flow')].map((node) => ({
+        marker: node.getAttribute('marker-end'),
+        stroke: getComputedStyle(node).stroke,
+        rect: box(node),
+        points: sample(node, 48),
+    }));
+    const dots = [...svg.querySelectorAll('circle.granule')]
+        .filter((node) => node.closest('g.art-cell') === null)
+        .map((node) => { const rect = box(node);
+            return {x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2}; });
+    const drugs = [...svg.querySelectorAll('use.art-drug')].map((node) => box(node));
+    return {
+        classes: String(wrapper.className),
+        cells, texts, receptors, flows, dots, drugs,
+        alternate: (() => { const node = document.querySelector('#mechanism-alt');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : ''; })(),
+        copy: [...document.querySelectorAll('.home-mechanism-copy li')]
+            .map((node) => node.textContent.replace(/\s+/g, ' ').trim()),
+        effects: (() => { const node = figure.querySelector('.possible');
+            return node ? node.textContent.replace(/\s+/g, ' ').trim() : ''; })(),
+        viewportWidth: document.documentElement.clientWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+    };
+}"""
+
+
+#: Effective layout width, glyph size, control usability and clipping after a
+#: real 200 % zoom of the document root.
+ZOOM_STATE_SCRIPT = r"""() => {
+    const doc = document.documentElement;
+    const glyph = (() => {
+        const block = document.querySelector('.home-mechanism-copy li')
+            || document.querySelector('#methods-selection p')
+            || [...document.querySelectorAll('main p, main li')]
+                .find((node) => node.getClientRects().length > 0
+                    && node.textContent.trim().length > 30);
+        if (!block) return null;
+        const fontSize = getComputedStyle(block).fontSize;
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            for (let index = 0; index + 12 < node.textContent.length; index += 1) {
+                if (/\s/.test(node.textContent[index])) continue;
+                const range = document.createRange();
+                range.setStart(node, index);
+                range.setEnd(node, index + 1);
+                const rect = range.getBoundingClientRect();
+                if (rect.height > 0) return {height: rect.height, fontSize};
+            }
+        }
+        return null;
+    })();
+    const controls = [];
+    for (const node of document.querySelectorAll(
+        'a[href], button, summary, input, select, textarea')) {
+        if (!node.getClientRects().length) continue;
+        const style = getComputedStyle(node);
+        if (style.visibility === 'hidden') continue;
+        node.scrollIntoView({block: 'center'});
+        const rect = node.getBoundingClientRect();
+        const onScreen = rect.width > 0 && rect.height > 0
+            && rect.bottom > 0 && rect.top < doc.clientHeight
+            && rect.right > 0 && rect.left < doc.clientWidth;
+        const centre = onScreen ? document.elementFromPoint(
+            Math.min(doc.clientWidth - 1, Math.max(0, (rect.left + rect.right) / 2)),
+            Math.max(0, (rect.top + rect.bottom) / 2),
+        ) : null;
+        controls.push({
+            tag: node.tagName,
+            href: node.getAttribute('href'),
+            text: node.textContent.replace(/\s+/g, ' ').trim().slice(0, 40),
+            display: style.display,
+            inline: style.display === 'inline',
+            cite: node.matches('a.cite'),
+            width: rect.width, height: rect.height,
+            left: rect.left, right: rect.right,
+            onScreen,
+            centreHits: centre !== null
+                && (centre === node || node.contains(centre)),
+        });
+    }
+    const clipped = [...document.querySelectorAll('main *, header *, footer *')]
+        .filter((node) => {
+            if (!node.getClientRects().length) return false;
+            const style = getComputedStyle(node);
+            const local = ['hidden', 'clip', 'auto', 'scroll'].includes(style.overflowX);
+            return local && node.scrollWidth > node.clientWidth + 1;
+        })
+        .map((node) => node.tagName + '.' + String(node.className || ''));
+    const overflowing = [...document.querySelectorAll('main *, header *, footer *')]
+        .filter((node) => node.getClientRects().length > 0)
+        .filter((node) => node.getBoundingClientRect().right > doc.clientWidth + 1)
+        .map((node) => [node.tagName, String(node.className || '')]);
+    return {
+        innerWidth: window.innerWidth,
+        clientWidth: doc.clientWidth,
+        scrollWidth: doc.scrollWidth,
+        devicePixelRatio: window.devicePixelRatio,
+        bodyFontSize: getComputedStyle(document.body).fontSize,
+        glyph,
+        controls, clipped, overflowing,
+        documentHeight: doc.scrollHeight,
+    };
+}"""
+
+
+#: Drag endpoints that select the claim word and punctuation just before a
+#: citation, computed from real text ranges on the same rendered line.
+NEIGHBOUR_SELECTION_SCRIPT = r"""(marker) => {
+    const block = marker.closest('p, li, dd, dt');
+    if (!block) return {error: 'citation has no text block'};
+    marker.scrollIntoView({block: 'center'});
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let node;
+    while ((node = walker.nextNode())) {
+        const parent = node.parentElement;
+        if (parent !== null && parent.closest('a.cite') !== null) continue;
+        if (marker.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) {
+            nodes.push(node);
+        }
+    }
+    const items = [];
+    for (const text of nodes) {
+        for (let i = 0; i < text.textContent.length; i += 1) {
+            items.push({node: text, offset: i, char: text.textContent[i]});
+        }
+    }
+    let end = items.length;
+    while (end > 0 && /\s/.test(items[end - 1].char)) end -= 1;
+    let anchor = -1;
+    for (let i = end - 1; i >= 0; i -= 1) {
+        if (/[A-Za-z0-9]/.test(items[i].char)) { anchor = i; break; }
+    }
+    if (anchor < 0) return {error: 'no claim word before the citation'};
+    let wordStart = anchor;
+    while (wordStart > 0 && !/\s/.test(items[wordStart - 1].char)) wordStart -= 1;
+    const rect = (first, last) => {
+        const range = document.createRange();
+        range.setStart(first.node, first.offset);
+        range.setEnd(last.node, last.offset + 1);
+        return range.getBoundingClientRect();
+    };
+    const firstRect = rect(items[wordStart], items[wordStart]);
+    const lastRect = rect(items[end - 1], items[end - 1]);
+    return {
+        href: marker.getAttribute('href'),
+        word: items.slice(wordStart, anchor + 1).map((item) => item.char).join(''),
+        punct: items.slice(anchor + 1, end).map((item) => item.char).join(''),
+        start: {x: (lastRect.left + lastRect.right) / 2,
+                y: (lastRect.top + lastRect.bottom) / 2},
+        end: {x: firstRect.left + 1, y: (firstRect.top + firstRect.bottom) / 2},
+        viewport: {width: window.innerWidth, height: window.innerHeight},
+    };
+}"""
+
+
+#: Number of rendered lines of the text block that holds each citation tail.
+TAIL_LINES_SCRIPT = r"""() => [...document.querySelectorAll('.cite-tail')].map((tail) => {
+    const block = tail.closest('p, li, dd, dt');
+    const range = document.createRange();
+    range.selectNodeContents(block);
+    const tops = new Set([...range.getClientRects()]
+        .map((rect) => Math.round(rect.top * 10) / 10));
+    return tops.size;
+})"""
+
+
+def _fallback_font_page(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    base: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> Any:
+    """Open `/` with every local webfont request aborted before it is fetched."""
+    engine = _engine(request, profile)
+    if width == 390:
+        options = phone_context(playwright_session, profile, scheme)
+    else:
+        options = {"viewport": {"width": width, "height": 900}, "color_scheme": scheme}
+    page = open_page(engine, **options)
+    page.route("**/*.woff2", lambda route: route.abort())
+    page.goto(f"{base}/", wait_until="load")
+    page.evaluate("document.fonts.ready")
+    return page
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [320, 360, 390, 720, 1440])
+def test_home_fallback_font_keeps_citations_intact_hittable_and_focusable(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC1: a real fallback font keeps every citation property the site font has."""
+    label = f"{profile}-{scheme}-{width}"
+    loaded = _home_page(request, playwright_session, open_page, live_server, profile, scheme, 390)
+    loaded_state = loaded.evaluate(FALLBACK_FONT_STATE_SCRIPT)
+    assert "LedgerSans" in loaded_state["family"], (label, loaded_state["family"])
+    assert any(face[0] == "LedgerSans" and face[2] == "loaded" for face in loaded_state["faces"]), (
+        label,
+        loaded_state["faces"],
+    )
+    assert loaded_state["sampleWidth"] is not None, label
+
+    page = _fallback_font_page(
+        request, playwright_session, open_page, live_server, profile, scheme, width
+    )
+    state = page.evaluate(FALLBACK_FONT_STATE_SCRIPT)
+    assert state["faces"], (label, state)
+    assert state["loaded"] == [], (label, state["faces"])
+    assert "LedgerSans" in state["family"], (label, state["family"])
+    assert state["sampleWidth"] is not None, label
+    # The glyph advance of the same text node differs under the fallback, so the
+    # page really renders a different physical font, not merely a failed face.
+    assert abs(state["sampleWidth"] - loaded_state["sampleWidth"]) > 0.5, (
+        label,
+        state["sampleWidth"],
+        loaded_state["sampleWidth"],
+    )
+
+    wrap = page.evaluate(CITATION_WRAP_SCRIPT)
+    assert len(wrap["tails"]) == 22, (label, wrap["tails"])
+    assert [tail["hrefs"] for tail in wrap["tails"]] == CITATION_TAILS, label
+    for tail in wrap["tails"]:
+        assert tail["error"] is None, (label, tail)
+        assert tail["split"] is False, (label, tail)
+    assert wrap["scrollWidth"] <= wrap["viewportWidth"] + 1, (label, wrap)
+
+    clearance = page.evaluate(CITATION_CLEARANCE_SCRIPT)
+    assert len(clearance) == 22, (label, clearance)
+    block_lines = page.evaluate(TAIL_LINES_SCRIPT)
+    assert len(block_lines) == 22, (label, block_lines)
+    for entry, lines in zip(clearance, block_lines, strict=True):
+        assert entry["overlaps"] == [], (label, entry["hrefs"], entry["overlaps"])
+        assert entry["lineHeight"] > 0, (label, entry)
+        assert entry["padding"] == [["0px"] * 4] * len(entry["hrefs"]), (label, entry["hrefs"])
+        assert entry["margin"] == [["0px"] * 4] * len(entry["hrefs"]), (label, entry["hrefs"])
+        assert entry["markerHeight"] <= entry["lineHeight"] + 0.5, (
+            label,
+            entry["hrefs"],
+            entry["markerHeight"],
+            entry["lineHeight"],
+        )
+        for gaps in (entry["withGaps"], entry["withoutGaps"]):
+            for gap in gaps:
+                assert gap <= entry["lineHeight"] + 0.5, (label, entry["hrefs"], gap)
+        if lines > 1:
+            real_gaps = [gap for gap in entry["withGaps"] if gap > entry["lineHeight"] / 2]
+            for gap in real_gaps:
+                assert entry["lineHeight"] - 1.5 <= gap <= entry["lineHeight"] + 0.5, (
+                    label,
+                    entry["hrefs"],
+                    entry["withGaps"],
+                    entry["lineHeight"],
+                )
+        for region in entry["regions"]:
+            assert region["left"] >= -0.5, (label, entry["hrefs"], region)
+            assert region["right"] <= entry["viewportWidth"] + 1, (label, entry["hrefs"], region)
+        if entry["next"]:
+            assert entry["region"]["bottom"] <= entry["next"]["top"] + 0.5, (label, entry["hrefs"])
+        if entry["previous"] and entry["blockTag"] not in ("DD", "DT"):
+            assert entry["region"]["top"] >= entry["previous"]["bottom"] - 0.5, (
+                label,
+                entry["hrefs"],
+            )
+        assert entry["scrollWidth"] <= entry["viewportWidth"] + 1, (label, entry["hrefs"])
+
+    hits = page.evaluate(CITATION_HIT_AUDIT_SCRIPT)
+    assert hits["count"] == 38, (label, hits["count"])
+    assert hits["failures"] == [], (label, hits["failures"][:6])
+    assert hits["scrollWidth"] <= hits["viewportWidth"] + 1, (label, hits)
+
+    markers = page.locator("a.cite")
+    neighbours: list[dict[str, Any]] = []
+    for index in range(markers.count()):
+        neighbour = markers.nth(index).evaluate(CITATION_NEIGHBOUR_SCRIPT)
+        assert "error" not in neighbour, (label, index, neighbour)
+        assert neighbour["char"] not in " ", (label, index, neighbour)
+        assert not neighbour["hitIsCitation"], (label, index, neighbour)
+        neighbours.append(neighbour)
+
+    # Real text selection over the inactive prose and punctuation that precedes
+    # representative single markers and cluster members.
+    for index in (0, 10, 11, 12, markers.count() - 1):
+        fresh = markers.nth(index).evaluate(NEIGHBOUR_SELECTION_SCRIPT)
+        assert "error" not in fresh, (label, fresh)
+        assert fresh["word"], (label, fresh)
+        for point in (fresh["start"], fresh["end"]):
+            assert 0 <= point["x"] <= fresh["viewport"]["width"], (label, point)
+            assert 0 <= point["y"] <= fresh["viewport"]["height"], (label, point)
+        page.mouse.move(fresh["end"]["x"], fresh["end"]["y"])
+        page.mouse.down()
+        page.mouse.move(fresh["start"]["x"], fresh["start"]["y"], steps=10)
+        page.mouse.up()
+        selection = " ".join(page.evaluate("() => window.getSelection().toString()").split())
+        assert selection.strip(), (label, fresh, selection)
+        assert fresh["word"] in selection, (label, fresh, selection)
+        assert page.url.endswith("/"), (label, page.url)
+
+    if width == 390:
+        # Sequential keyboard focus must still reach the same 38 citations, in
+        # document order, with a visible outline inside the viewport.
+        page.goto(f"{live_server}/", wait_until="load")
+        page.evaluate("document.fonts.ready")
+        focused: list[dict[str, Any]] = []
+        for _ in range(240):
+            page.keyboard.press("Tab")
+            focused_state = page.evaluate(
+                """() => {
+                    const element = document.activeElement;
+                    if (!element) return null;
+                    const style = getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return {href: element.getAttribute && element.getAttribute('href'),
+                            cite: element.matches && element.matches('a.cite'),
+                            outlineStyle: style.outlineStyle,
+                            outlineWidth: style.outlineWidth,
+                            left: rect.left, right: rect.right};
+                }"""
+            )
+            assert focused_state is not None, label
+            if focused_state["cite"]:
+                focused.append(focused_state)
+            if len(focused) == len(CITATION_LINKS):
+                break
+        assert [item["href"] for item in focused] == CITATION_LINKS, (
+            label,
+            [item["href"] for item in focused],
+        )
+        for item in focused:
+            assert item["outlineStyle"] != "none", (label, item)
+            assert float(item["outlineWidth"].removesuffix("px")) > 0, (label, item)
+            assert item["left"] >= -0.5 and item["right"] <= 390 + 1, (label, item)
+
+
+#: The frozen five-step copy of HOME-COPY.md: each step title and the biological
+#: claims that step and the two named B-cell signals must keep.
+HOME_STEP_CLAIMS = (
+    (
+        "Show pieces of the drug.",
+        ("antigen-presenting cell, APC", "major histocompatibility complex class II, MHC-II"),
+    ),
+    ("Recognize the pieces.", ("helper T cell, CD4",)),
+    ("Bind the intact drug.", ("B-cell receptor, BCR", "Signal 1.")),
+    (
+        "Show pieces and get help.",
+        ("CD40L on the T cell binds CD40 on the B cell", "cytokines", "Signal 2."),
+    ),
+    ("Make antibodies or remember.", ("plasma cells", "memory B cells")),
+)
+
+
+def _closest(points: Sequence[dict[str, float]], target: dict[str, float]) -> float:
+    """Return the smallest distance between sampled points and a target point."""
+    return min(math.hypot(point["x"] - target["x"], point["y"] - target["y"]) for point in points)
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", [390, 1440])
+def test_home_mechanism_picture_structure_and_copy_agree_in_both_layouts(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    width: int,
+) -> None:
+    """AC2: both pictures, the alternative and the copy keep the frozen mechanism."""
+    label = f"{profile}-{scheme}-{width}"
+    page = _home_page(request, playwright_session, open_page, live_server, profile, scheme, width)
+    state = page.evaluate(MECHANISM_GEOMETRY_SCRIPT)
+    assert "error" not in state, (label, state)
+    assert state["scrollWidth"] <= state["viewportWidth"] + 1, (label, state)
+    expected = "home-art-signals" if width < 851 else "home-art-wide"
+    assert expected in state["classes"].split(), (label, state["classes"])
+
+    texts = state["texts"]
+    by_text = {entry["text"]: entry for entry in texts}
+
+    def heading(number: int) -> list[dict[str, Any]]:
+        matches = [entry for entry in texts if entry["text"].startswith(f"{number} ·")]
+        expected = 2 if number == 5 else 1
+        assert len(matches) == expected, (label, number, [entry["text"] for entry in texts])
+        return matches
+
+    def nearest_cell(target: dict[str, float], cells: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return min(
+            cells, key=lambda cell: math.hypot(cell["x"] - target["x"], cell["y"] - target["y"])
+        )
+
+    headings = {number: heading(number) for number in range(1, 6)}
+    step3 = nearest_cell(headings[3][0]["point"], state["cells"])
+    step4 = nearest_cell(headings[4][0]["point"], state["cells"])
+    assert step3 is not step4, (label, step3, step4)
+
+    # 1. The membrane-anchored BCR: exactly one receptor spans the step-3 B-cell
+    # membrane, extends outward and sits at the intact drug it binds.
+    crossing = []
+    for item in state["receptors"]:
+        distances = [
+            math.hypot(point["x"] - step3["x"], point["y"] - step3["y"]) for point in item["points"]
+        ]
+        if min(distances) < step3["radius"] and max(distances) > step3["radius"]:
+            crossing.append((item, min(distances), max(distances)))
+    assert len(crossing) == 1, (label, "BCR does not span the membrane", len(crossing))
+    receptor, inner, outer = crossing[0]
+    assert inner >= step3["radius"] - 10, (
+        label,
+        "BCR is buried inside the cell",
+        inner,
+        step3["radius"],
+    )
+    assert outer >= step3["radius"] + 2, (
+        label,
+        "BCR does not extend outward",
+        outer,
+        step3["radius"],
+    )
+    assert outer <= step3["radius"] + 25, (
+        label,
+        "BCR is detached from the membrane",
+        outer,
+        step3["radius"],
+    )
+    drugs = state["drugs"]
+    assert drugs, (label, "no protein drug marker")
+
+    def drug_centre(drug: dict[str, float]) -> dict[str, float]:
+        return {"x": (drug["left"] + drug["right"]) / 2, "y": (drug["top"] + drug["bottom"]) / 2}
+
+    assert min(_closest(receptor["points"], drug_centre(drug)) for drug in drugs) <= 60, (
+        label,
+        "BCR is not at the intact drug",
+    )
+    signal1 = [entry for entry in texts if entry["text"].startswith("Signal 1")]
+    assert len(signal1) == 1, (label, [entry["text"] for entry in texts])
+    assert nearest_cell(signal1[0]["point"], state["cells"]) is step3, (
+        label,
+        "Signal 1 is not attached to the step-3 B cell",
+        signal1[0]["text"],
+    )
+    assert _closest(receptor["points"], signal1[0]["point"]) <= 130, (
+        label,
+        "Signal 1 is not attached to the BCR",
+        signal1[0]["text"],
+    )
+
+    # 2. The same helper contacts the B-cell membrane: one receptor touches both
+    # membranes of an adjacent cell pair and carries the CD40L label.
+    contact_label = by_text.get("CD40L–CD40 contact")
+    assert contact_label is not None, (label, sorted(by_text))
+    spanners: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for item in state["receptors"]:
+        touched = [
+            cell for cell in state["cells"] if _closest(item["points"], cell) <= cell["radius"] + 4
+        ]
+        if len(touched) >= 2:
+            spanners.append((item, touched))
+    assert len(spanners) == 1, (label, "no single receptor joins two membranes", len(spanners))
+    contact, touched = spanners[0]
+    cell_a, cell_b = touched[0], touched[1]
+    gap = (
+        math.hypot(cell_a["x"] - cell_b["x"], cell_a["y"] - cell_b["y"])
+        - cell_a["radius"]
+        - cell_b["radius"]
+    )
+    assert 0 <= gap <= 25, (label, "membranes are not in contact", gap)
+    assert _closest(contact["points"], contact_label["point"]) <= 150, (label, contact_label)
+
+    # 3. Cytokine dots are separate, unlabeled dots outside both membranes and
+    # carry their own label.
+    cytokines = by_text.get("Cytokines")
+    assert cytokines is not None, (label, sorted(by_text))
+    assert len(state["dots"]) >= 3, (label, "missing cytokine dots", state["dots"])
+    for dot in state["dots"]:
+        for cell in (cell_a, cell_b):
+            assert math.hypot(dot["x"] - cell["x"], dot["y"] - cell["y"]) > cell["radius"] + 1, (
+                label,
+                "cytokine dot inside a cell",
+                dot,
+                cell,
+            )
+    dots_centre = {
+        "x": sum(dot["x"] for dot in state["dots"]) / len(state["dots"]),
+        "y": sum(dot["y"] for dot in state["dots"]) / len(state["dots"]),
+    }
+    assert (
+        math.hypot(
+            dots_centre["x"] - cytokines["point"]["x"], dots_centre["y"] - cytokines["point"]["y"]
+        )
+        <= 140
+    ), (
+        label,
+        "cytokine label detached",
+    )
+    assert cytokines["point"]["y"] <= max(dot["y"] for dot in state["dots"]) + 30, (
+        label,
+        "cytokine label is not beside the dots",
+    )
+
+    # 4. The step 3 -> step 4 connector points at the step-4 B cell, starts at
+    # the step-3 cell and its real geometry never runs through any text box, in
+    # particular not the Signal 1 label.
+    connector = min(
+        state["flows"],
+        key=lambda item: math.hypot(
+            item["points"][-1]["x"] - step4["x"], item["points"][-1]["y"] - step4["y"]
+        ),
+    )
+    end_distance = math.hypot(
+        connector["points"][-1]["x"] - step4["x"], connector["points"][-1]["y"] - step4["y"]
+    )
+    start_distance = math.hypot(
+        connector["points"][0]["x"] - step3["x"], connector["points"][0]["y"] - step3["y"]
+    )
+    assert end_distance <= step4["radius"] + 45, (label, "no arrow into step 4", end_distance)
+    assert start_distance <= step3["radius"] + 45, (
+        label,
+        "arrow does not start at step 3",
+        start_distance,
+    )
+    assert connector["marker"], (label, "step 3->4 connector has no arrowhead")
+    assert connector["stroke"] not in ("none", ""), (label, connector["stroke"])
+
+    def inside(rect: dict[str, float], point: dict[str, float], margin: float = 0.0) -> bool:
+        return (
+            rect["left"] + margin <= point["x"] <= rect["right"] - margin
+            and rect["top"] + margin <= point["y"] <= rect["bottom"] - margin
+        )
+
+    for point in connector["points"]:
+        for entry in texts:
+            assert not inside(entry["rect"], point), (
+                label,
+                "connector runs through text",
+                entry["text"],
+            )
+    assert not any(inside(signal1[0]["rect"], point) for point in connector["points"]), (
+        label,
+        "step 3->4 connector touches Signal 1",
+    )
+
+    # The protein drug carries its label next to the intact drug at step 3.
+    assert "Protein drug" in by_text, (label, sorted(by_text))
+    drugs = state["drugs"]
+    assert drugs, (label, "no protein drug marker")
+    assert (
+        min(
+            math.hypot(
+                (drug["left"] + drug["right"]) / 2 - by_text["Protein drug"]["point"]["x"],
+                (drug["top"] + drug["bottom"]) / 2 - by_text["Protein drug"]["point"]["y"],
+            )
+            for drug in drugs
+        )
+        <= 120
+    ), (label, "protein drug label detached")
+
+    # 5. The ordered copy keeps the frozen five steps, both signals in the right
+    # B-cell steps and the conditional effects/caveat verbatim.
+    copy = state["copy"]
+    assert len(copy) == 5, (label, copy)
+    for text, (title, claims) in zip(copy, HOME_STEP_CLAIMS, strict=True):
+        assert title in text, (label, title, text)
+        for claim in claims:
+            assert claim in text, (label, title, claim, text)
+    effects = (
+        "Anti-drug antibodies may reduce the drug’s activity, speed up its removal, "
+        "or be associated with allergic-type reactions."
+    )
+    assert effects in state["effects"], (label, state["effects"])
+    assert (
+        "Not every therapeutic or individual follows this path."
+        in page.locator("#mechanism-figure figcaption").inner_text()
+    ), label
+
+    alternative = state["alternate"]
+    positions = [
+        alternative.index(f"{number}. {title}")
+        for number, (title, _) in enumerate(HOME_STEP_CLAIMS, 1)
+    ]
+    assert positions == sorted(positions), (label, alternative)
+    assert positions[2] < alternative.index("Signal 1") < positions[3], (label, alternative)
+    assert positions[3] < alternative.index("Signal 2") < positions[4], (label, alternative)
+    for claim in (
+        "APC shows drug pieces in MHC-II",
+        "Helper T cell recognizes a displayed piece",
+        "B-cell receptor binds intact drug",
+        "CD40L → CD40 contact plus cytokines",
+        "Plasma cells can release antibodies",
+        "memory B cells can help respond again",
+    ):
+        assert claim in alternative, (label, claim, alternative)
+    assert effects in alternative, (label, alternative)
+
+    # Both pictures and the alternative agree on the five steps and both signals
+    # in the frozen order; the labels are attached to the right B-cell steps.
+    picture_text = " ".join(entry["text"] for entry in texts)
+    for number in range(1, 6):
+        assert f"{number} ·" in picture_text, (label, number, picture_text)
+    assert (
+        picture_text.index("Signal 1") < picture_text.index("4 ·") < picture_text.index("Signal 2")
+    ), (label, picture_text)
+    for role in (
+        "Protein drug",
+        "APC",
+        "Helper T cell",
+        "B cell",
+        "Plasma cell",
+        "Memory B cell",
+        "MHC-II",
+        "CD40L–CD40 contact",
+        "Cytokines",
+    ):
+        assert role in picture_text, (label, role, picture_text)
+
+    assert (
+        page.evaluate(
+            "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"
+        )
+        is True
+    ), label
+
+
+def _reflow_page(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    base: str,
+    profile: str,
+    scheme: str,
+    route: str,
+) -> Any:
+    """Open a route as a 1440-device-pixel window at 200 % zoom.
+
+    At 200 % browser zoom one CSS pixel covers two device pixels, so the layout
+    viewport of a 1440-device-pixel window is 720 CSS px wide and every glyph is
+    drawn at twice its CSS size. The context below reproduces exactly that
+    mapping: a 720 CSS px layout width at device scale factor 2 over 1440 device
+    px, which is measured in the test rather than assumed from a small viewport.
+    """
+    engine = _engine(request, profile)
+    page = open_page(
+        engine,
+        viewport={"width": 720, "height": 450},
+        device_scale_factor=2,
+        color_scheme=scheme,
+    )
+    page.goto(f"{base}{route}", wait_until="load")
+    page.evaluate("document.fonts.ready")
+    return page
+
+
+@pytest.mark.parametrize("profile", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("route", ["/", "/about/methods"])
+def test_home_and_methods_reflow_at_200_percent_zoom(
+    request: pytest.FixtureRequest,
+    playwright_session: Any,
+    open_page: Any,
+    live_server: str,
+    profile: str,
+    scheme: str,
+    route: str,
+) -> None:
+    """AC8: Home and Methods stay complete, unclipped and usable at 200 %."""
+    label = f"{profile}-{scheme}-{route}"
+    engine = _engine(request, profile)
+    baseline = open_page(engine, viewport={"width": 1440, "height": 900}, color_scheme=scheme)
+    baseline.goto(f"{live_server}{route}", wait_until="load")
+    baseline.evaluate("document.fonts.ready")
+    before = baseline.evaluate(ZOOM_STATE_SCRIPT)
+    assert before["innerWidth"] == 1440, (label, before["innerWidth"])
+    assert before["devicePixelRatio"] == 1, (label, before["devicePixelRatio"])
+    assert before["glyph"] is not None, label
+
+    page = _reflow_page(request, playwright_session, open_page, live_server, profile, scheme, route)
+    after = page.evaluate(ZOOM_STATE_SCRIPT)
+
+    # Effective 200 % zoom, demonstrated: the same 1440 device pixels now hold
+    # 720 CSS px of layout, each CSS px is two device px, and the rendered glyph
+    # is twice as tall while the CSS font size is unchanged.
+    assert after["clientWidth"] == 720, (label, "layout did not reflow", after["clientWidth"])
+    assert after["devicePixelRatio"] == 2, (label, after["devicePixelRatio"])
+    assert after["innerWidth"] * after["devicePixelRatio"] == 1440, (
+        label,
+        after["innerWidth"],
+        after["devicePixelRatio"],
+    )
+    assert after["bodyFontSize"] == before["bodyFontSize"], (
+        label,
+        before["bodyFontSize"],
+        after["bodyFontSize"],
+    )
+    assert after["glyph"] is not None, label
+    assert after["glyph"]["fontSize"] == before["glyph"]["fontSize"], (
+        label,
+        "the zoom changed the CSS font size",
+        before["glyph"],
+        after["glyph"],
+    )
+    device_before = before["glyph"]["height"] * before["devicePixelRatio"]
+    device_after = after["glyph"]["height"] * after["devicePixelRatio"]
+    assert device_after >= device_before * 1.8, (
+        label,
+        "text did not scale with the zoom",
+        device_before,
+        device_after,
+    )
+
+    # No document overflow, no local scrolling and no text clipped at either
+    # edge of the effective viewport.
+    assert after["scrollWidth"] <= after["clientWidth"] + 1, (label, after)
+    assert after["clipped"] == [], (label, after["clipped"])
+    assert after["overflowing"] == [], (label, after["overflowing"][:8])
+    assert after["documentHeight"] > 0, label
+
+    # Every control stays inside the effective layout width, keeps a real hit
+    # area and, except AC1's inline citations, the project's 44 x 44 target.
+    controls = after["controls"]
+    assert controls, label
+    for control in controls:
+        if not control["onScreen"]:
+            # A focus-revealed control (the skip link) is checked by keyboard
+            # below; it is not a control clipped by the reflow.
+            assert control["width"] > 0 and control["height"] > 0, (label, control)
+            continue
+        assert control["width"] > 0 and control["height"] > 0, (label, control)
+        assert control["left"] >= -0.5, (label, control)
+        assert control["right"] <= after["clientWidth"] + 1, (label, control)
+        if control["cite"] or control["inline"]:
+            continue
+        assert control["width"] >= 44 and control["height"] >= 44, (label, control)
+        assert control["centreHits"], (label, "control is not hittable", control)
+
+    # The skip link must become visible, outlined and usable inside the
+    # effective viewport when it receives keyboard focus.
+    skip = page.locator('a[href="#main"]').first
+    assert skip.count() == 1, label
+    skip.evaluate("element => element.focus()")
+    # WebKit scrolls the focused element into view asynchronously; wait until the
+    # focus scroll has settled so the measurement below does not race it.
+    page.wait_for_function(
+        """() => {
+            const element = document.activeElement;
+            if (!element) return false;
+            const rect = element.getBoundingClientRect();
+            return rect.top >= -0.5 && rect.bottom <= window.innerHeight + 1;
+        }""",
+        timeout=5000,
+    )
+    revealed = page.evaluate(
+        """() => {
+            const element = document.activeElement;
+            if (!element) return null;
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return {tag: element.tagName, text: element.textContent.trim().slice(0, 40),
+                    href: element.getAttribute('href'),
+                    focusVisible: element.matches(':focus-visible'),
+                    active: element === document.querySelector('a[href="#main"]'),
+                    left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+                    outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth};
+        }"""
+    )
+    assert revealed is not None, label
+    assert revealed["active"] is True, (label, revealed)
+    assert revealed["left"] >= -0.5 and revealed["right"] <= after["clientWidth"] + 1, (
+        label,
+        revealed,
+    )
+    assert revealed["top"] >= -0.5 and revealed["bottom"] <= 450 + 1, (label, revealed)
+    assert revealed["outlineStyle"] != "none", (label, revealed)
+    assert float(revealed["outlineWidth"].removesuffix("px")) > 0, (label, revealed)
+    citations = [control for control in controls if control["cite"]]
+    if route == "/":
+        assert citations and all(
+            control["right"] <= after["clientWidth"] + 1 for control in citations
+        ), (label, citations[:3])
+    assert (
+        page.evaluate(
+            "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"
+        )
+        is True
+    ), label

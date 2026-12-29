@@ -18,7 +18,7 @@ Sources for this document:
   (the comments before the Slice 1 edit);
 - the integrated stylesheet diff `e02cefc..bb52c8ba5cda039fffc9657d454e5d5ee6a5845c --
   src/ida/static/explorer.css`;
-- the current stylesheet at `bb52c8b` (24,567 bytes, within the unchanged 24,576-byte cap).
+- the historical stylesheet snapshot at `bb52c8b` (24,567 bytes, within the unchanged 24,576-byte cap).
 
 ## 1. Font assets, provenance and subset preparation
 
