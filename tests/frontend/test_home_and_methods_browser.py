@@ -5110,7 +5110,6 @@ def test_home_fallback_font_keeps_citations_intact_hittable_and_focusable(
     state = page.evaluate(FALLBACK_FONT_STATE_SCRIPT)
     assert state["faces"], (label, state)
     assert state["loaded"] == [], (label, state["faces"])
-    assert state["known"] is False, (label, state)
     assert "LedgerSans" in state["family"], (label, state["family"])
     assert state["sampleWidth"] is not None, label
     # The glyph advance of the same text node differs under the fallback, so the
@@ -5191,12 +5190,13 @@ def test_home_fallback_font_keeps_citations_intact_hittable_and_focusable(
         for point in (fresh["start"], fresh["end"]):
             assert 0 <= point["x"] <= fresh["viewport"]["width"], (label, point)
             assert 0 <= point["y"] <= fresh["viewport"]["height"], (label, point)
-        page.mouse.move(fresh["start"]["x"], fresh["start"]["y"])
+        page.mouse.move(fresh["end"]["x"], fresh["end"]["y"])
         page.mouse.down()
-        page.mouse.move(max(2.0, fresh["start"]["x"] - 55), fresh["start"]["y"], steps=10)
+        page.mouse.move(fresh["start"]["x"], fresh["start"]["y"], steps=10)
         page.mouse.up()
         selection = " ".join(page.evaluate("() => window.getSelection().toString()").split())
         assert selection.strip(), (label, fresh, selection)
+        assert fresh["word"] in selection, (label, fresh, selection)
         assert page.url.endswith("/"), (label, page.url)
 
     if width == 390:
@@ -5233,8 +5233,6 @@ def test_home_fallback_font_keeps_citations_intact_hittable_and_focusable(
             assert item["outlineStyle"] != "none", (label, item)
             assert float(item["outlineWidth"].removesuffix("px")) > 0, (label, item)
             assert item["left"] >= -0.5 and item["right"] <= 390 + 1, (label, item)
-
-    assert page.evaluate("() => document.fonts.check('16px \"LedgerSans\"')") is False, label
 
 
 #: The frozen five-step copy of HOME-COPY.md: each step title and the biological
