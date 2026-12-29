@@ -946,6 +946,7 @@ def test_directory_result_and_recovery_links_are_real_touch_targets(
     page = page_for(browser, open_page, "light", viewport=PHONE, has_touch=True)
 
     page.goto(f"{live_server}/therapeutics", wait_until="load")
+    page.wait_for_function("() => document.fonts.status === 'loaded'", timeout=5000)
     _assert_hit_areas(page, "#directory-results a")
     _assert_disjoint(page, "#directory-results a")
     first = page.locator("#directory-results a").first
