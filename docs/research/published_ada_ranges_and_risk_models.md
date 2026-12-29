@@ -13,14 +13,18 @@ too, because it bears on how such sources should be used here.
 
 ## Sources read
 
-All four were read in full text, not from abstracts or from a secondary summary.
+Read in full text, not from abstracts or from a secondary summary, except where marked
+otherwise in the last column.
 
-| Source | Identifier |
-|---|---|
-| Kuriakose, Chirmule & Nair, *Immunogenicity of Biotherapeutics: Causes and Association with Posttranslational Modifications* | *J Immunol Res* 2016;2016:1298473, doi [10.1155/2016/1298473](https://doi.org/10.1155/2016/1298473), PMID 27437405 |
-| Rose, Shuaib, Wigbers, Khalifa, Kierzek & van der Graaf, *Towards new approach methodologies for biological therapeutics: a novel model-informed metric to assess immunogenicity risk* | *Front Immunol* 2025;16:1677925, doi [10.3389/fimmu.2025.1677925](https://doi.org/10.3389/fimmu.2025.1677925), PMID 41256850 |
-| Villanueva-Flores, Sanchez-Villamil & Garcia-Atutxa, *AI-driven epitope prediction: a systematic review, comparative analysis, and practical guide for vaccine development* | *npj Vaccines* 2025;10:207, doi [10.1038/s41541-025-01258-y](https://doi.org/10.1038/s41541-025-01258-y), PMID 40885731 |
-| FDA, *Immunogenicity Assessment for Therapeutic Protein Products* (risk-based approach) | Final, August 2014, docket FDA-2013-D-0092 |
+| Source | Identifier | Read |
+|---|---|---|
+| Kuriakose, Chirmule & Nair, *Immunogenicity of Biotherapeutics: Causes and Association with Posttranslational Modifications* | *J Immunol Res* 2016;2016:1298473, doi [10.1155/2016/1298473](https://doi.org/10.1155/2016/1298473), PMID 27437405 | to §5.1 |
+| Rose, Shuaib, Wigbers, Khalifa, Kierzek & van der Graaf, *Towards new approach methodologies for biological therapeutics: a novel model-informed metric to assess immunogenicity risk* | *Front Immunol* 2025;16:1677925, doi [10.3389/fimmu.2025.1677925](https://doi.org/10.3389/fimmu.2025.1677925), PMID 41256850 | full |
+| Villanueva-Flores, Sanchez-Villamil & Garcia-Atutxa, *AI-driven epitope prediction: a systematic review, comparative analysis, and practical guide for vaccine development* | *npj Vaccines* 2025;10:207, doi [10.1038/s41541-025-01258-y](https://doi.org/10.1038/s41541-025-01258-y), PMID 40885731 | full |
+| FDA, *Immunogenicity Assessment for Therapeutic Protein Products* (risk-based approach) | Final, August 2014, docket FDA-2013-D-0092 | landing page |
+| Wang, Wang, Hon, Zhou, Fang & Ahn, *Evaluating and Reporting the Immunogenicity Impacts for Biological Products — a Clinical Pharmacology Perspective* | *AAPS J* 2015;18(2):395–403, doi [10.1208/s12248-015-9857-y](https://doi.org/10.1208/s12248-015-9857-y), PMID 26721560 | full |
+| Saxena, Janik, Krantz, St-Pierre, Jadhav, Michaut & Bender, *ADA assays for high-dose biologics: redefining drug tolerance through clinical insights* | *Bioanalysis* 2026;18(7):593–605, doi [10.1080/17576180.2026.2690269](https://doi.org/10.1080/17576180.2026.2690269), PMID 42390068 | to §3.1 |
+| Stader, Liu, Derbalah, Momiji, Pan & Gardner, *A Physiologically Based Pharmacokinetic Model Relates the Subcutaneous Bioavailability of Monoclonal Antibodies to the Saturation of FcRn-Mediated Recycling in Injection-Site-Draining Lymph Nodes* | *Antibodies* 2024;13(3):70 | **search summary only, not read** |
 
 The Explorer's Methods page already cites the **other** FDA document, *Immunogenicity Testing of
 Therapeutic Protein Products — Developing and Validating Assays for Anti-Drug Antibody Detection*
@@ -145,6 +149,11 @@ Spec 004 refers to a parsed arm ID obtained elsewhere; the secukinumab group rea
 spec is a judgement and not a measurement, and **[project]** Spec 004 owner decision 4 places
 curation in a follow-up spec with co-medication first in any case.
 
+A further reason not to read such a gradient as biology is given in **F4** below: the assay's drug
+tolerance pushes measured ADA in the same direction as the biological dose effect, so the two are
+confounded in observational data and cannot be separated without the assay and drug-concentration
+information that Spec 004 C6 records as uncaptured.
+
 **B2. Route of administration, including a published dissent.** **[paper]** Kuriakose et al. rank
 the probability of an immune response as subcutaneous > intramuscular > intranasal > intravenous,
 with a mechanism (SC localises and prolongs exposure near lymph nodes and antigen-presenting cells).
@@ -259,3 +268,95 @@ which that document does not make; the February 2019 assay guidance does.
 **Practical consequence for this repository:** take the reference list from such a source and verify
 every figure against the primary document before it enters a note, a template or a commit message.
 This is the same discipline the pipeline applies to data, applied to literature.
+
+## F. Pharmacokinetics, ADME and the measured rate
+
+Three couplings, not one. The third is not biology at all and bears most directly on this dataset.
+
+**F1. ADA change drug exposure.** **[paper]** Wang et al. 2016 reviewed the prescribing information
+and FDA clinical pharmacology reviews of 121 approved biological products (43 monoclonal antibodies,
+26 enzymes, 11 cytokines, 12 growth factors and hormones, 29 other). Reporting frequency fell sharply
+across the five elements: ADA incidence 89% (108), NAb incidence 60% (73), safety impact 60% (73),
+efficacy impact 49% (59), **pharmacokinetic impact 26% (31)**. Of the 29 products with a stated PK
+effect, 13 (42%) had **drug-clearing** ADA with increased clearance and reduced exposure, 10 (32%)
+had no effect, and 6 (19%) had **drug-sustaining** ADA, where the drug–ADA complex has a prolonged
+half-life and clearance *falls*. ADA can therefore raise exposure as well as lower it — though "no
+monoclonal antibodies developed drug-sustaining ADA", which matters because this corpus is
+antibody-heavy.
+
+The same paper establishes that PK is the more sensitive endpoint: of 59 products reporting an
+efficacy impact, 16 (27%) called the clinical significance unclear or undeterminable, against 2 of 31
+(<7%) for the PK endpoint. In the adalimumab time course it cites from Bartelds et al., median
+pre-dose concentrations were 4–7 µg/mL in all three groups at week 4 but by week 16 were 12 µg/mL in
+the ADA-negative group, 6 in the low-titer group and below 2 in the high-titer group, staying there
+through week 156 — while the dropout rate for treatment failure only separated at week 28. The PK
+change precedes the efficacy failure.
+
+**[project]** This paper is already Methods reference `[9]`, and it is the origin of the product's
+own comparison caveat: "almost all prescribing information of biological products cautioned that
+comparison of incidence of ADA across products may be misleading."
+
+**F2. Disposition influences ADA formation — plausibly, and less well quantified.** The established
+factors are in section B: route, dose, dosing rhythm, aggregates. One further mechanism is
+suggestive but **not demonstrated**: a 2024 PBPK model attributes the reduced subcutaneous
+bioavailability of monoclonal antibodies to transient saturation of FcRn-mediated recycling in
+antigen-presenting cells of the injection-site-draining lymph nodes, the same compartment Kuriakose
+et al. invoke for the higher immunogenicity of the subcutaneous route. **No source found in this
+search links FcRn recycling directly to ADA formation**, and that paper was not read in full here,
+so the bridge is recorded as unbuilt rather than drawn.
+
+**F3. Drug concentration changes the measured rate, in both directions.** **[paper]** Saxena et al.
+2026, a case study of NIS793 (a human IgG2 against TGFβ in oncology). Its Table 2 records, for one
+molecule: Phase I/Ib dose escalation up to 30 mg/kg Q3W, actual trough concentrations 64.1–908
+µg/mL, an ADA-to-drug molar ratio at trough of **1:641 to 1:9080** against a 100 ng/mL positive
+control, and an observed ADA incidence of **9.1%** as single agent and 5.1% in combination — against
+**0, 0 and 0** in two Phase II studies and one Phase III study at a flat 2,100 mg Q2W dose the paper
+describes as comparable to 30 mg/kg. At those ratios a sensitivity of 100 ng/mL is not analytically
+attainable. The paper argues that the FDA's 100 ng/mL is a recommended *minimum sensitivity*, not a
+universal drug-tolerance threshold, and that the strict reading is an over-interpretation of the 2019
+guidance. **This is a documented instance of a reported 0% ADA rate that is an assay artefact.**
+
+Target interference produces the opposite error. In denosumab studies soluble RANKL led to **up to
+50% apparent ADA positivity**, resolved by osteoprotegerin inhibition; the same class of problem
+affected tocilizumab (IL-6R) and fulranumab (NGF) assays. Kuriakose et al. list denosumab at <1%,
+which is the figure after the fix. Acid dissociation raises drug tolerance by up to twentyfold but
+can reduce recovery of some ADA types and introduce bias.
+
+**F4. The two dose effects are confounded.** Biology says lower dose, more ADA (B1). The assay says
+higher dose, less *detected* ADA (F3). Both push the observed number the same way, so a dose–ADA
+gradient in observational data cannot distinguish them. This does not make the 74 orderable dose
+groups of B1a infeasible; it makes them uninterpretable without the drug concentration at the ADA
+sampling time and the assay's validated tolerance. **[project]** Spec 004 C6 records exactly those as
+uncaptured.
+
+**F5. Measured against the pinned release.** **[check]** Same provenance as B1a.
+
+```
+rows with a valid x/n pair           : 3274 of 3334
+  of those, x == 0                   : 1284  (39.2 %)
+  zero rates with n >= 20            :  645
+
+ADA interpreted to impact PK         :  165 / 3334  ( 4.9 %)   88 Yes / 74 No / 71 Not reported
+ADA interpreted to impact Efficacy   :  134 / 3334  ( 4.0 %)
+ADA assay sensitivity or calculation :  767 / 3334  (23.0 %)
+ADA detection assay used             : 1558 / 3334  (46.7 %)
+```
+
+Two of every five measured rates are zero, and 645 of those come from cohorts of at least 20
+patients, so they are not small-cohort artefacts. At the same time 95% of rows say nothing about PK
+impact and 77% nothing about assay sensitivity. Wang et al.'s 26% at product level has a sharper
+counterpart at cohort level here. Denosumab (48 rows, 20 trials) and tocilizumab (141 rows, 24
+trials) are both in the corpus; NIS793 is too recent for IDC v1.0.0.
+
+**F6. What follows.** The project rule "never set missing values to 0; missing is missing" guards
+against *assigning* zero to an absent value. It does not guard against a source that itself reports
+zero when it means "below detection in the presence of 908 µg/mL of circulating drug". Those zeros
+are recorded faithfully and are 39.2% of the measured rates, and the information that would separate
+a biological zero from an assay-limited one is absent from the large majority of rows. A proposal in
+the bioanalytical literature is to treat an ADA-negative result as *inconclusive* when the drug
+concentration exceeds the assay's validated tolerance — the same category distinction the extraction
+pipeline applies at the row level, one layer up. High rates can be artefacts too, and denosumab at
+50% versus under 1% depending on assay generation is this product's own thesis extended to an axis it
+does not currently show. For a prediction model, both papers argue the same way from opposite ends:
+Rose et al. that incidence resists prediction while clinical relevance does not, Wang et al. that the
+PK endpoint is the more sensitive and the less often inconclusive.
