@@ -152,7 +152,9 @@ curation in a follow-up spec with co-medication first in any case.
 A further reason not to read such a gradient as biology is given in **F4** below: the assay's drug
 tolerance pushes measured ADA in the same direction as the biological dose effect, so the two are
 confounded in observational data and cannot be separated without the assay and drug-concentration
-information that Spec 004 C6 records as uncaptured.
+information that Spec 004 C6 records as uncaptured. **F4a measures that information and finds none of
+it**, so with this release the question is closed rather than deferred; these 74 groups are recorded
+as a measurement of the data, not as a candidate panel.
 
 **B2. Route of administration, including a published dissent.** **[paper]** Kuriakose et al. rank
 the probability of an immune response as subcutaneous > intramuscular > intranasal > intravenous,
@@ -328,6 +330,48 @@ gradient in observational data cannot distinguish them. This does not make the 7
 groups of B1a infeasible; it makes them uninterpretable without the drug concentration at the ADA
 sampling time and the assay's validated tolerance. **[project]** Spec 004 C6 records exactly those as
 uncaptured.
+
+**F4a. Measured: the information F4 requires is not in the release.** **[check]** Same provenance as
+B1a, applied to the same 74 dose-orderable groups.
+
+```
+dose-orderable groups                          : 74
+  assay sensitivity recorded on ALL dosed arms : 14
+  on some arms only                            :  2
+  on no arm at all                             : 58   (78 %)
+```
+
+The 14 do not survive inspection. Exactly one of them (CT0162, romosozumab) holds a value containing
+a concentration unit, and that value is a methods sentence — "Binding anti-romosozumab antibody
+titers were assessed using a validated electrochemiluminescen…" — rather than a reported sensitivity.
+What the column actually holds in this subset is of three other kinds: timepoints ("Month 3,
+Positive", "Treatment period-week 8", "Treatment period-week 80"); category labels
+("Treatment-Emergent Response", "ADA incidence (should equal treatment emergent)", "Participants with
+a positive sample at time of entry into the study (Baseline)"); and positivity definitions ("ADA
+positive was defined as a titer >=50 at any point in the study", "Persistent positive:
+Treatment-emergent ADA detected at 2 or more consecutive sampling time points").
+
+**No group of the 74 carries a usable assay sensitivity figure.** With this release the dose question
+is therefore settled and not merely deferred: the quantity F4 says is needed to interpret a dose
+gradient is absent, and the drug concentration at ADA sampling is not a field of this dataset at all.
+
+Two observations follow. First, the column name has two halves and the data is almost entirely the
+second: `sensitivity or calculation` holds the *calculation*, meaning how positivity was defined.
+**[project]** Spec 004 C6 states this precisely when it names "structured numeric assay
+sensitivity/tolerance/cut-point information (free text may exist)" as uncaptured — the free text
+exists and the structured number does not.
+
+Second, the half that is present has value for a different question. "ADA positive was defined as a
+titer >=50 at any point in the study" is a cut point; "Persistent positive: detected at 2 or more
+consecutive sampling time points" is a persistence rule. Studies use different thresholds and
+different definitions, which is the comparability problem itself, sitting in a column that is not
+read. Whether that warrants curation belongs in the same queue as co-medication under Spec 004 owner
+decision 4; it is not proposed here.
+
+As context, 40 of the 74 groups name the same detection assay across all dosed arms and 41 name one
+at all. That does not help with F4: a constant assay leaves the drug-tolerance bias untouched,
+because it is the drug concentration that varies with dose. A shared assay makes the confounding
+cleaner, not smaller.
 
 **F5. Measured against the pinned release.** **[check]** Same provenance as B1a.
 
