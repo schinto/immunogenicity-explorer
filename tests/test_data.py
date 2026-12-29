@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import re
+from dataclasses import asdict
 from pathlib import Path
 from typing import get_type_hints
 
@@ -765,3 +766,221 @@ def test_ac8b_empty_input_has_zero_total_and_no_items() -> None:
 
     assert page.total == 0
     assert page.items == []
+
+
+def test_spec007_context_uses_original_measured_record_and_source_ordinal(
+    tmp_path: Path,
+) -> None:
+    """Spec 007: context comes from the same source record and keeps parser ordinal."""
+    context_columns = [
+        "Trial Arm Description",
+        "Trial Arm Timepoint Description",
+        "Immunogenicity Assessment Reported Up To (Days)",
+        "Dosing Description",
+        "ADA detection assay used",
+    ]
+    path = write_csv(
+        tmp_path / "clinical_trials.csv",
+        [*REQUIRED_COLUMNS, *context_columns],
+        [
+            # Record 1: unmeasured, excluded before validation but still consumes ordinal 1.
+            [
+                "CT0001_A1_001",
+                "CT0001",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "",
+                "abc",
+                "4.0",
+                "Excluded arm",
+                "Excluded timepoint",
+                "5",
+                "Excluded dosing",
+                "Excluded assay",
+            ],
+            # Record 2: measured first duplicate with exact multiline/literal context.
+            [
+                "DUP_A1_001",
+                "CT0001",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "10.0",
+                "1",
+                "10.0",
+                "Arm A\n(Part 1)",
+                "Day 1 & Day 2 <check>",
+                " 0 ",
+                "  Dose 10 mg\n  Dose 20 mg  \n",
+                "ELISA (anti-drug)",
+            ],
+            # Record 3: interleaved unmeasured record consumes ordinal 3.
+            [
+                "CT0003_A1_001",
+                "CT0003",
+                "Othermab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "   ",
+                "2",
+                "20.0",
+                "Excluded arm 3",
+                "Excluded timepoint 3",
+                "7",
+                "Excluded dosing 3",
+                "Excluded assay 3",
+            ],
+            # Record 4: measured duplicate ID, blank context and valid zero counts.
+            [
+                "DUP_A1_001",
+                "CT0002",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "100",
+                "0",
+                "0",
+                "",
+                "   ",
+                "",
+                " ",
+                "Not reported",
+            ],
+        ],
+    )
+
+    table = load_cohorts(path)
+
+    assert len(table) == 2
+    assert [cohort.row_id for cohort in table] == ["DUP_A1_001", "DUP_A1_001"]
+    assert [presentation.source_ordinal for presentation in table.presentations] == [2, 4]
+    assert len(table.presentations) == len(table)
+
+    first, second = table.presentations
+    assert first.trial_arm == "Arm A\n(Part 1)"
+    assert first.timepoint == "Day 1 & Day 2 <check>"
+    assert first.assessment_horizon == " 0 "
+    assert first.dosing_description == "  Dose 10 mg\n  Dose 20 mg  \n"
+    assert first.assay == "ELISA (anti-drug)"
+    assert second.trial_arm is None
+    assert second.timepoint is None
+    assert second.assessment_horizon is None
+    assert second.dosing_description is None
+    assert second.assay == "Not reported"
+
+    # Context stays private: the legacy dataclass and wire keys are unchanged.
+    assert set(asdict(table[0])) == {
+        "row_id",
+        "trial_id",
+        "inn_name",
+        "indication_category",
+        "route",
+        "n_analyzed",
+        "n_ada_positive",
+        "ada_frequency_percent",
+    }
+    assert set(asdict(table[1])) == set(asdict(table[0]))
+    assert not hasattr(table[0], "trial_arm")
+    assert not hasattr(table[0], "source_ordinal")
+    # A valid zero stays zero; only missing context and missing counts are None.
+    assert table[1].n_ada_positive == 0
+    assert table[1].ada_frequency_percent == 0.0
+    assert table[0].n_ada_positive == 1
+
+    # Optional headers absent: all context is missing and ordinals still count 1-based.
+    absent_path = write_csv(
+        tmp_path / "absent.csv",
+        REQUIRED_COLUMNS,
+        [
+            [
+                "CT0004_A1_001",
+                "CT0004",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "10",
+                "1",
+                "10.0",
+            ]
+        ],
+    )
+    absent = load_cohorts(absent_path)
+    assert len(absent) == 1
+    absent_presentation = absent.presentations[0]
+    assert absent_presentation.trial_arm is None
+    assert absent_presentation.timepoint is None
+    assert absent_presentation.assessment_horizon is None
+    assert absent_presentation.dosing_description is None
+    assert absent_presentation.assay is None
+    assert absent_presentation.source_ordinal == 1
+
+    # Repeated optional header: that field is missing, other context still loads.
+    repeated_path = write_csv(
+        tmp_path / "repeated.csv",
+        [
+            *REQUIRED_COLUMNS,
+            "Trial Arm Description",
+            "Trial Arm Description",
+            "ADA detection assay used",
+        ],
+        [
+            [
+                "CT0005_A1_001",
+                "CT0005",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "10",
+                "1",
+                "10.0",
+                "Arm first",
+                "Arm second",
+                "Assay literal",
+            ]
+        ],
+    )
+    repeated = load_cohorts(repeated_path)
+    assert len(repeated) == 1
+    repeated_presentation = repeated.presentations[0]
+    assert repeated_presentation.trial_arm is None
+    assert repeated_presentation.timepoint is None
+    assert repeated_presentation.assessment_horizon is None
+    assert repeated_presentation.dosing_description is None
+    assert repeated_presentation.assay == "Assay literal"
+    assert repeated_presentation.source_ordinal == 1
+
+    # Unchanged required-header and malformed-file witnesses with context present.
+    missing_required = write_csv(
+        tmp_path / "missing-required.csv",
+        [column for column in [*REQUIRED_COLUMNS, *context_columns] if column != "Trial ID"],
+        [],
+    )
+    with pytest.raises(ValueError, match=re.escape("Trial ID")):
+        load_cohorts(missing_required)
+
+    malformed_path = write_csv(
+        tmp_path / "malformed.csv",
+        [*REQUIRED_COLUMNS, *context_columns],
+        [
+            [
+                "CT0006_A1_001",
+                "CT0006",
+                "Testmab",
+                "Healthy volunteers",
+                "Subcutaneous",
+                "10",
+                "not-a-number",
+                "10.0",
+                "Arm A",
+                "Day 1",
+                "0",
+                "Dose",
+                "Assay",
+            ]
+        ],
+    )
+    with pytest.raises(DataFormatError) as excinfo:
+        load_cohorts(malformed_path)
+    assert "CT0006_A1_001" in str(excinfo.value)
+    assert "Number of ADA+ patients" in str(excinfo.value)
