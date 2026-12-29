@@ -154,7 +154,9 @@ tolerance pushes measured ADA in the same direction as the biological dose effec
 confounded in observational data and cannot be separated without the assay and drug-concentration
 information that Spec 004 C6 records as uncaptured. **F4a measures that information and finds none of
 it**, so with this release the question is closed rather than deferred; these 74 groups are recorded
-as a measurement of the data, not as a candidate panel.
+as a measurement of the data, not as a candidate panel. Section H1 measures the one context quantity
+that does arrive complete and needs no parsing, which is where a numeric axis would have to start
+instead.
 
 **B2. Route of administration, including a published dissent.** **[paper]** Kuriakose et al. rank
 the probability of an immune response as subcutaneous > intramuscular > intranasal > intravenous,
@@ -510,3 +512,112 @@ read above, or is recorded as unverified and carries no weight. Of the four subs
 checked here, one converged with the project's own measurement (G1), one was contradicted by a
 primary source (G2), one repeated a known misattribution (G3), and one restated an open question as
 if it were settled (G4). That ratio is the reason for the rule.
+
+## H. The context columns IDC actually ships
+
+Sections B1a and F4a measured two context fields and found both unusable as an axis. This section is
+the complete inventory, measured against `data/idc/` at IDC v1.0.0 with
+`dtype=str, keep_default_na=False, na_values=[]` — the loader the application itself uses.
+**[project]** `src/ida/data.py:149`. All figures are **[check]**: counts over the 3,334 rows of
+`clinical_trials.csv`, of which 3,281 carry a valid x/n pair.
+
+**H1. One numeric context value arrives complete and unparsed.**
+
+```
+Immunogenicity Assessment Reported Up To (Days)
+  non-empty        : 3277 of 3334   (98.3 %)
+  purely numeric   : 3277           (100 % of non-empty), 293 distinct
+  range            : 0 .. 4245 days, median 252
+```
+
+This is the only context quantity in the corpus that is numeric, nearly complete and needs no
+parsing at all — the opposite of the dose fields in B1a, where 19.6% of schedule cells carry no unit
+and only 72.6% name the assessed INN. Observation length drives the measured rate directly: B and F
+record that a longer window finds more seroconversions, and F3 that the rate is a function of when
+and under what drug concentration the sample was drawn. Note also what the Spec forbids: Spec 005's
+non-goal is "No **derived** observation day" **[project]**, and this column is stated by the source,
+not derived. Of everything measured for this note it is the strongest candidate for a context axis.
+Recorded as a measurement, not as a proposal; a spec decision is the owner's.
+
+**H2. `Co-administered drugs` asserts absence with a literal string, and a default loader destroys
+it.** The column holds the text `None` in **2,227 of 3,334 rows**; only 23 rows are genuinely empty.
+`None` is in pandas' default NA list, so a plain `read_csv` silently converts an asserted absence
+into a missing value — which is the exact confusion the project rule "never set missing values to 0;
+missing is missing" exists to prevent, running in the opposite direction. This note's own first
+measurement of the column made that mistake and reported 32.5% fill before the recheck.
+
+With the correct loader, Spec 004's figure reproduces exactly:
+
+```
+exposed rows with a measured value : 2653
+  literal "None"                   : 1771   <- spec 004 states 1,771
+  empty                            :   22
+  a named drug                     :  860
+```
+
+**[project]** Spec 004 line 20 is therefore precise, and "explicit `None`" is meant literally. The
+application handles it correctly: the loader keeps the string, `_text()` passes any non-blank value
+through (`src/ida/therapeutics.py:566`), and the detail template renders the source text with
+`{{ obs.co_medication or "Not reported" }}` — so an asserted "None" and an empty field are
+distinguishable on the page, which is what the data rules require. One presentation question remains
+open and is not a data defect: in the compact context line the truthy string renders as a chip
+reading "None" (`src/ida/templates/therapeutics_detail.html:128`).
+
+**H3. Inventory by usability.** Controlled vocabulary and complete, usable as a factor without any
+curation:
+
+| Column | Filled | Values |
+|---|---|---|
+| `Disease Indication Category` | 100% | 13 of 14 allowed; Cancer 1319, Inflammation/autoimmunity 1229, Neurological 230 |
+| `Therapeutic Route of Administration` | 100% | IV 1959, SC 1284, Ophthalmic 51, IM 38 |
+| `Therapeutic Exposure Status` | 100% | Exposed 2705, Naive 628 |
+| `Trial External Source` | 100% | ClinicalTrials.gov 2873, EU-CTR 324, Journal 107, FDA Label 30 |
+
+Effectively categorical but not in the controlled vocabulary: `Prospective or Retrospective`
+(91.9%, 2 values), `Trial Blinding Type` (91.5%, 4), `Randomized or Not Randomized` (81.2%, 2),
+`Therapeutic Comparator` (80.3%, 3), `nADAs detected` (28.0%, 3).
+
+Free text, curation-bound: `Trial Arm Description` (100%, 1,551 distinct), `Disease Indication
+Description` (100%, 354), `Immunogenicity testing` (100%, 147), `Trial Arm Timepoint Description`
+(98.6%, 744), `Patient Population` (97.8%, 693), `Trial Primary Endpoint` (92.8%, 607), plus the two
+dose fields of B1a.
+
+Sparse: the assay columns after discarding explicit placeholders such as "Not reported" —
+`ADA detection assay used` 1,558 substantive of 1,670 non-empty (46.7%), `ADA assay sensitivity or
+calculation` 767 of 834 (23.0%); `ADA interpreted to impact PK` 88 Yes / 74 No / 71 Not reported,
+`…Efficacy` 54 / 79 / 103. The placeholder count is why the same columns appear with two different
+fill rates in this note: the higher figure counts any non-empty cell, the lower only substantive
+ones. Only the lower is meaningful.
+
+**H4. Vocabulary violations, small but of a known family.** Four rows carry a free-text sentence in
+a three-value controlled column — three in `ADA interpreted to impact PK` ("antibodies to infliximab
+was associated with low serum infliximab conc…"), one in `…Efficacy`. That is the same defect type
+the extraction work addresses at row level, one layer upstream, in the published dataset. Two route
+values fall outside the vocabulary ("Not Applicable", "Subcutaneous or Intravenous"), and one
+`Therapeutic Naïve` is written with a diacritic against 628 without. The vocabulary itself carries
+the typo `Metobolic and endocrine disorders`, which any interface showing the category inherits.
+
+**H5. An arm identifier exists, and the row identifier is not unique.** An earlier message from this
+note's author stated that the corpus has no arm identifier. That was wrong, and is corrected here:
+`IDC Row identifier` encodes it as `CT0736_A3_001`; `aggregated_ada_values.csv` carries an explicit
+`Trial Arm Identifier`, filled on all 3,334 rows, 22 distinct, median 2 arms per trial and 22 at the
+maximum; and `cohort_group_id` spells it out as `PR_0127_Therapeutic Naive_CT0001_A1`. The claim had
+been checked only against `clinical_trials.csv` read as a flat table and was stated too broadly.
+
+**[check]** `IDC Row identifier` is **not unique**: 22 rows share 11 identifiers. The two tables
+both have 3,334 rows but are not positionally aligned on that key, so any join or deduplication
+keyed on it must handle the collisions.
+
+`aggregated_ada_values.csv` also carries IDC's own aggregation scaffolding, not mentioned elsewhere
+in this note: `cohort_group_id` (2,319), `trial_group_id` (1,127), `PR_group_id` (226),
+`INN_group_id` (187), with the matching rolled-up rates `cohort_ADA`, `trial_ADA`, `PRID_ADA`,
+`INN_ADA` and the pair `max_ADA_time` / `N_at_max_ADA`. The Explorer computes its own aggregates; the
+dataset's are an independent cross-check against them, which no section of this note has used yet.
+
+**H6. What the inventory changes.** It does not reopen D1 or G5: every column above is context, and
+none of it is a molecular descriptor. It does sharpen the order recorded in F4a. Spec 004's deferred
+curation names co-medication first and assay taxonomy second, and the measurements agree with that
+order for a different reason than the spec gives — co-medication is a single, nearly-binary
+distinction once the literal `None` is read correctly, while the assay columns are both sparse and
+prose. What the inventory adds is a third item that needs no curation at all, the observation window
+of H1, and four factors that need none either because they are already controlled vocabulary.
