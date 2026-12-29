@@ -221,7 +221,15 @@ independent reasons, any one of which would be sufficient:
    must not reach any repository. Four of its nine active descriptors cannot be published at all:
    `immunogenicity_risk (GRAF II)` is internal and out of scope; `OASis_percentile_min` comes from
    TABS/NaturalAntibody under CC BY-NC 4.0 and is barred from this site; the two `in_silico_*Fv*`
-   descriptors require sequences that are also out of scope.
+   descriptors are derived quantities whose method is not published here. Their *input* is
+   available: **[check]** IDC ships `data/idc/sequences.csv` — 222 chains, 122 INNs, every row
+   carrying an amino acid sequence with its `Sequence Source` (Thera-SAbDab, IMGT, WHO INN lists,
+   DrugBank, NCATS), fetched and digest-verified by `scripts/fetch_data.py` like every other table.
+   75 of the 111 INNs assessed for ADA in `clinical_trials.csv` have a sequence, covering 2,783 of
+   the 3,281 rows with a valid x/n pair (84.8%); `therapeutics.csv` adds `Antibody Backbone`,
+   `Fc Modifications`, `Species`, `Protein Modality`, `Target(s)` and `Mechanism of Action`. Spec
+   005's "No sequence calculations" is therefore a statement about *scope*, not about availability,
+   and should not be read as one. The structural objection is in G5; it does not depend on access.
 2. **A frozen spec already excludes it.** Spec 005's non-goals name "multivariate model" and
    "epitope analysis" directly, alongside "ranking" and "clinical advice".
 3. **A shape function is a ranking device by construction.** It assigns each feature value a
@@ -427,12 +435,21 @@ absent from sequence and structure models. One of them states it as the field's 
 data layer. That is the same gap as section C6 of this note, reached from the opposite direction: C6
 lists what the clinical literature cannot capture, this material lists what the computational
 literature does not use, and the two lists are substantially the same. **[check]** It also matches
-the ADAM prototype's own feature set: of nine active predictors, eight describe the molecule and
-exactly one (`IndicationType`) describes the context, and the commented-out block is
+the ADAM prototype's saved feature set: of nine active predictors, eight describe the molecule and
+exactly one (`IndicationType`) describes the context. Context columns including
 `AdministrationRoute`, `Dose for a 70 kg person`, `Comedication type`, predicted T-cell epitopes and
-Fc allotype — the context factors, deactivated. Three descriptions of the field that do not share a
-source point at the same place. This is the Explorer's premise, corroborated from the modelling side
-rather than the clinical one.
+Fc allotype are present in its input and absent from that set.
+
+**The prototype is a research artefact, not a draft.** Its *active* feature set is quotable as a
+fact about the saved state. Its *commented-out* state is not: the owner confirms the notebook was
+experimental and lines were switched in and out freely, and one cap in it has two sort orders with
+one commented beside the other. No intent may be inferred from what is commented out, here or
+anywhere else in this note. An earlier revision of this section read the absent context columns as
+having been deliberately deactivated; that reading is withdrawn and the illustration carries no
+weight beyond the count. The convergence itself rests on C6 and on the two overviews, which do not
+share a source; the prototype is the third and weakest of the three.
+
+This is the Explorer's premise, corroborated from the modelling side rather than the clinical one.
 
 **G2. A claim our own sources contradict.** The material asserts that checkpoint inhibitors
 "artificially drive the ADA rate up" because they release the immune system, offered as a paired
@@ -463,13 +480,25 @@ one, because it would give B5's target-class direction a mechanism. Neither is e
 
 **G5. Why none of it reaches the product, and why that is not a close call.** The named techniques —
 antibody language-model embeddings, Tregitope filters, TAP-style surface descriptors, OAS repertoire
-distances, AlphaFold3 structures, molecular-dynamics flexibility — all require a data layer this
-project does not have and in part may not license: sequences, modelled structures, simulation output
-and repertoire databases, none of which exist in the IDC corpus. **[project]** D1 already refuses
-model descriptors on four independent grounds, and this material strengthens the strongest of them
-rather than weakening any: a descriptor set built on molecular inputs cannot distinguish two
-contexts of the same molecule, which is the one distinction this Explorer is built to show. Spec
-005's non-goals name "multivariate model" and "epitope analysis" explicitly. The tool names in the
+distances, AlphaFold3 structures, molecular-dynamics flexibility — differ in what they would need.
+Modelled structures, simulation output and repertoire databases are not in the corpus. Sequences
+are: see the correction in D1 reason 1. Availability is therefore **not** a ground for refusing
+sequence-derived descriptors, and neither is provenance, since they arrive in the same licensed
+delivery as every other IDC table.
+
+One structural ground carries the refusal on its own. **[project]** A sequence-derived quantity is
+one number per molecule, so it is constant across *every* comparison this product makes: constant
+within a trial's arms, constant within a product, and constant across indications of the same INN.
+`IndicationType` at least varies in the third of those; an epitope count varies in none. Fitted as
+an interaction it can modulate a context effect, but it cannot generate within-molecule variation,
+and within-molecule variation is the whole of what this Explorer exists to show. What such a
+descriptor can separate is one molecule from another — which the data rules forbid presenting as a
+ranking. Two further obstacles are real but secondary: 36 of the 111 assessed INNs have no sequence,
+so the feature would be empty for a third of the molecules and the project rule forbids filling it
+with zero; and the licence of a prediction tool such as NetMHCII for a publicly reachable site is to
+be checked, not assumed. Spec 005's non-goals name "multivariate model", "epitope analysis" and "no
+sequence calculations" explicitly — a scope decision a later spec could revisit, unlike the
+constancy. The tool names in the
 material are reported as given and were **not verified** for this note; several of its links are
 marketing or conference pages, and at least one attribution (OASis to a contract-research vendor
 rather than to the published method) is wrong on its face.
