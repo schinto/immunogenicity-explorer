@@ -246,6 +246,12 @@ anti-drug antibody incidence and it should not be cited here as though they did.
 **D4. Nothing from TABS/NaturalAntibody.** CC BY-NC 4.0; read locally, never copied into this
 repository, `data/`, or the deployed site.
 
+**D5. The descriptor state of the art does not change D1.** Newer antibody-specific descriptor
+families — language-model embeddings, Tregitope filters, surface and paratope metrics, repertoire
+distances — were checked against D1 in section G and strengthen reason 1 and reason 3 rather than
+weakening any of the four. Section G5 records why, and section G6 records how such material may be
+used at all.
+
 ## E. A caution about secondary sources
 
 All four sources above were reached through a promotional article on a course-selling site. The
@@ -404,3 +410,74 @@ pipeline applies at the row level, one layer up. High rates can be artefacts too
 does not currently show. For a prediction model, both papers argue the same way from opposite ends:
 Rose et al. that incidence resists prediction while clinical relevance does not, Wang et al. that the
 PK endpoint is the more sensitive and the less often inconclusive.
+
+## G. A convergence with the descriptor literature, and three corrections to it
+
+This section records a cross-check against material that is **not a source**: two generated
+overviews of "state-of-the-art immunogenicity descriptors" and "what is still unused", pasted into a
+working session on 2026-12-29. No paper was read for this section. The material cites conference
+pages and vendor pages alongside journal articles and gives no figure that can be traced, so nothing
+in it is tagged **[paper]**. It is recorded because the *shape* of what it claims is independently
+informative, and because three of its claims can be checked against sources already read above.
+
+**G1. The convergence.** Both overviews name the same blind spot without being prompted to: host and
+context factors — HLA allele frequency in the population, dose, administration route, co-medication,
+the cytokine milieu, and whether the target itself is immunostimulating or immunosuppressing — are
+absent from sequence and structure models. One of them states it as the field's largest unexploited
+data layer. That is the same gap as section C6 of this note, reached from the opposite direction: C6
+lists what the clinical literature cannot capture, this material lists what the computational
+literature does not use, and the two lists are substantially the same. **[check]** It also matches
+the ADAM prototype's own feature set: of nine active predictors, eight describe the molecule and
+exactly one (`IndicationType`) describes the context, and the commented-out block is
+`AdministrationRoute`, `Dose for a 70 kg person`, `Comedication type`, predicted T-cell epitopes and
+Fc allotype — the context factors, deactivated. Three descriptions of the field that do not share a
+source point at the same place. This is the Explorer's premise, corroborated from the modelling side
+rather than the clinical one.
+
+**G2. A claim our own sources contradict.** The material asserts that checkpoint inhibitors
+"artificially drive the ADA rate up" because they release the immune system, offered as a paired
+rule with anti-CD20 suppressing the response. The second half holds: Kuriakose Table 1 gives
+ofatumumab at 0%. The first half does not: the same table gives ipilimumab at **1.1% of 1024
+patients**, at the low end of the table, with the 6.9% subgroup appearing at the *lowest* dose of 58
+patients — the dose direction of B1, not a checkpoint effect. **[paper]** Kuriakose Table 1. A
+mechanism argued in one direction and measured in the other is exactly what section B records
+direction for, and the asymmetry is the point: the suppressive arm is observed, the stimulating arm
+is inferred.
+
+**G3. The same misattribution as D3.** The material cites *npj Vaccines* 2025;10:207 twice — once
+for biologics descriptors, once for graph-based interaction features. That paper was read in full
+for this note and is a vaccine and neoantigen review; it is the source D3 already flags as not
+transferable to anti-drug antibodies against humanized therapeutics. **[project]** Section D3. That
+this misattribution appears again, in material produced independently, supports treating it as a
+recurring failure mode of the secondary literature rather than a one-off, alongside the two
+misquotations in section E.
+
+**G4. A bridge still not built.** The material asserts that antibodies losing FcRn binding at
+endosomal pH are processed and presented differently, and names pH-dependent molecular-dynamics
+descriptors as missing. Section F2 records the same link as **not established**: no source found for
+this note connects FcRn recycling to ADA formation. The material concedes as much in its own
+wording — it lists the descriptors as absent, which is a hypothesis about what should be measured,
+not a finding. The target-mediated-disposition claim (internalisation with a cell-surface target
+delivering more peptide to antigen-presenting cells) is the same case and is the more interesting
+one, because it would give B5's target-class direction a mechanism. Neither is evidence today.
+
+**G5. Why none of it reaches the product, and why that is not a close call.** The named techniques —
+antibody language-model embeddings, Tregitope filters, TAP-style surface descriptors, OAS repertoire
+distances, AlphaFold3 structures, molecular-dynamics flexibility — all require a data layer this
+project does not have and in part may not license: sequences, modelled structures, simulation output
+and repertoire databases, none of which exist in the IDC corpus. **[project]** D1 already refuses
+model descriptors on four independent grounds, and this material strengthens the strongest of them
+rather than weakening any: a descriptor set built on molecular inputs cannot distinguish two
+contexts of the same molecule, which is the one distinction this Explorer is built to show. Spec
+005's non-goals name "multivariate model" and "epitope analysis" explicitly. The tool names in the
+material are reported as given and were **not verified** for this note; several of its links are
+marketing or conference pages, and at least one attribution (OASis to a contract-research vendor
+rather than to the published method) is wrong on its face.
+
+**G6. How material of this kind should be used here.** It is admissible as a description of where a
+field believes its gaps are, and inadmissible as a source for any figure, direction or citation.
+The practical rule this section follows: every claim either resolves to a primary source already
+read above, or is recorded as unverified and carries no weight. Of the four substantive claims
+checked here, one converged with the project's own measurement (G1), one was contradicted by a
+primary source (G2), one repeated a known misattribution (G3), and one restated an open question as
+if it were settled (G4). That ratio is the reason for the rule.
