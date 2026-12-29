@@ -33,6 +33,7 @@ from ida.data import (
     filter_cohorts,
     load_cohorts,
     paginate,
+    sort_cohorts_for_html,
 )
 from ida.data_v2 import DataSnapshotError, Snapshot, encode_json
 from ida.models import Cohort
@@ -630,7 +631,8 @@ def cohorts_page(
         "route": route.strip(),
     }
     filtered = filter_cohorts(cohorts, inn=inn, indication=indication, route=route)
-    result = paginate(filtered, page)
+    ordered = sort_cohorts_for_html(filtered)
+    result = paginate(ordered, page)
     return templates.TemplateResponse(
         request,
         "index.html",

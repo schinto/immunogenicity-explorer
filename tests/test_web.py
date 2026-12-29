@@ -167,14 +167,15 @@ def test_ac10_first_page_holds_fifty_of_120_cohorts(
     use_cohorts: Callable[[list[Cohort]], TestClient], make_cohort: Callable[..., Cohort]
 ) -> None:
     """AC10: the first page shows PAGE_SIZE rows but the real total."""
-    cohorts = synthetic_cohorts(make_cohort, 120)
+    cohorts = list(reversed(synthetic_cohorts(make_cohort, 120)))
     response = use_cohorts(cohorts).get("/cohorts")
 
     rows = table_body_rows(response.text)
     assert len(rows) == 50
     assert text_of(response.text, "total") == "120 results"
-    # The rows are the first page in file order.
+    # The rows are the first page in HTML sort order.
     assert row_cells(rows[0])[0] == "CT0000"
+    assert [row_cells(row)[0] for row in rows] == [f"CT{index:04d}" for index in range(50)]
     assert row_cells(rows[-1])[0] == "CT0049"
 
 
@@ -243,7 +244,7 @@ def test_ac23_pagination_links_keep_the_inn_filter(
     use_cohorts: Callable[[list[Cohort]], TestClient], make_cohort: Callable[..., Cohort]
 ) -> None:
     """AC23: Next and Previous keep `inn=adalimumab` across the pages."""
-    cohorts = synthetic_cohorts(make_cohort, 120, inn_name="Adalimumab")
+    cohorts = list(reversed(synthetic_cohorts(make_cohort, 120, inn_name="Adalimumab")))
 
     first = use_cohorts(cohorts).get("/cohorts?inn=adalimumab")
     first_links = pagination_links(first.text)
@@ -259,6 +260,7 @@ def test_ac23_pagination_links_keep_the_inn_filter(
     rows = table_body_rows(second.text)
     assert len(rows) == 50
     assert row_cells(rows[0])[0] == "CT0050"
+    assert [row_cells(row)[0] for row in rows] == [f"CT{index:04d}" for index in range(50, 100)]
 
 
 def test_pagination_links_round_trip_filter_values_and_drop_blank_ones(
@@ -279,8 +281,12 @@ def test_indication_and_route_filters_are_applied_and_kept_in_pagination(
     use_cohorts: Callable[[list[Cohort]], TestClient], make_cohort: Callable[..., Cohort]
 ) -> None:
     """Whitespace-padded `indication` and `route` filter independently and survive paging."""
-    matching = synthetic_cohorts(
-        make_cohort, 120, indication_category="Cancer and neoplasms", route="Subcutaneous"
+    matching = list(
+        reversed(
+            synthetic_cohorts(
+                make_cohort, 120, indication_category="Cancer and neoplasms", route="Subcutaneous"
+            )
+        )
     )
     decoys = [
         # Right route, wrong indication: fails if `indication` is ignored.
@@ -306,6 +312,7 @@ def test_indication_and_route_filters_are_applied_and_kept_in_pagination(
     assert len(rows) == 50
     assert text_of(first.text, "total") == "120 results"
     assert row_cells(rows[0])[0] == "CT0000"
+    assert [row_cells(row)[0] for row in rows] == [f"CT{index:04d}" for index in range(50)]
     assert form_inputs(first.text) == {
         "inn": "",
         "indication": "Cancer and neoplasms",
@@ -320,6 +327,9 @@ def test_indication_and_route_filters_are_applied_and_kept_in_pagination(
     assert second_links["Previous"] == "?indication=Cancer+and+neoplasms&route=Subcutaneous&page=1"
     assert second_links["Next"] == "?indication=Cancer+and+neoplasms&route=Subcutaneous&page=3"
     assert row_cells(table_body_rows(second.text)[0])[0] == "CT0050"
+    assert [row_cells(row)[0] for row in table_body_rows(second.text)] == [
+        f"CT{index:04d}" for index in range(50, 100)
+    ]
 
 
 def test_ac24_filter_value_is_escaped(
@@ -585,3 +595,301 @@ def test_data_format_error_answers_503_and_logs_without_the_cell(
     assert any("CT9999_A1_001" in message for message in messages)
     # The malformed cell itself must never reach the log.
     assert all("abc" not in message for message in messages)
+
+
+def test_spec007_html_cohort_sort_after_filters_before_paging(
+    tmp_path: Path, use_cohorts: Callable[[list[Cohort]], TestClient]
+) -> None:
+    """Spec 007: HTML sort uses the complete key after filtering and before paging."""
+    columns = [
+        *DATA_HEADER,
+        "Trial Arm Description",
+        "Trial Arm Timepoint Description",
+        "Immunogenicity Assessment Reported Up To (Days)",
+        "Dosing Description",
+        "ADA detection assay used",
+    ]
+
+    def measured_row(
+        row_id: str,
+        trial_id: str,
+        inn_name: str,
+        indication: str,
+        route: str,
+        rate: str,
+        arm: str,
+        horizon: str,
+    ) -> list[str]:
+        return [
+            row_id,
+            trial_id,
+            inn_name,
+            indication,
+            route,
+            "100",
+            "1",
+            rate,
+            arm,
+            "Day 1",
+            horizon,
+            "Dose",
+            "Assay",
+        ]
+
+    plain_rates = [(index * 7 % 53) + 1 for index in range(52)]
+    plain_rows = [
+        measured_row(
+            f"CT{100 + index:04d}_A1_001",
+            f"TRIAL-{100 + index:04d}",
+            ["Adalimumab", " ADALIMUMAB ", "adalimumab"][index % 3],
+            "Healthy volunteers",
+            "Subcutaneous",
+            f"{plain_rates[index]}.0",
+            "Arm A",
+            "10",
+        )
+        for index in range(51, -1, -1)
+    ]
+    special_specs = [
+        (1, "TRIAL-0200", "Adalimumab", " beta ", "10", 11.0),
+        (2, "trial-0200", "Adalimumab", "ALPHA", "2", 12.0),
+        (3, "TRIAL-0200", "Adalimumab", " alpha ", "2.5", 13.0),
+        (4, "trial-0200", "Adalimumab", "Alpha", "0", 14.0),
+        (5, "TRIAL-0200", "Adalimumab", "alpha", "+3", 15.0),
+        (6, "trial-0200", "Adalimumab", "alpha", "3e1", 16.0),
+        (7, "TRIAL-0200", "Adalimumab", "alpha", "2-5", 17.0),
+        (8, "trial-0200", "Adalimumab", "alpha", "30.", 18.0),
+        (9, "TRIAL-0200", "Adalimumab", "alpha", "about 2", 19.0),
+        (10, "trial-0200", "Adalimumab", "alpha", "", 20.0),
+        (11, "TRIAL-0200", "Adalimumab", "alpha", "2.0", 21.0),
+        (12, "trial-0200", "Adalimumab", "alpha", " 10 ", 22.0),
+        (13, "TRIAL-0200", "Adalimumab", "alpha", "2.50", 23.0),
+        (14, "trial-0200", "Adalimumab", "alpha", "002", 24.0),
+        (15, "TRIAL-0200", "Adalimumab", "", "0", 25.0),
+        (16, "TRIAL-0200", "Adalimumab", "Beta", "1", 26.0),
+        (17, "", "Adalimumab", "A", "0", 30.0),
+        (18, "", "Adalimumab", "A", "1", 31.0),
+        (19, "TRIAL-0400", "Adalimumab", "A", "5", 44.0),
+        (20, "TRIAL-0400", "Adalimumab", "A", "5", 44.0),
+        (21, "TRIAL-0001", "Zetamab", "A", "0", 60.0),
+        (22, "TRIAL-0002", "", "A", "0", 70.0),
+        (23, "TRIAL-0001", "   ", "A", "0", 71.0),
+        # Trial key: NFC-equivalent identifiers must tie, so the horizon decides.
+        # A key without NFC normalization orders the decomposed form first.
+        (30, "TRIAL-\u00c5", "Betamab", "Arm A", "4", 80.0),
+        (31, "TRIAL-A\u030a", "Betamab", "Arm A", "6", 81.0),
+        # Trial key: casefold-equivalent identifiers must tie, so the horizon
+        # decides. A key using lower() only orders "TRIAL-SS" first.
+        (32, "TRIAL-\u00df", "Betamab", "Arm A", "1", 82.0),
+        (33, "TRIAL-SS", "Betamab", "Arm A", "2", 83.0),
+        # Horizon key: both values collapse to float 2.0; only exact decimals
+        # separate them, and the larger value is earlier in source order.
+        (34, "TRIAL-0800", "Deltamab", "Arm A", "2.0000000000000001", 84.0),
+        (35, "TRIAL-0800", "Deltamab", "Arm A", "2.0", 85.0),
+        # Arm key: casefold-equivalent arms must tie, so the horizon decides.
+        # A key using lower() only orders "ARM-SS" first.
+        (36, "TRIAL-0700", "Gammamab", "ARM-SS", "3", 86.0),
+        (37, "TRIAL-0700", "Gammamab", "ARM-\u00df", "2", 87.0),
+        # Arm key: NFC-equivalent arms must tie, so the horizon decides. A key
+        # without NFC normalization orders the decomposed form first.
+        (38, "TRIAL-0700", "Gammamab", "A\u030arm", "9", 88.0),
+        (39, "TRIAL-0700", "Gammamab", "\u00c5rm", "1", 89.0),
+        # Substance key: casefold-equivalent names must tie, so the trial
+        # decides. A key using lower() only orders "STRASSE" first.
+        (40, "TRIAL-0600", "Stra\u00dfe", "Arm A", "0", 90.0),
+        (41, "TRIAL-0601", "STRASSE", "Arm A", "0", 91.0),
+        # Substance key: NFC-equivalent names must tie, so the trial decides. A
+        # key without NFC normalization orders the decomposed form first.
+        (42, "TRIAL-0400", "\u00c5dalimumab", "Arm A", "0", 92.0),
+        (43, "TRIAL-0500", "A\u030adalimumab", "Arm A", "0", 93.0),
+    ]
+    special_rows = [
+        measured_row(
+            "DUP_A1_001" if seq in {19, 20} else f"SP{seq:02d}_A1_001",
+            trial,
+            inn,
+            "Healthy volunteers",
+            "Subcutaneous",
+            f"{rate:.1f}",
+            arm,
+            horizon,
+        )
+        for seq, trial, inn, arm, horizon, rate in special_specs
+    ]
+    decoy_rows = [
+        measured_row(
+            "DECOY1_A1_001",
+            "DECOY-A",
+            "Adalimumab",
+            "Healthy volunteers",
+            "Intravenous",
+            "99.0",
+            "Arm A",
+            "0",
+        ),
+        measured_row(
+            "DECOY2_A1_001",
+            "DECOY-B",
+            "Adalimumab",
+            "Other indication",
+            "Subcutaneous",
+            "98.0",
+            "Arm A",
+            "0",
+        ),
+    ]
+    input_rows = [decoy_rows[0], *plain_rows, decoy_rows[1], *special_rows]
+    csv_path = tmp_path / "clinical_trials.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(columns)
+        writer.writerows(input_rows)
+
+    cohorts = load_cohorts(csv_path)
+    params = {"indication": " Healthy volunteers ", "route": " Subcutaneous "}
+
+    first = use_cohorts(cohorts).get("/cohorts", params=params)
+    assert first.status_code == 200
+    assert text_of(first.text, "total") == "89 results"
+    first_rows = table_body_rows(first.text)
+    assert len(first_rows) == 50
+    assert [row_cells(row)[0] for row in first_rows] == [
+        f"TRIAL-{100 + index:04d}" for index in range(50)
+    ]
+    assert [row_cells(row)[6] for row in first_rows] == [
+        f"{plain_rates[index]:.1f}" for index in range(50)
+    ]
+    assert "DECOY-A" not in first.text
+    assert "DECOY-B" not in first.text
+    first_links = pagination_links(first.text)
+    assert "Previous" not in first_links
+    assert first_links["Next"] == "?indication=Healthy+volunteers&route=Subcutaneous&page=2"
+
+    second = use_cohorts(cohorts).get("/cohorts", params={**params, "page": "2"})
+    assert second.status_code == 200
+    assert text_of(second.text, "total") == "89 results"
+    second_rows = table_body_rows(second.text)
+    assert len(second_rows) == 39
+    second_links = pagination_links(second.text)
+    assert second_links["Previous"] == "?indication=Healthy+volunteers&route=Subcutaneous&page=1"
+    assert "Next" not in second_links
+
+    expected_special_order = [
+        4,
+        2,
+        11,
+        14,
+        3,
+        13,
+        12,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        16,
+        1,
+        15,
+        19,
+        20,
+        17,
+        18,
+        32,
+        33,
+        30,
+        31,
+        35,
+        34,
+        37,
+        36,
+        39,
+        38,
+        40,
+        41,
+        21,
+        42,
+        43,
+        23,
+        22,
+    ]
+    specs_by_seq = {seq: (trial, rate) for seq, trial, _, _, _, rate in special_specs}
+    expected_pairs = [
+        (f"TRIAL-{100 + index:04d}", f"{plain_rates[index]:.1f}") for index in (50, 51)
+    ]
+    expected_pairs += [
+        (
+            "\u2013" if specs_by_seq[seq][0] == "" else specs_by_seq[seq][0],
+            f"{specs_by_seq[seq][1]:.1f}",
+        )
+        for seq in expected_special_order
+    ]
+    assert [(row_cells(row)[0], row_cells(row)[6]) for row in second_rows] == expected_pairs
+
+    duplicate_rows = [
+        row
+        for row in second_rows
+        if row_cells(row)[0] == "TRIAL-0400" and row_cells(row)[6] == "44.0"
+    ]
+    assert len(duplicate_rows) == 2
+    assert row_cells(duplicate_rows[0]) == row_cells(duplicate_rows[1])
+
+    followed = use_cohorts(cohorts).get("/cohorts" + first_links["Next"])
+    assert table_body_rows(followed.text) == second_rows
+
+    # Existing redirect, empty/reset and invalid request behavior stays intact.
+    redirect = TestClient(app, follow_redirects=False).get("/?inn=testmab")
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == "/cohorts?inn=testmab"
+    empty = use_cohorts(cohorts).get("/cohorts?route=NoSuchRoute")
+    assert empty.status_code == 200
+    assert table_body_rows(empty.text) == []
+    assert text_of(empty.text, "total") == "0 results"
+    assert 'id="reset-filters"' in empty.text
+    assert use_cohorts(cohorts).get("/cohorts?page=0").status_code == 422
+
+
+def test_spec007_html_sort_notice_precedes_cohort_table(
+    use_cohorts: Callable[[list[Cohort]], TestClient],
+    cohorts_csv: Path,
+    make_cohort: Callable[..., Cohort],
+) -> None:
+    """Spec 007: the approved order paragraph belongs directly above the table."""
+    order_notice = (
+        "Order: active substance, trial, arm, then assessment horizon in days "
+        "(missing or non-numeric last within the arm); ties keep source order. "
+        "Downloads and the API keep their original order, so do not match rows "
+        "by page position."
+    )
+    paragraph = f"<p>{order_notice}</p>"
+    directly_above = re.compile(re.escape(paragraph) + r'\s*<table id="cohorts">')
+
+    unavailable = client.get("/cohorts")
+    assert unavailable.status_code == 503
+    assert order_notice not in unavailable.text
+    assert '<table id="cohorts">' not in unavailable.text
+
+    states = [
+        use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts").text,
+        use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts?inn=adalimumab").text,
+        use_cohorts(synthetic_cohorts(make_cohort, 60)).get("/cohorts?page=2").text,
+        use_cohorts([]).get("/cohorts").text,
+    ]
+    for html in states:
+        assert html.count(paragraph) == 1
+        assert directly_above.search(html) is not None
+        assert context_notice_text(html) == CONTEXT_NOTICE
+        for text in FOOTER_TEXTS:
+            assert text in footer_text(html)
+        assert "Downloads and the API keep their original order" in html
+
+    empty_html = states[-1]
+    reset_link = '<a id="reset-filters" class="reset-link" href="/cohorts">Reset filters</a>'
+    assert empty_html.index('<p id="empty">No results</p>') < empty_html.index(paragraph)
+    assert empty_html.index(reset_link) < empty_html.index(paragraph)
+    assert empty_html.index(paragraph) < empty_html.index('<table id="cohorts">')
+
+    invalid = use_cohorts(load_cohorts(cohorts_csv)).get("/cohorts?page=0")
+    assert invalid.status_code == 422
+    assert order_notice not in invalid.text
+    assert '<table id="cohorts">' not in invalid.text
