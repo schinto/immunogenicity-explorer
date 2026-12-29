@@ -5641,6 +5641,17 @@ def test_home_and_methods_reflow_at_200_percent_zoom(
     skip = page.locator('a[href="#main"]').first
     assert skip.count() == 1, label
     skip.evaluate("element => element.focus()")
+    # WebKit scrolls the focused element into view asynchronously; wait until the
+    # focus scroll has settled so the measurement below does not race it.
+    page.wait_for_function(
+        """() => {
+            const element = document.activeElement;
+            if (!element) return false;
+            const rect = element.getBoundingClientRect();
+            return rect.top >= -0.5 && rect.bottom <= window.innerHeight + 1;
+        }""",
+        timeout=5000,
+    )
     revealed = page.evaluate(
         """() => {
             const element = document.activeElement;
