@@ -1050,3 +1050,147 @@ def test_methods_discrepancy_copy_pins_direction_scope_and_conditions(no_data: N
     assert "0 &le; x &le; n" in discrepancies
     assert "n > 0" in data_md and "0 <= x <= n" in data_md
     assert 'href="/overview#panel-c6"' in section
+
+
+# --- Spec 007 AC2: frozen mechanism copy, alternative and artwork labels ------
+
+# The five numbered Home mechanism sentences from the frozen
+# `specs/007-evidence-information-design/HOME-COPY.md`, without the `Artwork:`
+# portion, compared after whitespace normalisation only.
+MECHANISM_STEP_SENTENCES = [
+    "Show pieces of the drug. A cell that takes up the drug and shows pieces of it "
+    "to other immune cells (antigen-presenting cell, APC) displays pieces in a "
+    "surface holder (major histocompatibility complex class II, MHC-II).",
+    "Recognize the pieces. A cell that recognizes the displayed pieces and can "
+    "later help activate the antibody response (helper T cell, CD4) recognizes a "
+    "matching piece on the APC.",
+    "Bind the intact drug. A cell that can start the antibody response (B cell) "
+    "binds the intact drug with its surface detector (B-cell receptor, BCR). This "
+    "is Signal 1.",
+    "Show pieces and get help. The B cell takes up the bound drug and displays "
+    "pieces using its own MHC-II. The helper T cell recognizes a matching piece on "
+    "that B cell and helps it through direct contact (CD40L on the T cell binds "
+    "CD40 on the B cell) and chemical messages (cytokines). This is Signal 2.",
+    "Make antibodies or remember. Some activated B cells can become cells that "
+    "release antibodies (plasma cells). Others can become cells that help the body "
+    "respond again later (memory B cells).",
+]
+
+# The complete text alternative in document order, including the possible
+# effects, with `·` for the copy's middle dots.
+MECHANISM_ALTERNATIVE_TEXT = (
+    "1. Show pieces of the drug. APC shows drug pieces in MHC-II. "
+    "2. Recognize the pieces. Helper T cell recognizes a displayed piece. "
+    "3. Bind the intact drug. Signal 1 · B-cell receptor binds intact drug. "
+    "4. Show pieces and get help. B cell takes up the drug and shows pieces in "
+    "MHC-II; helper recognizes them. Signal 2 · CD40L → CD40 contact plus "
+    "cytokines. "
+    "5. Make antibodies or remember. Plasma cells can release antibodies; memory "
+    "B cells can help respond again. Possible effects. Anti-drug antibodies may "
+    "reduce the drug’s activity, speed up its removal, or be associated with "
+    "allergic-type reactions."
+)
+
+# Every rendered `<text>` label of the two theme-aware mechanism drawings, in
+# document order, for the wide and the stacked layout separately.
+WIDE_ARTWORK_LABELS = [
+    "Protein drug",
+    "1 · APC shows drug pieces",
+    "Displayed in MHC-II",
+    "2 · Helper T cell (CD4)",
+    "Recognizes a displayed piece",
+    "3 · B cell binds intact drug",
+    "Signal 1 · B-cell receptor (BCR)",
+    "CD40L–CD40 contact",
+    "Cytokines",
+    "Same helper T cell",
+    "4 · B cell takes up and shows drug pieces",
+    "Helper recognizes a matching piece",
+    "Signal 2 · CD40L–CD40 + cytokines",
+    "5 · Plasma cell",
+    "Releases anti-drug antibodies",
+    "5 · Memory B cell",
+    "Can respond again",
+]
+
+STACKED_ARTWORK_LABELS = [
+    "Protein drug",
+    "1 · APC shows pieces",
+    "Displayed in MHC-II",
+    "2 · Helper T cell (CD4)",
+    "Recognizes a piece",
+    "3 · B cell binds intact drug",
+    "Signal 1 · BCR binding",
+    "CD40L–CD40 contact",
+    "Cytokines",
+    "Same helper T cell",
+    "4 · B cell takes up and shows drug pieces",
+    "Helper recognizes a matching piece",
+    "Signal 2 · CD40L–CD40 + cytokines",
+    "5 · Plasma cell",
+    "Releases anti-drug",
+    "antibodies",
+    "5 · Memory B cell",
+    "Can respond again",
+]
+
+
+def _ac2_normalise(text: str) -> str:
+    """Collapse runs of whitespace only, keeping case and punctuation."""
+
+    return " ".join(text.split())
+
+
+def _ac2_visible_text(fragment: str) -> str:
+    return _ac2_normalise(html_unescape(re.sub(r"<[^>]+>", "", fragment)))
+
+
+def _ac2_artwork_labels(html: str, wrapper: str) -> list[str]:
+    block = re.search(rf'<div class="illus [^"]*home-art-{wrapper}"[^>]*>(.*?)</div>', html, re.S)
+    assert block is not None
+    return [
+        html_unescape(re.sub(r"<[^>]+>", "", label))
+        for label in re.findall(r"<text[^>]*>(.*?)</text>", block.group(1), re.S)
+    ]
+
+
+def test_home_mechanism_copy_equals_the_frozen_steps_in_order(no_data: None) -> None:
+    html = client.get("/").text
+    copy = re.search(r'<div class="home-mechanism-copy">(.*?)</div>', html, re.S)
+    assert copy is not None
+    ordered_list = re.search(r"<ol>(.*?)</ol>", copy.group(1), re.S)
+    assert ordered_list is not None
+    items = re.findall(r"<li>(.*?)</li>", ordered_list.group(1), re.S)
+    assert len(items) == 5
+
+    for item, sentence in zip(items, MECHANISM_STEP_SENTENCES, strict=True):
+        head, marker, tail = item.partition('<span class="cite-tail">')
+        assert marker, item
+        # The whole sentence, word for word, with no missing or extra text.
+        assert _ac2_visible_text(head) == sentence
+        # The citation tail holds exactly the two ordered markers and no prose.
+        assert re.findall(r'href="(#source-\d+)"', tail) == ["#source-4", "#source-5"]
+        assert _ac2_visible_text(tail) == "[4] [5]"
+
+
+def test_home_mechanism_alternative_text_is_the_complete_frozen_copy(
+    no_data: None,
+) -> None:
+    html = client.get("/").text
+    alternative = re.search(r'<p[^>]*id="mechanism-alt"[^>]*>(.*?)</p>', html, re.S)
+    assert alternative is not None
+
+    assert _ac2_visible_text(alternative.group(1)) == MECHANISM_ALTERNATIVE_TEXT
+    assert (
+        "4. Show pieces and get help. B cell takes up the drug and shows pieces in "
+        "MHC-II; helper recognizes them." in MECHANISM_ALTERNATIVE_TEXT
+    )
+
+
+def test_home_mechanism_artwork_labels_are_complete_in_both_layouts(
+    no_data: None,
+) -> None:
+    html = client.get("/").text
+
+    assert _ac2_artwork_labels(html, "wide") == WIDE_ARTWORK_LABELS
+    assert _ac2_artwork_labels(html, "signals") == STACKED_ARTWORK_LABELS
