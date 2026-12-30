@@ -12000,7 +12000,7 @@ def test_failed_summary_cohort_fallback_really_reaches_the_cohorts_surface(
     )
     assert re.fullmatch(r"\d+ results", page.locator("#total").inner_text().strip())
     assert page.locator("#cohorts tbody tr").count() >= 1
-    assert page.locator("#cohorts thead th").count() == 7
+    assert page.locator("#cohorts thead th").count() == 11
     page.context.close()
 
 

@@ -44,7 +44,7 @@ MANIFEST: dict[str, str] = {
 #: Notices required next to the fonts; never served by the mount.
 NOTICES = ("OFL-Source-Sans-3.txt", "OFL-JetBrains-Mono.txt")
 
-CSS_BUDGET = 24_576
+CSS_BUDGET = 26_624
 FONT_BUDGET = 409_600
 
 client = TestClient(app, follow_redirects=False)

@@ -498,10 +498,10 @@ def test_ac3_each_filter_label_is_grouped_with_its_control(root_client: TestClie
     for group in groups:
         label = re.search(r'<label for="([^"]+)">(.*?)</label>', group, re.S)
         assert label is not None, "the group has no label"
-        control = re.search(r"<input\b([^>]*)>", group)
-        assert control is not None, "the group has no input"
-        assert tag_attributes(control.group(1)).get("id") == label.group(1)
-        assert group.index("<label") < group.index("<input"), "the label sits above its control"
+        control = re.search(r"<input\b([^>]*)>|<select\b([^>]*)>", group)
+        assert control is not None, "the group has no control"
+        assert tag_attributes(control.group(1) or control.group(2)).get("id") == label.group(1)
+        assert group.index("<label") < control.start(), "the label sits above its control"
         linked_ids.add(label.group(1))
     assert linked_ids == {"inn", "indication", "route"}
     assert "<button" not in "".join(groups), "the submit action is not a filter field"
@@ -519,12 +519,26 @@ def test_ac4_filter_inputs_render_the_approved_placeholders(root_client: TestCli
         attributes.get("id"): attributes
         for attributes in (tag_attributes(raw) for raw in opening_tags(html, "input"))
     }
-    for element_id, placeholder in FILTER_PLACEHOLDERS.items():
-        assert element_id in inputs, f"the {element_id} filter input is missing"
-        assert inputs[element_id].get("placeholder") == placeholder
+    assert inputs["inn"].get("name") == "inn"
+    assert inputs["inn"].get("type") == "text"
+    assert inputs["inn"].get("placeholder") == FILTER_PLACEHOLDERS["inn"]
     assert inputs["inn"].get("value") == "adalimumab"
-    assert inputs["indication"].get("value") == ""
-    assert inputs["route"].get("value") == ""
+
+    selects = {
+        tag_attributes(raw).get("id"): (tag_attributes(raw), body)
+        for raw, body in re.findall(r"<select\b([^>]*)>(.*?)</select>", html, re.S)
+    }
+    for element_id, neutral in (
+        ("indication", FILTER_PLACEHOLDERS["indication"]),
+        ("route", FILTER_PLACEHOLDERS["route"]),
+    ):
+        attributes, body = selects[element_id]
+        assert attributes.get("name") == element_id
+        first_option = re.search(r'<option value="([^"]*)"[^>]*>(.*?)</option>', body, re.S)
+        assert first_option is not None, f"the {element_id} select has no neutral option"
+        assert first_option.group(1) == ""
+        assert first_option.group(2).strip() == neutral
+        assert " selected" in first_option.group(0), "the neutral option is selected by default"
 
 
 def test_ac8_filter_surface_uses_the_approved_bordered_themed_panel() -> None:

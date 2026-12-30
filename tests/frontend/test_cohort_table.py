@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 import pytest
+from conftest import page_for
 
 pytestmark = pytest.mark.browser
 
@@ -41,9 +42,13 @@ FIELD_LABELS = (
     "Active substance",
     "Indication category",
     "Route",
+    "Trial arm",
+    "Timepoint",
+    "Assessment through (days)",
     "Patients analyzed",
     "ADA+ patients",
     "ADA rate (%)",
+    "Details",
 )
 
 
@@ -111,7 +116,12 @@ def table_geometry(page: Any) -> Any:
             const cells = [...row.querySelectorAll("td")].map((cell, index) => {
                 const rect = cell.getBoundingClientRect();
                 const range = document.createRange();
-                range.selectNodeContents(cell);
+                // Closed disclosure content is not visible; Chromium can still
+                // return rectangles for collapsed descendants, so a closed
+                // Details cell is measured through its visible summary only.
+                const details = cell.querySelector("details");
+                const target = details && !details.open ? cell.querySelector("summary") : cell;
+                range.selectNodeContents(target || cell);
                 const textRects = [...range.getClientRects()].map((textRect) => ({
                     left: textRect.left,
                     right: textRect.right,
@@ -195,7 +205,7 @@ def native_accessibility_nodes(page: Any) -> list[dict[str, Any]]:
     changes and after the alternated CSS label text is resolved.
 
     Chromium does not expose the per-cell `headers` relation as a node
-    property in this tree, so the seven header pointers are asserted on the DOM
+    property in this tree, so the eleven header pointers are asserted on the DOM
     separately and are not claimed as native relation evidence.
     """
     session = page.context.new_cdp_session(page)  # type: ignore[attr-defined]
@@ -259,7 +269,7 @@ def boxes_overlap(first: dict[str, float], second: dict[str, float]) -> bool:
 
 
 def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_server: str) -> None:
-    """At 390 px the single table stacks its seven labeled fields inside each row."""
+    """At 390 px the single table stacks its eleven labeled fields inside each row."""
     phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
@@ -278,7 +288,7 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
 
     cells = geometry["cells"]
     row = geometry["row"]
-    assert len(cells) == 7
+    assert len(cells) == 11
     for index, cell in enumerate(cells):
         # Every cell stays inside the cohort row on both axes; a cell may not
         # escape its row just because it still fits in the viewport.
@@ -304,20 +314,34 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
             f"cell {index + 1} clips its own text"
         )
 
-    # Indication (3) and route (4) each take one full-width line of the row.
+    # Indication (3), route (4), trial arm (5) and timepoint (6) each take one
+    # full-width lane of the row.
     full_width = (row["right"] - row["left"]) - 40
-    for index in (2, 3):
+    for index in (2, 3, 4, 5):
         assert abs(cells[index]["left"] - cells[0]["left"]) <= 0.5
         assert cells[index]["right"] - cells[index]["left"] >= full_width, (
             f"field {index + 1} is not full width"
         )
+    # The arm and timepoint lanes are independent: each starts its own line.
     assert cells[3]["top"] >= cells[2]["bottom"] - 0.5, "route does not start a new line"
+    assert cells[4]["top"] >= cells[3]["bottom"] - 0.5, "trial arm does not start a new line"
+    assert cells[5]["top"] >= cells[4]["bottom"] - 0.5, "timepoint does not start a new line"
 
     # The three long controlled values must wrap, not sit on one clipped line.
     for index in (1, 2, 3):
         assert len(cells[index]["textRects"]) >= 2, (
             f"field {index + 1} does not wrap its long value"
         )
+
+    # Assessment days, patients analyzed, ADA+ and rate share one numeric row
+    # and a common baseline below their labels.
+    numeric = (6, 7, 8, 9)
+    for index in numeric:
+        assert cells[index]["top"] >= cells[5]["bottom"] - 0.5, (
+            f"numeric field {index + 1} does not start below the timepoint lane"
+        )
+    baselines = {round(cells[index]["bottom"], 1) for index in numeric}
+    assert len(baselines) == 1, f"numeric values do not share a baseline: {baselines}"
 
     overlaps = [
         (first, second)
@@ -343,7 +367,7 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
 def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     phone_page: object, live_server: str
 ) -> None:
-    """The reflowed table stays one semantic table with seven exposed headers.
+    """The reflowed table stays one semantic table with eleven exposed headers.
 
     Each cell's accessible name is its value only: the repeated CSS label must
     not be added a second time to the name the `headers` association already
@@ -360,7 +384,7 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
         """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
             .map((cell) => cell.getAttribute("headers"))"""
     )
-    assert len(header_ids) == 7
+    assert len(header_ids) == 11
     assert cell_headers == header_ids
 
     resolved = phone_page.evaluate(  # type: ignore[attr-defined]
@@ -375,14 +399,14 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     snapshot_table, table_nodes, nodes_by_id = table_accessibility(phone_page)
     assert role_of(snapshot_table) == "table"
 
-    # Native accessibility evidence (Chromium engine tree): the seven exposed
+    # Native accessibility evidence (Chromium engine tree): the eleven exposed
     # column headers and the body rows are descendants of the single table, and
     # each exposed cell is named by its value only. The CDP node list is not in
     # document order, so names are compared as a multiset; the document order
     # itself is asserted through the DOM `headers` associations above.
     columnheaders = [node for node in table_nodes if role_of(node) == "columnheader"]
     header_names = [name_of(node) for node in columnheaders]
-    assert len(header_names) == 7, header_names
+    assert len(header_names) == 11, header_names
     assert sorted(header_names) == sorted(FIELD_LABELS), header_names
 
     rows = [node for node in table_nodes if role_of(node) == "row"]
@@ -393,26 +417,64 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
             node for node in descendants(nodes_by_id, row) if role_of(node) in {"cell", "gridcell"}
         ]
         if cells:
-            assert len(cells) == 7, [name_of(node) for node in cells]
+            assert len(cells) == 11, [name_of(node) for node in cells]
             row_cells.append(cells)
-    assert row_cells, "no exposed row contains the seven cells"
+    assert row_cells, "no exposed row contains the eleven cells"
 
     values = phone_page.evaluate(  # type: ignore[attr-defined]
         """() => [...document.querySelectorAll("#cohorts tbody tr:first-child td")]
             .map((cell) => cell.textContent.trim())"""
     )
-    assert len(values) == 7
+    assert len(values) == 11
     first_row = [cells for cells in row_cells if any(name_of(node) == values[0] for node in cells)]
     assert len(first_row) == 1, f"the first cohort row is not exposed exactly once: {values[0]}"
     body_cells = first_row[0]
-    assert sorted(name_of(node) for node in body_cells) == sorted(values), (
+    assert values[0] == "CT0000"
+
+    # The Details cell is identified by its header association, not by its
+    # position in the engine list. Chromium exposes the summary's accessible
+    # name, which is expected to be the exact row-specific disclosure name.
+    details_identity = phone_page.evaluate(  # type: ignore[attr-defined]
+        """() => {
+            const cell = document.querySelector(
+                '#cohorts tbody tr:first-child td[headers="col-details"]'
+            );
+            const firstCell = document.querySelector("#cohorts tbody tr:first-child td");
+            const details = cell ? cell.querySelector("details") : null;
+            const summary = cell ? cell.querySelector("summary") : null;
+            return {
+                detailsId: details ? details.id : null,
+                summaries: cell ? cell.querySelectorAll("summary").length : 0,
+                summaryText: summary ? summary.textContent.trim() : null,
+                trial: firstCell ? firstCell.textContent.trim() : null,
+            };
+        }"""
+    )
+    assert details_identity["summaries"] == 1, details_identity
+    assert details_identity["summaryText"] == "Details", details_identity
+    ordinal_match = re.fullmatch(r"cohort-row-(\d+)", details_identity["detailsId"])
+    assert ordinal_match is not None, details_identity
+    expected_name = (
+        f"Row details for {details_identity['trial']}, record {int(ordinal_match.group(1))}"
+    )
+    details_names = [
+        name_of(node)
+        for node in body_cells
+        if name_of(node).startswith(f"Row details for {details_identity['trial']}, record ")
+    ]
+    assert details_names == [expected_name], details_names
+
+    # The other ten cells keep the exact value-only multiset and the no-CSS-
+    # label predicate.
+    other_values = values[:10]
+    other_names = [name for name in (name_of(node) for node in body_cells) if name in other_values]
+    assert sorted(other_names) == sorted(other_values), (
         "each exposed cell name must be its value only, without the repeated CSS label"
     )
-    assert values[0] == "CT0000"
     for label in FIELD_LABELS:
         assert not any(
             name.startswith(f"{label} ") and name != label
-            for name in (name_of(node) for node in body_cells)
+            for name in (name_of(node) for node in body_cells if name_of(node) != expected_name)
         ), f"the label {label!r} leaked into an accessible cell name"
 
 
@@ -593,15 +655,18 @@ def test_ac5_phone_reset_reaches_forty_four_pixels(
     assert box["width"] >= 44 and box["height"] >= 44, f"#reset-filters is {box}"
 
 
-def test_ac5_filter_input_activates_from_its_edge(phone_page: object, live_server: str) -> None:
-    """Tapping the edge of an input focuses exactly that control."""
+@pytest.mark.parametrize("field_id", ["inn", "indication", "route"])
+def test_ac5_filter_input_activates_from_its_edge(
+    phone_page: object, live_server: str, field_id: str
+) -> None:
+    """Tapping the edge of the INN input or either native select focuses it."""
     phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
-    field = phone_page.locator("#indication")  # type: ignore[attr-defined]
+    field = phone_page.locator(f"#{field_id}")  # type: ignore[attr-defined]
     tap_near_edge(phone_page, field)
     focused = phone_page.evaluate(  # type: ignore[attr-defined]
         "() => document.activeElement && document.activeElement.id"
     )
-    assert focused == "indication"
+    assert focused == field_id
 
 
 def test_ac5_pagination_activates_from_its_edge(phone_page: object, live_server: str) -> None:
@@ -616,10 +681,123 @@ def test_ac6_missing_values_stay_a_dash_on_the_phone(phone_page: object, live_se
     phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     cells = phone_page.locator("#cohorts tbody tr:first-child td")  # type: ignore[attr-defined]
 
-    assert cells.nth(5).inner_text().strip() == "\u2013"
-    assert cells.nth(6).inner_text().strip() == "\u2013"
-    for index in (5, 6):
+    assert cells.nth(8).inner_text().strip() == "\u2013"
+    assert cells.nth(9).inner_text().strip() == "\u2013"
+    for index in (8, 9):
         assert cells.nth(index).inner_text().strip() not in {"0", "0.0", "None", "nan"}
+
+
+#: Intermediate desktop widths of the CSS-06 Details-cell containment check.
+CSS06_WIDTHS = (901, 960, 1023)
+
+
+def details_geometry(page: Any) -> dict[str, Any]:
+    """Return the closed or open geometry of the first row's Details cell."""
+    return page.evaluate(  # type: ignore[attr-defined]
+        """() => {
+            const rect = (element) => {
+                const box = element.getBoundingClientRect();
+                return {
+                    left: box.left, right: box.right, top: box.top, bottom: box.bottom,
+                    width: box.width, height: box.height,
+                };
+            };
+            const cell = document.querySelector(
+                '#cohorts tbody tr:first-child td[headers="col-details"]'
+            );
+            const details = cell.querySelector("details");
+            const summary = cell.querySelector("summary");
+            const dl = cell.querySelector("dl");
+            return {
+                row: rect(cell.parentElement),
+                table: rect(document.querySelector("#cohorts")),
+                cell: rect(cell),
+                summary: rect(summary),
+                dl: dl ? rect(dl) : null,
+                summaryText: summary.textContent.trim(),
+                open: details.open,
+                cellScroll: cell.scrollWidth,
+                cellClient: cell.clientWidth,
+                summaryScroll: summary.scrollWidth,
+                summaryClient: summary.clientWidth,
+                documentScroll: document.documentElement.scrollWidth,
+                documentClient: document.documentElement.clientWidth,
+            };
+        }"""
+    )
+
+
+@pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("width", CSS06_WIDTHS)
+def test_css06_details_cell_holds_closed_and_open_content(
+    request: Any, open_page: Any, live_server: str, engine_name: str, scheme: str, width: int
+) -> None:
+    """The Details cell and its native disclosure never leave the table.
+
+    Spec 007 CSS-06: across 901-1023 CSS px, in both pinned engines and both
+    themes, the closed summary and the opened content stay inside the cell and
+    the document does not scroll horizontally. Overflow is never hidden to pass.
+    """
+    engine = request.getfixturevalue("browser" if engine_name == "chromium" else "webkit_browser")
+    page = page_for(engine, open_page, scheme, viewport={"width": width, "height": 900})
+    page.goto(f"{live_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    status = page.evaluate(
+        "async () => { await document.fonts.ready; return document.fonts.status; }"
+    )
+    assert status == "loaded", "the measured widths require the loaded site font"
+
+    closed = details_geometry(page)
+    assert closed["summaryText"] == "Details"
+    assert closed["open"] is False
+    for name in ("summary", "cell"):
+        assert closed[name]["left"] >= closed["row"]["left"] - 0.5, f"{name} leaves the row"
+        assert closed[name]["right"] <= closed["row"]["right"] + 0.5, f"{name} leaves the row"
+    assert closed["summary"]["left"] >= closed["cell"]["left"] - 0.5
+    assert closed["summary"]["right"] <= closed["cell"]["right"] + 0.5
+    assert closed["cellScroll"] <= closed["cellClient"] + 1, "the closed cell clips or overflows"
+    assert closed["summaryScroll"] <= closed["summaryClient"] + 1, "the summary overflows"
+    assert closed["documentScroll"] <= closed["documentClient"] + 1, (
+        "the document scrolls horizontally"
+    )
+
+    page.locator('#cohorts tbody tr:first-child td[headers="col-details"] summary').click()
+    page.wait_for_selector('#cohorts tbody tr:first-child td[headers="col-details"] details[open]')
+    opened = details_geometry(page)
+    assert opened["open"] is True
+    assert opened["cell"]["left"] >= opened["row"]["left"] - 0.5
+    assert opened["cell"]["right"] <= opened["row"]["right"] + 0.5
+    for name in ("summary", "dl"):
+        assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, f"open {name} leaves the cell"
+        assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (
+            f"open {name} leaves the cell"
+        )
+    assert opened["documentScroll"] <= opened["documentClient"] + 1, (
+        "the opened disclosure makes the document scroll horizontally"
+    )
+    assert page.evaluate(
+        """() => {
+            const cell = document.querySelector(
+                '#cohorts tbody tr:first-child td[headers="col-details"]'
+            );
+            return [...cell.querySelectorAll("dt, dd")].every((node) => {
+                const box = node.getBoundingClientRect();
+                const cellBox = cell.getBoundingClientRect();
+                return box.left >= cellBox.left - 0.5 && box.right <= cellBox.right + 0.5;
+            });
+        }"""
+    ), "visible opened content escapes its cell"
+    print(
+        "CSS-06 EVIDENCE "
+        f"engine={engine_name} scheme={scheme} width={width} "
+        f"cell=({closed['cell']['width']:.1f}x{closed['cell']['height']:.1f}) "
+        f"summary={closed['summary']['width']:.1f} "
+        f"overflow=({closed['cellScroll'] - closed['cellClient']},"
+        f"{closed['summaryScroll'] - closed['summaryClient']},"
+        f"{closed['documentScroll'] - closed['documentClient']}) "
+        f"open_cell=({opened['cell']['width']:.1f}x{opened['cell']['height']:.1f})"
+    )
 
 
 def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_server: str) -> None:
@@ -659,7 +837,7 @@ def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_serv
     assert role_of(table) == "table"
     columnheaders = [node for node in table_nodes if role_of(node) == "columnheader"]
     header_names = [name_of(node) for node in columnheaders]
-    assert len(header_names) == 7, header_names
+    assert len(header_names) == 11, header_names
     assert sorted(header_names) == sorted(FIELD_LABELS), (
-        "the clipped heading row must stay exposed as seven column headers"
+        "the clipped heading row must stay exposed as eleven column headers"
     )

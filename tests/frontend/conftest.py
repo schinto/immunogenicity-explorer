@@ -64,9 +64,13 @@ FIELD_LABELS = (
     "Active substance",
     "Indication category",
     "Route",
+    "Trial arm",
+    "Timepoint",
+    "Assessment through (days)",
     "Patients analyzed",
     "ADA+ patients",
     "ADA rate (%)",
+    "Details",
 )
 
 #: Successful HTML states that the browser matrix assigns to every profile.
@@ -895,7 +899,7 @@ def assert_cells_inside_row_without_overlap(
     geometry: list[dict[str, Any]], label: str = "row"
 ) -> None:
     """Assert the seven cells of one row stay inside it and no two cells overlap."""
-    assert len(geometry) == 7, f"{label}: expected seven cells, found {len(geometry)}"
+    assert len(geometry) == 11, f"{label}: expected eleven cells, found {len(geometry)}"
     for index, cell in enumerate(geometry):
         assert cell["left"] >= cell["rowLeft"] - 0.5, f"{label}: cell {index + 1} leaves its row"
         assert cell["right"] <= cell["rowRight"] + 0.5, f"{label}: cell {index + 1} leaves its row"
@@ -1018,6 +1022,7 @@ TEXT_PROBES = (
     "#primary-navigation a",
     "#filters label",
     "#filters input",
+    "#filters select",
     "#filters button",
     "#total",
     "#context-notice",
@@ -1030,9 +1035,9 @@ TEXT_PROBES = (
     "#cohorts th",
     "#cohorts td:nth-child(1)",
     "#cohorts td:nth-child(2)",
-    "#cohorts td:nth-child(3)",
-    "#cohorts td:nth-child(5)",
-    "#cohorts td:nth-child(7)",
+    '#cohorts td[headers="col-indication-category"]',
+    '#cohorts td[headers="col-patients-analyzed"]',
+    '#cohorts td[headers="col-ada-rate"]',
 )
 
 
@@ -1196,8 +1201,8 @@ def accessible_names(page: Any) -> dict[str, Any]:
     names: dict[str, Any] = {
         "navigation": aria_node(page, '#primary-navigation a[href="/cohorts"]'),
         "inn": aria_node(page, '#filters input[name="inn"]'),
-        "indication": aria_node(page, '#filters input[name="indication"]'),
-        "route": aria_node(page, '#filters input[name="route"]'),
+        "indication": aria_node(page, '#filters select[name="indication"]'),
+        "route": aria_node(page, '#filters select[name="route"]'),
         "submit": aria_node(page, "#filters button"),
         "doi": aria_node(page, ".doi-link"),
         "reset": aria_node(page, "#reset-filters"),
