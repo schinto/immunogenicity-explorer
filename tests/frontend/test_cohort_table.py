@@ -11,18 +11,19 @@ and the resource inventory belong to the spec 003 slice 4 verification suite.
 
 from __future__ import annotations
 
+import json
 import re
 import warnings
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from conftest import page_for
+from conftest import engine_fixture, focus_and_wait_in_viewport, page_for, phone_page_for
 
 pytestmark = pytest.mark.browser
 
-#: Intermediate desktop widths of the CSS-06 Details-cell containment check.
-CSS06_WIDTHS = (901, 960, 1023)
+#: Every integer desktop width of the CSS-06 Details-cell containment check.
+CSS06_WIDTHS = tuple(range(901, 1024))
 
 #: A filter that matches no cohort at all: empty page 1.
 EMPTY_PAGE_ONE = "/cohorts?inn=doesnotexist"
@@ -1027,6 +1028,7 @@ def details_geometry(page: Any, row_selector: str) -> dict[str, Any]:
                 summaryClient: summary.clientWidth,
                 documentScroll: document.documentElement.scrollWidth,
                 documentClient: document.documentElement.clientWidth,
+                innerWidth: window.innerWidth,
                 blocks: [...cell.querySelectorAll("dt, dd")].map((node) => {
                     const box = node.getBoundingClientRect();
                     return {
@@ -1076,70 +1078,151 @@ def assert_details_contained(instance: dict[str, Any], label: str) -> None:
     )
 
 
+def css06_measurement(geometry: dict[str, Any], width: int, state: str) -> dict[str, Any]:
+    """Return the observed and expected dimensions and overflow of one sample.
+
+    The containment expectation is expressed in CSS px: the cell's border box
+    lies inside its row's, the row lies inside the document's client width, and
+    no probed region may overflow by more than the suite's 1 px tolerance.
+    """
+    overflow = {
+        "cell": geometry["cellScroll"] - geometry["cellClient"],
+        "row": geometry["rowScroll"] - geometry["rowClient"],
+        "table": geometry["tableScroll"] - geometry["tableClient"],
+        "summary": geometry["summaryScroll"] - geometry["summaryClient"],
+        "dl": (geometry["dlScroll"] - geometry["dlClient"]) if geometry["dl"] else 0,
+        "document": geometry["documentScroll"] - geometry["documentClient"],
+    }
+    observed = {
+        "viewport": geometry["innerWidth"],
+        "documentClient": geometry["documentClient"],
+        "row": [round(geometry["row"]["left"], 1), round(geometry["row"]["right"], 1)],
+        "cell": [round(geometry["cell"]["left"], 1), round(geometry["cell"]["right"], 1)],
+        "table": [round(geometry["table"]["left"], 1), round(geometry["table"]["right"], 1)],
+        "summary": [
+            round(geometry["summary"]["left"], 1),
+            round(geometry["summary"]["right"], 1),
+        ],
+        "dl": (
+            [round(geometry["dl"]["left"], 1), round(geometry["dl"]["right"], 1)]
+            if geometry["dl"]
+            else None
+        ),
+        "overflowPx": overflow,
+    }
+    expected = {
+        "viewport": width,
+        "cellInsideRow": [round(geometry["row"]["left"], 1), round(geometry["row"]["right"], 1)],
+        "rowInsideDocument": [0, geometry["documentClient"]],
+        "maxOverflowPx": 1,
+        "state": state,
+    }
+    return {"expected": expected, "observed": observed}
+
+
+def report_css06(
+    engine_name: str,
+    browser_version: str,
+    scheme: str,
+    width: int,
+    row_label: str,
+    measurement: dict[str, Any],
+) -> None:
+    """Record one CSS-06 sample with width, row, engine/version, theme and dimensions."""
+    sample = {
+        "width": width,
+        "engine": engine_name,
+        "browserVersion": browser_version,
+        "scheme": scheme,
+        "row": row_label,
+        **measurement,
+    }
+    warnings.warn("CSS06 " + json.dumps(sample, sort_keys=True), stacklevel=2)
+
+
 @pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("width", CSS06_WIDTHS)
 def test_css06_details_cell_holds_closed_and_open_content(
     request: Any,
     open_page: Any,
     witness_server: str,
     engine_name: str,
     scheme: str,
-    width: int,
 ) -> None:
     """The Details cell and its native disclosure never leave the table.
 
     Spec 007 CSS-06 on the reproducible long-dosing witness (CT0443, 1,757
-    characters): across 901-1023 CSS px, in both pinned engines and both
-    themes, the closed summary and the opened content stay inside the cell and
-    no cell, row, table or document scrolls horizontally. Overflow is never
-    hidden to pass.
+    characters): at every integer CSS px from 901 to 1023 inclusive, in both
+    pinned engines and both themes, the closed summary and the opened content
+    stay inside the cell and no cell, row, table, `dl`, visible `dt`/`dd` block
+    or document scrolls horizontally. Overflow is never hidden to pass, and
+    every sample records the width, row, engine/version, theme and observed and
+    expected dimensions with the measured overflow.
     """
     engine = request.getfixturevalue("browser" if engine_name == "chromium" else "webkit_browser")
-    page = page_for(engine, open_page, scheme, viewport={"width": width, "height": 900})
+    browser_version = engine.version
+    page = page_for(engine, open_page, scheme, viewport={"width": 901, "height": 900})
     page.goto(f"{witness_server}/cohorts")
     page.wait_for_selector("#cohorts tbody tr")
     wait_for_loaded_fonts(page)
 
     row_selector = witness_row_selector(page, "CT0443", "120")
-    closed = details_geometry(page, row_selector)
-    assert closed["summaryText"] == "Details"
-    assert closed["open"] is False
-    assert_details_contained(closed, f"css06/{engine_name}/{scheme}/{width}/closed")
+    row_label = "CT0443/120"
+    for width in CSS06_WIDTHS:
+        page.set_viewport_size({"width": width, "height": 900})
+        page.wait_for_function("(width) => window.innerWidth === width", arg=width, timeout=5000)
+        label = f"css06/{engine_name}/{scheme}/{width}"
+        summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
 
-    page.locator(f'{row_selector} td[headers="col-details"] summary').click()
-    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
-    opened = details_geometry(page, row_selector)
-    assert opened["open"] is True
-    assert opened["cell"]["left"] >= opened["row"]["left"] - 0.5
-    assert opened["cell"]["right"] <= opened["row"]["right"] + 0.5
-    for name in ("summary", "dl"):
-        assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, (
-            f"css06/{engine_name}/{scheme}/{width}: open {name} leaves the cell"
+        closed = details_geometry(page, row_selector)
+        assert closed["summaryText"] == "Details"
+        assert closed["open"] is False
+        closed_measurement = css06_measurement(closed, width, "closed")
+        report_css06(engine_name, browser_version, scheme, width, row_label, closed_measurement)
+        assert closed_measurement["observed"]["viewport"] == width, (
+            f"{label}: the closed sample renders {closed_measurement['observed']['viewport']} px"
         )
-        assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (
-            f"css06/{engine_name}/{scheme}/{width}: open {name} leaves the cell"
-        )
-    assert opened["dlScroll"] <= opened["dlClient"] + 1, (
-        f"css06/{engine_name}/{scheme}/{width}: the open dl clips or overflows"
-    )
-    assert_details_contained(opened, f"css06/{engine_name}/{scheme}/{width}/open")
-    for block in opened["blocks"]:
-        assert block["left"] >= opened["cell"]["left"] - 0.5, block
-        assert block["right"] <= opened["cell"]["right"] + 0.5, block
-        assert block["top"] >= opened["cell"]["top"] - 0.5, block
-        assert block["bottom"] <= opened["cell"]["bottom"] + 0.5, block
-        assert block["scrollWidth"] <= block["clientWidth"] + 1, block
+        assert_details_contained(closed, f"{label}/closed")
 
-    # The native disclosure toggles closed again without losing the row.
-    page.locator(f'{row_selector} td[headers="col-details"] summary').click()
-    page.wait_for_function(
-        """(selector) => !document.querySelector(selector + ' details').open""",
-        arg=row_selector,
-    )
-    again = details_geometry(page, row_selector)
-    assert again["open"] is False
-    assert page.locator("#cohorts tbody tr").count() == 50, "the disclosure added a row"
+        summary.click()
+        page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+        opened = details_geometry(page, row_selector)
+        assert opened["open"] is True
+        assert opened["cell"]["left"] >= opened["row"]["left"] - 0.5
+        assert opened["cell"]["right"] <= opened["row"]["right"] + 0.5
+        for name in ("summary", "dl"):
+            assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, (
+                f"{label}: open {name} leaves the cell"
+            )
+            assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (
+                f"{label}: open {name} leaves the cell"
+            )
+        assert opened["dlScroll"] <= opened["dlClient"] + 1, (
+            f"{label}: the open dl clips or overflows"
+        )
+        assert_details_contained(opened, f"{label}/open")
+        for block in opened["blocks"]:
+            assert block["left"] >= opened["cell"]["left"] - 0.5, block
+            assert block["right"] <= opened["cell"]["right"] + 0.5, block
+            assert block["top"] >= opened["cell"]["top"] - 0.5, block
+            assert block["bottom"] <= opened["cell"]["bottom"] + 0.5, block
+            assert block["scrollWidth"] <= block["clientWidth"] + 1, block
+        opened_measurement = css06_measurement(opened, width, "open")
+        report_css06(engine_name, browser_version, scheme, width, row_label, opened_measurement)
+        for region, overflow in opened_measurement["observed"]["overflowPx"].items():
+            assert overflow <= opened_measurement["expected"]["maxOverflowPx"], (
+                f"{label}: {region} overflows by {overflow} px"
+            )
+
+        # The native disclosure toggles closed again without losing the row.
+        summary.click()
+        page.wait_for_function(
+            """(selector) => !document.querySelector(selector + ' details').open""",
+            arg=row_selector,
+        )
+        again = details_geometry(page, row_selector)
+        assert again["open"] is False, label
+        assert page.locator("#cohorts tbody tr").count() == 50, "the disclosure added a row"
 
 
 @pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
@@ -1355,13 +1438,25 @@ def test_ac4_desktop_disclosure_works_without_script_mouse_keyboard_and_touch(
     details = page.locator(f'{row_selector} td[headers="col-details"] details')
 
     summary.click()
+    page.wait_for_function(
+        "(selector) => document.querySelector(selector + ' details').open",
+        arg=row_selector,
+    )
     assert details.evaluate("(node) => node.open") is True
     assert page.locator("#cohorts tbody tr").count() == rows_before
     summary.click()
+    page.wait_for_function(
+        "(selector) => !document.querySelector(selector + ' details').open",
+        arg=row_selector,
+    )
     assert details.evaluate("(node) => node.open") is False
 
-    summary.focus()
+    focus_and_wait_in_viewport(page, summary)
     page.keyboard.press("Enter")
+    page.wait_for_function(
+        "(selector) => document.querySelector(selector + ' details').open",
+        arg=row_selector,
+    )
     assert details.evaluate("(node) => node.open") is True
     focused = page.evaluate(
         """() => {
@@ -1427,6 +1522,87 @@ def test_ac4_coarse_pointer_desktop_controls_reach_44_pixels_and_activate_at_edg
     )
     link.tap(position={"x": 3, "y": 3})
     assert page.evaluate("() => window.__witnessLinkClick") == "/therapeutics/adalimumab"
+
+
+@pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_ac4_phone_native_details_work_without_script(
+    request: Any,
+    playwright_session: Any,
+    open_page: Any,
+    witness_server: str,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """The native phone disclosure works with JavaScript explicitly disabled.
+
+    At 390 CSS px in the `Pixel 7` Chromium and `iPhone 13` WebKit profiles,
+    both themes: the summary is a 44 x 44 target, a tap 3 px inside its corner
+    opens it, the expanded definition list stays inside the row without any
+    horizontal overflow, a second edge tap closes it without adding a row, and
+    keyboard focus is timed and kept while Space opens and closes it.
+    """
+    engine = engine_fixture(request, engine_name)
+    page = phone_page_for(
+        engine,
+        playwright_session,
+        open_page,
+        engine_name,
+        scheme,
+        java_script_enabled=False,
+    )
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    wait_for_loaded_fonts(page)
+    assert page.evaluate("() => document.scripts.length") == 0, "the page must need no script"
+    rows_before = page.locator("#cohorts tbody tr").count()
+    assert rows_before == 50
+
+    row_selector = witness_row_selector(page, "CT0443", "120")
+    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
+    details = page.locator(f'{row_selector} td[headers="col-details"] details')
+    label = f"phone-nojs/{engine_name}/{scheme}"
+
+    box = summary.bounding_box()
+    assert box is not None, f"{label}: the summary has no box"
+    assert box["width"] >= 44, (label, box)
+    assert box["height"] >= 44, (label, box)
+
+    # Edge activation: a tap 3 px inside the top-left corner opens the disclosure.
+    summary.tap(position={"x": 3, "y": 3})
+    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+    opened = details_geometry(page, row_selector)
+    assert opened["open"] is True
+    assert opened["dl"] is not None, f"{label}: the open cell has no definition list"
+    for name in ("summary", "dl"):
+        assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, (label, name)
+        assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (label, name)
+    assert opened["dlScroll"] <= opened["dlClient"] + 1, f"{label}: the open dl clips"
+    assert_details_contained(opened, f"{label}/open")
+    assert page.locator("#cohorts tbody tr").count() == rows_before
+
+    # A second edge tap closes it again without touching the row set.
+    summary.tap(position={"x": 3, "y": 3})
+    page.wait_for_selector(
+        f'{row_selector} td[headers="col-details"] details[open]', state="detached"
+    )
+    assert details.evaluate("(node) => node.open") is False
+    assert page.locator("#cohorts tbody tr").count() == rows_before
+
+    # Timed focus: the helper waits until this element holds focus and is in view.
+    focus_and_wait_in_viewport(page, summary)
+    assert summary.evaluate("(node) => document.activeElement === node") is True
+    page.keyboard.press("Space")
+    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+    assert summary.evaluate("(node) => document.activeElement === node") is True, (
+        f"{label}: opening the disclosure lost keyboard focus"
+    )
+    page.keyboard.press("Space")
+    page.wait_for_selector(
+        f'{row_selector} td[headers="col-details"] details[open]', state="detached"
+    )
+    assert details.evaluate("(node) => node.open") is False
+    assert page.locator("#cohorts tbody tr").count() == rows_before
 
 
 def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_server: str) -> None:
