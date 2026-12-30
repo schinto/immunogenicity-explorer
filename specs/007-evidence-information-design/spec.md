@@ -2,10 +2,10 @@
 
 | Field | Value |
 |---|---|
-| Status | **Draft** |
+| Status | **Frozen** |
 | Revision | 1 |
 | Risk | High: protected frontend contracts, interpretation, asset budget |
-| Frozen on | – |
+| Frozen on | 2026-12-30 |
 | Baseline | `d674f9889a004edb67f7e95320c112ad22d77bfd` |
 
 ## Goal
