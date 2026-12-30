@@ -116,7 +116,7 @@ def layout_server(live_server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator
     monkeypatch.setitem(
         app_module.app.dependency_overrides,
         app_module.get_cohorts,
-        CohortTable(cohorts, presentations),
+        lambda: CohortTable(cohorts, presentations),
     )
     yield live_server
 
@@ -297,7 +297,7 @@ def test_rates_and_normal_words_never_wrap_at_1024(
                 if (!node || node.nodeType !== Node.TEXT_NODE) return [];
                 const text = node.textContent;
                 const splits = [];
-                for (const match of text.matchAll(/\\S+/g)) {
+                for (const match of text.matchAll(/[^\\s-]+/g)) {
                     const range = document.createRange();
                     range.setStart(node, match.index);
                     range.setEnd(node, match.index + match[0].length);

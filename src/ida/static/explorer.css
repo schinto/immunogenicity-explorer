@@ -36,7 +36,7 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
 #empty-recovery{margin:0 0 20px}
 #cohorts { width: 100%; border: 1px solid var(--divider); border-collapse: collapse; table-layout: fixed; background: var(--surface); font-size: 14px; }
 #cohorts th { padding: 10px 5px; background: var(--surface-secondary); color: var(--text-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.01em; text-align: left; vertical-align: bottom; }
-#cohorts tr { display: grid; grid-template-columns: 54px minmax(0, 8.7fr) minmax(0, 12.1fr) 97px minmax(0, 16.4fr) minmax(0, 13.8fr) 72px 57px 54px 54px 63px; }
+#cohorts tr { display: grid; grid-template-columns: 53px minmax(0, 8.7fr) minmax(0, 12.1fr) 96px minmax(0, 16.4fr) minmax(0, 13.8fr) 68px 53px 50px 50px 64px; }
 #cohorts td { padding: 8px 5px; border-top: 1px solid var(--divider); color: var(--text); vertical-align: top; overflow-wrap: anywhere; line-height: 1.25; }
 #cohorts tbody tr:nth-child(even){background:var(--surface-secondary)}
 #cohorts td[headers="col-indication-category"], #cohorts td[headers="col-route"] { color: var(--quantity); }
@@ -50,6 +50,8 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
 #cohorts td:has(details[open]){grid-column:1 / -1;background:var(--surface-secondary)}
 #cohorts td[headers="col-details"] dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; margin: 0.5rem 0 0; }
 @media (min-width: 901px) {
+  #cohorts th, #cohorts td[headers] { padding-inline: 3px; }
+  #cohorts th:nth-child(n+7):nth-child(-n+10) { font-size: 0.72rem; letter-spacing: 0; text-align: center; }
   #cohorts td:has(details[open]) dl { grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); gap: 0.4rem 1rem; }
 }
 #cohorts td[headers="col-details"] dt { font-weight: 650; }
