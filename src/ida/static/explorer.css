@@ -1,51 +1,49 @@
-@font-face { font-family: "LedgerSans"; src: url("/assets/source-sans-3.woff2") format("woff2"); font-style: normal; font-weight: 200 900; font-display: swap; }
-@font-face { font-family: "LedgerSans"; src: url("/assets/source-sans-3-italic.woff2") format("woff2"); font-style: italic; font-weight: 200 900; font-display: swap; }
-@font-face { font-family: "JetBrains Mono"; src: url("/assets/jetbrains-mono-regular.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
+@font-face{font-family: "LedgerSans";src:url("/assets/source-sans-3.woff2") format("woff2");font-style:normal;font-weight:200 900;font-display:swap}
+@font-face{font-family: "LedgerSans";src:url("/assets/source-sans-3-italic.woff2") format("woff2");font-style:italic;font-weight:200 900;font-display:swap}
+@font-face{font-family:"JetBrains Mono";src:url("/assets/jetbrains-mono-regular.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap}
 :root { color-scheme: light; --canvas: #edf2f6; --surface: #ffffff; --surface-secondary: #f1f6fa; --text: #17283a; --text-secondary: #455e71; --text-placeholder: #556e82; --divider: #cbd7e1; --outline: #6f889e; --shell: #ffffff; --shell-text: #163046; --shell-divider: #b5c6d2; --shell-indicator: #006b65; --accent: #155b92; --on-accent: #ffffff; --rate: #08675f; --rate-mark: #168075; --quantity: #246b9c; --status-muted: #6f869d; --track: #e1ebf2; --error: #793922; --error-surface: #fbefe9; --font-body: "LedgerSans", system-ui, -apple-system, "Segoe UI", sans-serif; --font-figures: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace; }
 @media (prefers-color-scheme: dark) {
   :root { color-scheme: dark; --canvas: #101d29; --surface: #172839; --surface-secondary: #1d3143; --text: #edf5fc; --text-secondary: #b4c8d8; --text-placeholder: #a4bacd; --divider: #394e60; --outline: #728ba2; --shell: #192b39; --shell-text: #e6f0f5; --shell-divider: #587284; --shell-indicator: #75d6c6; --accent: #99ccf8; --on-accent: #122638; --rate: #8be0ce; --rate-mark: #69c6b4; --quantity: #80b8e0; --status-muted: #94a5b5; --track: #2d4357; --error: #ffc0a3; --error-surface: #362924; }
 }
-body { margin: 0; background: var(--canvas); color: var(--text); font-family: var(--font-body); font-size: 15px; line-height: 1.5; font-synthesis: none; font-variant-numeric: tabular-nums; }
+body{margin:0;background: var(--canvas);color: var(--text);font-family:var(--font-body);font-size:15px;line-height:1.5;font-synthesis:none;font-variant-numeric:tabular-nums}
 *, *::before, *::after{box-sizing:border-box}
-.skip-link { position: absolute; top: -96px; left: 8px; z-index: 10; display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border: 1px solid var(--outline); border-radius: 4px; background: var(--surface); color: var(--accent); text-decoration: none; }
-.skip-link:focus { top: 8px; }
+.skip-link{position: absolute;top:-96px;left:8px;z-index:10;display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border:1px solid var(--outline);border-radius:4px;background:var(--surface);color:var(--accent);text-decoration:none}
+.skip-link:focus{top:8px}
 .skip-link:focus-visible { outline: 2px solid var(--shell-indicator); outline-offset: 3px; }
 #site-header { background: var(--shell); color: var(--shell-text); border-bottom: 1px solid var(--shell-divider); }
-.shell-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 4px 32px; max-width: 1280px; min-height: 60px; margin: 0 auto; padding: 0 32px; }
+.shell-inner{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:4px 32px;max-width:1280px;min-height:60px;margin:0 auto;padding:0 32px}
 #site-name{margin:0;font-size:20px;font-weight:750;letter-spacing:0.01em}
 #primary-navigation{display:flex;flex-wrap:wrap;gap:10px 20px}
 #primary-navigation a{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border-radius:4px;color:var(--shell-text);text-decoration:none}
-#primary-navigation a[aria-current="page"] { color: var(--shell-indicator); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+#primary-navigation a[aria-current="page"]{color:var(--shell-indicator);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:0.2em}
 #site-header :focus-visible{outline:2px solid var(--shell-indicator);outline-offset:3px}
 main{max-width:1280px;margin:0 auto;padding:24px 32px}
 h1{margin:0 0 16px;font-size:26px;line-height:1.2;font-weight:600}
 a{color:var(--accent)}
 a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #filters select:focus-visible, #cohorts summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-#filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px; margin: 0 0 20px; padding: 20px 24px; border: 1px solid var(--divider); border-radius: 4px; background: var(--surface); }
-.filter-field { display: flex; flex: 1 1 220px; flex-direction: column; gap: 4px; min-width: 0; }
+#filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 16px;margin:0 0 20px;padding: 20px 24px;border: 1px solid var(--divider);border-radius: 4px;background: var(--surface)}
+.filter-field{display: flex;flex:1 1 220px;flex-direction: column;gap:4px;min-width:0}
 #filters label { display: block; color: var(--text-secondary); font-size: 13px; }
 #filters input { display: block; width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--outline); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; }
 #filters select{display:block;width:100%;min-height:44px;padding:8px 10px;border:1px solid var(--outline);border-radius:4px;background:var(--surface);color:var(--text);font:inherit}
 #filters input::placeholder { color: var(--text-placeholder); font-style: italic; }
-#filters button { min-height: 44px; padding: 0 16px; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; cursor: pointer; }
+#filters button{min-height:44px;padding:0 16px;border:1px solid var(--accent);border-radius:4px;background:var(--accent);color:var(--on-accent);font:inherit;font-weight:600;cursor:pointer}
 #total, #empty, #unavailable{margin:0 0 12px;color:var(--text-secondary)}
-#unavailable{padding:12px 16px;border:1px solid var(--divider);border-radius:4px;background:var(--error-surface);color:var(--error)}
-#pagination{display:flex;gap:12px;margin-top:20px}
+#unavailable{padding:12px 16px;border:1px solid var(--divider);border-radius:4px;background:var(--error-surface);color:var(--error)}#pagination{display:flex;gap:12px;margin-top:20px}
 #pagination a{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border:1px solid var(--outline);border-radius:4px;background:var(--surface);color:var(--accent);text-decoration:none}
 #reset-filters { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border: 1px solid var(--outline); border-radius: 4px; background: var(--surface); color: var(--accent); text-decoration: none; }
 #empty-recovery{margin:0 0 20px}
 #cohorts { width: 100%; border: 1px solid var(--divider); border-collapse: collapse; table-layout: fixed; background: var(--surface); font-size: 14px; }
 #cohorts th { padding: 10px 5px; background: var(--surface-secondary); color: var(--text-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.01em; text-align: left; vertical-align: bottom; }
-#cohorts tr { display: grid; grid-template-columns: 6fr 9.8fr 13.1fr 9.8fr 17.3fr 14.8fr 6.5fr 5.9fr 5.5fr 5.3fr 6fr; }
+#cohorts thead tr, #cohorts tbody tr { display: grid; grid-template-columns: 5.7fr 9.4fr 12.1fr 10.3fr 17.6fr 15.1fr 7.7fr 6.1fr 6fr 6.1fr 6.3fr; }
 #cohorts td { padding: 8px 5px; border-top: 1px solid var(--divider); color: var(--text); vertical-align: top; overflow-wrap: anywhere; line-height: 1.25; }
 #cohorts tbody tr:nth-child(even){background:var(--surface-secondary)}
 #cohorts td[headers="col-indication-category"], #cohorts td[headers="col-route"] { color: var(--quantity); }
 #cohorts td[headers="col-assessment-through"], #cohorts td[headers="col-patients-analyzed"], #cohorts td[headers="col-ada-positive"] { color: var(--quantity); font-family: var(--font-figures); text-align: right; }
-#cohorts td[headers="col-ada-rate"] { color: var(--rate); font-family: var(--font-figures); text-align: right; padding-right: 7px; }
+#cohorts td[headers="col-ada-rate"] { color: var(--rate); font-family: var(--font-figures); text-align: right; padding-right: 7px; white-space: nowrap; }
 #cohorts th#col-assessment-through, #cohorts th#col-patients-analyzed, #cohorts th#col-ada-positive, #cohorts th#col-ada-rate{text-align:right}
-#cohorts th#col-ada-rate{white-space:nowrap}
-#cohorts td[headers="col-route"] { padding-right: 7px; }
+#cohorts td[headers="col-route"] { padding-right: 8px; }
 #cohorts td[headers="col-trial-arm"] { padding-left: 7px; }
 #cohorts td[headers="col-details"] { padding-left: 7px; }
 #cohorts td[headers="col-details"] summary { width: fit-content; max-width: 100%; padding: 0; font-size: 0.84rem; white-space: nowrap; cursor: pointer; }
@@ -54,14 +52,15 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
 @media (min-width: 901px) {
   #cohorts td:has(details[open]) dl { grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); gap: 0.4rem 1rem; }
 }
+@media (min-width:901px){#cohorts{width:calc(100% + 24px);margin-inline:-12px}}
+@media (min-width:1024px){#cohorts th,#cohorts td{overflow-wrap:normal}#cohorts td[headers="col-active-substance"]{overflow-wrap:anywhere}}
 #cohorts td[headers="col-details"] dt { font-weight: 650; }
 #cohorts td[headers="col-details"] dd { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
 #context-notice { margin: 0 0 20px; padding: 12px 16px; border: 1px solid var(--divider); border-radius: 4px; background: var(--surface); color: var(--text-secondary); font-size: 13px; }
 #footer { margin-top: 24px; border-top: 1px solid var(--divider); background: var(--surface-secondary); color: var(--text-secondary); font-size: 13px; }
 #footer p{max-width:1280px;margin:0 auto;padding:16px 32px}
 .doi-link{display:inline-flex;align-items:center;min-height:44px}
-.new-tab-icon{width:0.75em;height:0.75em;margin-left:0.25em;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-.methods-new-tab{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0, 0, 0, 0);white-space:nowrap;border:0;font-size:0;line-height:0}
+.new-tab-icon{width:0.75em;height:0.75em;margin-left:0.25em;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.methods-new-tab{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0, 0, 0, 0);white-space:nowrap;border:0;font-size:0;line-height:0}
 @media (min-width: 380px) and (max-width: 600px) {
   #primary-navigation{flex-wrap:nowrap}
 }
@@ -99,13 +98,14 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
   #cohorts td:nth-child(9)::before { content: "ADA+ patients" / ""; }
   #cohorts td:nth-child(10)::before { content: "ADA rate (%)" / ""; }
   #cohorts td:nth-child(11)::before { content: "Details" / ""; }
-  #cohorts td:nth-child(11) summary { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
+  #cohorts td:nth-child(11) summary { min-width: 44px; min-height: 44px; }
   #cohorts .inn-evidence-link { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
   #cohorts td[headers="col-trial-arm"] { padding-left: 0; }
   #cohorts td[headers="col-details"] dl { grid-template-columns: minmax(0, 1fr); }
 }
 @media (min-width: 901px) and (pointer: coarse) {
-  #cohorts .inn-evidence-link, #cohorts td[headers="col-details"] summary { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
+  #cohorts .inn-evidence-link { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
+  #cohorts td[headers="col-details"] summary { min-width: 44px; min-height: 44px; }
 }
 .inn-evidence-link{color:var(--accent);text-decoration:underline}
 #directory-search, #therapeutic-search, #therapeutic-filters{display:grid;gap:12px;margin:0 0 20px;padding:16px;background:var(--surface);border:1px solid var(--divider);border-radius:8px}
