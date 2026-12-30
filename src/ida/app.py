@@ -177,11 +177,14 @@ def _format_rate(value: float | None) -> str:
 
 
 def _format_context(value: str | None) -> str:
-    """Render a presentation-context value; absence is explicit, never a zero."""
-    if value is None:
+    """Render a presentation-context value; absence is explicit, never a zero.
+
+    Nonblank text is kept exactly as read, including its leading or trailing
+    whitespace; only absent or whitespace-only input becomes `Missing`.
+    """
+    if value is None or not value.strip():
         return "Missing"
-    text = value.strip()
-    return text or "Missing"
+    return value
 
 
 templates.env.filters["dash"] = _or_dash

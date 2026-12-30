@@ -30,19 +30,6 @@
 {% if not page.items %}<p id="empty">No results</p><p id="empty-recovery"><a id="reset-filters" class="reset-link" href="/cohorts">Reset filters</a></p>{% endif %}
 <p>Order: active substance, trial, arm, then assessment horizon in days (missing or non-numeric last within the arm); ties keep source order. Downloads and the API keep their original order, so do not match rows by page position.</p>
 <table id="cohorts">
-<colgroup>
-<col class="cohort-col-trial-id">
-<col class="cohort-col-active-substance">
-<col class="cohort-col-indication-category">
-<col class="cohort-col-route">
-<col class="cohort-col-trial-arm">
-<col class="cohort-col-timepoint">
-<col class="cohort-col-assessment-through">
-<col class="cohort-col-patients-analyzed">
-<col class="cohort-col-ada-positive">
-<col class="cohort-col-ada-rate">
-<col class="cohort-col-details">
-</colgroup>
 <thead>
 <tr>
 <th id="col-trial-id" scope="col">Trial ID</th>

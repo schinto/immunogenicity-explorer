@@ -237,8 +237,15 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
 
     # The Details cell is found by its header association, never by array
     # position, and its native summary is named independently of the snapshot.
+    # The row identity comes from the controlled fixture, not from emitted DOM.
     from playwright.sync_api import expect as expect_locator
 
+    expected_first_trial = {
+        "default": "CT0000",
+        "filtered": "CT0000",
+        "paginated": "CT0050",
+    }[state]
+    expected_details_name = f"Row details for {expected_first_trial}, record 1"
     details = page.evaluate(
         """() => {
             const row = document.querySelector('#cohorts tbody tr:first-child');
@@ -256,23 +263,28 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
                         detailsId: details ? details.id : null,
                         summaries: cell.querySelectorAll('summary').length,
                         summaryText: summary ? summary.textContent.trim() : null,
+                        summaryVisible: summary
+                            ? summary.getBoundingClientRect().width > 0
+                                && summary.getBoundingClientRect().height > 0
+                            : false,
                     };
                 });
         }"""
     )
     assert len(details) == 1, f"{engine} Details cells: {details}"
     details_cell = details[0]
+    assert details_cell["trial"] == expected_first_trial, details_cell
     assert details_cell["summaries"] == 1, details_cell
     assert details_cell["summaryText"] == "Details", details_cell
-    ordinal_match = re.fullmatch(r"cohort-row-(\d+)", details_cell["detailsId"])
-    assert ordinal_match is not None, details_cell
-    ordinal = int(ordinal_match.group(1))
+    assert details_cell["summaryVisible"] is True, details_cell
+    assert details_cell["detailsId"] == (
+        f"cohort-row-{expected_details_name.rsplit(' ', 1)[-1]}"
+    ), details_cell
     summary = page.locator('#cohorts tbody tr:first-child td[headers="col-details"] summary')
     expect_locator(summary).to_have_count(1)
     expect_locator(summary).to_be_visible()
-    expect_locator(summary).to_have_accessible_name(
-        f"Row details for {details_cell['trial']}, record {ordinal}"
-    )
+    expect_locator(summary).to_have_text("Details")
+    expect_locator(summary).to_have_accessible_name(expected_details_name)
 
     # DOM fallback: the explicit `headers` attribute resolves to the field label
     # on every rendered row, not only the first one.

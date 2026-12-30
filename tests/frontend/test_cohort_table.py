@@ -12,12 +12,17 @@ and the resource inventory belong to the spec 003 slice 4 verification suite.
 from __future__ import annotations
 
 import re
+import warnings
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from conftest import page_for
 
 pytestmark = pytest.mark.browser
+
+#: Intermediate desktop widths of the CSS-06 Details-cell containment check.
+CSS06_WIDTHS = (901, 960, 1023)
 
 #: A filter that matches no cohort at all: empty page 1.
 EMPTY_PAGE_ONE = "/cohorts?inn=doesnotexist"
@@ -258,6 +263,19 @@ def table_accessibility(
     return table, descendants(nodes_by_id, table), nodes_by_id
 
 
+def backend_node_id(page: Any, selector: str) -> int:
+    """Return Chromium's backend DOM node id for the first node matching `selector`."""
+    session = page.context.new_cdp_session(page)  # type: ignore[attr-defined]
+    try:
+        root = session.send("DOM.getDocument")["root"]["nodeId"]
+        node = session.send("DOM.querySelector", {"nodeId": root, "selector": selector})
+        assert node["nodeId"], f"no DOM node matches {selector!r}"
+        described = session.send("DOM.describeNode", {"nodeId": node["nodeId"]})
+        return int(described["node"]["backendNodeId"])
+    finally:
+        session.detach()
+
+
 def boxes_overlap(first: dict[str, float], second: dict[str, float]) -> bool:
     """Return whether two rectangles intersect by more than half a CSS px."""
     return (
@@ -431,51 +449,43 @@ def test_ac2_phone_table_keeps_roles_headers_and_no_duplicate_labels(
     body_cells = first_row[0]
     assert values[0] == "CT0000"
 
-    # The Details cell is identified by its header association, not by its
-    # position in the engine list. Chromium exposes the summary's accessible
-    # name, which is expected to be the exact row-specific disclosure name.
-    details_identity = phone_page.evaluate(  # type: ignore[attr-defined]
-        """() => {
-            const cell = document.querySelector(
-                '#cohorts tbody tr:first-child td[headers="col-details"]'
-            );
-            const firstCell = document.querySelector("#cohorts tbody tr:first-child td");
-            const details = cell ? cell.querySelector("details") : null;
-            const summary = cell ? cell.querySelector("summary") : null;
-            return {
-                detailsId: details ? details.id : null,
-                summaries: cell ? cell.querySelectorAll("summary").length : 0,
-                summaryText: summary ? summary.textContent.trim() : null,
-                trial: firstCell ? firstCell.textContent.trim() : null,
-            };
-        }"""
-    )
-    assert details_identity["summaries"] == 1, details_identity
-    assert details_identity["summaryText"] == "Details", details_identity
-    ordinal_match = re.fullmatch(r"cohort-row-(\d+)", details_identity["detailsId"])
-    assert ordinal_match is not None, details_identity
-    expected_name = (
-        f"Row details for {details_identity['trial']}, record {int(ordinal_match.group(1))}"
-    )
-    details_names = [
-        name_of(node)
-        for node in body_cells
-        if name_of(node).startswith(f"Row details for {details_identity['trial']}, record ")
+    # The Details cell is identified independently of its accessible name: the
+    # DOM cell associated with the Details header is mapped to its engine
+    # accessibility node by backend DOM node id, never by CDP array position or
+    # by a name prefix. The expected name comes from the controlled fixture
+    # (first source record of CT0000), not from any emitted DOM attribute.
+    expected_details_name = "Row details for CT0000, record 1"
+    details_selector = '#cohorts tbody tr:first-child td[headers="col-details"]'
+    details_backend = backend_node_id(phone_page, details_selector)
+    details_nodes = [node for node in body_cells if node.get("backendDOMNodeId") == details_backend]
+    assert len(details_nodes) == 1, [
+        (name_of(node), node.get("backendDOMNodeId")) for node in body_cells
     ]
-    assert details_names == [expected_name], details_names
+    details_node = details_nodes[0]
+    assert role_of(details_node) in {"cell", "gridcell"}, role_of(details_node)
+    assert name_of(details_node) == expected_details_name, name_of(details_node)
 
-    # The other ten cells keep the exact value-only multiset and the no-CSS-
-    # label predicate.
-    other_values = values[:10]
-    other_names = [name for name in (name_of(node) for node in body_cells) if name in other_values]
-    assert sorted(other_names) == sorted(other_values), (
-        "each exposed cell name must be its value only, without the repeated CSS label"
-    )
+    # Exactly one visible native summary in that cell carries the exact visible
+    # text `Details` and the exact independently expected accessible name.
+    from playwright.sync_api import expect as expect_locator
+
+    summary = phone_page.locator(f"{details_selector} summary")  # type: ignore[attr-defined]
+    expect_locator(summary).to_have_count(1)
+    expect_locator(summary).to_be_visible()
+    assert summary.inner_text().strip() == "Details"
+    expect_locator(summary).to_have_accessible_name(expected_details_name)
+
+    # Every other exposed cell keeps the exact value-only multiset and the
+    # no-CSS-label predicate; nothing else is exempt.
+    other_cell_names = [name_of(node) for node in body_cells if node is not details_node]
+    assert sorted(other_cell_names) == sorted(values[:10]), other_cell_names
     for label in FIELD_LABELS:
         assert not any(
-            name.startswith(f"{label} ") and name != label
-            for name in (name_of(node) for node in body_cells if name_of(node) != expected_name)
+            name.startswith(f"{label} ") and name != label for name in other_cell_names
         ), f"the label {label!r} leaked into an accessible cell name"
+        assert not (
+            name_of(details_node).startswith(f"{label} ") and name_of(details_node) != label
+        ), f"the label {label!r} leaked into the Details cell name"
 
 
 @pytest.mark.parametrize(
@@ -687,14 +697,303 @@ def test_ac6_missing_values_stay_a_dash_on_the_phone(phone_page: object, live_se
         assert cells.nth(index).inner_text().strip() not in {"0", "0.0", "None", "nan"}
 
 
-#: Intermediate desktop widths of the CSS-06 Details-cell containment check.
-CSS06_WIDTHS = (901, 960, 1023)
+# ---------------------------------------------------------------------------
+# Pinned-data witness (approved r4g measurements) and desktop geometry
+# ---------------------------------------------------------------------------
+
+#: The pinned 1,757-character, six-line dosing witness of the open-row mockup.
+LONG_DOSING_WITNESS = (
+    "Atezo-g-benda: atezolizumab 840 milligrams (mg) intravenously (iv) on days 1 and 15 of "
+    "cycles 2-6, during induction treatment, followed by 840 mg iv on days 1 and 2 of each "
+    "month, starting with month 1, during maintenance treatment. atezo-g-chop: atezolizumab "
+    "1200 mg iv on day 1 cycles 2-6, during induction treatment, followed by 840 mg iv on "
+    "days 1 and 2 of each month, starting with month 1. atezo-r-chop: atezolizumab 1200 mg "
+    "iv on day 1 cycles 2-8, during induction treatment, followed by 1200 mg iv on day 1 of "
+    "cycles 9-25\n"
+    "cyclophosphamide will be administered at a dose of 750 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "doxorubicin will be administered at a dose of 50 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "atezo-g-benda: obinutuzumab will be administered at a dose of 1000 mg iv on days 1, 8, "
+    "and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6, during induction treatment, "
+    "followed by 1000 mg iv on day 1 of every other month, starting with month 1, during "
+    "maintenance treatment. atezo-g-chop: obinutuzumab will be administered at a dose of "
+    "1000 mg iv on days 1, 8, and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6 during "
+    "induction treatment, followed by 1000 mg iv on day 1 of every other month, starting "
+    "with month 1 during maintenance treatment\n"
+    "prednisone will be administered at a dose of 40 mg/m2 orally on days 1-5 of cycle 1-6/8, "
+    "during induction treatment. prednisolone may be given if prednisone is unavailable. "
+    "the 40 mg/m2 dose of prednisone on day 1 will be replaced by oral corticosteroids given "
+    "as premedication on day 1 of cycle 1 (and subsequent cycles)\n"
+    "vincristine will be administered at a dose of 1.4 mg/m2 (maximum 2 mg) iv on day 1 of "
+    "cycle 1-6/8, during induction treatment"
+)
+
+#: The 13 measured indication categories and 6 routes of the pinned dataset.
+MEASURED_INDICATIONS = (
+    "Blood Disorders",
+    "Cancer and neoplasms",
+    "Cardiovascular",
+    "Healthy Volunteer",
+    "Infectious diseases",
+    "Inflammation and autoimmunity",
+    "Metobolic and endocrine disorders",
+    "Musculoskeletal",
+    "Neurological",
+    "Non-inflammatory respiratory diseases",
+    "Non-inflammatory skin diseases",
+    "Renal and urogenital",
+    "Unspecified",
+)
+MEASURED_ROUTES = (
+    "Intramuscular",
+    "Intravenous",
+    "Not Applicable",
+    "Ophthalmic",
+    "Subcutaneous",
+    "Subcutaneous or Intravenous",
+)
+
+#: The five named 1024 px pointer rows of the approved width-check mockup and
+#: the open-row dosing witness, with their 1-based source ordinals.
+WITNESS_ROWS: tuple[dict[str, Any], ...] = (
+    {
+        "row_id": "CT0617_A1_001",
+        "trial_id": "CT0617",
+        "inn": "A-dmDT390-bisFV",
+        "indication": "Cancer and neoplasms",
+        "route": "Intravenous",
+        "analyzed": 30,
+        "positive": 30,
+        "rate": 100.0,
+        "arm": "A-dmdt390-bisfv (ucht1) 2.5 \u2013 11.25 \u03bcg/kg",
+        "timepoint": "Treatment period - day 4",
+        "horizon": "4",
+        "dosing": "2.5 \u2013 11.25 \u03bcg/kg over 15 minutes",
+        "assay": "Not reported",
+        "ordinal": 1,
+    },
+    {
+        "row_id": "CT0003_A1_002",
+        "trial_id": "CT0003",
+        "inn": "Adalimumab",
+        "indication": "Inflammation and autoimmunity",
+        "route": "Subcutaneous",
+        "analyzed": 513,
+        "positive": 52,
+        "rate": 10.1,
+        "arm": "Experimental: adalimumab",
+        "timepoint": "Period r-retreatment-week 0",
+        "horizon": "0",
+        "dosing": "Adalimumab 40 mg eow sc (after an 80 mg initial dose)",
+        "assay": (
+            "For immunogenicity, a subject was considered to be AAA+ if the subject had at "
+            "least 1 AAA+ sample"
+        ),
+        "ordinal": 286,
+    },
+    {
+        "row_id": "CT0003_A1_003",
+        "trial_id": "CT0003",
+        "inn": "Adalimumab",
+        "indication": "Inflammation and autoimmunity",
+        "route": "Subcutaneous",
+        "analyzed": 482,
+        "positive": 11,
+        "rate": 2.3,
+        "arm": "Experimental: adalimumab",
+        "timepoint": "Period r-retreatment-week 16",
+        "horizon": "112",
+        "dosing": "Adalimumab 40 mg eow sc (after an 80 mg initial dose)",
+        "assay": (
+            "For immunogenicity, a subject was considered to be AAA+ if the subject had at "
+            "least 1 AAA+ sample"
+        ),
+        "ordinal": 1541,
+    },
+    {
+        "row_id": "CT0003_A1_001",
+        "trial_id": "CT0003",
+        "inn": "Adalimumab",
+        "indication": "Inflammation and autoimmunity",
+        "route": "Subcutaneous",
+        "analyzed": 590,
+        "positive": 11,
+        "rate": 1.9,
+        "arm": "Experimental: adalimumab",
+        "timepoint": "Period w-withdrawal",
+        "horizon": "2240",
+        "dosing": (
+            "Period w was at maximum a 52-week period of withdrawal from adalimumab "
+            "therapy until relapse (pga >=3)"
+        ),
+        "assay": (
+            "For immunogenicity, a subject was considered to be AAA+ if the subject had at "
+            "least 1 AAA+ sample"
+        ),
+        "ordinal": 3317,
+    },
+    {
+        "row_id": "CT0107_A1_002",
+        "trial_id": "CT0107",
+        "inn": "Adalimumab",
+        "indication": "Inflammation and autoimmunity",
+        "route": "Subcutaneous",
+        "analyzed": 25,
+        "positive": 4,
+        "rate": 24.0,
+        "arm": "Experimental: adalimumab",
+        "timepoint": "Treatment period, week 24",
+        "horizon": "168",
+        "dosing": (
+            "Participants received adalimumab administered subcutaneously every other week, "
+            "with dosage determined by body weight at study entry (20 mg for children "
+            "weighing less than 30 kg, 40 mg for children weighing 30 kg or more)"
+        ),
+        "assay": (
+            "Serum samples with adalimumab concentration below 2 mcg/mL were selected for "
+            "AAA analyses. Samples were considered AAA positive if the measured AAA "
+            "concentration was above 20 ng/mL. A subject was considered to be AAA positive "
+            "if the subject had at least one AAA positive sample observed within 30 days "
+            "following the subjects last adalimumab dose"
+        ),
+        "ordinal": 1965,
+    },
+    {
+        "row_id": "CT0443_A2_003",
+        "trial_id": "CT0443",
+        "inn": "Atezolizumab",
+        "indication": "Cancer and neoplasms",
+        "route": "Intravenous",
+        "analyzed": 2,
+        "positive": 0,
+        "rate": 0.0,
+        "arm": "Experimental: atezo-g-chop (safety run-in phase)",
+        "timepoint": "Treatment period- atezolizumab day 120 follow up",
+        "horizon": "120",
+        "dosing": LONG_DOSING_WITNESS,
+        "assay": None,
+        "ordinal": 2242,
+    },
+)
+
+#: The five named collapsed rows of the 1024 px pointer probe.
+NAMED_1024_ROWS = (
+    ("CT0617", "4"),
+    ("CT0003", "0"),
+    ("CT0003", "112"),
+    ("CT0003", "2240"),
+    ("CT0107", "168"),
+)
 
 
-def details_geometry(page: Any) -> dict[str, Any]:
-    """Return the closed or open geometry of the first row's Details cell."""
+class _WitnessIdentityIndex:
+    """Minimal identity index that links Adalimumab to its evidence route."""
+
+    def href_for_inn(self, inn_name: str | None) -> str | None:
+        if inn_name == "Adalimumab":
+            return "/therapeutics/adalimumab"
+        return None
+
+
+def witness_table() -> Any:
+    """Return the pinned-data witness rows plus the full 13 x 6 option matrix."""
+    from ida.data import CohortPresentation, CohortTable
+    from ida.models import Cohort
+
+    cohorts: list[Cohort] = []
+    presentations: list[CohortPresentation] = []
+    for row in WITNESS_ROWS:
+        cohorts.append(
+            Cohort(
+                row_id=row["row_id"],
+                trial_id=row["trial_id"],
+                inn_name=row["inn"],
+                indication_category=row["indication"],
+                route=row["route"],
+                n_analyzed=row["analyzed"],
+                n_ada_positive=row["positive"],
+                ada_frequency_percent=row["rate"],
+            )
+        )
+        presentations.append(
+            CohortPresentation(
+                trial_arm=row["arm"],
+                timepoint=row["timepoint"],
+                assessment_horizon=row["horizon"],
+                dosing_description=row["dosing"],
+                assay=row["assay"],
+                source_ordinal=row["ordinal"],
+            )
+        )
+    index = 0
+    for indication in MEASURED_INDICATIONS:
+        for route in MEASURED_ROUTES:
+            cohorts.append(
+                Cohort(
+                    row_id=f"ZZ{index:04d}_A1_001",
+                    trial_id=f"ZZ{index:04d}",
+                    inn_name="Zedmab",
+                    indication_category=indication,
+                    route=route,
+                    n_analyzed=10,
+                    n_ada_positive=1,
+                    ada_frequency_percent=10.0,
+                )
+            )
+            presentations.append(
+                CohortPresentation(
+                    trial_arm="Arm z",
+                    timepoint="Day 1",
+                    assessment_horizon="7",
+                    dosing_description="Dose z",
+                    assay="Assay z",
+                    source_ordinal=5000 + index,
+                )
+            )
+            index += 1
+    return CohortTable(cohorts, presentations)
+
+
+@pytest.fixture
+def witness_server(live_server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Serve the pinned-data witness through the real application routes."""
+    from ida import app as app_module
+
+    monkeypatch.setattr(app_module, "_identity_index_or_none", lambda: _WitnessIdentityIndex())
+    monkeypatch.setitem(app_module.app.dependency_overrides, app_module.get_cohorts, witness_table)
+    yield live_server
+
+
+def witness_row_selector(page: Any, trial_id: str, horizon: str) -> str:
+    """Return a selector for the witness row with this trial and horizon."""
+    index = page.evaluate(  # type: ignore[attr-defined]
+        """([trial, horizon]) => [...document.querySelectorAll("#cohorts tbody tr")]
+            .findIndex((row) => {
+                const trialText = row.querySelector('td[headers="col-trial-id"]');
+                const horizonText = row.querySelector('td[headers="col-assessment-through"]');
+                return trialText && horizonText
+                    && trialText.textContent.trim() === trial
+                    && horizonText.textContent.trim() === horizon;
+            }) + 1""",
+        [trial_id, horizon],
+    )
+    assert index > 0, f"no witness row for {trial_id}/{horizon}"
+    return f"#cohorts tbody tr:nth-child({index})"
+
+
+def wait_for_loaded_fonts(page: Any) -> None:
+    """Wait until the local site fonts are loaded before measuring widths."""
+    status = page.evaluate(  # type: ignore[attr-defined]
+        "async () => { await document.fonts.ready; return document.fonts.status; }"
+    )
+    assert status == "loaded", "the measured widths require the loaded site font"
+
+
+def details_geometry(page: Any, row_selector: str) -> dict[str, Any]:
+    """Return the closed or open geometry of one witness row's Details area."""
     return page.evaluate(  # type: ignore[attr-defined]
-        """() => {
+        """(selector) => {
             const rect = (element) => {
                 const box = element.getBoundingClientRect();
                 return {
@@ -702,15 +1001,15 @@ def details_geometry(page: Any) -> dict[str, Any]:
                     width: box.width, height: box.height,
                 };
             };
-            const cell = document.querySelector(
-                '#cohorts tbody tr:first-child td[headers="col-details"]'
-            );
+            const row = document.querySelector(selector);
+            const cell = row.querySelector('td[headers="col-details"]');
             const details = cell.querySelector("details");
             const summary = cell.querySelector("summary");
             const dl = cell.querySelector("dl");
+            const table = document.querySelector("#cohorts");
             return {
-                row: rect(cell.parentElement),
-                table: rect(document.querySelector("#cohorts")),
+                row: rect(row),
+                table: rect(table),
                 cell: rect(cell),
                 summary: rect(summary),
                 dl: dl ? rect(dl) : null,
@@ -718,12 +1017,62 @@ def details_geometry(page: Any) -> dict[str, Any]:
                 open: details.open,
                 cellScroll: cell.scrollWidth,
                 cellClient: cell.clientWidth,
+                rowScroll: row.scrollWidth,
+                rowClient: row.clientWidth,
+                tableScroll: table.scrollWidth,
+                tableClient: table.clientWidth,
+                dlScroll: dl ? dl.scrollWidth : 0,
+                dlClient: dl ? dl.clientWidth : 0,
                 summaryScroll: summary.scrollWidth,
                 summaryClient: summary.clientWidth,
                 documentScroll: document.documentElement.scrollWidth,
                 documentClient: document.documentElement.clientWidth,
+                blocks: [...cell.querySelectorAll("dt, dd")].map((node) => {
+                    const box = node.getBoundingClientRect();
+                    return {
+                        tag: node.tagName.toLowerCase(),
+                        left: box.left, right: box.right, top: box.top, bottom: box.bottom,
+                        width: box.width, height: box.height,
+                        scrollWidth: node.scrollWidth, clientWidth: node.clientWidth,
+                    };
+                }),
             };
-        }"""
+        }""",
+        row_selector,
+    )
+
+
+def assert_details_contained(instance: dict[str, Any], label: str) -> None:
+    """Assert the Details cell and its content stay inside row, table and viewport."""
+    for name in ("cell", "summary"):
+        assert instance[name]["left"] >= instance["row"]["left"] - 0.5, (
+            f"{label}: closed {name} leaves its row"
+        )
+        assert instance[name]["right"] <= instance["row"]["right"] + 0.5, (
+            f"{label}: closed {name} leaves its row"
+        )
+    assert instance["summary"]["left"] >= instance["cell"]["left"] - 0.5, (
+        f"{label}: summary leaves the cell"
+    )
+    assert instance["summary"]["right"] <= instance["cell"]["right"] + 0.5, (
+        f"{label}: summary leaves the cell"
+    )
+    assert instance["cell"]["left"] >= instance["table"]["left"] - 0.5, label
+    assert instance["cell"]["right"] <= instance["table"]["right"] + 0.5, label
+    assert instance["cellScroll"] <= instance["cellClient"] + 1, (
+        f"{label}: the cell clips or overflows horizontally"
+    )
+    assert instance["rowScroll"] <= instance["rowClient"] + 1, (
+        f"{label}: the row clips or overflows horizontally"
+    )
+    assert instance["tableScroll"] <= instance["tableClient"] + 1, (
+        f"{label}: the table clips or overflows horizontally"
+    )
+    assert instance["summaryScroll"] <= instance["summaryClient"] + 1, (
+        f"{label}: the summary clips or overflows horizontally"
+    )
+    assert instance["documentScroll"] <= instance["documentClient"] + 1, (
+        f"{label}: the document scrolls horizontally"
     )
 
 
@@ -731,73 +1080,353 @@ def details_geometry(page: Any) -> dict[str, Any]:
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width", CSS06_WIDTHS)
 def test_css06_details_cell_holds_closed_and_open_content(
-    request: Any, open_page: Any, live_server: str, engine_name: str, scheme: str, width: int
+    request: Any,
+    open_page: Any,
+    witness_server: str,
+    engine_name: str,
+    scheme: str,
+    width: int,
 ) -> None:
     """The Details cell and its native disclosure never leave the table.
 
-    Spec 007 CSS-06: across 901-1023 CSS px, in both pinned engines and both
+    Spec 007 CSS-06 on the reproducible long-dosing witness (CT0443, 1,757
+    characters): across 901-1023 CSS px, in both pinned engines and both
     themes, the closed summary and the opened content stay inside the cell and
-    the document does not scroll horizontally. Overflow is never hidden to pass.
+    no cell, row, table or document scrolls horizontally. Overflow is never
+    hidden to pass.
     """
     engine = request.getfixturevalue("browser" if engine_name == "chromium" else "webkit_browser")
     page = page_for(engine, open_page, scheme, viewport={"width": width, "height": 900})
-    page.goto(f"{live_server}/cohorts")
+    page.goto(f"{witness_server}/cohorts")
     page.wait_for_selector("#cohorts tbody tr")
-    status = page.evaluate(
-        "async () => { await document.fonts.ready; return document.fonts.status; }"
-    )
-    assert status == "loaded", "the measured widths require the loaded site font"
+    wait_for_loaded_fonts(page)
 
-    closed = details_geometry(page)
+    row_selector = witness_row_selector(page, "CT0443", "120")
+    closed = details_geometry(page, row_selector)
     assert closed["summaryText"] == "Details"
     assert closed["open"] is False
-    for name in ("summary", "cell"):
-        assert closed[name]["left"] >= closed["row"]["left"] - 0.5, f"{name} leaves the row"
-        assert closed[name]["right"] <= closed["row"]["right"] + 0.5, f"{name} leaves the row"
-    assert closed["summary"]["left"] >= closed["cell"]["left"] - 0.5
-    assert closed["summary"]["right"] <= closed["cell"]["right"] + 0.5
-    assert closed["cellScroll"] <= closed["cellClient"] + 1, "the closed cell clips or overflows"
-    assert closed["summaryScroll"] <= closed["summaryClient"] + 1, "the summary overflows"
-    assert closed["documentScroll"] <= closed["documentClient"] + 1, (
-        "the document scrolls horizontally"
-    )
+    assert_details_contained(closed, f"css06/{engine_name}/{scheme}/{width}/closed")
 
-    page.locator('#cohorts tbody tr:first-child td[headers="col-details"] summary').click()
-    page.wait_for_selector('#cohorts tbody tr:first-child td[headers="col-details"] details[open]')
-    opened = details_geometry(page)
+    page.locator(f'{row_selector} td[headers="col-details"] summary').click()
+    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+    opened = details_geometry(page, row_selector)
     assert opened["open"] is True
     assert opened["cell"]["left"] >= opened["row"]["left"] - 0.5
     assert opened["cell"]["right"] <= opened["row"]["right"] + 0.5
     for name in ("summary", "dl"):
-        assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, f"open {name} leaves the cell"
-        assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (
-            f"open {name} leaves the cell"
+        assert opened[name]["left"] >= opened["cell"]["left"] - 0.5, (
+            f"css06/{engine_name}/{scheme}/{width}: open {name} leaves the cell"
         )
-    assert opened["documentScroll"] <= opened["documentClient"] + 1, (
-        "the opened disclosure makes the document scroll horizontally"
+        assert opened[name]["right"] <= opened["cell"]["right"] + 0.5, (
+            f"css06/{engine_name}/{scheme}/{width}: open {name} leaves the cell"
+        )
+    assert opened["dlScroll"] <= opened["dlClient"] + 1, (
+        f"css06/{engine_name}/{scheme}/{width}: the open dl clips or overflows"
     )
-    assert page.evaluate(
-        """() => {
-            const cell = document.querySelector(
-                '#cohorts tbody tr:first-child td[headers="col-details"]'
-            );
-            return [...cell.querySelectorAll("dt, dd")].every((node) => {
-                const box = node.getBoundingClientRect();
-                const cellBox = cell.getBoundingClientRect();
-                return box.left >= cellBox.left - 0.5 && box.right <= cellBox.right + 0.5;
+    assert_details_contained(opened, f"css06/{engine_name}/{scheme}/{width}/open")
+    for block in opened["blocks"]:
+        assert block["left"] >= opened["cell"]["left"] - 0.5, block
+        assert block["right"] <= opened["cell"]["right"] + 0.5, block
+        assert block["top"] >= opened["cell"]["top"] - 0.5, block
+        assert block["bottom"] <= opened["cell"]["bottom"] + 0.5, block
+        assert block["scrollWidth"] <= block["clientWidth"] + 1, block
+
+    # The native disclosure toggles closed again without losing the row.
+    page.locator(f'{row_selector} td[headers="col-details"] summary').click()
+    page.wait_for_function(
+        """(selector) => !document.querySelector(selector + ' details').open""",
+        arg=row_selector,
+    )
+    again = details_geometry(page, row_selector)
+    assert again["open"] is False
+    assert page.locator("#cohorts tbody tr").count() == 50, "the disclosure added a row"
+
+
+@pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_ac4_open_details_uses_the_full_row_two_column_layout(
+    request: Any,
+    open_page: Any,
+    witness_server: str,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """An opened desktop disclosure spans the row with a two-column definition list."""
+    engine = request.getfixturevalue("browser" if engine_name == "chromium" else "webkit_browser")
+    page = page_for(engine, open_page, scheme, viewport={"width": 1024, "height": 900})
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    wait_for_loaded_fonts(page)
+
+    row_selector = witness_row_selector(page, "CT0443", "120")
+    page.locator(f'{row_selector} td[headers="col-details"] summary').click()
+    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+    opened = details_geometry(page, row_selector)
+
+    # The open Details cell spans the full table row instead of its 6% column.
+    assert opened["cell"]["width"] >= opened["row"]["width"] * 0.95, opened["cell"]
+    assert opened["cell"]["left"] <= opened["row"]["left"] + 1, opened["cell"]
+
+    # The definition list is a readable two-column grid: label left, value right.
+    blocks = opened["blocks"]
+    assert len(blocks) == 6, blocks
+    pairs = list(zip(blocks[0::2], blocks[1::2], strict=True))
+    for label, value in pairs:
+        assert label["tag"] == "dt" and value["tag"] == "dd"
+        assert label["left"] < value["left"], (label, value)
+        assert value["left"] - label["right"] >= 4, (
+            f"{engine_name}/{scheme}: definition column gap is too small"
+        )
+        assert value["top"] < label["bottom"] + 4, (
+            f"{engine_name}/{scheme}: value does not sit beside its label"
+        )
+        assert value["width"] >= label["width"] * 2, (label, value)
+
+    # The 1,757-character dosing text wraps inside its value column, unclipped.
+    dosing = pairs[0][1]
+    assert dosing["width"] >= opened["cell"]["width"] * 0.5, dosing
+    assert dosing["scrollWidth"] <= dosing["clientWidth"] + 1, dosing
+    assert dosing["height"] > 6 * 14, f"{engine_name}/{scheme}: dosing folded into {dosing}"
+    assert_details_contained(opened, f"open/{engine_name}/{scheme}")
+
+
+def _row_geometry(page: Any, selector: str) -> dict[str, Any]:
+    """Return row, header and cell text-line geometry of one collapsed row."""
+    return page.evaluate(  # type: ignore[attr-defined]
+        """(selector) => {
+            const lineCount = (element) => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                const tops = new Set(
+                    [...range.getClientRects()]
+                        .filter((box) => box.width > 0 && box.height > 0)
+                        .map((box) => Math.round(box.top))
+                );
+                return tops.size;
+            };
+            const row = document.querySelector(selector);
+            const rowBox = row.getBoundingClientRect();
+            const cells = [...row.querySelectorAll("td")].map((cell) => {
+                const details = cell.querySelector("details");
+                const target = details && !details.open ? cell.querySelector("summary") : cell;
+                const box = cell.getBoundingClientRect();
+                const range = document.createRange();
+                range.selectNodeContents(target);
+                const textRects = [...range.getClientRects()].filter(
+                    (item) => item.width > 0 && item.height > 0
+                );
+                const text = textRects.length
+                    ? {
+                          left: Math.min(...textRects.map((item) => item.left)),
+                          right: Math.max(...textRects.map((item) => item.right)),
+                      }
+                    : { left: box.left, right: box.left };
+                return {
+                    header: cell.getAttribute("headers"),
+                    left: box.left,
+                    right: box.right,
+                    top: box.top,
+                    bottom: box.bottom,
+                    width: box.width,
+                    textLeft: text.left,
+                    textRight: text.right,
+                    lines: lineCount(target),
+                    scrollWidth: cell.scrollWidth,
+                    clientWidth: cell.clientWidth,
+                };
             });
-        }"""
-    ), "visible opened content escapes its cell"
-    print(
-        "CSS-06 EVIDENCE "
-        f"engine={engine_name} scheme={scheme} width={width} "
-        f"cell=({closed['cell']['width']:.1f}x{closed['cell']['height']:.1f}) "
-        f"summary={closed['summary']['width']:.1f} "
-        f"overflow=({closed['cellScroll'] - closed['cellClient']},"
-        f"{closed['summaryScroll'] - closed['summaryClient']},"
-        f"{closed['documentScroll'] - closed['documentClient']}) "
-        f"open_cell=({opened['cell']['width']:.1f}x{opened['cell']['height']:.1f})"
+            const headers = [...document.querySelectorAll("#cohorts thead th")].map((header) => {
+                const box = header.getBoundingClientRect();
+                return {
+                    left: box.left,
+                    right: box.right,
+                    background: getComputedStyle(header).backgroundColor,
+                };
+            });
+            return {
+                row: {
+                    left: rowBox.left,
+                    right: rowBox.right,
+                    top: rowBox.top,
+                    bottom: rowBox.bottom,
+                    width: rowBox.width,
+                    height: rowBox.height,
+                },
+                cells,
+                headers,
+            };
+        }""",
+        selector,
     )
+
+
+@pytest.mark.parametrize("engine_name", ["chromium", "webkit"])
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_ac4_five_named_1024_pointer_rows_stay_compact(
+    request: Any,
+    open_page: Any,
+    witness_server: str,
+    engine_name: str,
+    scheme: str,
+) -> None:
+    """The five named 1024 px pointer rows keep two-line text and <65 px height."""
+    engine = request.getfixturevalue("browser" if engine_name == "chromium" else "webkit_browser")
+    page = page_for(engine, open_page, scheme, viewport={"width": 1024, "height": 900})
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    wait_for_loaded_fonts(page)
+
+    for trial_id, horizon in NAMED_1024_ROWS:
+        selector = witness_row_selector(page, trial_id, horizon)
+        geometry = _row_geometry(page, selector)
+        label = f"{engine_name}/{scheme}/{trial_id}/{horizon}"
+        warnings.warn(
+            f"WIDTH-CHECK {label} height={geometry['row']['height']:.1f} "
+            f"lines={[cell['lines'] for cell in geometry['cells']]}",
+            stacklevel=1,
+        )
+        assert geometry["row"]["height"] < 65, (
+            f"{label}: row is {geometry['row']['height']:.1f} px tall"
+        )
+        cells = geometry["cells"]
+        assert len(cells) == 11, f"{label}: {len(cells)} cells"
+        for cell in cells:
+            assert cell["lines"] <= 2, f"{label}: {cell['header']} renders {cell['lines']} lines"
+            assert cell["scrollWidth"] <= cell["clientWidth"] + 1, (
+                f"{label}: {cell['header']} overflows horizontally"
+            )
+            assert cell["left"] >= geometry["row"]["left"] - 0.5, (label, cell)
+            assert cell["right"] <= geometry["row"]["right"] + 0.5, (label, cell)
+        # A clear visible gap separates Route from Trial arm (including
+        # Subcutaneous) and ADA rate (%) from Details.
+        route = cells[3]
+        arm = cells[4]
+        rate = cells[9]
+        details_cell = cells[10]
+        assert arm["textLeft"] - route["textRight"] >= 4, (
+            f"{label}: Route/Trial arm gap too small: {route} / {arm}"
+        )
+        assert details_cell["textLeft"] - rate["textRight"] >= 4, (
+            f"{label}: ADA rate/Details gap too small: {rate} / {details_cell}"
+        )
+        # One uninterrupted header fill: contiguous cells with a single colour.
+        headers = geometry["headers"]
+        assert len(headers) == 11
+        assert len({header["background"] for header in headers}) == 1, label
+        for earlier, later in zip(headers, headers[1:], strict=False):
+            assert abs(earlier["right"] - later["left"]) <= 0.5, (
+                f"{label}: gap in the header fill between {earlier} and {later}"
+            )
+
+
+def test_ac5_witness_selects_offer_the_full_measured_inventory(
+    browser: Any, open_page: Any, witness_server: str
+) -> None:
+    """The native selects offer all 13 categories and 6 routes plus neutral options."""
+    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+
+    indication_values = page.locator("#indication option").evaluate_all(
+        "(options) => options.map((option) => option.value)"
+    )
+    route_values = page.locator("#route option").evaluate_all(
+        "(options) => options.map((option) => option.value)"
+    )
+    assert indication_values == ["", *MEASURED_INDICATIONS]
+    assert route_values == ["", *MEASURED_ROUTES]
+    assert page.locator("#indication option:checked").inner_text().strip() == "All categories"
+    assert page.locator("#route option:checked").inner_text().strip() == "All routes"
+
+
+def test_ac4_desktop_disclosure_works_without_script_mouse_keyboard_and_touch(
+    browser: Any, open_page: Any, witness_server: str
+) -> None:
+    """No-JS desktop disclosure works by mouse and keyboard without focus loss."""
+    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    wait_for_loaded_fonts(page)
+    assert page.evaluate("() => document.scripts.length") == 0, "the page must need no script"
+    rows_before = page.locator("#cohorts tbody tr").count()
+
+    row_selector = witness_row_selector(page, "CT0443", "120")
+    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
+    details = page.locator(f'{row_selector} td[headers="col-details"] details')
+
+    summary.click()
+    assert details.evaluate("(node) => node.open") is True
+    assert page.locator("#cohorts tbody tr").count() == rows_before
+    summary.click()
+    assert details.evaluate("(node) => node.open") is False
+
+    summary.focus()
+    page.keyboard.press("Enter")
+    assert details.evaluate("(node) => node.open") is True
+    focused = page.evaluate(
+        """() => {
+            const active = document.activeElement;
+            return active ? active.tagName.toLowerCase() : null;
+        }"""
+    )
+    assert focused == "summary", "opening the disclosure lost keyboard focus"
+    assert details.evaluate("(node) => node.contains(document.activeElement)") is True
+    page.keyboard.press("Space")
+    assert details.evaluate("(node) => node.open") is False
+    assert page.locator("#cohorts tbody tr").count() == rows_before
+
+
+def test_ac4_coarse_pointer_desktop_controls_reach_44_pixels_and_activate_at_edge(
+    browser: Any, open_page: Any, witness_server: str
+) -> None:
+    """A touch tablet at 1024 px gets 44 x 44 targets and edge activation."""
+    page = page_for(
+        browser,
+        open_page,
+        "light",
+        viewport={"width": 1024, "height": 900},
+        has_touch=True,
+    )
+    page.goto(f"{witness_server}/cohorts")
+    page.wait_for_selector("#cohorts tbody tr")
+    wait_for_loaded_fonts(page)
+    assert page.evaluate("() => matchMedia('(pointer: coarse)').matches") is True
+
+    row_selector = witness_row_selector(page, "CT0003", "0")
+    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
+    link = page.locator(f'{row_selector} td[headers="col-active-substance"] a.inn-evidence-link')
+    assert link.count() == 1, "the Adalimumab witness row has no substance link"
+    for name, control in (("summary", summary), ("substance link", link)):
+        box = control.bounding_box()
+        assert box is not None, f"{name} has no box"
+        assert box["width"] >= 44, (name, box)
+        assert box["height"] >= 44, (name, box)
+
+    # Edge activation: a tap 3 px inside the top-left corner toggles the disclosure.
+    summary.tap(position={"x": 3, "y": 3})
+    page.wait_for_selector(f'{row_selector} td[headers="col-details"] details[open]')
+    assert page.locator("#cohorts tbody tr").count() == 50
+    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
+    summary.tap(position={"x": 3, "y": 3})
+    page.wait_for_function(
+        """(selector) => !document.querySelector(selector + ' details').open""",
+        arg=row_selector,
+    )
+
+    # Edge activation of the substance link: a tap on its corner activates it.
+    page.evaluate(
+        """() => {
+            window.__witnessLinkClick = null;
+            for (const anchor of document.querySelectorAll("a.inn-evidence-link")) {
+                anchor.addEventListener("click", (event) => {
+                    event.preventDefault();
+                    window.__witnessLinkClick = anchor.getAttribute("href");
+                });
+            }
+        }"""
+    )
+    link.tap(position={"x": 3, "y": 3})
+    assert page.evaluate("() => window.__witnessLinkClick") == "/therapeutics/adalimumab"
 
 
 def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_server: str) -> None:

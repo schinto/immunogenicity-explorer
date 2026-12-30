@@ -182,10 +182,10 @@ def form_inputs(html: str) -> dict[str, str]:
     form_attributes = tag_attributes(form.group(1))
     assert form_attributes.get("method", "").lower() == "get", "the filter form must use GET"
     inputs: dict[str, str] = {}
-    for opening_tag in re.findall(r"<input\b[^>]*>", form.group(2)):
-        attributes = tag_attributes(opening_tag)
-        if attributes.get("type") == "text":
-            inputs[attributes["name"]] = attributes.get("value", "")
+    for raw in re.findall(r"<input\b([^>]*)>", form.group(2)):
+        attributes = tag_attributes(raw)
+        assert attributes.get("type") == "text", "every filter input must be a text input"
+        inputs[attributes["name"]] = attributes.get("value", "")
     for select_attributes, body in re.findall(
         r"<select\b([^>]*)>(.*?)</select>", form.group(2), re.S
     ):
@@ -919,6 +919,59 @@ CONTEXT_HEADER = (
     "ADA detection assay used",
 )
 
+#: Pinned 1,757-character dosing witness of the approved r4g open-row mockup.
+LONG_DOSING_WITNESS = (
+    "Atezo-g-benda: atezolizumab 840 milligrams (mg) intravenously (iv) on days 1 and 15 of "
+    "cycles 2-6, during induction treatment, followed by 840 mg iv on days 1 and 2 of each "
+    "month, starting with month 1, during maintenance treatment. atezo-g-chop: atezolizumab "
+    "1200 mg iv on day 1 cycles 2-6, during induction treatment, followed by 840 mg iv on "
+    "days 1 and 2 of each month, starting with month 1. atezo-r-chop: atezolizumab 1200 mg "
+    "iv on day 1 cycles 2-8, during induction treatment, followed by 1200 mg iv on day 1 of "
+    "cycles 9-25\n"
+    "cyclophosphamide will be administered at a dose of 750 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "doxorubicin will be administered at a dose of 50 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "atezo-g-benda: obinutuzumab will be administered at a dose of 1000 mg iv on days 1, 8, "
+    "and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6, during induction treatment, "
+    "followed by 1000 mg iv on day 1 of every other month, starting with month 1, during "
+    "maintenance treatment. atezo-g-chop: obinutuzumab will be administered at a dose of "
+    "1000 mg iv on days 1, 8, and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6 during "
+    "induction treatment, followed by 1000 mg iv on day 1 of every other month, starting "
+    "with month 1 during maintenance treatment\n"
+    "prednisone will be administered at a dose of 40 mg/m2 orally on days 1-5 of cycle 1-6/8, "
+    "during induction treatment. prednisolone may be given if prednisone is unavailable. "
+    "the 40 mg/m2 dose of prednisone on day 1 will be replaced by oral corticosteroids given "
+    "as premedication on day 1 of cycle 1 (and subsequent cycles)\n"
+    "vincristine will be administered at a dose of 1.4 mg/m2 (maximum 2 mg) iv on day 1 of "
+    "cycle 1-6/8, during induction treatment"
+)
+
+#: The 13 measured indication categories and 6 routes of the pinned dataset.
+MEASURED_INDICATIONS = (
+    "Blood Disorders",
+    "Cancer and neoplasms",
+    "Cardiovascular",
+    "Healthy Volunteer",
+    "Infectious diseases",
+    "Inflammation and autoimmunity",
+    "Metobolic and endocrine disorders",
+    "Musculoskeletal",
+    "Neurological",
+    "Non-inflammatory respiratory diseases",
+    "Non-inflammatory skin diseases",
+    "Renal and urogenital",
+    "Unspecified",
+)
+MEASURED_ROUTES = (
+    "Intramuscular",
+    "Intravenous",
+    "Not Applicable",
+    "Ophthalmic",
+    "Subcutaneous",
+    "Subcutaneous or Intravenous",
+)
+
 
 def write_context_csv(path: Path, rows: list[list[str]]) -> Path:
     """Write a cohort CSV with the optional spec 007 context columns."""
@@ -950,8 +1003,9 @@ def test_spec007_context_fields_and_details_render_exact_source_values(
     use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
 ) -> None:
     """AC4: the six added fields show exact text, missing stays explicit, zero stays zero."""
-    long_dosing = ("First dose line\n" * 40) + ("x" * (1757 - 40 * 16))
+    long_dosing = LONG_DOSING_WITNESS
     assert len(long_dosing) == 1757
+    assert long_dosing.count("\n") == 5
     csv_path = write_context_csv(
         tmp_path / "context.csv",
         [
@@ -1005,10 +1059,18 @@ def test_spec007_context_fields_and_details_render_exact_source_values(
     # The whole 1,757-character value is present, line breaks included, and
     # escaped as text rather than truncated or rendered as markup.
     details_html = details_cell(first)
-    assert "First dose line" in details_html
-    assert long_dosing.split("\n")[1] in details_html
-    assert "&#10;" in details_html or "\n" in details_html
+    dosing_match = re.search(r"<dt>Dosing Description</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert dosing_match is not None
+    rendered_dosing = html_module.unescape(dosing_match.group(1))
+    assert rendered_dosing == long_dosing
+    assert rendered_dosing.count("\n") == 5
     assert "<script" not in details_html
+    assay_match = re.search(r"<dt>ADA detection assay used</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert assay_match is not None
+    assert html_module.unescape(assay_match.group(1)) == "Not reported"
+    row_id_match = re.search(r"<dt>IDC Row identifier</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert row_id_match is not None
+    assert html_module.unescape(row_id_match.group(1)) == "CT1000_A1_001"
 
     missing = cells_by_header(second)
     assert missing["col-trial-arm"] == "Arm two"
@@ -1116,6 +1178,204 @@ def test_spec007_legacy_direct_select_values_stay_selected_and_escaped(
     assert legacy_route[0]["selected"] == "yes"
     assert table_body_rows(html) == []
     assert text_of(html, "total") == "0 results"
+
+
+def _raw_cell(row: str, header: str) -> str:
+    """Return a row cell's unescaped source text without stripping whitespace."""
+    for attributes, content in re.findall(r"<td\b([^>]*)>(.*?)</td>", row, re.S):
+        if tag_attributes(attributes)["headers"] == header:
+            return html_module.unescape(content)
+    raise AssertionError(f"the row has no cell for {header}")
+
+
+def _details_value(row: str, label: str) -> str:
+    """Return the unescaped text of one Details `dd` bound to its `dt` label."""
+    match = re.search(rf"<dt>{re.escape(label)}</dt><dd>(.*?)</dd>", details_cell(row), re.S)
+    assert match is not None, f"the Details cell has no {label!r} entry"
+    return html_module.unescape(match.group(1))
+
+
+def test_spec007_context_fields_keep_nonblank_source_text_literally(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4/D: nonblank context keeps its exact text; whitespace-only is Missing."""
+    source = {
+        "trial_arm": "  Arm with boundary spaces  ",
+        "timepoint": "\nDay 1\n",
+        "assessment_horizon": " 4 ",
+        "dosing_description": "  Line 1\nLine 2  ",
+        "assay": "  Assay X  ",
+    }
+    csv_path = write_context_csv(
+        tmp_path / "literal.csv",
+        [
+            [
+                "CT2000_A1_001",
+                "CT2000",
+                "Literalmab",
+                "Blood Disorders",
+                "Intravenous",
+                "10",
+                "1",
+                "10.0",
+                source["trial_arm"],
+                source["timepoint"],
+                source["assessment_horizon"],
+                source["dosing_description"],
+                source["assay"],
+            ],
+            [
+                "CT2001_A1_001",
+                "CT2001",
+                "Literalmab",
+                "Blood Disorders",
+                "Intravenous",
+                "10",
+                "1",
+                "10.0",
+                "   ",
+                "\t\n",
+                "  ",
+                " \n ",
+                "   ",
+            ],
+        ],
+    )
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts").text
+    first, second = table_body_rows(html)
+
+    assert _raw_cell(first, "col-trial-arm") == source["trial_arm"]
+    assert _raw_cell(first, "col-timepoint") == source["timepoint"]
+    assert _raw_cell(first, "col-assessment-through") == source["assessment_horizon"]
+    assert _details_value(first, "Dosing Description") == source["dosing_description"]
+    assert _details_value(first, "ADA detection assay used") == source["assay"]
+
+    assert _raw_cell(second, "col-trial-arm") == "Missing"
+    assert _raw_cell(second, "col-timepoint") == "Missing"
+    assert _raw_cell(second, "col-assessment-through") == "Missing"
+    assert _details_value(second, "Dosing Description") == "Missing"
+    assert _details_value(second, "ADA detection assay used") == "Missing"
+
+
+def test_spec007_full_measured_option_inventory_stays_complete(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC5/D: 13 categories and 6 routes plus neutral options, independent of page."""
+    rows: list[list[str]] = []
+    index = 0
+    for indication in MEASURED_INDICATIONS:
+        for route in MEASURED_ROUTES:
+            rows.append(
+                [
+                    f"CT{index:04d}_A1_001",
+                    f"CT{index:04d}",
+                    "Inventorymab",
+                    indication,
+                    route,
+                    "10",
+                    "1",
+                    "10.0",
+                    "Arm",
+                    "Day 1",
+                    "7",
+                    "Dose",
+                    "Assay",
+                ]
+            )
+            index += 1
+    csv_path = write_context_csv(tmp_path / "inventory.csv", rows)
+    html = (
+        use_cohorts(load_cohorts(csv_path))
+        .get(
+            "/cohorts",
+            params={
+                "inn": "Inventorymab",
+                "indication": "Cancer and neoplasms",
+                "route": "Subcutaneous",
+                "page": "2",
+            },
+        )
+        .text
+    )
+
+    indications = select_options(html, "indication")
+    assert [option["value"] for option in indications] == [
+        "",
+        *MEASURED_INDICATIONS,
+    ]
+    assert [option["label"] for option in indications] == [
+        "All categories",
+        *MEASURED_INDICATIONS,
+    ]
+    assert [option["value"] for option in indications if option["selected"] == "yes"] == [
+        "Cancer and neoplasms"
+    ]
+
+    routes = select_options(html, "route")
+    assert [option["value"] for option in routes] == ["", *MEASURED_ROUTES]
+    assert [option["label"] for option in routes] == ["All routes", *MEASURED_ROUTES]
+    assert [option["value"] for option in routes if option["selected"] == "yes"] == ["Subcutaneous"]
+
+    datalist = re.search(r'<datalist id="substances">(.*?)</datalist>', html, re.S)
+    assert datalist is not None
+    assert re.findall(r'value="([^"]+)"', datalist.group(1)) == ["Inventorymab"]
+
+    legacy_html = (
+        use_cohorts(load_cohorts(csv_path))
+        .get(
+            "/cohorts",
+            params={
+                "indication": "Legacy <b>category</b>",
+                "route": "Subcutaneous",
+            },
+        )
+        .text
+    )
+    legacy_indications = select_options(legacy_html, "indication")
+    assert [option["value"] for option in legacy_indications] == [
+        "",
+        "Legacy <b>category</b>",
+        *MEASURED_INDICATIONS,
+    ]
+    legacy_options = [
+        option for option in legacy_indications if option["label"].startswith("Current URL value: ")
+    ]
+    assert len(legacy_options) == 1
+    assert legacy_options[0]["selected"] == "yes"
+    assert legacy_options[0]["label"] == ("Current URL value: Legacy &lt;b&gt;category&lt;/b&gt;")
+
+
+def test_spec007_rate_rounding_controls_stay_exact(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4: the one-decimal rate formatter keeps `100.0` and `24.0`."""
+    rows = []
+    for index, (analyzed, positive, frequency) in enumerate(
+        [("10", "10", "100.0"), ("25", "6", "24.0"), ("4", "0", "0.0")]
+    ):
+        rows.append(
+            [
+                f"CT{index:04d}_A1_001",
+                f"CT{index:04d}",
+                "Roundmab",
+                "Blood Disorders",
+                "Subcutaneous",
+                analyzed,
+                positive,
+                frequency,
+                "Arm",
+                "Day 1",
+                "14",
+                "Dose",
+                "Assay",
+            ]
+        )
+    csv_path = write_context_csv(tmp_path / "rounding.csv", rows)
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts").text
+    rendered = [cells_by_header(row) for row in table_body_rows(html)]
+    assert [cell["col-ada-rate"] for cell in rendered] == ["100.0", "24.0", "0.0"]
+    assert [cell["col-patients-analyzed"] for cell in rendered] == ["10", "25", "4"]
+    assert [cell["col-ada-positive"] for cell in rendered] == ["10", "6", "0"]
 
 
 def test_spec007_html_sort_notice_precedes_cohort_table(
