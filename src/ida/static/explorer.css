@@ -51,6 +51,7 @@ a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid 
 #cohorts td[headers="col-details"] dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; margin: 0.5rem 0 0; }
 @media (min-width: 901px) {
   #cohorts th, #cohorts td[headers] { padding-inline: 3px; }
+  #cohorts th:nth-child(n+7):nth-child(-n+10) { font-size: 0.72rem; letter-spacing: 0; text-align: center; }
   #cohorts td:has(details[open]) dl { grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); gap: 0.4rem 1rem; }
 }
 #cohorts td[headers="col-details"] dt { font-weight: 650; }
