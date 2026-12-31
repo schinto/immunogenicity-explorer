@@ -292,6 +292,7 @@ def test_ac2_phone_rows_reflow_into_labeled_stacks(phone_page: object, live_serv
     phone_page.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
+    wait_for_loaded_fonts(phone_page)
     report = layout_report(phone_page)
     assert report["viewport"] == 390, (
         f"the profile must render a 390 CSS px viewport, got {report['viewport']}"
@@ -507,6 +508,7 @@ def test_ac2_phone_states_never_scroll_horizontally(
         assert phone_page.locator("#pagination a").count() == 0  # type: ignore[attr-defined]
         assert phone_page.locator("#cohorts tbody tr").count() == 0  # type: ignore[attr-defined]
 
+    wait_for_loaded_fonts(phone_page)
     report = layout_report(phone_page)
     assert report["viewport"] == 390
     assert report["document"] <= report["viewport"], (
@@ -1610,6 +1612,7 @@ def test_ac8_dark_phone_page_keeps_the_reflow(phone_page_dark: object, live_serv
     phone_page_dark.goto(f"{live_server}/cohorts")  # type: ignore[attr-defined]
     phone_page_dark.wait_for_selector("#cohorts tbody tr")  # type: ignore[attr-defined]
 
+    wait_for_loaded_fonts(phone_page_dark)
     report = layout_report(phone_page_dark)
     assert report["document"] <= report["viewport"], (
         f"the dark phone page scrolls horizontally: {report['offenders']}"

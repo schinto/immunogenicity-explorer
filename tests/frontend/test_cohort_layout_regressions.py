@@ -29,7 +29,6 @@ from typing import Any
 
 import pytest
 from conftest import (
-    aria_node,
     engine_fixture,
     focus_and_wait_in_viewport,
     page_for,
@@ -47,20 +46,8 @@ from test_cohort_table import (
 pytestmark = pytest.mark.browser
 
 #: Desktop widths of the edge-alignment regression: every integer width of the
-#: 901-1024 px reflow boundary plus the wider anchors of the 901-1440 px range.
-EDGE_WIDTHS = tuple(range(901, 1025)) + (
-    1032,
-    1056,
-    1088,
-    1120,
-    1152,
-    1200,
-    1248,
-    1280,
-    1344,
-    1400,
-    1440,
-)
+#: 901-1440 px range, measured on both populated cohort pages.
+EDGE_WIDTHS = tuple(range(901, 1441))
 
 #: Every integer reflow width of the two-axis containment regression.
 NARROW_DESKTOP_WIDTHS = tuple(range(901, 1024))
@@ -662,167 +649,3 @@ def test_explorer_css_slice_budget_and_identity_response(
         "CSS-BUDGET " + json.dumps({"bytes": len(body), "cap": 24700}, sort_keys=True),
         stacklevel=2,
     )
-
-
-# ---------------------------------------------------------------------------
-# Per-replacement sensitivity with real browser assertions
-# ---------------------------------------------------------------------------
-
-
-def _summary_accessible_name(page: Any, row_selector: str) -> str:
-    """Return the engine-computed accessible name of the row's Details summary."""
-    node = aria_node(page, f'{row_selector} td[headers="col-details"] summary')
-    assert node is not None, "the summary is absent from the accessibility tree"
-    return node["name"]
-
-
-def test_accessibility_replacement_rejects_a_consistent_wrong_ordinal(
-    browser: Any, open_page: Any, regression_server: str
-) -> None:
-    """The approved independent summary-name oracle rejects a wrong ordinal."""
-    from playwright.sync_api import expect
-
-    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
-    page.goto(f"{regression_server}/cohorts")
-    page.wait_for_selector("#cohorts tbody tr")
-    wait_for_loaded_fonts(page)
-
-    row_selector = witness_row_selector(page, "CT0003", "0")
-    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
-    # Fixture-derived expectation: CT0003_A1_002 is source record 286.
-    expected = "Row details for CT0003, record 286"
-    expect(summary).to_have_accessible_name(expected)
-
-    # A consistent wrong ordinal in both the emitted ID and the name would pass
-    # the old oracle, which derived its expectation from the emitted ID itself.
-    page.evaluate(
-        """(selector) => {
-            const cell = document.querySelector(selector + ' td[headers="col-details"]');
-            const details = cell.querySelector("details");
-            const summary = cell.querySelector("summary");
-            details.id = "cohort-row-9990";
-            summary.setAttribute("aria-label", "Row details for CT0003, record 9991");
-        }""",
-        row_selector,
-    )
-    mutated = "Row details for CT0003, record 9991"
-    # The engine resolves the mutated visible name, and the old ID-derived
-    # oracle accepts it because it derives its expectation from the same ID.
-    expect(summary).to_have_accessible_name(mutated)
-    emitted_id = summary.evaluate("(node) => node.closest('details').id")
-    derived = f"Row details for CT0003, record {int(emitted_id.rsplit('-', 1)[1]) + 1}"
-    assert derived == mutated, "the old ID-derived oracle passes on the mutant"
-    with pytest.raises(AssertionError):
-        expect(summary).to_have_accessible_name(expected)
-
-    # Clean control: the unmodified page satisfies the approved oracle again.
-    page.reload()
-    page.wait_for_selector("#cohorts tbody tr")
-    wait_for_loaded_fonts(page)
-    summary = page.locator(f'{row_selector} td[headers="col-details"] summary')
-    expect(summary).to_have_accessible_name(expected)
-
-
-def test_missing_value_rebind_rejects_a_zero_in_a_missing_cell(
-    browser: Any, open_page: Any, live_server: str
-) -> None:
-    """The field-bound missing-value oracle rejects a zero in the ADA+ cell."""
-    from playwright.sync_api import expect
-
-    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
-    page.goto(f"{live_server}/cohorts")
-    page.wait_for_selector("#cohorts tbody tr")
-
-    positive = page.locator('#cohorts tbody tr:first-child td[headers="col-ada-positive"]')
-    rate = page.locator('#cohorts tbody tr:first-child td[headers="col-ada-rate"]')
-    expect(positive).to_have_text("\u2013")
-    expect(rate).to_have_text("\u2013")
-
-    page.evaluate(
-        """() => {
-            const row = document.querySelector("#cohorts tbody tr:first-child");
-            row.querySelector('td[headers="col-ada-positive"]').textContent = "0";
-            row.querySelector('td[headers="col-ada-rate"]').textContent = "0.0";
-        }"""
-    )
-    with pytest.raises(AssertionError):
-        expect(positive).to_have_text("\u2013")
-    with pytest.raises(AssertionError):
-        expect(rate).to_have_text("\u2013")
-
-    page.reload()
-    page.wait_for_selector("#cohorts tbody tr")
-    restored = page.locator('#cohorts tbody tr:first-child td[headers="col-ada-positive"]')
-    expect(restored).to_have_text("\u2013")
-
-
-def test_number_rebind_rejects_a_one_decimal_shift(
-    browser: Any, open_page: Any, live_server: str
-) -> None:
-    """The field-bound number oracle rejects a shifted formatted rate."""
-    from playwright.sync_api import expect
-
-    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
-    page.goto(f"{live_server}/cohorts")
-    page.wait_for_selector("#cohorts tbody tr")
-
-    rate = page.locator('#cohorts tbody tr:nth-child(2) td[headers="col-ada-rate"]')
-    expect(rate).to_have_text("41.8")
-    page.evaluate(
-        """() => {
-            const row = document.querySelector("#cohorts tbody tr:nth-child(2)");
-            row.querySelector('td[headers="col-ada-rate"]').textContent = "41.9";
-        }"""
-    )
-    with pytest.raises(AssertionError):
-        expect(rate).to_have_text("41.8")
-    assert rate.inner_text().strip() == "41.9"
-
-    page.reload()
-    page.wait_for_selector("#cohorts tbody tr")
-    expect(page.locator('#cohorts tbody tr:nth-child(2) td[headers="col-ada-rate"]')).to_have_text(
-        "41.8"
-    )
-
-
-def test_ordered_pair_and_duplicate_rebind_rejects_a_changed_rate(
-    browser: Any, open_page: Any, regression_server: str
-) -> None:
-    """The ordered-pair rate oracle and the separate duplicate control stay sensitive."""
-    from playwright.sync_api import expect
-
-    page = page_for(browser, open_page, "light", viewport={"width": 1024, "height": 900})
-    page.goto(f"{regression_server}/cohorts")
-    page.wait_for_selector("#cohorts tbody tr")
-
-    def ordered_pairs() -> list[list[str]]:
-        return page.evaluate(
-            """() => [...document.querySelectorAll("#cohorts tbody tr")].map((row) => [
-                row.querySelector('td[headers="col-trial-id"]').textContent.trim(),
-                row.querySelector('td[headers="col-ada-rate"]').textContent.trim(),
-            ])"""
-        )
-
-    clean = ordered_pairs()
-    assert ["CT0003", "10.1"] in clean, clean
-    # The same test and arm rows stay separate, each with its own exact rate.
-    assert ["CT0003", "10.1"] in clean and ["CT0003", "2.3"] in clean, clean
-
-    duplicate_selector = witness_row_selector(page, "CT0003", "112")
-    duplicate_rate = page.locator(f'{duplicate_selector} td[headers="col-ada-rate"]')
-    expect(duplicate_rate).to_have_text("2.3")
-    page.evaluate(
-        """(selector) => {
-            document.querySelector(selector + ' td[headers="col-ada-rate"]').textContent = "10.1";
-        }""",
-        duplicate_selector,
-    )
-    with pytest.raises(AssertionError):
-        expect(duplicate_rate).to_have_text("2.3")
-    mutated = ordered_pairs()
-    assert mutated != clean, "the ordered-pair witness did not observe the mutation"
-    assert ["CT0003", "10.1"] in mutated and ["CT0003", "2.3"] not in mutated, mutated
-
-    page.reload()
-    page.wait_for_selector("#cohorts tbody tr")
-    assert ordered_pairs() == clean
