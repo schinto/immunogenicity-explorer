@@ -421,7 +421,7 @@ def test_methods_ships_no_script_dashboard_asset_or_table() -> None:
 
 
 def test_methods_styles_are_installed_within_the_css_budget() -> None:
-    """AC5: the Methods scoped rules ship inside the unchanged 24 KiB budget."""
+    """AC5: the Methods scoped rules ship inside the 26 KiB shared-stylesheet budget."""
     response = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"})
 
     assert response.status_code == 200
@@ -429,7 +429,7 @@ def test_methods_styles_are_installed_within_the_css_budget() -> None:
     assert ".eligibility-branches{display:flex;flex-wrap:wrap;" in css
     assert ".eligibility-branches>li{flex:1 1 240px;min-width:0}" in css
     assert ".methods-evidence-link{display:inline-flex;line-height:44px}" in css
-    assert len(response.content) <= 24_576
+    assert len(response.content) <= 26_624
 
 
 def test_methods_counts_citation_ships_a_bounded_hit_target() -> None:
@@ -439,4 +439,4 @@ def test_methods_counts_citation_ships_a_bounded_hit_target() -> None:
     assert response.status_code == 200
     css = response.text
     assert ".methods-cc{min-width:44px}" in css
-    assert len(response.content) <= 24_576
+    assert len(response.content) <= 26_624

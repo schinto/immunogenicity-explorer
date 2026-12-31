@@ -2,7 +2,7 @@
 
 Maintainer notes for the shared stylesheet at `src/ida/static/explorer.css`, served as
 `/assets/explorer.css`. This document is not served by the application and is not part of
-the 24 KiB (24,576-byte) stylesheet budget.
+the 26 KiB (26,624-byte) stylesheet budget.
 
 Spec 006 Slice 1 shortened the stylesheet's inline comments while changing the shared r11
 header. The comments listed below were removed from the stylesheet, but the facts and

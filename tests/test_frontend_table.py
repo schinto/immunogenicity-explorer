@@ -33,9 +33,13 @@ COLUMNS = (
     "Active substance",
     "Indication category",
     "Route",
+    "Trial arm",
+    "Timepoint",
+    "Assessment through (days)",
     "Patients analyzed",
     "ADA+ patients",
     "ADA rate (%)",
+    "Details",
 )
 
 #: Values longer than a phone column, used to prove wrapping instead of clipping.
@@ -145,6 +149,24 @@ def css_rule(css: str, selector: str) -> str:
     return matches[0]
 
 
+def css_rule_containing(css: str, selector: str) -> str:
+    """Return the declarations of the one rule whose selector list contains `selector`.
+
+    The compact stylesheet groups related declarations on one selector list;
+    this keeps the assertions on the individual field rather than on the exact
+    spelling of a grouped prelude.
+    """
+    matches = [
+        body
+        for prelude, body in re.findall(r"(?m)^([^{}\n]+)\{([^}]*)\}", css)
+        if selector in [part.strip() for part in prelude.split(",")]
+    ]
+    assert len(matches) == 1, (
+        f"expected exactly one rule declaring {selector!r}, got {len(matches)}"
+    )
+    return matches[0]
+
+
 def px_value(rule: str, property_name: str) -> float:
     """Return the pixel value of one declaration, in CSS px."""
     match = re.search(rf"{property_name}:\s*([0-9.]+)px", rule)
@@ -153,8 +175,8 @@ def px_value(rule: str, property_name: str) -> float:
 
 
 def phone_block(css: str) -> str:
-    """Return the dedented phone-width media query of the stylesheet."""
-    return textwrap.dedent(css_media_block(css, "@media (max-width: 600px)"))
+    """Return the dedented cohort reflow media query of the stylesheet."""
+    return textwrap.dedent(css_media_block(css, "@media (max-width: 900px)"))
 
 
 def hex_rgb(value: str) -> tuple[float, float, float]:
@@ -263,7 +285,7 @@ def test_ac2_one_semantic_table_with_the_seven_columns_in_order(
     rows = body_rows(html)
     assert len(rows) == 50
     for row in rows:
-        assert len(row_cell_texts(row)) == 7, "every cohort row keeps all seven cells"
+        assert len(row_cell_texts(row)) == 11, "every cohort row keeps all eleven cells"
 
 
 def test_ac2_every_column_header_has_a_stable_id_and_a_column_scope(
@@ -274,8 +296,8 @@ def test_ac2_every_column_header_has_a_stable_id_and_a_column_scope(
 
     identifiers = [header.get("id", "") for header in headers]
     assert all(identifier.startswith("col-") for identifier in identifiers), identifiers
-    assert len(set(identifiers)) == 7, "every column header needs its own stable ID"
-    assert [header.get("scope") for header in headers] == ["col"] * 7
+    assert len(set(identifiers)) == 11, "every column header needs its own stable ID"
+    assert [header.get("scope") for header in headers] == ["col"] * 11
 
 
 def test_ac2_every_cell_carries_an_explicit_headers_association(
@@ -289,7 +311,7 @@ def test_ac2_every_cell_carries_an_explicit_headers_association(
     assert rows, "the controlled data must render at least one cohort row"
     for row in rows:
         cell_attributes = [tag_attributes(raw) for raw in re.findall(r"<td\b([^>]*)>", row)]
-        assert len(cell_attributes) == 7, "every cohort row keeps all seven cells"
+        assert len(cell_attributes) == 11, "every cohort row keeps all eleven cells"
         assert [cell.get("headers") for cell in cell_attributes] == column_ids
 
 
@@ -308,9 +330,13 @@ def test_ac2_phone_reflow_stacks_the_rows_without_a_scroll_container() -> None:
     assert columns is not None, "the phone row needs an explicit wrapping grid"
     assert len(columns.group(1).split()) >= 2
 
-    assert "grid-column: 1 / -1" in css_rule(phone, "#cohorts td:nth-child(3)")
-    assert "grid-column: 1 / -1" in css_rule(phone, "#cohorts td:nth-child(4)")
-    assert "grid-column: 1 / -1" not in css_rule(phone, "#cohorts td:nth-child(5)")
+    # Indication, Route, Trial arm and Timepoint each take one full-width lane;
+    # the four numeric values keep a shared row.
+    for index in (3, 4, 5, 6):
+        assert "grid-column: 1 / -1" in css_rule_containing(
+            phone, f"#cohorts td:nth-child({index})"
+        )
+    assert "grid-column: 1 / -1" not in css_rule_containing(phone, "#cohorts td:nth-child(7)")
 
     lowered = css.lower()
     assert "text-overflow" not in lowered, "values must wrap, never be cut off"
@@ -357,7 +383,7 @@ def test_ac2_phone_labels_do_not_add_text_nodes_to_the_cells(
     row = body_rows(paged_client.get("/cohorts").text)[0]
     cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
 
-    assert len(cells) == 7
+    assert len(cells) == 11
     assert cells[0].strip() == "CT0000"
     assert cells[1].strip() == LONG_INN
     assert cells[2].strip() == LONG_INDICATION
@@ -377,10 +403,10 @@ def test_ac2_long_and_missing_values_wrap_without_becoming_zero(
     assert cells[1] == LONG_INN
     assert cells[2] == LONG_INDICATION
     assert cells[3] == LONG_ROUTE
-    assert cells[4] == "1234"
-    assert cells[5] == "\u2013"
-    assert cells[6] == "\u2013"
-    for missing in (cells[5], cells[6]):
+    assert cells[7] == "1234"
+    assert cells[8] == "\u2013"
+    assert cells[9] == "\u2013"
+    for missing in (cells[8], cells[9]):
         assert missing not in {"0", "0.0", "None", "nan"}
 
 
@@ -552,12 +578,12 @@ def test_ac8_table_and_actions_use_the_approved_tokens() -> None:
     """The rate stays petrol, quantities stay blue and numbers stay monospaced."""
     css = client.get("/assets/explorer.css", headers={"accept-encoding": "identity"}).text
 
-    rate = css_rule(css, "#cohorts td:nth-child(7)")
+    rate = css_rule(css, '#cohorts td[headers="col-ada-rate"]')
     assert "color: var(--rate)" in rate
     assert "font-family: var(--font-figures)" in rate
 
-    for index in (5, 6):
-        quantity = css_rule(css, f"#cohorts td:nth-child({index})")
+    for header in ("col-patients-analyzed", "col-ada-positive"):
+        quantity = css_rule_containing(css, f'#cohorts td[headers="{header}"]')
         assert "color: var(--quantity)" in quantity
         assert "font-family: var(--font-figures)" in quantity
 

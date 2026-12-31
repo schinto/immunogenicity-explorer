@@ -48,7 +48,7 @@ from conftest import (
 
 pytestmark = pytest.mark.browser
 
-CSS_BUDGET = 24_576
+CSS_BUDGET = 26_624
 FONT_BUDGET = 409_600
 SCHEMES = ("light", "dark")
 

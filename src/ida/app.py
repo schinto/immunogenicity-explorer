@@ -28,6 +28,8 @@ from ida.api_v2 import _snapshot as _verified_v2_snapshot
 from ida.api_v2 import router as api_v2_router
 from ida.data import (
     PAGE_SIZE,
+    CohortPresentation,
+    CohortTable,
     DataFormatError,
     MissingColumnError,
     filter_cohorts,
@@ -174,9 +176,21 @@ def _format_rate(value: float | None) -> str:
     return DASH if value is None else format(value, ".1f")
 
 
+def _format_context(value: str | None) -> str:
+    """Render a presentation-context value; absence is explicit, never a zero.
+
+    Nonblank text is kept exactly as read, including its leading or trailing
+    whitespace; only absent or whitespace-only input becomes `Missing`.
+    """
+    if value is None or not value.strip():
+        return "Missing"
+    return value
+
+
 templates.env.filters["dash"] = _or_dash
 templates.env.filters["count"] = _format_count
 templates.env.filters["rate"] = _format_rate
+templates.env.filters["context"] = _format_context
 
 
 def _format_fixed2(value: object) -> str:
@@ -615,6 +629,51 @@ def home(request: Request) -> Response:
     return templates.TemplateResponse(request, "home.html", {})
 
 
+def _presentations_by_identity(cohorts: list[Cohort]) -> dict[int, CohortPresentation]:
+    """Map each loaded cohort object to its private presentation context.
+
+    The projection is aligned by object identity, not by value, so two records
+    with identical displayed values still keep their own ordinal and details.
+    A plain cohort list without a projection yields an empty map.
+    """
+    if not isinstance(cohorts, CohortTable):
+        return {}
+    return {
+        id(cohort): presentation
+        for cohort, presentation in zip(cohorts, cohorts.presentations, strict=True)
+    }
+
+
+def _distinct_values(cohorts: list[Cohort], attribute: str) -> list[str]:
+    """Return the sorted distinct nonblank values of one field, in full.
+
+    The filter offers come from the whole measured set, never from the current
+    page or the current selection.
+    """
+    values = {
+        getattr(cohort, attribute).strip()
+        for cohort in cohorts
+        if getattr(cohort, attribute) is not None and getattr(cohort, attribute).strip()
+    }
+    return sorted(values)
+
+
+def _select_options(cohorts: list[Cohort], attribute: str, selected: str) -> list[dict[str, str]]:
+    """Return the native options of one select, plus a legacy direct value.
+
+    A trimmed direct URL value that is not one of the measured offers stays
+    selected as an escaped `Current URL value: …` option, so an old URL means
+    exactly what it meant before and never silently broadens the results.
+    """
+    options = [{"value": value, "label": value} for value in _distinct_values(cohorts, attribute)]
+    if selected and selected not in {option["value"] for option in options}:
+        options.insert(
+            0,
+            {"value": selected, "label": f"Current URL value: {selected}", "legacy": "1"},
+        )
+    return options
+
+
 @app.get("/cohorts", response_class=HTMLResponse)
 def cohorts_page(
     request: Request,
@@ -630,20 +689,34 @@ def cohorts_page(
         "indication": indication.strip(),
         "route": route.strip(),
     }
+    presentations = _presentations_by_identity(cohorts)
     filtered = filter_cohorts(cohorts, inn=inn, indication=indication, route=route)
     ordered = sort_cohorts_for_html(filtered)
     result = paginate(ordered, page)
+    if presentations:
+        rows = [(cohort, presentations[id(cohort)]) for cohort in result.items]
+    else:
+        # A dependency-injected plain list carries no source projection; give
+        # each displayed row a distinct ordinal so disclosure names stay unique.
+        rows = [
+            (cohort, CohortPresentation(None, None, None, None, None, ordinal))
+            for ordinal, cohort in enumerate(result.items, start=1)
+        ]
     return templates.TemplateResponse(
         request,
         "index.html",
         {
             "page": result,
+            "rows": rows,
             "filters": filters,
             "previous_url": _navigation_query(filters, page - 1) if page > 1 else None,
             "next_url": (
                 _navigation_query(filters, page + 1) if page * PAGE_SIZE < result.total else None
             ),
             "inn_links": _inn_evidence_links(result.items),
+            "substances": _distinct_values(cohorts, "inn_name"),
+            "indications": _select_options(cohorts, "indication_category", filters["indication"]),
+            "routes": _select_options(cohorts, "route", filters["route"]),
         },
     )
 

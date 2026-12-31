@@ -154,7 +154,7 @@ def assert_common_state(page: Any, state: str, width: int) -> None:
         return
 
     associations = table_associations(page)
-    assert len(associations["headers"]) == 7
+    assert len(associations["headers"]) == 11
     assert [header["text"] for header in associations["headers"]] == list(FIELD_LABELS)
     assert associations["rows"] == expected_rows(state)
     assert page.locator("#pagination").count() == 1
@@ -190,9 +190,9 @@ def assert_control_names(names: dict[str, Any], state: str) -> None:
         assert names["inn"] is None
         assert names["reset"] is None
         return
-    assert names["inn"] == {"role": "textbox", "name": "Active substance"}
-    assert names["indication"] == {"role": "textbox", "name": "Indication category"}
-    assert names["route"] == {"role": "textbox", "name": "Route"}
+    assert names["inn"] == {"role": "combobox", "name": "Active substance"}
+    assert names["indication"] == {"role": "combobox", "name": "Indication category"}
+    assert names["route"] == {"role": "combobox", "name": "Route"}
     assert names["submit"] == {"role": "button", "name": "Filter"}
     if state.startswith("empty"):
         assert names["reset"] == {"role": "link", "name": "Reset filters"}
@@ -215,7 +215,7 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
     """Assert engine-exposed headers/rows, DOM associations and cell geometry."""
     exposure = table_header_exposure(page)
     headers = [node for node in aria_names(exposure["headers"]) if node["role"] == "columnheader"]
-    assert [node["role"] for node in headers] == ["columnheader"] * 7, (
+    assert [node["role"] for node in headers] == ["columnheader"] * 11, (
         f"{engine} header roles: {exposure['headers']}"
     )
     assert [node["name"] for node in headers] == list(FIELD_LABELS), (
@@ -224,15 +224,67 @@ def assert_profile_table(page: Any, engine: str, state: str) -> None:
 
     rows = aria_names(exposure["row"])
     cells = [node for node in rows if node["role"] == "cell"]
-    assert len(cells) == 7, f"{engine} exposed row cells: {rows}"
+    assert len(cells) == 11, f"{engine} exposed row cells: {rows}"
     values = page.evaluate(
         """() => [...document.querySelectorAll('#cohorts tbody tr:first-child td')]
             .map((cell) => cell.textContent.trim())"""
     )
-    for node, value in zip(cells, values, strict=True):
+    # The ten value cells keep the existing value/name predicate unchanged.
+    for node, value in zip(cells[:10], values[:10], strict=True):
         assert value and value in node["name"], (
             f"{engine} cell accessible name {node['name']!r} lacks {value!r}"
         )
+
+    # The Details cell is found by its header association, never by array
+    # position, and its native summary is named independently of the snapshot.
+    # The row identity comes from the controlled fixture, not from emitted DOM.
+    from playwright.sync_api import expect as expect_locator
+
+    expected_first_trial = {
+        "default": "CT0000",
+        "filtered": "CT0000",
+        "paginated": "CT0050",
+    }[state]
+    expected_details_name = f"Row details for {expected_first_trial}, record 1"
+    details = page.evaluate(
+        """() => {
+            const row = document.querySelector('#cohorts tbody tr:first-child');
+            const trial = row.querySelector('td').textContent.trim();
+            return [...row.querySelectorAll('td')]
+                .filter((cell) => {
+                    const header = document.getElementById(cell.getAttribute('headers'));
+                    return header && header.textContent.trim() === 'Details';
+                })
+                .map((cell) => {
+                    const details = cell.querySelector('details');
+                    const summary = cell.querySelector('summary');
+                    return {
+                        trial,
+                        detailsId: details ? details.id : null,
+                        summaries: cell.querySelectorAll('summary').length,
+                        summaryText: summary ? summary.textContent.trim() : null,
+                        summaryVisible: summary
+                            ? summary.getBoundingClientRect().width > 0
+                                && summary.getBoundingClientRect().height > 0
+                            : false,
+                    };
+                });
+        }"""
+    )
+    assert len(details) == 1, f"{engine} Details cells: {details}"
+    details_cell = details[0]
+    assert details_cell["trial"] == expected_first_trial, details_cell
+    assert details_cell["summaries"] == 1, details_cell
+    assert details_cell["summaryText"] == "Details", details_cell
+    assert details_cell["summaryVisible"] is True, details_cell
+    assert details_cell["detailsId"] == (
+        f"cohort-row-{expected_details_name.rsplit(' ', 1)[-1]}"
+    ), details_cell
+    summary = page.locator('#cohorts tbody tr:first-child td[headers="col-details"] summary')
+    expect_locator(summary).to_have_count(1)
+    expect_locator(summary).to_be_visible()
+    expect_locator(summary).to_have_text("Details")
+    expect_locator(summary).to_have_accessible_name(expected_details_name)
 
     # DOM fallback: the explicit `headers` attribute resolves to the field label
     # on every rendered row, not only the first one.
@@ -333,8 +385,8 @@ def test_ac3_desktop_url_reload_history_and_primary_navigation(
     assert page.locator("#inn").input_value() == "deliberately"
     assert page.locator("#cohorts tbody tr").count() == 10
 
-    page.fill("#indication", LONG_INDICATION)
-    page.fill("#route", LONG_ROUTE)
+    page.select_option("#indication", LONG_INDICATION)
+    page.select_option("#route", LONG_ROUTE)
     with page.expect_navigation(wait_until="load"):
         page.click("#filters button")
     wait_for_state(page)
@@ -416,7 +468,7 @@ def test_ac6_360_probe_geometry_and_contrast(
 
     if state != "503":
         associations = table_associations(page)
-        assert len(associations["headers"]) == 7
+        assert len(associations["headers"]) == 11
         assert [header["text"] for header in associations["headers"]] == list(FIELD_LABELS)
         if associations["rows"]:
             for row_index, row_cells in enumerate(associations["rowCells"], start=1):
@@ -862,8 +914,8 @@ def test_ac3_ac4_phone_interactions(
     wait_for_state(page)
 
     page.fill("#inn", "deliberately")
-    page.fill("#indication", LONG_INDICATION)
-    page.fill("#route", LONG_ROUTE)
+    page.select_option("#indication", LONG_INDICATION)
+    page.select_option("#route", LONG_ROUTE)
     with page.expect_navigation(wait_until="load"):
         page.tap("#filters button")
     wait_for_state(page)
@@ -1353,16 +1405,24 @@ def test_ac4_phone_filter_names_labels_and_placeholders(
     goto(page, f"{live_server}/cohorts")
     wait_for_state(page)
 
-    expected = {
-        "inn": ("Active substance", "All substances"),
-        "indication": ("Indication category", "All categories"),
-        "route": ("Route", "All routes"),
-    }
-    for field, (label, placeholder) in expected.items():
+    for field, label in (
+        ("inn", "Active substance"),
+        ("indication", "Indication category"),
+        ("route", "Route"),
+    ):
         assert page.locator(f'label[for="{field}"]').inner_text().strip() == label
         locator = page.locator(f"#{field}")
-        assert locator.get_attribute("placeholder") == placeholder
         assert locator.get_attribute("name") == field
+    # Only the permissive INN text input keeps a placeholder.
+    inn = page.locator("#inn")
+    assert inn.get_attribute("placeholder") == "All substances"
+    assert inn.get_attribute("list") == "substances"
+    # The two native selects carry exact selected neutral options instead.
+    for field, neutral in (("indication", "All categories"), ("route", "All routes")):
+        select = page.locator(f"#{field}")
+        assert select.evaluate("(node) => node.tagName") == "SELECT"
+        assert select.input_value() == ""
+        assert select.locator("option:checked").inner_text().strip() == neutral
 
 
 #: The exact outbound destinations of the 18 numbered Home references, in order.

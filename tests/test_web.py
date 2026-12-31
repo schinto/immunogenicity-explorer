@@ -92,6 +92,39 @@ def row_cells(row: str) -> list[str]:
     return [cell.strip() for cell in re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)]
 
 
+def cells_by_header(row: str) -> dict[str, str]:
+    """Return the text of every cohort cell, keyed by its associated header id.
+
+    Spec 007 adds three context cells between Route and Patients analyzed and a
+    Details cell after the rate, so the assertions address a field by its
+    explicit `headers` association instead of a positional index.
+    """
+    cells: dict[str, str] = {}
+    for attributes, content in re.findall(r"<td\b([^>]*)>(.*?)</td>", row, re.S):
+        header = tag_attributes(attributes)["headers"]
+        cells[header] = re.sub(r"<[^>]+>", "", content).strip()
+    return cells
+
+
+def details_cell(row: str) -> str:
+    """Return the inner HTML of the row's Details cell, found by its header."""
+    match = re.search(r'<td\b[^>]*headers="col-details"[^>]*>(.*?)</td>', row, re.S)
+    assert match is not None, "the row has no Details cell"
+    return match.group(1)
+
+
+def details_summary(row: str) -> str:
+    """Return the opening tag attributes and text of the row's native summary."""
+    match = re.search(r"<summary\b([^>]*)>(.*?)</summary>", details_cell(row), re.S)
+    assert match is not None, "the Details cell has no native summary"
+    return match.group(1) + "|" + match.group(2).strip()
+
+
+def details_body(row: str) -> str:
+    """Return the text of the closed Details content of one row."""
+    return re.sub(r"<[^>]+>", "", details_cell(row)).strip()
+
+
 def text_of(html: str, element_id: str) -> str:
     """Return the stripped text of the `<p>` with the given id."""
     return element_text(html, element_id)
@@ -138,16 +171,32 @@ def pagination_links(html: str) -> dict[str, str]:
 
 
 def form_inputs(html: str) -> dict[str, str]:
-    """Return the value of every text input of the GET filter form, keyed by name."""
+    """Return the filter form's text input values and selected options, keyed by name.
+
+    Spec 007 keeps the INN control a text input and turns Indication category
+    and Route into native selects, so the applied value of each field is the
+    text input's value or the select's exactly one selected option.
+    """
     form = re.search(r"<form\b([^>]*)>(.*?)</form>", without_comments(html), re.S)
     assert form is not None, "the page has no form"
     form_attributes = tag_attributes(form.group(1))
     assert form_attributes.get("method", "").lower() == "get", "the filter form must use GET"
     inputs: dict[str, str] = {}
-    for opening_tag in re.findall(r"<input\b[^>]*>", form.group(2)):
-        attributes = tag_attributes(opening_tag)
+    for raw in re.findall(r"<input\b([^>]*)>", form.group(2)):
+        attributes = tag_attributes(raw)
         assert attributes.get("type") == "text", "every filter input must be a text input"
         inputs[attributes["name"]] = attributes.get("value", "")
+    for select_attributes, body in re.findall(
+        r"<select\b([^>]*)>(.*?)</select>", form.group(2), re.S
+    ):
+        name = tag_attributes(select_attributes)["name"]
+        selected = [
+            tag_attributes(raw)
+            for raw in re.findall(r"<option\b([^>]*)>", body)
+            if re.search(r"(?:^|\s)selected(?:\s|$)", raw)
+        ]
+        assert len(selected) == 1, f"the {name} select must have exactly one selected option"
+        inputs[name] = selected[0].get("value", "")
     return inputs
 
 
@@ -383,11 +432,11 @@ def test_ac16_missing_values_render_as_dash(
     cohort = make_cohort(n_ada_positive=None, ada_frequency_percent=None)
     html = use_cohorts([cohort]).get("/cohorts").text
 
-    cells = row_cells(table_body_rows(html)[0])
-    assert cells[5] == "\u2013"
-    assert cells[6] == "\u2013"
-    for cell in cells[5:]:
-        assert cell not in {"0", "None", "nan"}
+    cells = cells_by_header(table_body_rows(html)[0])
+    assert cells["col-ada-positive"] == "\u2013"
+    assert cells["col-ada-rate"] == "\u2013"
+    for header in ("col-ada-positive", "col-ada-rate"):
+        assert cells[header] not in {"0", "None", "nan"}
 
 
 def test_ac16b_numbers_use_the_specified_format(
@@ -400,11 +449,11 @@ def test_ac16b_numbers_use_the_specified_format(
     ]
     html = use_cohorts(cohorts).get("/cohorts").text
 
-    first, second = (row_cells(row) for row in table_body_rows(html))
-    assert first[5] == "62.7"
-    assert first[6] == "4.0"
-    assert second[5] == "25"
-    assert second[6] == "2.4"
+    first, second = (cells_by_header(row) for row in table_body_rows(html))
+    assert first["col-ada-positive"] == "62.7"
+    assert first["col-ada-rate"] == "4.0"
+    assert second["col-ada-positive"] == "25"
+    assert second["col-ada-rate"] == "2.4"
 
 
 def test_ac22_unavailable_data_answers_503_page_and_health_stays_up(
@@ -756,7 +805,7 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
     assert [row_cells(row)[0] for row in first_rows] == [
         f"TRIAL-{100 + index:04d}" for index in range(50)
     ]
-    assert [row_cells(row)[6] for row in first_rows] == [
+    assert [cells_by_header(row)["col-ada-rate"] for row in first_rows] == [
         f"{plain_rates[index]:.1f}" for index in range(50)
     ]
     assert "DECOY-A" not in first.text
@@ -824,15 +873,28 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
         )
         for seq in expected_special_order
     ]
-    assert [(row_cells(row)[0], row_cells(row)[6]) for row in second_rows] == expected_pairs
+    assert [
+        (cells_by_header(row)["col-trial-id"], cells_by_header(row)["col-ada-rate"])
+        for row in second_rows
+    ] == expected_pairs
 
     duplicate_rows = [
         row
         for row in second_rows
-        if row_cells(row)[0] == "TRIAL-0400" and row_cells(row)[6] == "44.0"
+        if cells_by_header(row)["col-trial-id"] == "TRIAL-0400"
+        and cells_by_header(row)["col-ada-rate"] == "44.0"
     ]
     assert len(duplicate_rows) == 2
-    assert row_cells(duplicate_rows[0]) == row_cells(duplicate_rows[1])
+    # The other ten displayed fields are identical in value.
+    assert row_cells(duplicate_rows[0])[:10] == row_cells(duplicate_rows[1])[:10]
+    # Each duplicate keeps its own 1-based source ordinal: the first record after
+    # the two decoys, the 52 plain rows and 18 earlier special rows.
+    first_name, second_name = (details_summary(row) for row in duplicate_rows)
+    assert 'aria-label="Row details for TRIAL-0400, record 73"' in first_name
+    assert 'aria-label="Row details for TRIAL-0400, record 74"' in second_name
+    assert first_name.endswith("|Details") and second_name.endswith("|Details")
+    assert 'id="cohort-row-73"' in details_cell(duplicate_rows[0])
+    assert 'id="cohort-row-74"' in details_cell(duplicate_rows[1])
 
     followed = use_cohorts(cohorts).get("/cohorts" + first_links["Next"])
     assert table_body_rows(followed.text) == second_rows
@@ -847,6 +909,473 @@ def test_spec007_html_cohort_sort_after_filters_before_paging(
     assert text_of(empty.text, "total") == "0 results"
     assert 'id="reset-filters"' in empty.text
     assert use_cohorts(cohorts).get("/cohorts?page=0").status_code == 422
+
+
+CONTEXT_HEADER = (
+    "Trial Arm Description",
+    "Trial Arm Timepoint Description",
+    "Immunogenicity Assessment Reported Up To (Days)",
+    "Dosing Description",
+    "ADA detection assay used",
+)
+
+#: Pinned 1,757-character dosing witness of the approved r4g open-row mockup.
+LONG_DOSING_WITNESS = (
+    "Atezo-g-benda: atezolizumab 840 milligrams (mg) intravenously (iv) on days 1 and 15 of "
+    "cycles 2-6, during induction treatment, followed by 840 mg iv on days 1 and 2 of each "
+    "month, starting with month 1, during maintenance treatment. atezo-g-chop: atezolizumab "
+    "1200 mg iv on day 1 cycles 2-6, during induction treatment, followed by 840 mg iv on "
+    "days 1 and 2 of each month, starting with month 1. atezo-r-chop: atezolizumab 1200 mg "
+    "iv on day 1 cycles 2-8, during induction treatment, followed by 1200 mg iv on day 1 of "
+    "cycles 9-25\n"
+    "cyclophosphamide will be administered at a dose of 750 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "doxorubicin will be administered at a dose of 50 mg/m2 iv on day 1 of cycle 1-6/8, "
+    "during induction treatment\n"
+    "atezo-g-benda: obinutuzumab will be administered at a dose of 1000 mg iv on days 1, 8, "
+    "and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6, during induction treatment, "
+    "followed by 1000 mg iv on day 1 of every other month, starting with month 1, during "
+    "maintenance treatment. atezo-g-chop: obinutuzumab will be administered at a dose of "
+    "1000 mg iv on days 1, 8, and 15 of cycle 1 and 1000 mg iv on day 1 of cycles 2-6 during "
+    "induction treatment, followed by 1000 mg iv on day 1 of every other month, starting "
+    "with month 1 during maintenance treatment\n"
+    "prednisone will be administered at a dose of 40 mg/m2 orally on days 1-5 of cycle 1-6/8, "
+    "during induction treatment. prednisolone may be given if prednisone is unavailable. "
+    "the 40 mg/m2 dose of prednisone on day 1 will be replaced by oral corticosteroids given "
+    "as premedication on day 1 of cycle 1 (and subsequent cycles)\n"
+    "vincristine will be administered at a dose of 1.4 mg/m2 (maximum 2 mg) iv on day 1 of "
+    "cycle 1-6/8, during induction treatment"
+)
+
+#: The 13 measured indication categories and 6 routes of the pinned dataset.
+MEASURED_INDICATIONS = (
+    "Blood Disorders",
+    "Cancer and neoplasms",
+    "Cardiovascular",
+    "Healthy Volunteer",
+    "Infectious diseases",
+    "Inflammation and autoimmunity",
+    "Metobolic and endocrine disorders",
+    "Musculoskeletal",
+    "Neurological",
+    "Non-inflammatory respiratory diseases",
+    "Non-inflammatory skin diseases",
+    "Renal and urogenital",
+    "Unspecified",
+)
+MEASURED_ROUTES = (
+    "Intramuscular",
+    "Intravenous",
+    "Not Applicable",
+    "Ophthalmic",
+    "Subcutaneous",
+    "Subcutaneous or Intravenous",
+)
+
+
+def write_context_csv(path: Path, rows: list[list[str]]) -> Path:
+    """Write a cohort CSV with the optional spec 007 context columns."""
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow((*DATA_HEADER, *CONTEXT_HEADER))
+        writer.writerows(rows)
+    return path
+
+
+def select_options(html: str, field: str) -> list[dict[str, str]]:
+    """Return value, label and selected state of one filter select's options."""
+    match = re.search(rf'<select id="{field}"[^>]*>(.*?)</select>', without_comments(html), re.S)
+    assert match is not None, f"the {field} select is missing"
+    options: list[dict[str, str]] = []
+    for raw in re.findall(r"<option\b([^>]*)>(.*?)</option>", match.group(1), re.S):
+        attributes = tag_attributes(raw[0])
+        options.append(
+            {
+                "value": attributes.get("value", ""),
+                "label": raw[1].strip(),
+                "selected": "yes" if re.search(r"(?:^|\s)selected(?:\s|$)", raw[0]) else "",
+            }
+        )
+    return options
+
+
+def test_spec007_context_fields_and_details_render_exact_source_values(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4: the six added fields show exact text, missing stays explicit, zero stays zero."""
+    long_dosing = LONG_DOSING_WITNESS
+    assert len(long_dosing) == 1757
+    assert long_dosing.count("\n") == 5
+    csv_path = write_context_csv(
+        tmp_path / "context.csv",
+        [
+            [
+                "CT1000_A1_001",
+                "CT1000",
+                "Longmab",
+                "Inflammation and autoimmunity",
+                "Subcutaneous",
+                "10",
+                "2",
+                "20.0",
+                "Arm one",
+                "Day 1",
+                "0",
+                long_dosing,
+                "Not reported",
+            ],
+            [
+                "CT1001_A1_001",
+                "CT1001",
+                "Longmab",
+                "Inflammation and autoimmunity",
+                "Subcutaneous",
+                "10",
+                "1",
+                "10.0",
+                "Arm two",
+                "Day 2",
+                "not numerically parsed",
+                "",
+                "",
+            ],
+        ],
+    )
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts").text
+    first, second = table_body_rows(html)
+
+    cells = cells_by_header(first)
+    assert cells["col-trial-arm"] == "Arm one"
+    assert cells["col-timepoint"] == "Day 1"
+    assert cells["col-assessment-through"] == "0"
+    assert cells["col-patients-analyzed"] == "10"
+    assert cells["col-ada-positive"] == "2"
+    assert cells["col-ada-rate"] == "20.0"
+
+    body = details_body(first)
+    assert "Dosing Description" in body
+    assert "Not reported" in body
+    assert "CT1000_A1_001" in body
+    # The whole 1,757-character value is present, line breaks included, and
+    # escaped as text rather than truncated or rendered as markup.
+    details_html = details_cell(first)
+    dosing_match = re.search(r"<dt>Dosing Description</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert dosing_match is not None
+    rendered_dosing = html_module.unescape(dosing_match.group(1))
+    assert rendered_dosing == long_dosing
+    assert rendered_dosing.count("\n") == 5
+    assert "<script" not in details_html
+    assay_match = re.search(r"<dt>ADA detection assay used</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert assay_match is not None
+    assert html_module.unescape(assay_match.group(1)) == "Not reported"
+    row_id_match = re.search(r"<dt>IDC Row identifier</dt><dd>(.*?)</dd>", details_html, re.S)
+    assert row_id_match is not None
+    assert html_module.unescape(row_id_match.group(1)) == "CT1000_A1_001"
+
+    missing = cells_by_header(second)
+    assert missing["col-trial-arm"] == "Arm two"
+    assert missing["col-assessment-through"] == "not numerically parsed"
+    assert "Missing" in details_body(second)
+
+
+def test_spec007_duplicate_records_keep_distinct_disclosure_names(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4: identical trial and source IDs still get two independent disclosures."""
+    row = [
+        "CT0003_A1_001",
+        "CT0003",
+        "Adalimumab",
+        "Inflammation and autoimmunity",
+        "Subcutaneous",
+        "100",
+        "5",
+        "5.0",
+        "Experimental: adalimumab",
+        "Week 0",
+        "0",
+        "Dose",
+        "Assay",
+    ]
+    csv_path = write_context_csv(tmp_path / "duplicates.csv", [row, list(row)])
+    rows = table_body_rows(use_cohorts(load_cohorts(csv_path)).get("/cohorts").text)
+
+    assert len(rows) == 2
+    first, second = (details_summary(candidate) for candidate in rows)
+    assert 'aria-label="Row details for CT0003, record 1"' in first
+    assert 'aria-label="Row details for CT0003, record 2"' in second
+    assert first != second
+
+
+def test_spec007_filter_offers_cover_the_full_measured_set(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC5: the selects offer every measured value, not the current page's values."""
+    rows = [
+        [
+            f"CT{index:04d}_A1_001",
+            f"CT{index:04d}",
+            "Testmab",
+            indication,
+            route,
+            "10",
+            "1",
+            "10.0",
+            "Arm",
+            "Day 1",
+            "7",
+            "Dose",
+            "Assay",
+        ]
+        for index, (indication, route) in enumerate(
+            [("Blood Disorders", "Intramuscular"), ("Neurological", "Ophthalmic")]
+        )
+    ]
+    csv_path = write_context_csv(tmp_path / "offers.csv", rows)
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts?inn=Testmab&page=1").text
+
+    assert [option["label"] for option in select_options(html, "indication")] == [
+        "All categories",
+        "Blood Disorders",
+        "Neurological",
+    ]
+    assert [option["label"] for option in select_options(html, "route")] == [
+        "All routes",
+        "Intramuscular",
+        "Ophthalmic",
+    ]
+    # The INN control stays permissive text with native suggestions.
+    form = re.search(r"<form\b([^>]*)>(.*?)</form>", without_comments(html), re.S)
+    assert form is not None
+    inn_input = re.search(r"<input\b([^>]*)>", form.group(2))
+    assert inn_input is not None and tag_attributes(inn_input.group(1)).get("list") == "substances"
+    datalist = re.search(r'<datalist id="substances">(.*?)</datalist>', html, re.S)
+    assert datalist is not None
+    assert re.findall(r'value="([^"]+)"', datalist.group(1)) == ["Testmab"]
+
+
+def test_spec007_legacy_direct_select_values_stay_selected_and_escaped(
+    use_cohorts: Callable[[list[Cohort]], TestClient], cohorts_csv: Path
+) -> None:
+    """AC5: a direct legacy value stays an escaped selected option, never broadened."""
+    html = (
+        use_cohorts(load_cohorts(cohorts_csv))
+        .get("/cohorts", params={"indication": "Legacy <b>thing</b>", "route": "NoSuchRoute"})
+        .text
+    )
+
+    indication = select_options(html, "indication")
+    legacy = [option for option in indication if option["label"].startswith("Current URL value: ")]
+    assert [option["value"] for option in legacy] == ["Legacy <b>thing</b>"]
+    assert legacy[0]["label"] == "Current URL value: Legacy &lt;b&gt;thing&lt;/b&gt;"
+    assert legacy[0]["selected"] == "yes"
+    assert "Legacy <b>thing</b>" not in html
+    assert "Current URL value: Legacy &lt;b&gt;thing&lt;/b&gt;" in html
+
+    route = select_options(html, "route")
+    legacy_route = [option for option in route if option["label"].startswith("Current URL value: ")]
+    assert [option["label"] for option in legacy_route] == ["Current URL value: NoSuchRoute"]
+    assert legacy_route[0]["selected"] == "yes"
+    assert table_body_rows(html) == []
+    assert text_of(html, "total") == "0 results"
+
+
+def _raw_cell(row: str, header: str) -> str:
+    """Return a row cell's unescaped source text without stripping whitespace."""
+    for attributes, content in re.findall(r"<td\b([^>]*)>(.*?)</td>", row, re.S):
+        if tag_attributes(attributes)["headers"] == header:
+            return html_module.unescape(content)
+    raise AssertionError(f"the row has no cell for {header}")
+
+
+def _details_value(row: str, label: str) -> str:
+    """Return the unescaped text of one Details `dd` bound to its `dt` label."""
+    match = re.search(rf"<dt>{re.escape(label)}</dt><dd>(.*?)</dd>", details_cell(row), re.S)
+    assert match is not None, f"the Details cell has no {label!r} entry"
+    return html_module.unescape(match.group(1))
+
+
+def test_spec007_context_fields_keep_nonblank_source_text_literally(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4/D: nonblank context keeps its exact text; whitespace-only is Missing."""
+    source = {
+        "trial_arm": "  Arm with boundary spaces  ",
+        "timepoint": "\nDay 1\n",
+        "assessment_horizon": " 4 ",
+        "dosing_description": "  Line 1\nLine 2  ",
+        "assay": "  Assay X  ",
+    }
+    csv_path = write_context_csv(
+        tmp_path / "literal.csv",
+        [
+            [
+                "CT2000_A1_001",
+                "CT2000",
+                "Literalmab",
+                "Blood Disorders",
+                "Intravenous",
+                "10",
+                "1",
+                "10.0",
+                source["trial_arm"],
+                source["timepoint"],
+                source["assessment_horizon"],
+                source["dosing_description"],
+                source["assay"],
+            ],
+            [
+                "CT2001_A1_001",
+                "CT2001",
+                "Literalmab",
+                "Blood Disorders",
+                "Intravenous",
+                "10",
+                "1",
+                "10.0",
+                "   ",
+                "\t\n",
+                "  ",
+                " \n ",
+                "   ",
+            ],
+        ],
+    )
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts").text
+    first, second = table_body_rows(html)
+
+    assert _raw_cell(first, "col-trial-arm") == source["trial_arm"]
+    assert _raw_cell(first, "col-timepoint") == source["timepoint"]
+    assert _raw_cell(first, "col-assessment-through") == source["assessment_horizon"]
+    assert _details_value(first, "Dosing Description") == source["dosing_description"]
+    assert _details_value(first, "ADA detection assay used") == source["assay"]
+
+    assert _raw_cell(second, "col-trial-arm") == "Missing"
+    assert _raw_cell(second, "col-timepoint") == "Missing"
+    assert _raw_cell(second, "col-assessment-through") == "Missing"
+    assert _details_value(second, "Dosing Description") == "Missing"
+    assert _details_value(second, "ADA detection assay used") == "Missing"
+
+
+def test_spec007_full_measured_option_inventory_stays_complete(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC5/D: 13 categories and 6 routes plus neutral options, independent of page."""
+    rows: list[list[str]] = []
+    index = 0
+    for indication in MEASURED_INDICATIONS:
+        for route in MEASURED_ROUTES:
+            rows.append(
+                [
+                    f"CT{index:04d}_A1_001",
+                    f"CT{index:04d}",
+                    "Inventorymab",
+                    indication,
+                    route,
+                    "10",
+                    "1",
+                    "10.0",
+                    "Arm",
+                    "Day 1",
+                    "7",
+                    "Dose",
+                    "Assay",
+                ]
+            )
+            index += 1
+    csv_path = write_context_csv(tmp_path / "inventory.csv", rows)
+    html = (
+        use_cohorts(load_cohorts(csv_path))
+        .get(
+            "/cohorts",
+            params={
+                "inn": "Inventorymab",
+                "indication": "Cancer and neoplasms",
+                "route": "Subcutaneous",
+                "page": "2",
+            },
+        )
+        .text
+    )
+
+    indications = select_options(html, "indication")
+    assert [option["value"] for option in indications] == [
+        "",
+        *MEASURED_INDICATIONS,
+    ]
+    assert [option["label"] for option in indications] == [
+        "All categories",
+        *MEASURED_INDICATIONS,
+    ]
+    assert [option["value"] for option in indications if option["selected"] == "yes"] == [
+        "Cancer and neoplasms"
+    ]
+
+    routes = select_options(html, "route")
+    assert [option["value"] for option in routes] == ["", *MEASURED_ROUTES]
+    assert [option["label"] for option in routes] == ["All routes", *MEASURED_ROUTES]
+    assert [option["value"] for option in routes if option["selected"] == "yes"] == ["Subcutaneous"]
+
+    datalist = re.search(r'<datalist id="substances">(.*?)</datalist>', html, re.S)
+    assert datalist is not None
+    assert re.findall(r'value="([^"]+)"', datalist.group(1)) == ["Inventorymab"]
+
+    legacy_html = (
+        use_cohorts(load_cohorts(csv_path))
+        .get(
+            "/cohorts",
+            params={
+                "indication": "Legacy <b>category</b>",
+                "route": "Subcutaneous",
+            },
+        )
+        .text
+    )
+    legacy_indications = select_options(legacy_html, "indication")
+    assert [option["value"] for option in legacy_indications] == [
+        "",
+        "Legacy <b>category</b>",
+        *MEASURED_INDICATIONS,
+    ]
+    legacy_options = [
+        option for option in legacy_indications if option["label"].startswith("Current URL value: ")
+    ]
+    assert len(legacy_options) == 1
+    assert legacy_options[0]["selected"] == "yes"
+    assert legacy_options[0]["label"] == ("Current URL value: Legacy &lt;b&gt;category&lt;/b&gt;")
+
+
+def test_spec007_rate_rounding_controls_stay_exact(
+    use_cohorts: Callable[[list[Cohort]], TestClient], tmp_path: Path
+) -> None:
+    """AC4: the one-decimal rate formatter keeps `100.0` and `24.0`."""
+    rows = []
+    for index, (analyzed, positive, frequency) in enumerate(
+        [("10", "10", "100.0"), ("25", "6", "24.0"), ("4", "0", "0.0")]
+    ):
+        rows.append(
+            [
+                f"CT{index:04d}_A1_001",
+                f"CT{index:04d}",
+                "Roundmab",
+                "Blood Disorders",
+                "Subcutaneous",
+                analyzed,
+                positive,
+                frequency,
+                "Arm",
+                "Day 1",
+                "14",
+                "Dose",
+                "Assay",
+            ]
+        )
+    csv_path = write_context_csv(tmp_path / "rounding.csv", rows)
+    html = use_cohorts(load_cohorts(csv_path)).get("/cohorts").text
+    rendered = [cells_by_header(row) for row in table_body_rows(html)]
+    assert [cell["col-ada-rate"] for cell in rendered] == ["100.0", "24.0", "0.0"]
+    assert [cell["col-patients-analyzed"] for cell in rendered] == ["10", "25", "4"]
+    assert [cell["col-ada-positive"] for cell in rendered] == ["10", "6", "0"]
 
 
 def test_spec007_html_sort_notice_precedes_cohort_table(

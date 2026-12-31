@@ -4,15 +4,24 @@
 <form id="filters" class="filter-form" method="get" action="/cohorts">
 <div class="filter-field">
 <label for="inn">Active substance</label>
-<input type="text" id="inn" name="inn" value="{{ filters.inn }}" placeholder="All substances">
+<input type="text" id="inn" name="inn" value="{{ filters.inn }}" placeholder="All substances" list="substances">
+<datalist id="substances">
+{% for substance in substances %}<option value="{{ substance }}"></option>
+{% endfor %}</datalist>
 </div>
 <div class="filter-field">
 <label for="indication">Indication category</label>
-<input type="text" id="indication" name="indication" value="{{ filters.indication }}" placeholder="All categories">
+<select id="indication" name="indication">
+<option value=""{% if not filters.indication %} selected{% endif %}>All categories</option>
+{% for option in indications %}<option value="{{ option.value }}"{% if option.value == filters.indication %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}</select>
 </div>
 <div class="filter-field">
 <label for="route">Route</label>
-<input type="text" id="route" name="route" value="{{ filters.route }}" placeholder="All routes">
+<select id="route" name="route">
+<option value=""{% if not filters.route %} selected{% endif %}>All routes</option>
+{% for option in routes %}<option value="{{ option.value }}"{% if option.value == filters.route %} selected{% endif %}>{{ option.label }}</option>
+{% endfor %}</select>
 </div>
 <button type="submit">Filter</button>
 </form>
@@ -27,21 +36,29 @@
 <th id="col-active-substance" scope="col">Active substance</th>
 <th id="col-indication-category" scope="col">Indication category</th>
 <th id="col-route" scope="col">Route</th>
+<th id="col-trial-arm" scope="col">Trial arm</th>
+<th id="col-timepoint" scope="col">Timepoint</th>
+<th id="col-assessment-through" scope="col">Assessment through (days)</th>
 <th id="col-patients-analyzed" scope="col">Patients analyzed</th>
 <th id="col-ada-positive" scope="col">ADA+ patients</th>
 <th id="col-ada-rate" scope="col">ADA rate (%)</th>
+<th id="col-details" scope="col">Details</th>
 </tr>
 </thead>
 <tbody>
-{% for cohort in page.items %}
+{% for cohort, presentation in rows %}
 <tr>
 <td headers="col-trial-id">{{ cohort.trial_id | dash }}</td>
 <td headers="col-active-substance">{% if cohort.inn_name and inn_links.get(cohort.inn_name) %}<a class="inn-evidence-link" href="{{ inn_links[cohort.inn_name] }}" aria-label="{{ cohort.inn_name }} — therapeutic evidence">{{ cohort.inn_name }}</a>{% else %}{{ cohort.inn_name | dash }}{% endif %}</td>
 <td headers="col-indication-category">{{ cohort.indication_category | dash }}</td>
 <td headers="col-route">{{ cohort.route | dash }}</td>
+<td headers="col-trial-arm">{{ presentation.trial_arm | context }}</td>
+<td headers="col-timepoint">{{ presentation.timepoint | context }}</td>
+<td headers="col-assessment-through">{{ presentation.assessment_horizon | context }}</td>
 <td headers="col-patients-analyzed">{{ cohort.n_analyzed | count }}</td>
 <td headers="col-ada-positive">{{ cohort.n_ada_positive | count }}</td>
 <td headers="col-ada-rate">{{ cohort.ada_frequency_percent | rate }}</td>
+<td headers="col-details"><details id="cohort-row-{{ presentation.source_ordinal }}"><summary aria-label="Row details for {{ cohort.trial_id | dash }}, record {{ presentation.source_ordinal }}">Details</summary><dl><dt>Dosing Description</dt><dd>{{ presentation.dosing_description | context }}</dd><dt>ADA detection assay used</dt><dd>{{ presentation.assay | context }}</dd><dt>IDC Row identifier</dt><dd>{{ cohort.row_id | context }}</dd></dl></details></td>
 </tr>
 {% endfor %}
 </tbody>
