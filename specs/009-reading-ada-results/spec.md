@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | **Draft** (not frozen, authorizes no build) |
-| Revision | 1 |
+| Revision | 2 |
 | Risk | medium |
 | Frozen on | – |
 
@@ -11,7 +11,9 @@
 
 A reader of Methods can see, in two pictures and one published example, why the same blood
 samples can give different ADA titers and different ADA percentages when the test differs. A
-reader of Home can reach this explanation from the sentence that states the rule.
+reader of Home can reach this explanation from the sentence that states the rule. A reader of
+Cohorts whose filters match nothing can see that an empty result is not evidence that ADA was not
+studied or did not occur.
 
 ## Non-goals
 
@@ -22,6 +24,8 @@ reader of Home can reach this explanation from the sentence that states the rule
 - No change to the existing Home copy, figures, citations or bibliography. Home gains one link.
 - No picture for vidutolimod, ICH M10 or the FDA biomarker guidance; Home already covers them.
 - No JavaScript, image request, font, dependency or build step.
+- No change to the empty states of Overview and Therapeutics. Overview renders its text in Svelte;
+  both need separate work.
 
 ## Context
 
@@ -49,6 +53,11 @@ of one sample group measured by two assays was found among the two molecules who
 name more than one assay description (adalimumab, bococizumab). Both pictures therefore use
 invented numbers and say so. The golimumab example comes from the literature, not from IDC.
 
+The cohort table shows 3,281 of the 3,334 rows. The other 53 do not report the number of patients
+analyzed for ADA. Agalsidase alfa and mogamulizumab occur only in such rows, so filtering for them
+gives 0 results although the dataset contains them. An empty result therefore must not be described
+as missing from the dataset.
+
 ### Relation to frozen specs
 
 - **[Spec 006](../006-home-and-methods/spec.md)** owns the Home and Methods bodies. All of its
@@ -58,6 +67,10 @@ invented numbers and say so. The golimumab example comes from the literature, no
   frozen, it permits exactly the additions in R1–R5; every other part of the clause stays.
 - **[Spec 004](../004-overview-dashboard/spec.md)** already uses the golimumab percentages in its
   C5 note. That note is unchanged, and the numbers here must agree with it.
+- **[Spec 001](../001-cohort-table/spec.md) and [Spec 003](../003-frontend-foundation/spec.md)** fix
+  the text of `#empty` as `No results`. R7 keeps it and adds a separate paragraph.
+- **[Spec 007](../007-evidence-information-design/spec.md)** leaves the empty state of Cohorts
+  unchanged. When this spec is frozen, it permits exactly the paragraph in R7.
 
 ### Existing building blocks
 
@@ -66,8 +79,8 @@ invented numbers and say so. The golimumab example comes from the literature, no
   and wraps them on a phone. `.home-method-link` gives a link a 44 px high target.
 - The tokens in `explorer.css` follow the system theme. Inline SVG can use them directly, so one
   drawing serves both themes.
-- `explorer.css` has 23,699 bytes at `be96aff`; the cap is 24,576. The remaining slices of Spec
-  007 also need this space.
+- `explorer.css` has 23,699 bytes at `be96aff`. Since Spec 007 revision 1 the cap is 26,624 bytes
+  from its slice 3 on. The remaining slices of Spec 007 also need this space.
 
 ### Design reference
 
@@ -165,6 +178,20 @@ from the percentages. State that this example is not part of the IDC dataset.
 - Each SVG has `role="img"` and its own title and description. The dilution at which each test
   stops, the results of all ten samples and all percentages are also available as text.
 
+### R7 — Empty cohort results
+
+On `/cohorts`, when the filters match no cohort (the total is 0), show one paragraph with the ID
+`empty-scope` directly after `#empty` and before the reset link, with exactly this copy:
+
+“No cohort in this table matches these filters. The table covers only IDC dataset records that
+report how many patients were analyzed for ADA. An empty result does not show that ADA was not
+studied or did not occur.”
+
+- `#empty` stays `No results`. The total, reset link, order notice and API stay unchanged.
+- Do not show the paragraph on an empty page above page 1 when the total is greater than 0, or in
+  the unavailable state.
+- Add no script and no CSS rule.
+
 ## Prerequisites
 
 Before the freeze:
@@ -206,7 +233,7 @@ Before the build: the owner orders this work relative to the open slices of Spec
   picture has a unique name and description and all information in R6 is exposed as text.
 - **AC9 — Delivery.** Given an installed image, when loading Home and Methods, then neither makes a
   new asset or external request, Methods contains no script, and `/assets/explorer.css` grows by at
-  most 200 bytes against the build base and stays within 24,576 bytes.
+  most 200 bytes against the build base and stays within 26,624 bytes.
 - **AC10 — Desktop and phone.** Given Methods at 1440 CSS px in Chromium and at a measured 390 CSS px
   in iPhone WebKit and Android Chromium, in light and dark, when viewing the section, then both pages
   keep their viewport declaration, nothing scrolls horizontally, no label is clipped or covers
@@ -218,8 +245,14 @@ Before the build: the owner orders this work relative to the open slices of Spec
 - **AC12 — Contrast.** Given both themes, when measuring text and the shapes that carry meaning, then
   text reaches 4.5:1 and shapes reach 3:1 against their background.
 - **AC13 — Unchanged content.** Given the public tests at the build base, when this work is complete,
-  then they pass without a removed, replaced or weakened assertion. If one conflicts with R1–R5, stop
+  then they pass without a removed, replaced or weakened assertion. If one conflicts with R1–R7, stop
   and ask the owner.
+- **AC14 — Empty cohort results.** Given controlled data without JavaScript, when filters match
+  nothing, including a substance whose only records lack the number of patients analyzed, then
+  `#empty` reads `No results` and `#empty-scope` shows the R7 copy once, between `#empty` and the
+  reset link. With matches, on a page beyond the last one, or with status 503, `#empty-scope` is
+  absent. At 1440 and a measured 390 CSS px in light and dark, the text is fully visible and nothing
+  scrolls horizontally.
 
 ## File plan
 
@@ -227,8 +260,11 @@ Before the build: the owner orders this work relative to the open slices of Spec
 |---|---|
 | `src/ida/templates/methods.html` | New section, three figures and one link to Home. |
 | `src/ida/templates/home.html` | One link to the new section. |
+| `src/ida/templates/index.html` | The R7 paragraph. |
 | `src/ida/static/explorer.css` | Only rules that existing classes cannot cover, at most 200 bytes. |
 | `tests/test_home_and_methods.py` | AC1–AC8 on the server-rendered pages. |
+| `tests/test_web.py` | AC14 on the server-rendered page. |
+| `tests/frontend/test_cohort_table.py` | AC14 layout. |
 | `tests/frontend/test_home_and_methods_browser.py` | AC3 geometry, AC7, AC8, AC10–AC12. |
 | `tests/frontend/test_home_and_methods_installed_assets.py` | AC9. |
 
@@ -238,7 +274,10 @@ Before the build: the owner orders this work relative to the open slices of Spec
 2. **Tier figure:** R3 and its link to Home; AC3, AC6.
 3. **Golimumab and Home link:** R4, rest of R5; AC4, AC7, then the full AC5 and AC8–AC13 evidence.
 
-The slices are reviewed separately and released together, so the Home link never leads to an
+4. **Empty cohort results:** R7; AC14. Independent of slices 1–3 and separately releasable. Start it
+   only after Spec 007 slice 3 is merged, because both change `index.html`.
+
+Slices 1–3 are reviewed separately and released together, so the Home link never leads to an
 incomplete section. SVG markup may exceed 200 lines; keep it in its own commit.
 
 ## Risks and open points
@@ -262,7 +301,7 @@ incomplete section. SVG markup may exceed 200 lines; keep it in its own commit.
 
 ## Acceptance
 
-AC1–AC13 are covered by public tests as listed in the file plan, with `./check.sh` green and the
+AC1–AC14 are covered by public tests as listed in the file plan, with `./check.sh` green and the
 browser and installed-image jobs passing on the release candidate. Desktop and emulated phone
 evidence is reported separately. The owner compares the result with the approved renders. A short
 check on real devices follows after deployment and is not a gate. Holdout scenarios live outside
